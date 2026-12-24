@@ -518,6 +518,29 @@ fn pack_nc_value_native(dtype: &NcType, val: &NcValue, dst: &mut [u8]) -> Option
     Some(())
 }
 
+fn checked_elem_count(out_shape: &[usize]) -> PyResult<usize> {
+    out_shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| PyValueError::new_err("array element count overflows usize"))
+}
+
+fn read_user_defined_values(
+    py: Python<'_>,
+    file: &Arc<NcFile>,
+    full_path: String,
+    sel: Option<&NcSliceInfo>,
+    threads: Option<usize>,
+) -> PyResult<ndarray::ArrayD<NcValue>> {
+    let file_cloned = Arc::clone(file);
+    let sel_owned = sel.cloned();
+    detach_scoped(py, threads, move || match sel_owned.as_ref() {
+        Some(slice_info) => file_cloned.read_variable_user_defined_slice(&full_path, slice_info),
+        None => file_cloned.read_variable_user_defined(&full_path),
+    })
+    .map_err(nc_err_to_py)
+}
+
 fn pack_complex_values_to_py<'py>(
     py: Python<'py>,
     kind: ComplexKind,
@@ -583,10 +606,7 @@ fn read_complex_py<'py>(
         ComplexKind::C64 => ("=c8", 8usize),
         ComplexKind::C128 => ("=c16", 16usize),
     };
-    let total_elems: usize = out_shape
-        .iter()
-        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-        .ok_or_else(|| PyValueError::new_err("array element count overflows usize"))?;
+    let total_elems = checked_elem_count(out_shape)?;
     let expected_bytes = total_elems
         .checked_mul(elem_bytes)
         .ok_or_else(|| PyValueError::new_err("array byte length overflows usize"))?;
@@ -606,13 +626,7 @@ fn read_complex_py<'py>(
         }
     }
     // Slice reads and widened fp16 complex variables decode through NcValue.
-    let file_cloned = Arc::clone(file);
-    let sel_owned = sel.cloned();
-    let values = detach_scoped(py, threads, move || match sel_owned.as_ref() {
-        Some(slice_info) => file_cloned.read_variable_user_defined_slice(&full_path, slice_info),
-        None => file_cloned.read_variable_user_defined(&full_path),
-    })
-    .map_err(nc_err_to_py)?;
+    let values = read_user_defined_values(py, file, full_path, sel, threads)?;
     if values.len() != total_elems {
         return Err(PyValueError::new_err(format!(
             "complex element count mismatch: expected {total_elems}, got {}",
@@ -771,10 +785,7 @@ pub(crate) fn udt_values_slice_to_py<'py>(
     compound_mode: &str,
     enum_mode: &str,
 ) -> PyResult<Py<PyAny>> {
-    let total_elems: usize = out_shape
-        .iter()
-        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-        .ok_or_else(|| PyValueError::new_err("array element count overflows usize"))?;
+    let total_elems = checked_elem_count(out_shape)?;
     if total_elems == 0 {
         return empty_udt_array_py(
             py,
@@ -865,17 +876,13 @@ pub(crate) fn read_structured_or_dict_py<'py>(
             return read_complex_py(py, file, full_path, kind, sel, out_shape, threads);
         }
     }
-    if compound_mode == "structured" && matches!(dtype, NcType::Compound { .. }) {
-        if let Some(descr) = nc_type_to_numpy_descr(py, dtype)? {
-            let itemsize = dtype.size().map_err(nc_err_to_py_core)?;
-            let total_elems: usize = out_shape
-                .iter()
-                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-                .ok_or_else(|| PyValueError::new_err("array element count overflows usize"))?;
-            let expected_bytes = total_elems
-                .checked_mul(itemsize)
-                .ok_or_else(|| PyValueError::new_err("array byte length overflows usize"))?;
-            if sel.is_none() {
+    if sel.is_none() {
+        if compound_mode == "structured" && matches!(dtype, NcType::Compound { .. }) {
+            if let Some(descr) = nc_type_to_numpy_descr(py, dtype)? {
+                let itemsize = dtype.size().map_err(nc_err_to_py_core)?;
+                let expected_bytes = checked_elem_count(out_shape)?
+                    .checked_mul(itemsize)
+                    .ok_or_else(|| PyValueError::new_err("array byte length overflows usize"))?;
                 let file_cloned = Arc::clone(file);
                 let path_owned = full_path.clone();
                 let raw = detach_scoped(py, threads, move || {
@@ -886,41 +893,14 @@ pub(crate) fn read_structured_or_dict_py<'py>(
                     return bytes_to_numpy_array(py, &raw, descr, out_shape);
                 }
             }
-            let file_cloned = Arc::clone(file);
-            let path_owned = full_path.clone();
-            let sel_owned = sel.cloned();
-            let values = detach_scoped(py, threads, move || match sel_owned.as_ref() {
-                Some(slice_info) => {
-                    file_cloned.read_variable_user_defined_slice(&path_owned, slice_info)
-                }
-                None => file_cloned.read_variable_user_defined(&path_owned),
-            })
-            .map_err(nc_err_to_py)?;
-            let refs: Vec<&NcValue> = values.iter().collect();
-            return udt_values_slice_to_py(
-                py,
-                dtype,
-                &refs,
-                out_shape,
-                decode_complex,
-                compound_mode,
-                enum_mode,
-            );
-        }
-    }
-    if enum_mode == "int" {
-        if let NcType::Enum { base, .. } = dtype {
-            if sel.is_none() {
+        } else if enum_mode == "int" {
+            if let NcType::Enum { base, .. } = dtype {
                 if let Ok(itemsize) = base.size() {
-                    let total_elems: usize = out_shape
-                        .iter()
-                        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                    let expected_bytes = checked_elem_count(out_shape)?
+                        .checked_mul(itemsize)
                         .ok_or_else(|| {
-                            PyValueError::new_err("array element count overflows usize")
+                            PyValueError::new_err("array byte length overflows usize")
                         })?;
-                    let expected_bytes = total_elems.checked_mul(itemsize).ok_or_else(|| {
-                        PyValueError::new_err("array byte length overflows usize")
-                    })?;
                     let file_cloned = Arc::clone(file);
                     let path_owned = full_path.clone();
                     let raw = detach_scoped(py, threads, move || {
@@ -934,55 +914,23 @@ pub(crate) fn read_structured_or_dict_py<'py>(
                     }
                 }
             }
-            let file_cloned = Arc::clone(file);
-            let sel_owned = sel.cloned();
-            let values = detach_scoped(py, threads, move || match sel_owned.as_ref() {
-                Some(slice_info) => {
-                    file_cloned.read_variable_user_defined_slice(&full_path, slice_info)
-                }
-                None => file_cloned.read_variable_user_defined(&full_path),
-            })
-            .map_err(nc_err_to_py)?;
-            let refs: Vec<&NcValue> = values.iter().collect();
-            return udt_values_slice_to_py(
-                py,
-                dtype,
-                &refs,
-                out_shape,
-                decode_complex,
-                compound_mode,
-                enum_mode,
-            );
         }
     }
-    read_user_defined_py(py, file, full_path, dtype, sel, out_shape, threads)
+    let values = read_user_defined_values(py, file, full_path, sel, threads)?;
+    let refs: Vec<&NcValue> = values.iter().collect();
+    udt_values_slice_to_py(
+        py,
+        dtype,
+        &refs,
+        out_shape,
+        decode_complex,
+        compound_mode,
+        enum_mode,
+    )
 }
 
 fn nc_err_to_py_core(err: netcdf_core::Error) -> PyErr {
     PyValueError::new_err(err.to_string())
-}
-
-/// Selection-aware read of enum/compound/opaque/array/vlen variables into an object ndarray.
-fn read_user_defined_py<'py>(
-    py: Python<'py>,
-    file: &Arc<NcFile>,
-    full_path: String,
-    dtype: &NcType,
-    sel: Option<&NcSliceInfo>,
-    out_shape: &[usize],
-    threads: Option<usize>,
-) -> PyResult<Py<PyAny>> {
-    if out_shape.contains(&0) {
-        return empty_object_array_py(py, out_shape);
-    }
-    let file_cloned = Arc::clone(file);
-    let sel_owned = sel.cloned();
-    let values = detach_scoped(py, threads, move || match sel_owned.as_ref() {
-        Some(slice_info) => file_cloned.read_variable_user_defined_slice(&full_path, slice_info),
-        None => file_cloned.read_variable_user_defined(&full_path),
-    })
-    .map_err(nc_err_to_py)?;
-    array_to_object_py(py, &values, |v| typed_value_to_py(py, v, dtype))
 }
 
 pub(crate) fn array_to_object_py<'py, T>(
@@ -2840,6 +2788,11 @@ impl NcFileHandle {
             ],
         )?
         .unbind())
+    }
+
+    #[getter]
+    fn has_committed_types(&self) -> PyResult<bool> {
+        self.file.has_committed_types().map_err(nc_err_to_py)
     }
 
     #[pyo3(signature = (group_path=None))]

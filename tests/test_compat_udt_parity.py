@@ -300,6 +300,15 @@ def test_selection_aware_slicing_never_calls_read_variable(tmp_path: Path) -> No
         assert spy.read_variable_calls == []
         assert len(spy.read_outer_calls) >= 9
 
+        # Full-selection [:] / [...] on Enum & Compound hits the native-bytes read_variable fast path.
+        full_flags = ds["flags"][:]
+        assert full_flags.dtype == np.dtype(np.uint8)
+        np.testing.assert_array_equal(full_flags, np.array([0, 1, 0, 1, 1, 0], dtype=np.uint8))
+        full_pts = ds["pts"][...]
+        assert full_pts.dtype.names == ("x", "id")
+        np.testing.assert_array_equal(full_pts["id"], np.array([0, 10, 20, 30, 40, 50], dtype=np.int32))
+        assert spy.read_variable_calls == ["flags", "pts"]
+
 
 def test_inline_netcdfrust_writer_udts_and_inplace_edit(tmp_path: Path) -> None:
     path = tmp_path / "inline_udt.nc"
@@ -390,6 +399,7 @@ def test_open_backward_compat_and_pyo3_enum_mode_validation(tmp_path: Path) -> N
 
     # Direct NcFileHandle API supports enum_mode="int"/"object" and rejects invalid modes.
     h = NcFileHandle.open(str(path))
+    assert h.has_committed_types is True
     assert h.read_variable("flag").dtype == np.dtype(object)
     arr_int = h.read_variable("flag", enum_mode="int")
     assert arr_int.dtype == np.dtype(np.uint8)
@@ -414,11 +424,21 @@ def test_open_backward_compat_and_pyo3_enum_mode_validation(tmp_path: Path) -> N
     with pytest.raises(ValueError, match="compound_mode"):
         h.read_outer("ri", [("s", 0, 2, 1)], compound_mode="bad")
 
-    # Classic file returns empty UDT registries cleanly.
+    # Classic and non-UDT NC4 files report has_committed_types == False and empty registries.
     classic_path = tmp_path / "classic.nc"
     with compat.Dataset(classic_path, "w", format="NETCDF3_CLASSIC") as cds:
         cds.createDimension("x", 2)
         v = cds.createVariable("v", "f4", ("x",))
         v[:] = np.array([1.0, 2.0], dtype=np.float32)
     ch = NcFileHandle.open(str(classic_path))
+    assert ch.has_committed_types is False
     assert ch.group_udt_types() == {"enum": [], "compound": [], "vlen": []}
+
+    plain_nc4 = tmp_path / "plain_nc4.nc"
+    with compat.Dataset(plain_nc4, "w", format="NETCDF4") as nds:
+        nds.createDimension("x", 2)
+        v = nds.createVariable("v", "f4", ("x",))
+        v[:] = np.array([1.0, 2.0], dtype=np.float32)
+    ph = NcFileHandle.open(str(plain_nc4))
+    assert ph.has_committed_types is False
+    assert ph.group_udt_types() == {"enum": [], "compound": [], "vlen": []}

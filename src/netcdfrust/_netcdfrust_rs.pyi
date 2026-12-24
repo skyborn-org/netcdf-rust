@@ -469,6 +469,8 @@ class NcFileHandle:
         mask_default_fill: bool = True,
         group_path: str | None = None,
     ) -> Any: ...
+    @property
+    def has_committed_types(self) -> bool: ...
     def group_udt_types(
         self,
         group_path: str | None = None,

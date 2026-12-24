@@ -1021,6 +1021,13 @@ def _apply_mask_and_scale(
     return working
 
 
+_COMPAT_UDT_READ_KWARGS: dict[str, Any] = {
+    "decode_complex": False,
+    "compound_mode": "structured",
+    "enum_mode": "int",
+}
+
+
 class _AttrObject:
     """Shared dynamic attribute and ``*ncattr*`` accessors for groups and variables."""
 
@@ -1391,42 +1398,28 @@ class Variable(_AttrObject):
     ) -> np.ndarray:
         udt_kind = self._udt_kind()
         is_udt_or_str = udt_kind is not None or self._dtype_tag in {"object", "string"}
+        udt_kwargs: dict[str, Any] = _COMPAT_UDT_READ_KWARGS if is_udt_or_str else {}
         normalized, bool_full, _scalar_axes = _parse_indexing_key(key, cur_shape)
-        if bool_full is not None:
-            if is_udt_or_str:
-                full = np.asarray(
-                    handle.read_variable(
-                        self.name,
-                        group_path=self._group._rel_path(),
-                        decode_complex=False,
-                        compound_mode="structured",
-                        enum_mode="int",
-                    )
+        is_full_native_udt = (
+            bool_full is None
+            and len(cur_shape) > 0
+            and udt_kind in {"enum", "compound"}
+            and all(
+                isinstance(elem, slice) and elem.indices(cur_shape[ax]) == (0, cur_shape[ax], 1)
+                for ax, elem in enumerate(normalized)
+            )
+        )
+        if bool_full is not None or len(cur_shape) == 0 or is_full_native_udt:
+            full = np.asarray(
+                handle.read_variable(
+                    self.name,
+                    group_path=self._group._rel_path(),
+                    **udt_kwargs,
                 )
-            else:
-                full = np.asarray(
-                    handle.read_variable(self.name, group_path=self._group._rel_path())
-                )
-            if self._dtype_tag == "S1":
-                full = full.view("S1")
-            return full[bool_full]
-        if len(cur_shape) == 0:
-            if is_udt_or_str:
-                return np.asarray(
-                    handle.read_variable(
-                        self.name,
-                        group_path=self._group._rel_path(),
-                        decode_complex=False,
-                        compound_mode="structured",
-                        enum_mode="int",
-                    )
-                )
-            out = np.asarray(
-                handle.read_variable(self.name, group_path=self._group._rel_path())
             )
             if self._dtype_tag == "S1":
-                out = out.view("S1")
-            return out
+                full = full.view("S1")
+            return full[bool_full] if bool_full is not None else full
         if is_udt_or_str:
             axes = encode_outer_axes(tuple(normalized), cur_shape)
             return np.asarray(
@@ -1434,9 +1427,7 @@ class Variable(_AttrObject):
                     self.name,
                     axes,
                     group_path=self._group._rel_path(),
-                    decode_complex=False,
-                    compound_mode="structured",
-                    enum_mode="int",
+                    **udt_kwargs,
                 )
             )
         return read_var_slice(
@@ -2662,90 +2653,111 @@ class Group(_AttrObject):
     def __contains__(self, key: object) -> bool:
         return key in self.variables or key in self.groups
 
-    def _resolve_var_udt(
+    def _parse_udt_descriptor(
         self,
-        vdtype_tag: str,
-        udt: Mapping[str, Any] | None,
-    ) -> tuple[str, Any, Any]:
-        if udt is None:
-            dt = dtype_from_tag(vdtype_tag)
-            return vdtype_tag, dt, dt
+        udt: Mapping[str, Any],
+        *,
+        name: str = "",
+    ) -> EnumType | CompoundType | VLType | None:
         kind = udt.get("kind")
-        if kind == "string":
-            return "string", str, str
         if kind == "enum":
             base_dt = dtype_from_tag(str(udt["base"]))
             members = {str(k): int(v) for k, v in udt["members"].items()}
-            cur: Group | None = self
-            while cur is not None:
-                for et in cur.enumtypes.values():
-                    if et.dtype == base_dt and et.enum_dict == members:
-                        return vdtype_tag, et.dtype, et
-                cur = cur.parent
-            inline_et = EnumType(self, base_dt, "", members)
-            return vdtype_tag, base_dt, inline_et
+            return EnumType(self, base_dt, name, members)
         if kind == "compound":
             descr = udt.get("numpy_descr")
             cmp_dt = np.dtype(descr) if descr is not None else np.dtype(object)
-            cur = self
-            while cur is not None:
-                for ct in cur.cmptypes.values():
-                    if ct.dtype == cmp_dt:
-                        return vdtype_tag, ct.dtype, ct
-                cur = cur.parent
-            inline_ct = CompoundType(self, cmp_dt, "")
-            return vdtype_tag, cmp_dt, inline_ct
+            return CompoundType(self, cmp_dt, name)
         if kind == "vlen":
             descr = udt.get("numpy_descr")
             base_dt = np.dtype(descr) if descr is not None else dtype_from_tag(str(udt["base"]))
-            cur = self
-            while cur is not None:
-                for vt in cur.vltypes.values():
-                    if vt.dtype == base_dt:
-                        return vdtype_tag, vt.dtype, vt
-                cur = cur.parent
-            inline_vt = VLType(self, base_dt, "")
-            return vdtype_tag, base_dt, inline_vt
+            return VLType(self, base_dt, name)
+        return None
+
+    def _find_ancestor_udt(self, registry_attr: str, predicate: Any) -> Any | None:
+        cur: Group | None = self
+        while cur is not None:
+            for item in getattr(cur, registry_attr).values():
+                if predicate(item):
+                    return item
+            cur = cur.parent
+        return None
+
+    def _resolve_var_udt(
+        self,
+        vdtype_tag: str,
+        udt: Mapping[str, Any],
+    ) -> tuple[str, Any, Any]:
+        if udt.get("kind") == "string":
+            return "string", str, str
+        parsed = self._parse_udt_descriptor(udt)
+        if isinstance(parsed, EnumType):
+            matched = self._find_ancestor_udt(
+                "enumtypes",
+                lambda et: et.dtype == parsed.dtype and et.enum_dict == parsed.enum_dict,
+            )
+            et = matched if matched is not None else parsed
+            return vdtype_tag, et.dtype, et
+        if isinstance(parsed, CompoundType):
+            matched = self._find_ancestor_udt("cmptypes", lambda ct: ct.dtype == parsed.dtype)
+            ct = matched if matched is not None else parsed
+            return vdtype_tag, ct.dtype, ct
+        if isinstance(parsed, VLType):
+            matched = self._find_ancestor_udt("vltypes", lambda vt: vt.dtype == parsed.dtype)
+            vt = matched if matched is not None else parsed
+            return vdtype_tag, vt.dtype, vt
         dt = dtype_from_tag(vdtype_tag)
         return vdtype_tag, dt, dt
 
-    def _populate_from_handle(self, handle: NcFileHandle) -> None:
+    def _populate_from_handle(
+        self,
+        handle: NcFileHandle,
+        *,
+        _has_committed_types: bool | None = None,
+    ) -> None:
         dims_list, vars_list, attrs, child_names = handle.group_metadata(
             group_path=self._rel_path(),
             schema_version=2,
         )
+        if _has_committed_types is None:
+            _has_committed_types = bool(getattr(handle, "has_committed_types", False))
         self.dimensions.clear()
         for dname, dsize, is_unlim in dims_list:
             self.dimensions[dname] = Dimension(dname, dsize, is_unlimited=bool(is_unlim), owner=self)
         self._attrs.clear()
         self._attrs.update(attrs)
-        self.enumtypes.clear()
-        self.cmptypes.clear()
-        self.vltypes.clear()
-        if hasattr(handle, "group_udt_types"):
+        if self.enumtypes:
+            self.enumtypes.clear()
+        if self.cmptypes:
+            self.cmptypes.clear()
+        if self.vltypes:
+            self.vltypes.clear()
+        if _has_committed_types and hasattr(handle, "group_udt_types"):
             udt_types = handle.group_udt_types(group_path=self._rel_path())
-            for item in udt_types.get("enum", ()):
-                tname = str(item["name"])
-                base_dt = dtype_from_tag(str(item["base"]))
-                members = {str(k): int(v) for k, v in item["members"].items()}
-                self.enumtypes[tname] = EnumType(self, base_dt, tname, members)
-            for item in udt_types.get("compound", ()):
-                tname = str(item["name"])
-                descr = item.get("numpy_descr")
-                cmp_dt = np.dtype(descr) if descr is not None else np.dtype(object)
-                self.cmptypes[tname] = CompoundType(self, cmp_dt, tname)
-            for item in udt_types.get("vlen", ()):
-                tname = str(item["name"])
-                descr = item.get("numpy_descr")
-                base_dt = np.dtype(descr) if descr is not None else dtype_from_tag(str(item["base"]))
-                self.vltypes[tname] = VLType(self, base_dt, tname)
+            for key, reg in (
+                ("enum", self.enumtypes),
+                ("compound", self.cmptypes),
+                ("vlen", self.vltypes),
+            ):
+                for item in udt_types.get(key, ()):
+                    tname = str(item["name"])
+                    parsed = self._parse_udt_descriptor(item, name=tname)
+                    if parsed is not None:
+                        reg[tname] = parsed
         self.variables.clear()
         for entry in vars_list:
             vname = entry["name"]
             vdims = tuple(entry["dims"])
             vdtype_tag = entry["dtype"]
             vudt = entry.get("udt")
-            resolved_tag, resolved_dtype, resolved_datatype = self._resolve_var_udt(vdtype_tag, vudt)
+            if vudt is None:
+                resolved_tag = vdtype_tag
+                resolved_dtype: Any = dtype_from_tag(vdtype_tag)
+                resolved_datatype: Any = resolved_dtype
+            else:
+                resolved_tag, resolved_dtype, resolved_datatype = self._resolve_var_udt(
+                    vdtype_tag, vudt
+                )
             self.variables[vname] = Variable(
                 self,
                 vname,
@@ -2767,7 +2779,7 @@ class Group(_AttrObject):
             object.__setattr__(child, "_auto_mask", self._auto_mask)
             object.__setattr__(child, "_auto_scale", self._auto_scale)
             object.__setattr__(child, "_always_mask", self._always_mask)
-            child._populate_from_handle(handle)
+            child._populate_from_handle(handle, _has_committed_types=_has_committed_types)
             self.groups[cname] = child
 
     def _collect_spec(

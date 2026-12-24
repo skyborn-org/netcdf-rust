@@ -296,12 +296,52 @@ impl Group {
         self.resolve_member_objects()
     }
 
+    /// List all child members partitioned into groups, datasets, and committed datatypes
+    /// in a single pass over the group's links without extra header lookups.
+    #[expect(
+        clippy::type_complexity,
+        reason = "returns partitioned groups, datasets, and named committed datatypes in one pass"
+    )]
+    pub fn members_and_committed_datatypes(
+        &self,
+    ) -> Result<(
+        Vec<Group>,
+        Vec<Dataset>,
+        Vec<(String, crate::messages::datatype::Datatype)>,
+    )> {
+        self.resolve_member_objects_impl(true)
+    }
+
     fn resolve_member_objects(&self) -> Result<(Vec<Group>, Vec<Dataset>)> {
+        let (groups, datasets, _) = self.resolve_member_objects_impl(false)?;
+        Ok((groups, datasets))
+    }
+
+    #[expect(
+        clippy::type_complexity,
+        reason = "internal single-pass partition of groups, datasets, and optional committed datatypes"
+    )]
+    fn resolve_member_objects_impl(
+        &self,
+        collect_committed: bool,
+    ) -> Result<(
+        Vec<Group>,
+        Vec<Dataset>,
+        Vec<(String, crate::messages::datatype::Datatype)>,
+    )> {
         let children = self.resolve_children()?;
         let mut groups = Vec::new();
         let mut datasets = Vec::new();
+        let mut committed = Vec::new();
         for child in &children {
-            match self.child_object_kind(child)? {
+            self.context
+                .security_state
+                .try_record_visited_object(&self.context.security_limits)
+                .map_err(Error::ResourceLimit)?;
+            let header = self
+                .cached_child_header(child)
+                .map_err(|err| err.with_context(self.child_context(child)))?;
+            match classify_child_header(header.as_ref()) {
                 ChildObjectKind::Group => {
                     groups.push(self.open_child_group(child)?);
                 }
@@ -310,10 +350,20 @@ impl Group {
                         datasets.push(dataset);
                     }
                 }
-                ChildObjectKind::CommittedDatatype | ChildObjectKind::Other => {}
+                ChildObjectKind::CommittedDatatype => {
+                    if collect_committed {
+                        for msg in &header.messages {
+                            if let HdfMessage::Datatype(dt_msg) = msg {
+                                committed.push((child.name.clone(), dt_msg.datatype.clone()));
+                                break;
+                            }
+                        }
+                    }
+                }
+                ChildObjectKind::Other => {}
             }
         }
-        Ok((groups, datasets))
+        Ok((groups, datasets, committed))
     }
 
     /// Names of all child links in listing order without parsing child object

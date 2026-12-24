@@ -1083,6 +1083,16 @@ impl NcFile {
         }
     }
 
+    /// Return whether this file contains any committed (named) user-defined datatypes.
+    /// Always returns `false` for classic files.
+    pub fn has_committed_types(&self) -> Result<bool> {
+        match &self.inner {
+            NcFileInner::Classic(_) => Ok(false),
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => n.has_committed_types(),
+        }
+    }
+
     /// Return all named (committed) datatypes registered directly in `group_path`
     /// (`""` or `"/"` for root). Always returns empty for classic files.
     pub fn group_committed_types(&self, group_path: &str) -> Result<Vec<(String, NcType)>> {

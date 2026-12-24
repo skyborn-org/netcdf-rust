@@ -149,6 +149,7 @@ struct Nc4DatasetIndex {
     dim_only_scale_paths: HashSet<String>,
     unlimited_shapes: HashMap<String, Vec<u64>>,
     storage_by_path: HashMap<String, crate::types::NcVariableStorageMeta>,
+    committed_types_by_group: HashMap<String, Vec<(String, NcType)>>,
 }
 
 impl Nc4DatasetIndex {
@@ -156,6 +157,7 @@ impl Nc4DatasetIndex {
         non_coord_paths: HashMap<String, String>,
         dim_only_scale_paths: HashSet<String>,
         storage_by_path: HashMap<String, crate::types::NcVariableStorageMeta>,
+        committed_types_by_group: HashMap<String, Vec<(String, NcType)>>,
         root: &NcGroup,
     ) -> Self {
         let mut unlimited_shapes = HashMap::new();
@@ -165,6 +167,7 @@ impl Nc4DatasetIndex {
             dim_only_scale_paths,
             unlimited_shapes,
             storage_by_path,
+            committed_types_by_group,
         }
     }
 }
@@ -355,6 +358,7 @@ impl Nc4File {
             scan.non_coord_paths,
             scan.dim_only_scale_paths,
             storage_by_path,
+            scan.committed_types_by_group,
             &tree,
         );
         let _ = self.dataset_index.set(index);
@@ -617,11 +621,31 @@ impl Nc4File {
             .collect())
     }
 
+    /// Return whether this file contains any committed (named) HDF5 datatypes.
+    /// Populates the metadata index once if needed; O(1) with zero I/O afterward.
+    pub fn has_committed_types(&self) -> Result<bool> {
+        let _ = self.root_group()?;
+        Ok(self
+            .dataset_index
+            .get()
+            .is_some_and(|idx| !idx.committed_types_by_group.is_empty()))
+    }
+
     /// Return all named (committed) HDF5 datatypes registered directly in `group_path`
-    /// (`""` or `"/"` for root), caching results per group path so repeated lookups
-    /// incur zero extra I/O and files never querying UDTs pay zero scan overhead.
+    /// (`""` or `"/"` for root), reusing results captured during the single-pass metadata
+    /// scan (zero extra I/O) or caching per group path if queried before `root_group()`.
     pub fn group_committed_types(&self, group_path: &str) -> Result<Vec<(String, NcType)>> {
         let trimmed = normalize_group_path(group_path);
+        if let Some(index) = self.dataset_index.get() {
+            if !trimmed.is_empty() {
+                let _ = self.group(trimmed)?;
+            }
+            return Ok(index
+                .committed_types_by_group
+                .get(trimmed)
+                .cloned()
+                .unwrap_or_default());
+        }
         if let Some(cached) = self
             .committed_types_cache
             .lock()
