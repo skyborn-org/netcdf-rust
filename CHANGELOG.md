@@ -2,6 +2,21 @@
 
 All notable changes to `netcdf-rust` are documented in this file.
 
+## [0.3.1] - 2026-12-24
+
+### Added
+
+- **Windows PE Zero-C Probe & `Dataset` Directory Policy**: Added pure-Python PE32/PE32+ import table inspection (`_read_pe_import_dlls`) to `netcdfrust.doctor()` for zero-C verification on Windows, enforced `Dataset(..., mkdir_parents=False)` consistently across `__init__`/`sync`/`close`, and documented multi-variable open and cold-startup scaling notes in `README.md`, `docs/doctor.md`, `docs/benchmarks.md`, and `docs/index.md` (`#372`, `#374`).
+
+### Performance
+
+- **NetCDF-4 Metadata Open, Cold Startup & Large-File Reads**: Reduced NetCDF-4 metadata open latency (`1.86x–2.12x` faster on wide WRF-style datasets), Python cold startup (`3.15x` faster single-process, `1.76x` faster 8-process cold opens), and large-file read/masked memory overhead (`-103 MiB` RSS on 256 MiB masked slices, `21.9x` lower Python allocation on wide opens) via bounded speculative header peeks (`Storage::supports_speculative_peek`), compact-first attribute checks, cached `is_classic_model`/scan metadata, lazy `Variable._attrs`/`_storage` loading, deferred cold imports (`write`/`remote`/`session`/`inspect`), parallel coalesced chunk-span decoding, and `MaybeUninit` read buffers (`#371`, `#376`).
+
+### Fixed
+
+- **PyArrow Minimum Version & 14.x Capsule Fallback**: Bumped `arrow` and `parquet` optional extras to `pyarrow>=15.0` and added `_record_batch_reader_from_stream` with `_import_from_c_capsule` fallback and actionable `ImportError` diagnostics for `pyarrow` 14.x (`#369`, `#373`).
+- **Compat Enum / Compound / Scalar `NC_STRING` Dtypes & Group UDT Registries**: Preserved structured `Enum`, `Compound`, and scalar `NC_STRING` dtypes in `compat.Dataset` and populated `Group.enumtypes`/`cmptypes`/`vltypes` registries without regressing non-UDT wide opens (`#370`, `#375`).
+
 ## [0.3.0] - 2026-12-23
 
 ### Added
