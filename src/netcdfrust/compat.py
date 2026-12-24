@@ -7,6 +7,7 @@ does not import NumPy or xarray eagerly.
 from __future__ import annotations
 
 import datetime as _dt
+import errno
 import glob as _glob
 import importlib
 import os
@@ -2631,6 +2632,13 @@ class Group(_AttrObject):
         )
 
 
+def _validate_parent_dir(path_str: str, *, mkdir_parents: bool) -> None:
+    if not mkdir_parents and path_str:
+        parent = os.path.dirname(os.path.abspath(path_str))
+        if parent and not os.path.isdir(parent):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path_str)
+
+
 class Dataset(Group):
     """Drop-in ``netCDF4.Dataset`` backed by pure-Rust reader, writer, and in-place editor."""
 
@@ -2641,6 +2649,7 @@ class Dataset(Group):
             "_format",
             "_diskless",
             "_persist",
+            "_mkdir_parents",
             "_phony_dims",
             "_filter_registry",
             "_chunk_cache_bytes",
@@ -2669,6 +2678,7 @@ class Dataset(Group):
         keepweakref: bool = False,
         memory: Any = None,
         *,
+        mkdir_parents: bool = False,
         phony_dims: str | None = None,
         filter_registry: Any = None,
         chunk_cache_bytes: int = 64 * 1024 * 1024,
@@ -2690,6 +2700,7 @@ class Dataset(Group):
         object.__setattr__(self, "_format", fmt_norm)
         object.__setattr__(self, "_diskless", bool(diskless))
         object.__setattr__(self, "_persist", bool(persist))
+        object.__setattr__(self, "_mkdir_parents", bool(mkdir_parents))
         object.__setattr__(self, "_phony_dims", normalize_phony_dims(phony_dims))
         object.__setattr__(self, "_filter_registry", filter_registry)
         object.__setattr__(self, "_chunk_cache_bytes", chunk_cache_bytes)
@@ -2728,6 +2739,9 @@ class Dataset(Group):
             object.__setattr__(self, "_format", data_model_from_format(handle.format))
             self._populate_from_handle(handle)
             return
+
+        if mode in {"w", "x", "a"} and not (diskless and not persist):
+            _validate_parent_dir(path_str, mkdir_parents=mkdir_parents)
 
         if mode == "x" or (mode == "w" and not clobber):
             if path_str and os.path.exists(path_str) and not diskless:
@@ -2840,6 +2854,16 @@ class Dataset(Group):
             "groups": groups_out,
         }
 
+    def _write_spec(self) -> bytes | None:
+        spec = self._build_write_spec()
+        if self._diskless and not self._persist:
+            raw = write_nc_dataset_spec(None, spec, diskless_bytes=True)
+            object.__setattr__(self, "_memory_bytes", raw)
+            return raw
+        _validate_parent_dir(self._filename, mkdir_parents=self._mkdir_parents)
+        write_nc_dataset_spec(self._filename, spec, diskless_bytes=False)
+        return None
+
     def sync(self) -> None:
         if self._closed:
             raise RuntimeError("Dataset is closed")
@@ -2850,12 +2874,7 @@ class Dataset(Group):
             object.__setattr__(self, "_editor", Nc4Editor.open(self._filename))
             object.__setattr__(self, "_dirty", False)
             return
-        spec = self._build_write_spec()
-        if self._diskless and not self._persist:
-            raw = write_nc_dataset_spec(None, spec, diskless_bytes=True)
-            object.__setattr__(self, "_memory_bytes", raw)
-        else:
-            write_nc_dataset_spec(self._filename, spec, diskless_bytes=False)
+        self._write_spec()
         object.__setattr__(self, "_dirty", False)
 
     def close(self) -> Any:
@@ -2867,12 +2886,7 @@ class Dataset(Group):
                 self._editor.close()
                 object.__setattr__(self, "_editor", None)
             elif self._dirty or self._mode in {"w", "x"}:
-                spec = self._build_write_spec()
-                if self._diskless and not self._persist:
-                    mem_out = write_nc_dataset_spec(None, spec, diskless_bytes=True)
-                    object.__setattr__(self, "_memory_bytes", mem_out)
-                else:
-                    write_nc_dataset_spec(self._filename, spec, diskless_bytes=False)
+                mem_out = self._write_spec()
         object.__setattr__(self, "_handle", None)
         object.__setattr__(self, "_closed", True)
         object.__setattr__(self, "_dirty", False)
