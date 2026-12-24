@@ -37,4 +37,8 @@ import xarray as xr
 
 with xr.open_dataset("packed.nc", engine="netcdf-rust") as ds:
     print(ds)
+
+# Note: xarray restricts Dataset.to_netcdf(..., engine=...) via WRITEABLE_STORES,
+# so use netcdfrust.to_netcdf(ds, ...) for pure-Rust writes.
+ncr.to_netcdf(ds, "copy.nc", format="NETCDF4")
 ```

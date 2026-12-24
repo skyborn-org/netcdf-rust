@@ -27,7 +27,15 @@ fixture and `8` multi-file parts for `open_mfdataset`).
 
 `cold_metadata_open` and `compressed_4d_slice` reopen the fixture on each
 repeat, so `netcdf4` reflects per-open `libnetcdf`/`libhdf5` setup latency plus
-global locking while `netcdf-rust` uses lock-free pure-Rust parsing.
+global locking while `netcdf-rust` uses lock-free pure-Rust parsing. Note that
+`cold_metadata_open` here is a synthetic few-variable Linux microbenchmark (`2`
+data variables and `4` coordinate variables with `cache=False`); on
+many-variable files (~200 variables) under warm metadata opens, per-variable
+header traversal scales with variable/attribute count, so the relative open
+ratio narrows compared to this few-variable microbenchmark. Similarly, one-time
+first-`Dataset()` process initialization carries fixed startup/import cost,
+whereas shared-handle multithreaded reads reuse the open file handle and decode
+chunks concurrently without `libhdf5` global mutex serialization.
 
 ## Reproducing
 

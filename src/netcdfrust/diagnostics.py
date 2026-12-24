@@ -10,13 +10,17 @@ import os
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 from typing import Any
 
 from .budget import get_num_threads, get_resource_budget
 
-_C_LIB_RE = re.compile(r"lib(netcdf|hdf5)", re.IGNORECASE)
+_C_LIB_RE = re.compile(r"^(?:lib)?(?:netcdf|hdf5)(?:[0-9._-]|$)", re.IGNORECASE)
+_PE_MAX_SECTIONS = 96
+_PE_MAX_IMPORT_DESCRIPTORS = 4096
+_PE_MAX_DLL_NAME_BYTES = 512
 _ENV_KEYS: tuple[str, ...] = (
     "NETCDFRUST_NUM_THREADS",
     "SKYBORN_NUM_THREADS",
@@ -41,6 +45,11 @@ _OPTIONAL_PACKAGES: tuple[str, ...] = (
 )
 
 
+def _is_c_lib_name(name: str) -> bool:
+    base = os.path.basename(name.replace("\\", "/"))
+    return bool(_C_LIB_RE.match(base))
+
+
 def _line_links_c_lib(line: str) -> bool:
     tokens = line.split()
     if not tokens:
@@ -50,20 +59,145 @@ def _line_links_c_lib(line: str) -> bool:
     candidates = [tokens[0]]
     if len(tokens) >= 3 and tokens[1] == "=>":
         candidates.append(tokens[2])
-    return any(_C_LIB_RE.search(os.path.basename(tok)) for tok in candidates)
+    return any(_is_c_lib_name(tok) for tok in candidates)
+
+
+def _read_pe_import_dlls(path: str) -> list[str] | None:
+    """Parse PE32/PE32+ import directory DLL names using stdlib ``struct``."""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return None
+
+    nbytes = len(data)
+    if nbytes < 64 or data[:2] != b"MZ":
+        return None
+
+    (e_lfanew,) = struct.unpack_from("<I", data, 0x3C)
+    if e_lfanew < 64 or e_lfanew + 24 > nbytes:
+        return None
+    if data[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
+        return None
+
+    coff_off = e_lfanew + 4
+    num_sections = struct.unpack_from("<H", data, coff_off + 2)[0]
+    size_of_opt = struct.unpack_from("<H", data, coff_off + 16)[0]
+    opt_off = coff_off + 20
+    sec_off = opt_off + size_of_opt
+    if size_of_opt < 2 or sec_off > nbytes:
+        return None
+    if num_sections > _PE_MAX_SECTIONS or sec_off + num_sections * 40 > nbytes:
+        return None
+
+    magic = struct.unpack_from("<H", data, opt_off)[0]
+    if magic == 0x10B:  # PE32
+        data_dir_rel = 96
+    elif magic == 0x20B:  # PE32+
+        data_dir_rel = 112
+    else:
+        return None
+
+    if size_of_opt < data_dir_rel:
+        return None
+    num_rva_and_sizes = struct.unpack_from("<I", data, opt_off + data_dir_rel - 4)[0]
+    if num_rva_and_sizes <= 1:
+        return []
+    if size_of_opt < data_dir_rel + 16:
+        return None
+
+    import_rva, import_size = struct.unpack_from("<II", data, opt_off + data_dir_rel + 8)
+    if import_rva == 0 or import_size == 0:
+        return []
+    if import_size < 20:
+        return None
+
+    sections: list[tuple[int, int, int, int]] = []
+    for idx in range(num_sections):
+        entry_off = sec_off + idx * 40
+        virt_size, virt_addr, raw_size, raw_ptr = struct.unpack_from("<IIII", data, entry_off + 8)
+        sections.append((virt_addr, max(virt_size, raw_size), raw_size, raw_ptr))
+
+    def rva_to_offset(rva: int, size: int = 1) -> int | None:
+        if size <= 0:
+            return None
+        for virt_addr, span, raw_size, raw_ptr in sections:
+            if virt_addr <= rva and rva + size <= virt_addr + span:
+                rel = rva - virt_addr
+                if rel + size > raw_size:
+                    return None
+                off = raw_ptr + rel
+                if off + size > nbytes:
+                    return None
+                return off
+        return None
+
+    import_off = rva_to_offset(import_rva, 20)
+    if import_off is None:
+        return None
+
+    total_slots = import_size // 20
+    max_entries = min(total_slots, _PE_MAX_IMPORT_DESCRIPTORS)
+    dlls: list[str] = []
+    terminated = False
+    for idx in range(max_entries):
+        desc_off = rva_to_offset(import_rva + idx * 20, 20)
+        if desc_off is None:
+            return None
+        desc = data[desc_off : desc_off + 20]
+        if desc == b"\x00" * 20:
+            terminated = True
+            break
+        name_rva = struct.unpack_from("<I", desc, 12)[0]
+        if name_rva == 0:
+            return None
+        name_off = rva_to_offset(name_rva)
+        if name_off is None:
+            return None
+        nul_idx = data.find(b"\x00", name_off, min(nbytes, name_off + _PE_MAX_DLL_NAME_BYTES))
+        if nul_idx <= name_off:
+            return None
+        dlls.append(data[name_off:nul_idx].decode("latin-1"))
+    if not terminated and total_slots > _PE_MAX_IMPORT_DESCRIPTORS:
+        return None
+    return dlls
+
+
+def _linkage_result(
+    ext_path: str | None,
+    *,
+    tool: str | None,
+    checked: bool,
+    clean: bool | None,
+    linked_c_libs: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "extension_path": ext_path,
+        "tool": tool,
+        "checked": checked,
+        "clean": clean,
+        "linked_c_libs": [] if linked_c_libs is None else linked_c_libs,
+    }
 
 
 def _probe_zero_c_linkage(ext_path: str | None) -> dict[str, Any]:
     if not ext_path or not os.path.isfile(ext_path):
-        return {
-            "extension_path": ext_path,
-            "tool": None,
-            "checked": False,
-            "clean": None,
-            "linked_c_libs": [],
-        }
+        return _linkage_result(ext_path, tool=None, checked=False, clean=None)
 
     system = platform.system()
+    if system == "Windows":
+        dlls = _read_pe_import_dlls(ext_path)
+        if dlls is None:
+            return _linkage_result(ext_path, tool="pe_imports", checked=False, clean=None)
+        linked = [dll for dll in dlls if _is_c_lib_name(dll)]
+        return _linkage_result(
+            ext_path,
+            tool="pe_imports",
+            checked=True,
+            clean=len(linked) == 0,
+            linked_c_libs=linked,
+        )
+
     cmd: list[str] | None = None
     if system == "Linux" and shutil.which("ldd"):
         cmd = ["ldd", ext_path]
@@ -71,34 +205,22 @@ def _probe_zero_c_linkage(ext_path: str | None) -> dict[str, Any]:
         cmd = ["otool", "-L", ext_path]
 
     if cmd is None:
-        return {
-            "extension_path": ext_path,
-            "tool": None,
-            "checked": False,
-            "clean": None,
-            "linked_c_libs": [],
-        }
+        return _linkage_result(ext_path, tool=None, checked=False, clean=None)
 
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=10)
     except (OSError, subprocess.SubprocessError):
-        return {
-            "extension_path": ext_path,
-            "tool": cmd[0],
-            "checked": False,
-            "clean": None,
-            "linked_c_libs": [],
-        }
+        return _linkage_result(ext_path, tool=cmd[0], checked=False, clean=None)
 
     output = f"{proc.stdout}\n{proc.stderr}"
     linked = [line.strip() for line in output.splitlines() if _line_links_c_lib(line)]
-    return {
-        "extension_path": ext_path,
-        "tool": cmd[0],
-        "checked": proc.returncode == 0,
-        "clean": len(linked) == 0 if proc.returncode == 0 else None,
-        "linked_c_libs": linked,
-    }
+    return _linkage_result(
+        ext_path,
+        tool=cmd[0],
+        checked=proc.returncode == 0,
+        clean=len(linked) == 0 if proc.returncode == 0 else None,
+        linked_c_libs=linked,
+    )
 
 
 def _probe_xarray_backend() -> dict[str, Any]:
