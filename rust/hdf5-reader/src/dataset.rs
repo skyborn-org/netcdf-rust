@@ -1837,6 +1837,25 @@ impl Dataset {
             .collect())
     }
 
+    /// Borrow the parsed HDF5 attribute messages on this dataset without
+    /// cloning payloads or eagerly decoding variable-length strings.
+    pub fn attribute_messages(&self) -> Result<&[AttributeMessage]> {
+        Ok(self.load_raw_attributes()?.as_ref())
+    }
+
+    /// Borrow a single parsed HDF5 attribute message by name without cloning.
+    pub fn attribute_message(&self, name: &str) -> Result<&AttributeMessage> {
+        self.load_raw_attributes()?
+            .iter()
+            .find(|a| a.name == name)
+            .ok_or_else(|| Error::AttributeNotFound(name.to_string()))
+    }
+
+    /// Check whether this dataset has an attribute with the given `name`.
+    pub fn has_attribute(&self, name: &str) -> Result<bool> {
+        Ok(self.load_raw_attributes()?.iter().any(|a| a.name == name))
+    }
+
     /// The exact bytes of the dataset's datatype message, as stored: the
     /// encoding [`Dataset::dtype`] was parsed from, including fields that
     /// parsing normalizes (padding and reserved bits, compound member layout).
@@ -3833,6 +3852,24 @@ impl Dataset {
                 res
             });
         }
+        if spans.len() >= 2 {
+            return spans.par_iter().try_for_each(|span| {
+                let res = self.visit_coalesced_span_parallel(
+                    entries,
+                    span,
+                    dataset_addr,
+                    chunk_shape,
+                    elem_size,
+                    expected_len,
+                    filter_output_limit,
+                    on_chunk,
+                );
+                if self.should_release_ranges() {
+                    self.release_storage_range(span.start, span.end);
+                }
+                res
+            });
+        }
         for span in &spans {
             let res = self.visit_coalesced_span_parallel(
                 entries,
@@ -5151,17 +5188,40 @@ impl Dataset {
         let dataset_strides = row_major_strides(shape, "contiguous dataset stride")?;
         let result_dims = resolved.result_dims_with_collapsed();
         let result_strides = result_strides_for_dims(&result_dims)?;
-        let result_buf = self.read_contiguous_slice_bytes_direct(
-            address,
-            size,
-            resolved,
-            ContiguousSliceDirectLayout {
-                dataset_strides: &dataset_strides,
-                result_strides: &result_strides,
-                elem_size,
-                result_total_bytes,
-            },
-        )?;
+        let direct_layout = ContiguousSliceDirectLayout {
+            dataset_strides: &dataset_strides,
+            result_strides: &result_strides,
+            elem_size,
+            result_total_bytes,
+        };
+        if self.external_files.is_none() && self.can_copy_native::<T>(elem_size) {
+            let mut result_values: Vec<MaybeUninit<T>> =
+                try_uninit_vec::<T>(resolved.result_elements)?;
+            // SAFETY: `MaybeUninit<u8>` has alignment 1 and `result_values`
+            // covers `resolved.result_elements * size_of::<T>() == result_total_bytes`
+            // contiguous bytes.
+            let raw_dst = unsafe {
+                std::slice::from_raw_parts_mut(
+                    result_values.as_mut_ptr().cast::<MaybeUninit<u8>>(),
+                    result_total_bytes,
+                )
+            };
+            self.read_contiguous_slice_into_uninit(
+                address,
+                size,
+                resolved,
+                direct_layout,
+                raw_dst,
+            )?;
+            // SAFETY: `read_contiguous_slice_into_uninit` initialized every byte
+            // in `raw_dst`, and `can_copy_native::<T>` guarantees native-endian
+            // valid bit patterns for `T`.
+            let result_values = unsafe { assume_init_vec(result_values) };
+            return ArrayD::from_shape_vec(IxDyn(&resolved.result_shape), result_values)
+                .map_err(|e| Error::InvalidData(format!("array shape error: {e}")));
+        }
+        let result_buf =
+            self.read_contiguous_slice_bytes_direct(address, size, resolved, direct_layout)?;
 
         self.decode_buffer_with_shape::<T>(
             &result_buf,
@@ -5177,6 +5237,27 @@ impl Dataset {
         resolved: &ResolvedSelection,
         layout: ContiguousSliceDirectLayout<'_>,
     ) -> Result<Vec<u8>> {
+        let mut result_buf = try_uninit_vec::<u8>(layout.result_total_bytes)?;
+        self.read_contiguous_slice_into_uninit(address, size, resolved, layout, &mut result_buf)?;
+        // SAFETY: `read_contiguous_slice_into_uninit` initialized every byte of `result_buf`.
+        Ok(unsafe { assume_init_u8_vec(result_buf) })
+    }
+
+    fn read_contiguous_slice_into_uninit(
+        &self,
+        address: u64,
+        size: u64,
+        resolved: &ResolvedSelection,
+        layout: ContiguousSliceDirectLayout<'_>,
+        result_buf: &mut [MaybeUninit<u8>],
+    ) -> Result<()> {
+        if result_buf.len() != layout.result_total_bytes {
+            return Err(Error::InvalidData(format!(
+                "contiguous slice destination has {} bytes, expected {} bytes",
+                result_buf.len(),
+                layout.result_total_bytes
+            )));
+        }
         let shape = &self.dataspace.dims;
         let ndim = shape.len();
         if resolved.dims.len() != ndim
@@ -5329,10 +5410,18 @@ impl Dataset {
         }
 
         if is_external {
-            return Ok(external_buf);
+            // SAFETY: `external_buf` and `result_buf` have identical length
+            // `layout.result_total_bytes` and are distinct allocations.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    external_buf.as_ptr(),
+                    result_buf.as_mut_ptr().cast::<u8>(),
+                    layout.result_total_bytes,
+                );
+            }
+            return Ok(());
         }
 
-        let mut result_buf = try_uninit_vec::<u8>(layout.result_total_bytes)?;
         #[cfg(feature = "rayon")]
         let use_parallel = blocks.len() >= 2
             && layout.result_total_bytes >= 64 * 1024
@@ -5366,8 +5455,7 @@ impl Dataset {
                         .storage
                         .read_range_into_uninit(file_offset, slot)
                 })?;
-            // SAFETY: every destination range partitioning `result_buf` was filled.
-            return Ok(unsafe { assume_init_u8_vec(result_buf) });
+            return Ok(());
         }
 
         for (file_offset, dst_start) in blocks {
@@ -5376,8 +5464,7 @@ impl Dataset {
                 &mut result_buf[dst_start..dst_start + block_bytes],
             )?;
         }
-        // SAFETY: every destination range partitioning `result_buf` was filled.
-        Ok(unsafe { assume_init_u8_vec(result_buf) })
+        Ok(())
     }
 
     fn read_compact_slice<T: H5Type>(

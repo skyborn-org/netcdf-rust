@@ -263,6 +263,90 @@ pub(crate) struct ExtractedGroupVariables {
 
 #[expect(
     clippy::too_many_arguments,
+    reason = "single-pass scanned variable extraction reuses cached scale flags and dim addresses"
+)]
+pub(crate) fn extract_scanned_variables_and_storage(
+    scanned: &[super::groups::ScannedDataset],
+    group: &Group,
+    dimensions: &[NcDimension],
+    dim_addr_map: &HashMap<u64, NcDimension>,
+    dim_id_map: &HashMap<i64, NcDimension>,
+    metadata_mode: crate::NcMetadataMode,
+    strip_non_coord_prefix: bool,
+    phony_dims: Option<PhonyDimsMode>,
+    include_var_attrs: bool,
+) -> Result<ExtractedGroupVariables> {
+    let strict = metadata_mode == crate::NcMetadataMode::Strict;
+    let existing_names: HashSet<String> = dimensions.iter().map(|d| d.name.clone()).collect();
+    let (mut created_phony, sorted_pool) = match phony_dims {
+        Some(PhonyDimsMode::Sort) => {
+            let datasets: Vec<hdf5_reader::Dataset> =
+                scanned.iter().map(|sd| sd.dataset.clone()).collect();
+            build_sorted_phony_dims(
+                &datasets,
+                group,
+                dim_addr_map,
+                dim_id_map,
+                &existing_names,
+                strict,
+            )?
+        }
+        _ => (Vec::new(), HashMap::new()),
+    };
+    let mut next_phony_id = 0usize;
+    let mut variables = Vec::with_capacity(scanned.len());
+    let mut storage_meta = Vec::with_capacity(scanned.len());
+
+    for sd in scanned {
+        let is_dim_scale = if !sd.is_scale && strict && sd.class_attr_err {
+            dimensions::is_dimension_scale_checked(&sd.dataset, true)?
+        } else {
+            sd.is_scale
+        };
+        let is_dim_only = if is_dim_scale {
+            if strict && sd.name_attr_err {
+                is_dimension_only_scale_known_scale(&sd.dataset, true)?
+            } else {
+                sd.is_dim_only_scale
+            }
+        } else {
+            false
+        };
+        if let Some(variable) = extract_variable_with_cached_flags(
+            &sd.dataset,
+            group,
+            dimensions,
+            dim_addr_map,
+            dim_id_map,
+            metadata_mode,
+            strip_non_coord_prefix,
+            phony_dims,
+            &sorted_pool,
+            &existing_names,
+            &mut created_phony,
+            &mut next_phony_id,
+            is_dim_scale,
+            is_dim_only,
+            sd.dim_addrs.as_deref(),
+            include_var_attrs,
+        )? {
+            storage_meta.push((
+                variable.name.clone(),
+                extract_dataset_storage_meta(&sd.dataset),
+            ));
+            variables.push(variable);
+        }
+    }
+
+    Ok(ExtractedGroupVariables {
+        variables,
+        storage_meta,
+        phony_dimensions: created_phony,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
     reason = "single-pass variable extraction carries inherited scopes, phony_dims policy, and storage metadata"
 )]
 pub(crate) fn extract_variables_and_storage(
@@ -387,10 +471,57 @@ fn extract_variable_with_options(
     next_phony_id: &mut usize,
 ) -> Result<Option<NcVariable>> {
     let strict = metadata_mode == crate::NcMetadataMode::Strict;
-
     let is_dim_scale = dimensions::is_dimension_scale_checked(ds, strict)?;
+    let is_dim_only = if is_dim_scale {
+        is_dimension_only_scale_known_scale(ds, strict)?
+    } else {
+        false
+    };
+    extract_variable_with_cached_flags(
+        ds,
+        group,
+        dimensions,
+        dim_addr_map,
+        dim_id_map,
+        metadata_mode,
+        strip_non_coord_prefix,
+        phony_dims,
+        sorted_phony_pool,
+        existing_names,
+        created_phony,
+        next_phony_id,
+        is_dim_scale,
+        is_dim_only,
+        None,
+        true,
+    )
+}
 
-    if is_dim_scale && is_dimension_only_scale(ds, strict)? {
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper carries dimension scopes, cached scan flags, phony_dims pools, and lazy attribute flag"
+)]
+fn extract_variable_with_cached_flags(
+    ds: &hdf5_reader::Dataset,
+    group: &Group,
+    dimensions: &[NcDimension],
+    dim_addr_map: &HashMap<u64, NcDimension>,
+    dim_id_map: &HashMap<i64, NcDimension>,
+    metadata_mode: crate::NcMetadataMode,
+    strip_non_coord_prefix: bool,
+    phony_dims: Option<PhonyDimsMode>,
+    sorted_phony_pool: &HashMap<u64, Vec<NcDimension>>,
+    existing_names: &HashSet<String>,
+    created_phony: &mut Vec<NcDimension>,
+    next_phony_id: &mut usize,
+    is_dim_scale: bool,
+    is_dim_only: bool,
+    cached_dim_addrs: Option<&[u64]>,
+    include_var_attrs: bool,
+) -> Result<Option<NcVariable>> {
+    let strict = metadata_mode == crate::NcMetadataMode::Strict;
+
+    if is_dim_scale && is_dim_only {
         return Ok(None);
     }
 
@@ -423,7 +554,11 @@ fn extract_variable_with_options(
     } else if is_dim_scale {
         resolve_coordinate_variable_dimensions(ds, dim_addr_map, metadata_mode)?
     } else {
-        match resolve_variable_dimensions_from_dimlist(ds, group, dim_addr_map) {
+        let resolved = match cached_dim_addrs {
+            Some(addrs) => map_dim_addrs_to_dimensions(ds, addrs, dim_addr_map),
+            None => resolve_variable_dimensions_from_dimlist(ds, group, dim_addr_map),
+        };
+        match resolved {
             Ok(dims) => dims,
             Err(err) if err.is_resource_limit() => return Err(err),
             Err(_) if phony_dims == Some(PhonyDimsMode::Access) => {
@@ -443,7 +578,11 @@ fn extract_variable_with_options(
     let elem_size = u64::try_from(nc_type.size()?)
         .map_err(|_| Error::InvalidData("NetCDF-4 type size exceeds u64 capacity".to_string()))?;
     let (data_size, record_size) = compute_storage_sizes(shape, elem_size, is_unlimited)?;
-    let var_attrs = attributes::extract_variable_attributes(ds, metadata_mode)?;
+    let var_attrs = if include_var_attrs {
+        attributes::extract_variable_attributes(ds, metadata_mode)?
+    } else {
+        Vec::new()
+    };
 
     let chunk_shape = ds
         .chunks()
@@ -482,8 +621,15 @@ pub(crate) fn is_dimension_only_scale(ds: &hdf5_reader::Dataset, strict: bool) -
     if !dimensions::is_dimension_scale_checked(ds, strict)? {
         return Ok(false);
     }
-    match ds.attribute("NAME") {
-        Ok(attr) => match attributes::read_dataset_attr_string_lossless(ds, &attr) {
+    is_dimension_only_scale_known_scale(ds, strict)
+}
+
+pub(crate) fn is_dimension_only_scale_known_scale(
+    ds: &hdf5_reader::Dataset,
+    strict: bool,
+) -> Result<bool> {
+    match ds.attribute_message("NAME") {
+        Ok(attr) => match attributes::read_dataset_attr_msg_string_lossless(ds, attr) {
             Ok(value) => Ok(dimensions::is_dimension_without_variable_name(&value)),
             Err(err) if err.is_resource_limit() => Err(err),
             Err(err) if strict => Err(Error::InvalidData(format!(
@@ -494,6 +640,21 @@ pub(crate) fn is_dimension_only_scale(ds: &hdf5_reader::Dataset, strict: bool) -
         },
         Err(err) if err.is_resource_limit() => Err(err.into()),
         Err(_) => Ok(false),
+    }
+}
+
+pub(crate) fn is_dimension_only_scale_scan(ds: &hdf5_reader::Dataset) -> Result<(bool, bool)> {
+    match ds.attribute_message("NAME") {
+        Ok(attr) => match attributes::read_dataset_attr_msg_string_lossless(ds, attr) {
+            Ok(value) => Ok((
+                dimensions::is_dimension_without_variable_name(&value),
+                false,
+            )),
+            Err(err) if err.is_resource_limit() => Err(err),
+            Err(_) => Ok((false, true)),
+        },
+        Err(err) if err.is_resource_limit() => Err(err.into()),
+        Err(_) => Ok((false, false)),
     }
 }
 
@@ -515,8 +676,8 @@ fn resolve_multidimensional_coordinate_dimensions(
     dim_id_map: &HashMap<i64, NcDimension>,
 ) -> Result<Vec<NcDimension>> {
     let ids = ds
-        .attribute("_Netcdf4Coordinates")
-        .and_then(|attr| attr.read_1d::<i32>())
+        .attribute_message("_Netcdf4Coordinates")
+        .and_then(attributes::read_attr_msg_1d::<i32>)
         .map_err(|err| {
             let msg = format!(
                 "coordinate variable '{}' has no usable _Netcdf4Coordinates: {err}",
@@ -591,8 +752,16 @@ fn resolve_variable_dimensions_from_dimlist(
     dim_addr_map: &HashMap<u64, NcDimension>,
 ) -> Result<Vec<NcDimension>> {
     let dim_addrs = resolve_dimension_scale_addresses(ds, group)?;
+    map_dim_addrs_to_dimensions(ds, &dim_addrs, dim_addr_map)
+}
+
+fn map_dim_addrs_to_dimensions(
+    ds: &hdf5_reader::Dataset,
+    dim_addrs: &[u64],
+    dim_addr_map: &HashMap<u64, NcDimension>,
+) -> Result<Vec<NcDimension>> {
     let mut var_dims = Vec::with_capacity(dim_addrs.len());
-    for dim_addr in dim_addrs {
+    for &dim_addr in dim_addrs {
         if let Some(dim) = dim_addr_map.get(&dim_addr) {
             var_dims.push(dim.clone());
         } else {
@@ -626,7 +795,7 @@ pub(crate) fn resolve_dimension_scale_addresses(
         return Ok(Vec::new());
     }
 
-    let attr = ds.attribute("DIMENSION_LIST").map_err(|err| {
+    let attr = ds.attribute_message("DIMENSION_LIST").map_err(|err| {
         preserve_resource_limit(
             err,
             format!(

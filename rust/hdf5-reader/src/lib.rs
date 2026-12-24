@@ -96,6 +96,7 @@ pub use manifest::{
 };
 pub use messages::datatype::Datatype;
 pub use messages::file_space_info::{FileSpaceInfoMessage, FileSpaceStrategy};
+pub use object_header::DEFAULT_OBJECT_HEADER_PEEK_BYTES;
 pub use prefetch::{run_bounded_prefetch_pipeline, BoundedByteQueue, QueuePermit};
 pub use slice_plan::{
     decoupled_coalesce_bounds, ChunkSlicePlan, PrefetchedSpan, DEFAULT_COALESCE_MAX_GAP_BYTES,

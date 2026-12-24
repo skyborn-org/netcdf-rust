@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-import inspect
 import io
 import os
-from collections.abc import Callable, Iterator, Mapping
-from typing import Any, ParamSpec, TypeVar, cast
+import sys
+from collections.abc import Iterator, Mapping
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .write import to_netcdf
 
 import numpy as np
 
@@ -17,7 +20,6 @@ from ._netcdfrust_rs import (
     probe_system_memory,
     supported_filters,
 )
-from .write import to_netcdf
 from .budget import (
     PlannerPolicy,
     active_max_mem,
@@ -66,12 +68,29 @@ def normalize_phony_dims(phony_dims: str | None) -> str | None:
 _SUPPORTED_NUMPY_DTYPES = frozenset(
     {"b1", "i1", "u1", "i2", "u2", "i4", "u4", "i8", "u8", "f4", "f8", "S1", "object"}
 )
+_DTYPE_CACHE: dict[str, np.dtype[Any]] = {t: np.dtype(t) for t in _SUPPORTED_NUMPY_DTYPES}
+_NETCDF_FAST_EXTS = frozenset({".nc", ".nc4", ".cdf", ".h5", ".hdf5", ".he5"})
+_NCZARR_FAST_SUFFIXES = (".zarr", ".nczarr", ".zarr.zip", ".nczarr.zip", ".zip")
+
+
+def _may_be_remote_or_nczarr(path_str: str) -> bool:
+    """Fast local-path screen avoiding importing ``netcdfrust.remote`` (and ``asyncio``)."""
+    if "://" in path_str or "#" in path_str:
+        return True
+    lower = path_str.lower()
+    if lower.endswith(_NCZARR_FAST_SUFFIXES):
+        return True
+    _, ext = os.path.splitext(lower)
+    if ext in _NETCDF_FAST_EXTS:
+        return False
+    return os.path.isdir(path_str)
 
 
 def dtype_from_tag(tag: str) -> np.dtype[Any]:
     """Convert internal netcdf-rust type tag to a NumPy dtype."""
-    if tag in _SUPPORTED_NUMPY_DTYPES:
-        return np.dtype(tag)
+    cached = _DTYPE_CACHE.get(tag)
+    if cached is not None:
+        return cached
     if (
         len(tag) >= 2
         and (
@@ -79,7 +98,9 @@ def dtype_from_tag(tag: str) -> np.dtype[Any]:
             or (tag[0] in ("S", "U") and tag[1:].isdigit())
         )
     ):
-        return np.dtype(tag)
+        dt = np.dtype(tag)
+        _DTYPE_CACHE[tag] = dt
+        return dt
     raise TypeError(f"Unsupported NetCDF variable dtype for array conversion: {tag!r}")
 
 
@@ -102,9 +123,9 @@ def _resolve_open_options_with_limits(
 
     active_sess = session
     if active_sess is None:
-        from .session import get_active_session
-
-        active_sess = get_active_session()
+        sess_mod = sys.modules.get("netcdfrust.session")
+        if sess_mod is not None:
+            active_sess = sess_mod.get_active_session()
 
     eff_threads = active_num_threads(num_threads)
     if eff_threads is None and active_sess is not None:
@@ -418,22 +439,23 @@ def _open_handle_resolved(
     }
     if isinstance(filename_or_obj, (str, os.PathLike)):
         path_str = os.fspath(filename_or_obj)
-        from .remote import is_nczarr_uri_or_path, is_remote_url, open_nczarr, open_remote
+        if isinstance(path_str, str) and _may_be_remote_or_nczarr(path_str):
+            from .remote import is_nczarr_uri_or_path, is_remote_url, open_nczarr, open_remote
 
-        if isinstance(path_str, str) and is_remote_url(path_str):
-            return open_remote(path_str, **common_kwargs), None
-        if isinstance(path_str, str) and is_nczarr_uri_or_path(path_str):
-            return (
-                open_nczarr(
-                    path_str,
-                    max_chunk_bytes=eff_max_chunk,
-                    max_metadata_cache_bytes=eff_max_meta,
-                    max_archive_bytes=max_archive_bytes,
-                    num_threads=eff_threads,
-                    security=security,
-                ),
-                None,
-            )
+            if is_remote_url(path_str):
+                return open_remote(path_str, **common_kwargs), None
+            if is_nczarr_uri_or_path(path_str):
+                return (
+                    open_nczarr(
+                        path_str,
+                        max_chunk_bytes=eff_max_chunk,
+                        max_metadata_cache_bytes=eff_max_meta,
+                        max_archive_bytes=max_archive_bytes,
+                        num_threads=eff_threads,
+                        security=security,
+                    ),
+                    None,
+                )
         handle = NcFileHandle.open(
             path_str,
             storage_mode=eff_mode,
@@ -1436,32 +1458,28 @@ class NetcdfDataset:
         )
 
 
-_P = ParamSpec("_P")
-_R = TypeVar("_R")
+if TYPE_CHECKING:
+    open = NetcdfDataset
+else:
+
+    def open(*args: Any, **kwargs: Any) -> NetcdfDataset:
+        """Open a NetCDF-3 (CDF-1/2/5) or NetCDF-4/HDF5 file using pure Rust.
+
+        See :func:`open_handle` for concurrency, ``storage_mode``, snapshot-drift,
+        ``file_locking``, ``consistency_policy``, and transient I/O retry semantics.
+        """
+        return NetcdfDataset(*args, **kwargs)
+
+    open.__wrapped__ = NetcdfDataset
 
 
-def _mirror_signature(
-    source: Callable[_P, Any],
-) -> Callable[[Callable[..., _R]], Callable[_P, _R]]:
-    """Copy ``source``'s runtime signature while preserving ``fn``'s return annotation and ParamSpec type."""
+def __getattr__(name: str) -> Any:
+    if name == "to_netcdf":
+        from .write import to_netcdf as _to_netcdf
 
-    def _decorator(fn: Callable[..., _R]) -> Callable[_P, _R]:
-        src_sig = inspect.signature(source)
-        fn_sig = inspect.signature(fn)
-        setattr(fn, "__signature__", src_sig.replace(return_annotation=fn_sig.return_annotation))
-        return cast(Callable[_P, _R], fn)
-
-    return _decorator
-
-
-@_mirror_signature(NetcdfDataset)
-def open(*args: Any, **kwargs: Any) -> NetcdfDataset:
-    """Open a NetCDF-3 (CDF-1/2/5) or NetCDF-4/HDF5 file using pure Rust.
-
-    See :func:`open_handle` for concurrency, ``storage_mode``, snapshot-drift,
-    ``file_locking``, ``consistency_policy``, and transient I/O retry semantics.
-    """
-    return NetcdfDataset(*args, **kwargs)
+        globals()["to_netcdf"] = _to_netcdf
+        return _to_netcdf
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ = [

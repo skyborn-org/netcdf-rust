@@ -41,9 +41,32 @@ const OHDR_SIGNATURE: [u8; 4] = *b"OHDR";
 /// Magic signature for v2 continuation chunks.
 const OCHK_SIGNATURE: [u8; 4] = *b"OCHK";
 
+enum PeekSlice<'a> {
+    Borrowed(&'a [u8]),
+    Owned(crate::storage::StorageBuffer),
+}
+
+impl PeekSlice<'_> {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(slice) => slice,
+            Self::Owned(buf) => buf.as_ref(),
+        }
+    }
+}
+
 /// Upper bound on continuation chunks per object header; a malformed file
 /// cannot make the parser loop unboundedly.
 const MAX_HEADER_CONTINUATIONS: usize = 1024;
+
+/// Default initial bounded peek window for reading an object header's prefix
+/// and first chunk in a single storage read. Typical NetCDF-4/HDF5 headers fit
+/// well within 4 KiB; larger chunk-0 headers fall back to an exact read.
+pub const DEFAULT_OBJECT_HEADER_PEEK_BYTES: usize = 4096;
+
+/// Maximum possible fixed + variable prefix length of a v2 object header:
+/// 4 (sig) + 1 (version) + 1 (flags) + 16 (timestamps) + 4 (phase) + 8 (chunk0 size).
+const MAX_V2_PREFIX_BYTES: usize = 34;
 
 /// Guard a continuation-chunk visit: reject revisits (cycles) and enforce the
 /// per-header chunk budget.
@@ -227,19 +250,41 @@ impl ObjectHeader {
         max_bytes: usize,
     ) -> Result<Self> {
         let mut budget = HeaderBudget::new(max_bytes);
-        let prefix = storage.read_range(address, 4)?;
-        if prefix.len() < 4 {
+        let remaining = storage.len().saturating_sub(address);
+        let peek = if !storage.supports_speculative_peek() || remaining < 4 {
+            storage.read_range(address, 4)?
+        } else {
+            let max_peek = DEFAULT_OBJECT_HEADER_PEEK_BYTES.min(max_bytes.max(MAX_V2_PREFIX_BYTES));
+            let peek_len =
+                usize::try_from(remaining.min(usize_to_u64(max_peek))).unwrap_or(max_peek);
+            storage.read_range(address, peek_len)?
+        };
+        if peek.len() < 4 {
             return Err(Error::UnexpectedEof {
                 offset: address,
                 needed: 4,
-                available: usize_to_u64(prefix.len()),
+                available: usize_to_u64(peek.len()),
             });
         }
 
-        if prefix.as_ref().get(..4) == Some(&OHDR_SIGNATURE[..]) {
-            Self::parse_v2_storage(storage, address, offset_size, length_size, &mut budget)
+        if peek.as_ref().get(..4) == Some(&OHDR_SIGNATURE[..]) {
+            Self::parse_v2_storage(
+                storage,
+                address,
+                offset_size,
+                length_size,
+                &mut budget,
+                peek.as_ref(),
+            )
         } else {
-            Self::parse_v1_storage(storage, address, offset_size, length_size, &mut budget)
+            Self::parse_v1_storage(
+                storage,
+                address,
+                offset_size,
+                length_size,
+                &mut budget,
+                peek.as_ref(),
+            )
         }
     }
 
@@ -506,15 +551,28 @@ impl ObjectHeader {
         })
     }
 
+    fn peek_or_read_prefix<'a>(
+        storage: &dyn Storage,
+        address: u64,
+        len: usize,
+        peek: &'a [u8],
+    ) -> Result<PeekSlice<'a>> {
+        if let Some(prefix) = peek.get(..len) {
+            return Ok(PeekSlice::Borrowed(prefix));
+        }
+        Ok(PeekSlice::Owned(storage.read_range(address, len)?))
+    }
+
     fn parse_v1_storage(
         storage: &dyn Storage,
         address: u64,
         offset_size: u8,
         length_size: u8,
         budget: &mut HeaderBudget,
+        peek: &[u8],
     ) -> Result<Self> {
-        let header = storage.read_range(address, 16)?;
-        let mut cursor = Cursor::new(header.as_ref());
+        let header_slice = Self::peek_or_read_prefix(storage, address, 16, peek)?;
+        let mut cursor = Cursor::new(header_slice.as_slice());
 
         let version = cursor.read_u8()?;
         if version != 1 {
@@ -531,12 +589,12 @@ impl ObjectHeader {
         let first_chunk_len =
             checked_add_usize(16, header_data_size, "v1 object header chunk length")?;
         budget.take(first_chunk_len)?;
-        let first_chunk = storage.read_range(address, first_chunk_len)?;
+        let first_chunk_slice = Self::peek_or_read_prefix(storage, address, first_chunk_len, peek)?;
         let mut messages = Vec::with_capacity(usize::from(num_messages));
         let mut continuations = VecDeque::new();
         let mut datatype_bit_layout: Option<BitLayoutTree> = None;
         Self::read_v1_messages_from_slice(
-            checked_slice(first_chunk.as_ref(), 16, first_chunk_len)?,
+            checked_slice(first_chunk_slice.as_slice(), 16, first_chunk_len)?,
             offset_size,
             length_size,
             &mut messages,
@@ -787,9 +845,10 @@ impl ObjectHeader {
         offset_size: u8,
         length_size: u8,
         budget: &mut HeaderBudget,
+        peek: &[u8],
     ) -> Result<Self> {
-        let fixed_prefix = storage.read_range(address, 6)?;
-        let mut cursor = Cursor::new(fixed_prefix.as_ref());
+        let fixed_slice = Self::peek_or_read_prefix(storage, address, 6, peek)?;
+        let mut cursor = Cursor::new(fixed_slice.as_slice());
 
         let sig = cursor.read_bytes(4)?;
         if sig != OHDR_SIGNATURE {
@@ -815,17 +874,9 @@ impl ObjectHeader {
             "v2 object header prefix length",
         )?;
 
-        let prefix = storage.read_range(address, prefix_len)?;
-        let mut cursor = Cursor::new(prefix.as_ref());
-        let sig = cursor.read_bytes(4)?;
-        if sig != OHDR_SIGNATURE {
-            return Err(Error::InvalidObjectHeaderSignature);
-        }
-        let version = cursor.read_u8()?;
-        if version != 2 {
-            return Err(Error::UnsupportedObjectHeaderVersion(version));
-        }
-        let flags = cursor.read_u8()?;
+        let prefix_slice = Self::peek_or_read_prefix(storage, address, prefix_len, peek)?;
+        let mut cursor = Cursor::new(prefix_slice.as_slice());
+        cursor.skip(6)?;
 
         let modification_time = if (flags & 0x20) != 0 {
             let _access_time = cursor.read_u32_le()?;
@@ -855,9 +906,11 @@ impl ObjectHeader {
         let chunk_with_checksum_len =
             checked_add_usize(chunk0_end, 4, "v2 object header chunk0 checksum end")?;
         budget.take(chunk_with_checksum_len)?;
-        let chunk = storage.read_range(address, chunk_with_checksum_len)?;
-        let stored_checksum = read_u32_le_at(chunk.as_ref(), chunk0_end)?;
-        let computed = jenkins_lookup3(checked_slice(chunk.as_ref(), 0, chunk0_end)?);
+        let chunk_slice =
+            Self::peek_or_read_prefix(storage, address, chunk_with_checksum_len, peek)?;
+        let chunk_bytes = chunk_slice.as_slice();
+        let stored_checksum = read_u32_le_at(chunk_bytes, chunk0_end)?;
+        let computed = jenkins_lookup3(checked_slice(chunk_bytes, 0, chunk0_end)?);
         if computed != stored_checksum {
             return Err(Error::ChecksumMismatch {
                 expected: stored_checksum,
@@ -869,7 +922,7 @@ impl ObjectHeader {
         let mut continuations = VecDeque::new();
         let mut datatype_bit_layout: Option<BitLayoutTree> = None;
         Self::read_v2_messages_from_slice(
-            checked_slice(chunk.as_ref(), messages_start, chunk0_end)?,
+            checked_slice(chunk_bytes, messages_start, chunk0_end)?,
             offset_size,
             length_size,
             creation_order_tracked,
@@ -2372,5 +2425,100 @@ mod tests {
             crate::messages::datatype::Datatype::FixedPoint { size: 4, .. }
         ));
         assert_eq!(attr.raw_data, 42u32.to_le_bytes());
+    }
+
+    #[test]
+    fn storage_peek_parses_v1_and_v2_in_single_read_and_respects_budget() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        struct CountingStorage {
+            inner: BytesStorage,
+            reads: AtomicUsize,
+            max_end: AtomicU64,
+            allow_peek: bool,
+        }
+        impl Storage for CountingStorage {
+            fn len(&self) -> u64 {
+                self.inner.len()
+            }
+            fn supports_speculative_peek(&self) -> bool {
+                self.allow_peek
+            }
+            fn read_range(&self, offset: u64, len: usize) -> Result<crate::storage::StorageBuffer> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                self.max_end
+                    .fetch_max(offset.saturating_add(len as u64), Ordering::SeqCst);
+                self.inner.read_range(offset, len)
+            }
+        }
+
+        // Small v2 header followed by a large unparsed tail (8 KiB).
+        let p1 = [0xAAu8; 8];
+        let mut v2_data = build_v2_header(0x00, &[(0xA0, 0, &p1)], None, None);
+        let exact_v2_len = v2_data.len();
+        v2_data.resize(exact_v2_len + 8192, 0x55);
+        let v2_storage = CountingStorage {
+            inner: BytesStorage::new(v2_data.clone()),
+            reads: AtomicUsize::new(0),
+            max_end: AtomicU64::new(0),
+            allow_peek: true,
+        };
+        // Exact budget must succeed even though the peek reads past exact_v2_len,
+        // and parsing must complete in a single storage.read_range call.
+        let hdr =
+            ObjectHeader::parse_at_storage_with_limit(&v2_storage, 0, 8, 8, exact_v2_len).unwrap();
+        assert_eq!(hdr.version, 2);
+        assert_eq!(v2_storage.reads.load(Ordering::SeqCst), 1);
+
+        // When speculative peeking is disabled, zero bytes past exact_v2_len are read.
+        let exact_storage = CountingStorage {
+            inner: BytesStorage::new(v2_data),
+            reads: AtomicUsize::new(0),
+            max_end: AtomicU64::new(0),
+            allow_peek: false,
+        };
+        let hdr_exact =
+            ObjectHeader::parse_at_storage_with_limit(&exact_storage, 0, 8, 8, exact_v2_len)
+                .unwrap();
+        assert_eq!(hdr_exact.version, 2);
+        assert_eq!(
+            exact_storage.max_end.load(Ordering::SeqCst),
+            exact_v2_len as u64
+        );
+
+        // One byte below exact budget must fail with ResourceLimit.
+        let err = ObjectHeader::parse_at_storage_with_limit(&v2_storage, 0, 8, 8, exact_v2_len - 1)
+            .unwrap_err();
+        assert!(matches!(err, Error::ResourceLimit(_)));
+
+        // Small v1 header followed by an unparsed tail.
+        let mut v1_data = build_v1_header(&[(0x000D, 0, b"hi\0\0\0\0\0\0")], 1);
+        let exact_v1_len = v1_data.len();
+        v1_data.resize(exact_v1_len + 8192, 0x44);
+        let v1_storage = CountingStorage {
+            inner: BytesStorage::new(v1_data),
+            reads: AtomicUsize::new(0),
+            max_end: AtomicU64::new(0),
+            allow_peek: true,
+        };
+        let hdr1 =
+            ObjectHeader::parse_at_storage_with_limit(&v1_storage, 0, 8, 8, exact_v1_len).unwrap();
+        assert_eq!(hdr1.version, 1);
+        assert_eq!(v1_storage.reads.load(Ordering::SeqCst), 1);
+
+        // Large v2 header exceeding DEFAULT_OBJECT_HEADER_PEEK_BYTES falls back cleanly.
+        let big_payload = vec![0xBBu8; DEFAULT_OBJECT_HEADER_PEEK_BYTES + 256];
+        let big_v2 = build_v2_header(0x01, &[(0xA1, 0, &big_payload)], None, None);
+        let big_len = big_v2.len();
+        let big_storage = CountingStorage {
+            inner: BytesStorage::new(big_v2),
+            reads: AtomicUsize::new(0),
+            max_end: AtomicU64::new(0),
+            allow_peek: true,
+        };
+        let hdr_big =
+            ObjectHeader::parse_at_storage_with_limit(&big_storage, 0, 8, 8, big_len).unwrap();
+        assert_eq!(hdr_big.version, 2);
+        assert_eq!(big_storage.reads.load(Ordering::SeqCst), 2);
     }
 }
