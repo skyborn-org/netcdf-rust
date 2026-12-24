@@ -10,7 +10,10 @@
 //! - `CLASS`: dimension scale marker
 //! - `NAME`: dimension scale name
 
+use hdf5_reader::datatype_api::H5Type;
 use hdf5_reader::group::Group;
+use hdf5_reader::messages::attribute::AttributeMessage;
+use hdf5_reader::messages::dataspace::DataspaceType;
 use hdf5_reader::messages::datatype::{Datatype, VarLenKind};
 
 use super::types::hdf5_to_nc_type;
@@ -72,11 +75,8 @@ pub fn extract_variable_attributes_with_meta(
     dataset: &hdf5_reader::Dataset,
     metadata_mode: crate::NcMetadataMode,
 ) -> Result<AttrsWithMeta> {
-    collect_visible_attributes_with_meta(
-        &dataset.attributes(),
-        metadata_mode,
-        ValueSource::Dataset(dataset),
-    )
+    let msgs = dataset.attribute_messages()?;
+    collect_visible_attribute_messages_with_meta(msgs, metadata_mode, ValueSource::Dataset(dataset))
 }
 
 /// Extract user-visible attributes from an HDF5 group, filtering out
@@ -98,11 +98,336 @@ pub fn extract_variable_attributes(
     dataset: &hdf5_reader::Dataset,
     metadata_mode: crate::NcMetadataMode,
 ) -> Result<Vec<NcAttribute>> {
-    collect_visible_attributes(
-        &dataset.attributes(),
+    let msgs = dataset.attribute_messages()?;
+    Ok(collect_visible_attribute_messages_with_meta(
+        msgs,
         metadata_mode,
         ValueSource::Dataset(dataset),
-    )
+    )?
+    .0)
+}
+
+pub(crate) fn read_attr_msg_scalar<T: H5Type>(
+    msg: &AttributeMessage,
+) -> hdf5_reader::error::Result<T> {
+    T::from_bytes(&msg.raw_data, &msg.datatype)
+}
+
+fn decode_typed_1d<T: H5Type>(
+    name: &str,
+    datatype: &Datatype,
+    raw_data: &[u8],
+    num_elems: u64,
+) -> hdf5_reader::error::Result<Vec<T>> {
+    let elem_size = T::element_size(datatype);
+    let n = usize::try_from(num_elems).map_err(|_| {
+        hdf5_reader::error::Error::InvalidData(format!(
+            "attribute element count value {num_elems} exceeds platform usize capacity"
+        ))
+    })?;
+    let needed = n.checked_mul(elem_size);
+    if n > 0 && (elem_size == 0 || needed.is_none_or(|bytes| bytes > raw_data.len())) {
+        return Err(hdf5_reader::error::Error::InvalidData(format!(
+            "attribute '{name}' declares {n} elements of {elem_size} bytes but holds {} bytes",
+            raw_data.len()
+        )));
+    }
+    let mut result = Vec::with_capacity(n);
+    for i in 0..n {
+        let start = i * elem_size;
+        let end = start + elem_size;
+        result.push(T::from_bytes(&raw_data[start..end], datatype)?);
+    }
+    Ok(result)
+}
+
+pub(crate) fn read_attr_msg_1d<T: H5Type>(
+    msg: &AttributeMessage,
+) -> hdf5_reader::error::Result<Vec<T>> {
+    let num_elems = match msg.dataspace.dataspace_type {
+        DataspaceType::Scalar => 1u64,
+        DataspaceType::Null => 0u64,
+        DataspaceType::Simple => msg.dataspace.num_elements()?,
+    };
+    decode_typed_1d(&msg.name, &msg.datatype, &msg.raw_data, num_elems)
+}
+
+fn msg_element_count(msg: &AttributeMessage) -> Result<usize> {
+    match msg.dataspace.dataspace_type {
+        DataspaceType::Scalar => Ok(1),
+        DataspaceType::Null => Ok(0),
+        DataspaceType::Simple => {
+            let count = crate::types::checked_shape_elements(
+                &msg.dataspace.dims,
+                "string attribute element count",
+            )?;
+            crate::types::checked_usize_from_u64(count, "string attribute element count")
+        }
+    }
+}
+
+fn msg_to_owned_attribute(msg: &AttributeMessage) -> hdf5_reader::Attribute {
+    hdf5_reader::Attribute {
+        name: msg.name.clone(),
+        datatype: msg.datatype.clone(),
+        shape: match msg.dataspace.dataspace_type {
+            DataspaceType::Scalar => vec![],
+            DataspaceType::Null => vec![0],
+            DataspaceType::Simple => msg.dataspace.dims.clone(),
+        },
+        raw_data: msg.raw_data.clone(),
+        decoded_strings: None,
+    }
+}
+
+fn collect_visible_attribute_messages_with_meta(
+    msgs: &[AttributeMessage],
+    metadata_mode: crate::NcMetadataMode,
+    source: ValueSource<'_>,
+) -> Result<AttrsWithMeta> {
+    let mut nc_attrs = Vec::with_capacity(msgs.len());
+    let mut metas = Vec::new();
+    for msg in msgs {
+        if is_internal_attribute(&msg.name) {
+            continue;
+        }
+        if let Some((nc_attr, meta)) =
+            convert_attribute_message_with_meta(msg, metadata_mode, source)?
+        {
+            if meta != NcAttrMeta::default() {
+                metas.push((nc_attr.name.clone(), meta));
+            }
+            nc_attrs.push(nc_attr);
+        }
+    }
+    Ok((nc_attrs, metas))
+}
+
+enum BorrowedAttrOutcome {
+    Handled(Option<(NcAttrValue, NcAttrMeta)>),
+    Fallback,
+}
+
+fn convert_borrowed_primitive_or_fixed_string(
+    name: &str,
+    datatype: &Datatype,
+    raw_data: &[u8],
+    num_elems: hdf5_reader::error::Result<u64>,
+    is_scalar: bool,
+    metadata_mode: crate::NcMetadataMode,
+) -> Result<BorrowedAttrOutcome> {
+    let strict = metadata_mode == crate::NcMetadataMode::Strict;
+    let unsupported = || {
+        Error::InvalidData(format!(
+            "attribute '{name}' uses unsupported NetCDF-4 datatype {datatype:?}"
+        ))
+    };
+    let finish = |result: hdf5_reader::error::Result<NcAttrValue>| match result {
+        Ok(value) => Ok(BorrowedAttrOutcome::Handled(Some((
+            value,
+            NcAttrMeta::default(),
+        )))),
+        Err(err) if err.is_resource_limit() => Err(err.into()),
+        Err(err) if strict => Err(Error::InvalidData(format!(
+            "attribute '{name}' could not be decoded: {err}"
+        ))),
+        Err(_) => Ok(BorrowedAttrOutcome::Handled(None)),
+    };
+
+    match datatype {
+        Datatype::FixedPoint { size, signed, .. } => {
+            let n = match num_elems {
+                Ok(n) => n,
+                Err(err) => return finish(Err(err)),
+            };
+            match (size, signed) {
+                (1, true) => finish(
+                    decode_typed_1d::<i8>(name, datatype, raw_data, n).map(NcAttrValue::Bytes),
+                ),
+                (1, false) => finish(
+                    decode_typed_1d::<u8>(name, datatype, raw_data, n).map(NcAttrValue::UBytes),
+                ),
+                (2, true) => finish(
+                    decode_typed_1d::<i16>(name, datatype, raw_data, n).map(NcAttrValue::Shorts),
+                ),
+                (2, false) => finish(
+                    decode_typed_1d::<u16>(name, datatype, raw_data, n).map(NcAttrValue::UShorts),
+                ),
+                (4, true) => finish(
+                    decode_typed_1d::<i32>(name, datatype, raw_data, n).map(NcAttrValue::Ints),
+                ),
+                (4, false) => finish(
+                    decode_typed_1d::<u32>(name, datatype, raw_data, n).map(NcAttrValue::UInts),
+                ),
+                (8, true) => finish(
+                    decode_typed_1d::<i64>(name, datatype, raw_data, n).map(NcAttrValue::Int64s),
+                ),
+                (8, false) => finish(
+                    decode_typed_1d::<u64>(name, datatype, raw_data, n).map(NcAttrValue::UInt64s),
+                ),
+                _ if strict => Err(unsupported()),
+                _ => Ok(BorrowedAttrOutcome::Handled(None)),
+            }
+        }
+        Datatype::FloatingPoint { size: 2 | 4, .. } | Datatype::BFloat16 { .. } => {
+            let n = match num_elems {
+                Ok(n) => n,
+                Err(err) => return finish(Err(err)),
+            };
+            finish(decode_typed_1d::<f32>(name, datatype, raw_data, n).map(NcAttrValue::Floats))
+        }
+        Datatype::FloatingPoint { size: 8, .. } => {
+            let n = match num_elems {
+                Ok(n) => n,
+                Err(err) => return finish(Err(err)),
+            };
+            finish(decode_typed_1d::<f64>(name, datatype, raw_data, n).map(NcAttrValue::Doubles))
+        }
+        Datatype::FloatingPoint { .. } => {
+            if strict {
+                Err(unsupported())
+            } else {
+                Ok(BorrowedAttrOutcome::Handled(None))
+            }
+        }
+        Datatype::String {
+            size: hdf5_reader::StringSize::Fixed(len),
+            padding,
+            encoding,
+        } => {
+            let count_res = num_elems.map_err(Error::from).and_then(|c| {
+                crate::types::checked_usize_from_u64(c, "string attribute element count")
+            });
+            let decoded =
+                read_fixed_string_raw(name, raw_data, count_res, *len, *padding, *encoding);
+            let raw_bytes = if raw_data.contains(&0) || std::str::from_utf8(raw_data).is_err() {
+                Some(raw_data.to_vec())
+            } else {
+                None
+            };
+            let meta = NcAttrMeta {
+                raw_type: Some(NcType::Char),
+                is_scalar: Some(is_scalar),
+                charset: Some(map_h5_encoding(*encoding)),
+                padding: Some(map_h5_padding(*padding)),
+                raw_bytes,
+            };
+            match decoded {
+                Ok(values) if is_scalar => Ok(BorrowedAttrOutcome::Handled(Some((
+                    NcAttrValue::Chars(values.into_iter().next().unwrap_or_default()),
+                    meta,
+                )))),
+                Ok(values) => Ok(BorrowedAttrOutcome::Handled(Some((
+                    NcAttrValue::Strings(values),
+                    meta,
+                )))),
+                Err(err) if err.is_resource_limit() => Err(err),
+                Err(err) if strict => Err(Error::InvalidData(format!(
+                    "attribute '{name}' could not be decoded: {err}"
+                ))),
+                Err(_) => Ok(BorrowedAttrOutcome::Handled(None)),
+            }
+        }
+        _ => Ok(BorrowedAttrOutcome::Fallback),
+    }
+}
+
+fn convert_attribute_message_with_meta(
+    msg: &AttributeMessage,
+    metadata_mode: crate::NcMetadataMode,
+    source: ValueSource<'_>,
+) -> Result<Option<(NcAttribute, NcAttrMeta)>> {
+    let num_elems = match msg.dataspace.dataspace_type {
+        DataspaceType::Scalar => Ok(1u64),
+        DataspaceType::Null => Ok(0u64),
+        DataspaceType::Simple => msg
+            .dataspace
+            .num_elements()
+            .map_err(hdf5_reader::error::Error::from),
+    };
+    let is_scalar = matches!(msg.dataspace.dataspace_type, DataspaceType::Scalar);
+    match convert_borrowed_primitive_or_fixed_string(
+        &msg.name,
+        &msg.datatype,
+        &msg.raw_data,
+        num_elems,
+        is_scalar,
+        metadata_mode,
+    )? {
+        BorrowedAttrOutcome::Handled(Some((value, meta))) => Ok(Some((
+            NcAttribute {
+                name: msg.name.clone(),
+                value,
+            },
+            meta,
+        ))),
+        BorrowedAttrOutcome::Handled(None) => Ok(None),
+        BorrowedAttrOutcome::Fallback => {
+            let owned = msg_to_owned_attribute(msg);
+            convert_attribute_with_meta(&owned, metadata_mode, source)
+        }
+    }
+}
+
+fn read_fixed_string_raw(
+    name: &str,
+    raw_data: &[u8],
+    count_res: Result<usize>,
+    len: u32,
+    padding: hdf5_reader::StringPadding,
+    encoding: hdf5_reader::StringEncoding,
+) -> Result<Vec<String>> {
+    let elem_len = usize::try_from(len)
+        .map_err(|_| Error::InvalidData("fixed string attribute length exceeds usize".into()))?;
+    let count = count_res?;
+    let needed = count.checked_mul(elem_len).ok_or_else(|| {
+        Error::InvalidData("fixed string attribute byte size exceeds usize".into())
+    })?;
+    if raw_data.len() < needed {
+        return Err(Error::InvalidData(format!(
+            "fixed string attribute '{}' data too short: need {needed}, have {}",
+            name,
+            raw_data.len()
+        )));
+    }
+    if elem_len == 0 {
+        return Ok(vec![String::new(); count]);
+    }
+    Ok(raw_data[..needed]
+        .chunks_exact(elem_len)
+        .map(|raw| crate::text::decode_hdf5_string_bytes(raw, padding, encoding, None))
+        .collect())
+}
+
+/// Decode a scalar string attribute message on a dataset without cloning the attribute.
+pub(crate) fn read_dataset_attr_msg_string_lossless(
+    dataset: &hdf5_reader::Dataset,
+    msg: &AttributeMessage,
+) -> Result<String> {
+    if let Datatype::String {
+        size: hdf5_reader::StringSize::Fixed(len),
+        padding,
+        encoding,
+    } = &msg.datatype
+    {
+        let values = read_fixed_string_raw(
+            &msg.name,
+            &msg.raw_data,
+            msg_element_count(msg),
+            *len,
+            *padding,
+            *encoding,
+        )?;
+        return match values.len() {
+            1 => Ok(values.into_iter().next().unwrap_or_default()),
+            count => Err(Error::InvalidData(format!(
+                "attribute '{}' expected 1 string element, got {count}",
+                msg.name
+            ))),
+        };
+    }
+    let owned = msg_to_owned_attribute(msg);
+    read_dataset_attr_string_lossless(dataset, &owned)
 }
 
 fn collect_visible_attributes(
@@ -190,6 +515,26 @@ fn convert_attribute_value_with_meta(
     metadata_mode: crate::NcMetadataMode,
     source: ValueSource<'_>,
 ) -> Result<Option<(NcAttrValue, NcAttrMeta)>> {
+    let num_elems = if attr.shape.is_empty() {
+        Ok(1u64)
+    } else {
+        attr.shape.iter().try_fold(1u64, |acc, &d| {
+            acc.checked_mul(d).ok_or_else(|| {
+                hdf5_reader::error::Error::InvalidData("attribute element count overflow".into())
+            })
+        })
+    };
+    if let BorrowedAttrOutcome::Handled(outcome) = convert_borrowed_primitive_or_fixed_string(
+        &attr.name,
+        &attr.datatype,
+        &attr.raw_data,
+        num_elems,
+        attr.shape.is_empty(),
+        metadata_mode,
+    )? {
+        return Ok(outcome);
+    }
+
     let strict = metadata_mode == crate::NcMetadataMode::Strict;
 
     let unsupported = || {
@@ -199,77 +544,26 @@ fn convert_attribute_value_with_meta(
         ))
     };
 
-    let read_attr = |result: hdf5_reader::error::Result<NcAttrValue>| match result {
-        Ok(value) => Ok(Some((value, NcAttrMeta::default()))),
-        Err(err) if err.is_resource_limit() => Err(err.into()),
-        Err(err) if strict => Err(Error::InvalidData(format!(
-            "attribute '{}' could not be decoded: {err}",
-            attr.name
-        ))),
-        Err(_) => Ok(None),
-    };
-
     match &attr.datatype {
-        Datatype::FixedPoint { size, signed, .. } => match (size, signed) {
-            (1, true) => read_attr(attr.read_1d::<i8>().map(NcAttrValue::Bytes)),
-            (1, false) => read_attr(attr.read_1d::<u8>().map(NcAttrValue::UBytes)),
-            (2, true) => read_attr(attr.read_1d::<i16>().map(NcAttrValue::Shorts)),
-            (2, false) => read_attr(attr.read_1d::<u16>().map(NcAttrValue::UShorts)),
-            (4, true) => read_attr(attr.read_1d::<i32>().map(NcAttrValue::Ints)),
-            (4, false) => read_attr(attr.read_1d::<u32>().map(NcAttrValue::UInts)),
-            (8, true) => read_attr(attr.read_1d::<i64>().map(NcAttrValue::Int64s)),
-            (8, false) => read_attr(attr.read_1d::<u64>().map(NcAttrValue::UInt64s)),
-            _ if strict => Err(unsupported()),
-            _ => Ok(None),
-        },
-        Datatype::FloatingPoint { size: 2 | 4, .. } | Datatype::BFloat16 { .. } => {
-            read_attr(attr.read_1d::<f32>().map(NcAttrValue::Floats))
-        }
-        Datatype::FloatingPoint { size: 8, .. } => {
-            read_attr(attr.read_1d::<f64>().map(NcAttrValue::Doubles))
-        }
-        Datatype::FloatingPoint { .. } => {
-            if strict {
-                Err(unsupported())
-            } else {
-                Ok(None)
-            }
-        }
         Datatype::String {
-            size,
+            size: hdf5_reader::StringSize::Variable,
             padding,
             encoding,
         } => {
-            let is_vlen = matches!(size, hdf5_reader::StringSize::Variable);
             let is_scalar = attr.shape.is_empty();
-            let decoded =
-                read_string_attribute_lossless(attr, source, size, *padding, *encoding, strict);
-            let raw_bytes = if !is_vlen
-                && (attr.raw_data.contains(&0) || std::str::from_utf8(&attr.raw_data).is_err())
-            {
-                Some(attr.raw_data.clone())
-            } else {
-                None
-            };
+            let decoded = read_vlen_string_attribute_lossless(
+                attr, source, *padding, *encoding, false, strict,
+            );
             let meta = NcAttrMeta {
-                raw_type: Some(if is_vlen {
-                    NcType::String
-                } else {
-                    NcType::Char
-                }),
+                raw_type: Some(NcType::String),
                 is_scalar: Some(is_scalar),
                 charset: Some(map_h5_encoding(*encoding)),
                 padding: Some(map_h5_padding(*padding)),
-                raw_bytes,
+                raw_bytes: None,
             };
             match decoded {
                 // Variable-length strings are always `NC_STRING` (`NcAttrValue::Strings`),
                 // even when scalar (`shape == []`), keeping them distinct from `NC_CHAR`.
-                Ok(values) if is_vlen => Ok(Some((NcAttrValue::Strings(values), meta))),
-                Ok(values) if is_scalar => Ok(Some((
-                    NcAttrValue::Chars(values.into_iter().next().unwrap_or_default()),
-                    meta,
-                ))),
                 Ok(values) => Ok(Some((NcAttrValue::Strings(values), meta))),
                 Err(err) if err.is_resource_limit() => Err(err),
                 Err(err) if strict => Err(Error::InvalidData(format!(
@@ -353,29 +647,14 @@ fn read_string_attribute_lossless(
     strict: bool,
 ) -> Result<Vec<String>> {
     match size {
-        hdf5_reader::StringSize::Fixed(len) => {
-            let elem_len = usize::try_from(*len).map_err(|_| {
-                Error::InvalidData("fixed string attribute length exceeds usize".into())
-            })?;
-            let count = attr_element_count(attr)?;
-            let needed = count.checked_mul(elem_len).ok_or_else(|| {
-                Error::InvalidData("fixed string attribute byte size exceeds usize".into())
-            })?;
-            if attr.raw_data.len() < needed {
-                return Err(Error::InvalidData(format!(
-                    "fixed string attribute '{}' data too short: need {needed}, have {}",
-                    attr.name,
-                    attr.raw_data.len()
-                )));
-            }
-            if elem_len == 0 {
-                return Ok(vec![String::new(); count]);
-            }
-            Ok(attr.raw_data[..needed]
-                .chunks_exact(elem_len)
-                .map(|raw| crate::text::decode_hdf5_string_bytes(raw, padding, encoding, None))
-                .collect())
-        }
+        hdf5_reader::StringSize::Fixed(len) => read_fixed_string_raw(
+            &attr.name,
+            &attr.raw_data,
+            attr_element_count(attr),
+            *len,
+            padding,
+            encoding,
+        ),
         hdf5_reader::StringSize::Variable => {
             read_vlen_string_attribute_lossless(attr, source, padding, encoding, false, strict)
         }

@@ -442,6 +442,20 @@ class NcFileHandle:
         name: str,
         group_path: str | None = None,
     ) -> dict[str, Any]: ...
+    def variable_attrs(
+        self,
+        name: str,
+        group_path: str | None = None,
+    ) -> dict[str, Any]: ...
+    def group_metadata_compat(
+        self,
+        group_path: str | None = None,
+    ) -> tuple[
+        list[tuple[str, int, bool]],
+        list[tuple[str, tuple[str, ...], tuple[int, ...], str, dict[str, Any] | None]],
+        dict[str, Any],
+        list[str],
+    ]: ...
     def group_metadata(
         self,
         group_path: str | None = None,
