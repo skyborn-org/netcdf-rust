@@ -783,3 +783,179 @@ def test_open_async_routes_nczarr_and_dap_preserving_https_range(
         ("dap", "dap4://example.invalid/file.nc"),
         ("range", "https://example.invalid/plain.nc"),
     ]
+
+
+def test_dataframe_pyarrow_version_fallback_and_optional_deps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import re
+    import sys
+    import types
+
+    pyproject_path = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    pyproject_text = pyproject_path.read_text(encoding="utf-8")
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        try:
+            import tomli as tomllib  # type: ignore[no-redef]
+        except ModuleNotFoundError:
+            tomllib = None  # type: ignore[assignment]
+
+    if tomllib is not None:
+        opt_deps = tomllib.loads(pyproject_text)["project"]["optional-dependencies"]
+        assert "pyarrow>=15.0" in opt_deps["arrow"]
+        assert "pyarrow>=15.0" in opt_deps["parquet"]
+    else:
+        opt_section = pyproject_text.split("[project.optional-dependencies]", 1)[1].split("\n[", 1)[0]
+        assert re.search(r'(?m)^arrow\s*=\s*\["pyarrow>=15\.0"\]', opt_section)
+        assert re.search(r'(?m)^parquet\s*=\s*\["pyarrow>=15\.0"\]', opt_section)
+
+    nc_path = tmp_path / "pa_bridge.nc"
+    with netCDF4.Dataset(nc_path, "w", format="NETCDF4") as nc:
+        nc.createDimension("x", 3)
+        nc.createVariable("v", "f4", ("x",))[:] = np.arange(3, dtype=np.float32)
+
+    events: list[str] = []
+    capsules_seen: list[Any] = []
+    received_inputs: list[Any] = []
+    real_to_stream = dataframe.to_arrow_stream
+
+    class SpyStream:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+        def __arrow_c_schema__(self) -> Any:
+            return self._inner.__arrow_c_schema__()
+
+        def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
+            cap = self._inner.__arrow_c_stream__(requested_schema)
+            capsules_seen.append(cap)
+            return cap
+
+        def close(self) -> None:
+            events.append("closed")
+            self._inner.close()
+
+    monkeypatch.setattr(dataframe, "to_arrow_stream", lambda path, **kw: SpyStream(real_to_stream(path, **kw)))
+
+    class FakeBatch:
+        num_rows = 3
+
+    class FakeSchema:
+        metadata: dict[bytes, bytes] = {}
+
+        def with_metadata(self, m: dict[bytes, bytes]) -> FakeSchema:
+            return self
+
+    class FakeBatchReader:
+        schema = FakeSchema()
+
+        def __iter__(self) -> Any:
+            return iter((FakeBatch(),))
+
+        def read_all(self) -> str:
+            return "table_ok"
+
+    class FakeParquetWriter:
+        def __init__(self, target: str, schema: Any, compression: Any = None) -> None:
+            self.rows = 0
+
+        def write_batch(self, batch: Any, row_group_size: Any = None) -> None:
+            self.rows += batch.num_rows
+
+        def close(self) -> None:
+            pass
+
+    def _install_fake_pa(reader_cls: type[Any], version: str = "15.0.0") -> types.ModuleType:
+        fake_pa = types.ModuleType("pyarrow")
+        fake_pa.__version__ = version  # type: ignore[attr-defined]
+        fake_pa.RecordBatchReader = reader_cls  # type: ignore[attr-defined]
+        fake_pq = types.ModuleType("pyarrow.parquet")
+        fake_pq.ParquetWriter = FakeParquetWriter  # type: ignore[attr-defined]
+        fake_pa.parquet = fake_pq  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "pyarrow", fake_pa)
+        monkeypatch.setitem(sys.modules, "pyarrow.parquet", fake_pq)
+        monkeypatch.setattr(dataframe, "_require_pyarrow", lambda: fake_pa)
+        return fake_pa
+
+    # 1) pyarrow >= 15.0: RecordBatchReader.from_stream available
+    class ReaderV15:
+        @staticmethod
+        def from_stream(stream: Any) -> FakeBatchReader:
+            received_inputs.append(stream)
+            return FakeBatchReader()
+
+    _install_fake_pa(ReaderV15, "15.0.0")
+    assert dataframe.to_arrow_table(nc_path) == "table_ok"
+    assert len(received_inputs) == 1 and isinstance(received_inputs[0], SpyStream)
+    assert events == ["closed"]
+
+    events.clear()
+    received_inputs.clear()
+    pq_out_v15 = tmp_path / "v15.parquet"
+    summary_v15 = dataframe.to_parquet(nc_path, pq_out_v15)
+    assert summary_v15["rows_written"] == 3
+    assert len(received_inputs) == 1 and isinstance(received_inputs[0], SpyStream)
+    assert events == ["closed"]
+
+    # 2) pyarrow 14.x fallback: from_stream absent, _import_from_c_capsule available
+    class ReaderV14:
+        @staticmethod
+        def _import_from_c_capsule(cap: Any) -> FakeBatchReader:
+            received_inputs.append(cap)
+            return FakeBatchReader()
+
+    _install_fake_pa(ReaderV14, "14.0.2")
+    for fn, args in (
+        (dataframe.to_arrow_table, (nc_path,)),
+        (dataframe.to_parquet, (nc_path, tmp_path / "v14.parquet")),
+    ):
+        events.clear()
+        capsules_seen.clear()
+        received_inputs.clear()
+        res = fn(*args)
+        assert res == "table_ok" or res["rows_written"] == 3
+        assert len(capsules_seen) == 1
+        assert len(received_inputs) == 1
+        assert received_inputs[0] is capsules_seen[0]
+        assert events == ["closed"]
+
+    # 2b) 14.x fallback closes stream on failure in both to_arrow_table and to_parquet
+    class FailingReaderV14:
+        @staticmethod
+        def _import_from_c_capsule(cap: Any) -> FakeBatchReader:
+            received_inputs.append(cap)
+            raise RuntimeError("capsule boom")
+
+    _install_fake_pa(FailingReaderV14, "14.0.2")
+    for fn, args in (
+        (dataframe.to_arrow_table, (nc_path,)),
+        (dataframe.to_parquet, (nc_path, tmp_path / "v14_fail.parquet")),
+    ):
+        events.clear()
+        capsules_seen.clear()
+        received_inputs.clear()
+        with pytest.raises(RuntimeError, match="capsule boom"):
+            fn(*args)
+        assert len(capsules_seen) == 1
+        assert received_inputs[0] is capsules_seen[0]
+        assert events == ["closed"]
+
+    # 3) Neither from_stream nor _import_from_c_capsule available -> ImportError & stream closed
+    class ReaderTooOld:
+        pass
+
+    _install_fake_pa(ReaderTooOld, "13.0.0")
+    for fn, args in (
+        (dataframe.to_arrow_table, (nc_path,)),
+        (dataframe.to_parquet, (nc_path, tmp_path / "v13_fail.parquet")),
+    ):
+        events.clear()
+        with pytest.raises(ImportError, match=r"pyarrow>=15\.0.*13\.0\.0"):
+            fn(*args)
+        assert events == ["closed"]

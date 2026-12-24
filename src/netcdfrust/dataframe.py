@@ -210,6 +210,21 @@ def _build_geoparquet_meta(schema_metadata: dict[str, str]) -> dict[bytes, bytes
     return {b"geo": json.dumps(geo_payload).encode("utf-8")}
 
 
+def _record_batch_reader_from_stream(pa: Any, stream: Any) -> Any:
+    """Create a ``pyarrow.RecordBatchReader`` from an Arrow C Stream provider."""
+    reader_cls = getattr(pa, "RecordBatchReader", None)
+    if reader_cls is not None:
+        if hasattr(reader_cls, "from_stream"):
+            return reader_cls.from_stream(stream)
+        if hasattr(reader_cls, "_import_from_c_capsule"):
+            return reader_cls._import_from_c_capsule(stream.__arrow_c_stream__())
+    raise ImportError(
+        "pyarrow>=15.0 is required for Arrow C Stream ingestion "
+        f"(RecordBatchReader.from_stream is unavailable in pyarrow {getattr(pa, '__version__', 'unknown')}); "
+        "upgrade with `pip install 'pyarrow>=15.0'`"
+    )
+
+
 def to_arrow_table(
     path: str | os.PathLike[str],
     **kwargs: Any,
@@ -218,7 +233,7 @@ def to_arrow_table(
     pa = _require_pyarrow()
     stream = to_arrow_stream(path, **kwargs)
     try:
-        reader = pa.RecordBatchReader.from_stream(stream)
+        reader = _record_batch_reader_from_stream(pa, stream)
         return reader.read_all()
     finally:
         stream.close()
@@ -328,7 +343,7 @@ def to_parquet(
     try:
         schema_meta = stream.schema_metadata
         geo_meta = _build_geoparquet_meta(schema_meta)
-        reader = pa.RecordBatchReader.from_stream(stream)
+        reader = _record_batch_reader_from_stream(pa, stream)
         schema = reader.schema
         if geo_meta:
             merged = dict(schema.metadata or {})

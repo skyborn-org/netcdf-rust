@@ -54,8 +54,8 @@ dev = [
     "dask",
     "mypy>=1.10",
 ]
-arrow = ["pyarrow>=14.0"]
-parquet = ["pyarrow>=14.0"]
+arrow = ["pyarrow>=15.0"]
+parquet = ["pyarrow>=15.0"]
 polars = ["polars>=1.0"]
 duckdb = ["duckdb>=1.0"]
 virtualizarr = ["virtualizarr>=2.0", "zarr>=3.0"]
