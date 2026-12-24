@@ -7,6 +7,7 @@ does not import NumPy or xarray eagerly.
 from __future__ import annotations
 
 import datetime as _dt
+import errno
 import glob as _glob
 import importlib
 import os
@@ -2641,6 +2642,7 @@ class Dataset(Group):
             "_format",
             "_diskless",
             "_persist",
+            "_mkdir_parents",
             "_phony_dims",
             "_filter_registry",
             "_chunk_cache_bytes",
@@ -2669,6 +2671,7 @@ class Dataset(Group):
         keepweakref: bool = False,
         memory: Any = None,
         *,
+        mkdir_parents: bool = False,
         phony_dims: str | None = None,
         filter_registry: Any = None,
         chunk_cache_bytes: int = 64 * 1024 * 1024,
@@ -2690,6 +2693,7 @@ class Dataset(Group):
         object.__setattr__(self, "_format", fmt_norm)
         object.__setattr__(self, "_diskless", bool(diskless))
         object.__setattr__(self, "_persist", bool(persist))
+        object.__setattr__(self, "_mkdir_parents", bool(mkdir_parents))
         object.__setattr__(self, "_phony_dims", normalize_phony_dims(phony_dims))
         object.__setattr__(self, "_filter_registry", filter_registry)
         object.__setattr__(self, "_chunk_cache_bytes", chunk_cache_bytes)
@@ -2728,6 +2732,11 @@ class Dataset(Group):
             object.__setattr__(self, "_format", data_model_from_format(handle.format))
             self._populate_from_handle(handle)
             return
+
+        if mode in {"w", "x", "a"} and not diskless and path_str:
+            parent = os.path.dirname(os.path.abspath(path_str))
+            if not mkdir_parents and parent and not os.path.isdir(parent):
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path_str)
 
         if mode == "x" or (mode == "w" and not clobber):
             if path_str and os.path.exists(path_str) and not diskless:
@@ -2855,6 +2864,10 @@ class Dataset(Group):
             raw = write_nc_dataset_spec(None, spec, diskless_bytes=True)
             object.__setattr__(self, "_memory_bytes", raw)
         else:
+            if not self._mkdir_parents and self._filename:
+                parent = os.path.dirname(os.path.abspath(self._filename))
+                if parent and not os.path.isdir(parent):
+                    raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), self._filename)
             write_nc_dataset_spec(self._filename, spec, diskless_bytes=False)
         object.__setattr__(self, "_dirty", False)
 
