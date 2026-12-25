@@ -1258,6 +1258,38 @@ pub unsafe extern "C" fn nc_inq_grp_ncid(
     })
 }
 
+fn plan_nc4_var_chunking(
+    dtype: &NcType,
+    shape: &[u64],
+    is_unlimited: &[bool],
+    dim_names: &[&str],
+    has_filters: bool,
+    explicit_chunks: Option<&[u64]>,
+) -> Result<(c_int, Option<Vec<u64>>), c_int> {
+    let elem_size = match dtype {
+        // HDF5 variable-length / string descriptor (`hvl_t`) occupies 16 bytes on disk,
+        // matching `netcdf_writer::nc4_hdf5_element_size`.
+        NcType::String | NcType::VLen { .. } => 16,
+        other => other.size().map_err(|_| NC_EBADTYPE)?,
+    };
+    let summary = netcdf_writer::chunking::plan_storage(
+        shape,
+        is_unlimited,
+        dim_names,
+        elem_size,
+        has_filters,
+        explicit_chunks,
+        false,
+        &netcdf_writer::ChunkingConfig::default(),
+    )
+    .map_err(|e| map_writer_error(&e))?;
+    match summary.storage {
+        netcdf_writer::StorageClass::Chunked(chunks) => Ok((NC_CHUNKED, Some(chunks))),
+        netcdf_writer::StorageClass::Compact => Ok((NC_COMPACT, None)),
+        netcdf_writer::StorageClass::Contiguous => Ok((NC_CONTIGUOUS, None)),
+    }
+}
+
 /// Query a variable's storage layout (`NC_CHUNKED`, `NC_CONTIGUOUS`, `NC_COMPACT`) and chunk shape.
 ///
 /// # Safety
@@ -1290,10 +1322,27 @@ pub unsafe extern "C" fn nc_inq_var_chunking(
                 let guard = session.lock().unwrap_or_else(|e| e.into_inner());
                 let slot = guard.var_slot(gid, varid)?;
                 let var = &guard.vars[slot];
-                if let Some(ref shape) = var.chunking {
-                    (NC_CHUNKED, Some(shape.clone()))
-                } else {
+                if !guard.supports_nc4_storage() {
                     (NC_CONTIGUOUS, None)
+                } else {
+                    let mut shape = Vec::with_capacity(var.dim_ids.len());
+                    let mut is_unlimited = Vec::with_capacity(var.dim_ids.len());
+                    let mut dim_names = Vec::with_capacity(var.dim_ids.len());
+                    for &dim_id in &var.dim_ids {
+                        let dim = &guard.dims[dim_id];
+                        shape.push(dim.size);
+                        is_unlimited.push(dim.is_unlimited);
+                        dim_names.push(dim.name.as_str());
+                    }
+                    let has_filters = var.shuffle || var.deflate_level.is_some();
+                    plan_nc4_var_chunking(
+                        &var.dtype,
+                        &shape,
+                        &is_unlimited,
+                        &dim_names,
+                        has_filters,
+                        var.chunking.as_deref(),
+                    )?
                 }
             }
             OpenHandle::EditClassic(session) => {
@@ -1306,11 +1355,24 @@ pub unsafe extern "C" fn nc_inq_var_chunking(
                 let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(pidx) = guard.pending_var_index(gid, varid)? {
                     let pv = &guard.pending_vars[pidx];
-                    if let Some(ref shape) = pv.chunk_shape {
-                        (NC_CHUNKED, Some(shape.clone()))
-                    } else {
-                        (NC_CONTIGUOUS, None)
+                    let mut shape = Vec::with_capacity(pv.dim_ids.len());
+                    let mut is_unlimited = Vec::with_capacity(pv.dim_ids.len());
+                    let mut dim_names = Vec::with_capacity(pv.dim_ids.len());
+                    for &dim_id in &pv.dim_ids {
+                        let dim = &guard.dims[dim_id];
+                        shape.push(dim.size);
+                        is_unlimited.push(dim.is_unlimited);
+                        dim_names.push(dim.name.as_str());
                     }
+                    let has_filters = pv.shuffle || pv.deflate_level.is_some();
+                    plan_nc4_var_chunking(
+                        &pv.dtype,
+                        &shape,
+                        &is_unlimited,
+                        &dim_names,
+                        has_filters,
+                        pv.chunk_shape.as_deref(),
+                    )?
                 } else {
                     let slot = guard.var_slot(gid, varid)?;
                     let path = guard.vars[slot].full_path.clone();

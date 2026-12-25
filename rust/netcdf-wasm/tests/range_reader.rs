@@ -613,3 +613,131 @@ fn sparse_cache_honors_block_lru_eviction_and_rejects_empty_or_mismatched_feed()
     }
     assert_eq!(sparse.cached_block_count(), 2);
 }
+
+#[test]
+fn sparse_range_avoids_infinite_loop_on_tight_budget_multi_block_exact_miss() {
+    let payload: Vec<u8> = (0..2048u32).map(|i| (i % 251) as u8).collect();
+
+    // 1. MRE from #390: budget (400) < block_size (512), read_range(500, 300) spans blocks 0..=1.
+    // Must fetch exact span once and succeed without looping until FetchBudgetExceeded.
+    let cfg = WasmRangeConfig {
+        block_size: 512,
+        max_range_bytes: 512,
+        max_total_fetch_bytes: 400,
+        speculative_prefetch_bytes: 0,
+        ..WasmRangeConfig::default()
+    };
+    let sparse = SparseRangeStorage::new(payload.len() as u64, cfg).unwrap();
+    let mut requests = Vec::new();
+    let got = loop {
+        match sparse.read_range(500, 300) {
+            Ok(buf) => break buf,
+            Err(_) => {
+                if let Some(err) = sparse.take_last_error() {
+                    panic!("unexpected error: {err}");
+                }
+                let (off, len) = sparse.take_pending_miss().expect("pending miss");
+                requests.push((off, len));
+                assert!(
+                    requests.len() <= 2,
+                    "must not spin on repeated misses: {requests:?}"
+                );
+                sparse
+                    .insert_fetched_range(off, &payload[off as usize..off as usize + len])
+                    .expect("insert fetched range");
+            }
+        }
+    };
+    assert_eq!(got.as_ref(), &payload[500..800]);
+    assert_eq!(requests, vec![(500, 300)]);
+    assert_eq!(sparse.stats().bytes_fetched, 300);
+
+    // 2. Budget strictly below total_min_needed (250 < 300): must fail immediately on first call
+    // with FetchBudgetExceeded instead of issuing repeated partial misses.
+    let too_tight_cfg = WasmRangeConfig {
+        block_size: 512,
+        max_range_bytes: 512,
+        max_total_fetch_bytes: 250,
+        speculative_prefetch_bytes: 0,
+        ..WasmRangeConfig::default()
+    };
+    let tight = SparseRangeStorage::new(payload.len() as u64, too_tight_cfg).unwrap();
+    let Err(err) = tight.read_range(500, 300) else {
+        panic!("budget below requested span must fail immediately");
+    };
+    assert!(matches!(err, hdf5_reader::error::Error::ResourceLimit(_)));
+    assert!(tight.take_pending_miss().is_none());
+    assert!(matches!(
+        tight.take_last_error(),
+        Some(WasmError::FetchBudgetExceeded {
+            requested: 300,
+            fetched: 0,
+            max_total_fetch_bytes: 250,
+        })
+    ));
+    assert_eq!(tight.stats().bytes_fetched, 0);
+
+    // 3. Mixed whole-block + exact-miss fallback: budget 850 allows block 0 (512) + exact tail (288).
+    let mixed_cfg = WasmRangeConfig {
+        block_size: 512,
+        max_range_bytes: 512,
+        max_total_fetch_bytes: 850,
+        speculative_prefetch_bytes: 0,
+        ..WasmRangeConfig::default()
+    };
+    let mixed = SparseRangeStorage::new(payload.len() as u64, mixed_cfg).unwrap();
+    let mut mixed_reqs = Vec::new();
+    let got_mixed = loop {
+        match mixed.read_range(500, 300) {
+            Ok(buf) => break buf,
+            Err(_) => {
+                if let Some(err) = mixed.take_last_error() {
+                    panic!("unexpected mixed error: {err}");
+                }
+                let (off, len) = mixed.take_pending_miss().expect("pending miss");
+                mixed_reqs.push((off, len));
+                assert!(mixed_reqs.len() <= 2, "must not spin: {mixed_reqs:?}");
+                mixed
+                    .insert_fetched_range(off, &payload[off as usize..off as usize + len])
+                    .expect("insert range");
+            }
+        }
+    };
+    assert_eq!(got_mixed.as_ref(), &payload[500..800]);
+    assert_eq!(mixed_reqs, vec![(0, 512), (512, 288)]);
+
+    // 4. Cached middle block splitting two exact-miss ends (500..512 + cached block 1 + 1024..1040).
+    let split_cfg = WasmRangeConfig {
+        block_size: 512,
+        max_range_bytes: 512,
+        max_total_fetch_bytes: 600,
+        speculative_prefetch_bytes: 0,
+        max_cached_blocks: 3,
+        ..WasmRangeConfig::default()
+    };
+    let split = SparseRangeStorage::new(payload.len() as u64, split_cfg).unwrap();
+    assert!(split.read_range(512, 512).is_err());
+    assert_eq!(split.take_pending_miss(), Some((512, 512)));
+    split
+        .insert_fetched_range(512, &payload[512..1024])
+        .unwrap();
+    let mut split_reqs = Vec::new();
+    let got_split = loop {
+        match split.read_range(500, 540) {
+            Ok(buf) => break buf,
+            Err(_) => {
+                if let Some(err) = split.take_last_error() {
+                    panic!("unexpected split error: {err}");
+                }
+                let (off, len) = split.take_pending_miss().expect("pending miss");
+                split_reqs.push((off, len));
+                assert!(split_reqs.len() <= 2, "must not spin: {split_reqs:?}");
+                split
+                    .insert_fetched_range(off, &payload[off as usize..off as usize + len])
+                    .expect("insert range");
+            }
+        }
+    };
+    assert_eq!(got_split.as_ref(), &payload[500..1040]);
+    assert_eq!(split_reqs, vec![(500, 12), (1024, 16)]);
+}

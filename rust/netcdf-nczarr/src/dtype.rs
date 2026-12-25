@@ -450,6 +450,36 @@ fn encode_f64_json(v: f64) -> Value {
     }
 }
 
+fn is_numeric_type_hint(type_hint: Option<&str>) -> bool {
+    matches!(
+        type_hint,
+        Some(
+            "<i1"
+                | ">i1"
+                | "|i1"
+                | "<u1"
+                | ">u1"
+                | "|u1"
+                | "<i2"
+                | ">i2"
+                | "<u2"
+                | ">u2"
+                | "<i4"
+                | ">i4"
+                | "<u4"
+                | ">u4"
+                | "<i8"
+                | ">i8"
+                | "<u8"
+                | ">u8"
+                | "<f4"
+                | ">f4"
+                | "<f8"
+                | ">f8"
+        )
+    )
+}
+
 /// Convert a JSON attribute value (with optional NCZarr `_nczarr_attr.types` hint) into [`NcAttrValue`].
 pub fn json_to_nc_attr(val: &Value, type_hint: Option<&str>) -> NcAttrValue {
     let is_float_hint = matches!(type_hint, Some("<f4" | ">f4" | "<f8" | ">f8"));
@@ -460,6 +490,13 @@ pub fn json_to_nc_attr(val: &Value, type_hint: Option<&str>) -> NcAttrValue {
         return NcAttrValue::Chars(s.to_string());
     }
     if let Some(arr) = val.as_array() {
+        if arr.is_empty() {
+            return if is_numeric_type_hint(type_hint) {
+                numeric_slice_to_nc_attr(arr, type_hint)
+            } else {
+                NcAttrValue::Strings(Vec::new())
+            };
+        }
         if arr.iter().all(Value::is_string) {
             if is_float_hint
                 && arr
