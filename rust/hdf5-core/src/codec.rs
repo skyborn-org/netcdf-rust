@@ -25,6 +25,8 @@ pub const FILTER_LZ4: u16 = 32004;
 pub const FILTER_BITSHUFFLE: u16 = 32008;
 /// HDF Group registered FCIDECOMP (JPEG-LS) filter.
 pub const FILTER_FCIDECOMP: u16 = 32011;
+/// EUMETSAT / `hdf5plugin` registered FCIDECOMP JPEG-LS filter alias.
+pub const FILTER_FCIDECOMP_JPEGLS: u16 = 32018;
 /// HDF Group registered ZFP filter (`H5Z-ZFP`).
 pub const FILTER_ZFP: u16 = 32013;
 /// HDF Group registered Zstandard filter (`H5Z-zstd`, NetCDF-C 4.9+).
@@ -63,7 +65,7 @@ pub fn registered_filter_name(id: u16) -> Option<&'static str> {
         FILTER_SNAPPY => "snappy",
         FILTER_LZ4 => "lz4",
         FILTER_BITSHUFFLE => "bitshuffle",
-        FILTER_FCIDECOMP => "fcidecomp",
+        FILTER_FCIDECOMP | FILTER_FCIDECOMP_JPEGLS => "fcidecomp",
         FILTER_ZFP => "zfp",
         FILTER_ZSTD => "zstd",
         FILTER_SZ => "sz",
@@ -388,6 +390,18 @@ pub fn builtin_filter_capabilities(lz4_enabled: bool) -> Vec<FilterCapability> {
             name: "zstd",
             can_read: true,
             can_write: true,
+        },
+        FilterCapability {
+            id: FILTER_LZF,
+            name: "lzf",
+            can_read: true,
+            can_write: true,
+        },
+        FilterCapability {
+            id: FILTER_FCIDECOMP,
+            name: "fcidecomp",
+            can_read: true,
+            can_write: false,
         },
         FilterCapability {
             id: FILTER_ZFP,

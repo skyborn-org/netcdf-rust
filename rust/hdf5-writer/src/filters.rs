@@ -10,8 +10,8 @@ use hdf5_core::codec::{format_filter_id, CodecError, CodecResult, FilterCapabili
 use hdf5_core::FILTER_LZ4;
 use hdf5_core::{
     fletcher32, FilterDescription, FILTER_BITSHUFFLE, FILTER_BLOSC, FILTER_BLOSC2, FILTER_BZIP2,
-    FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_NBIT, FILTER_SCALEOFFSET, FILTER_SHUFFLE, FILTER_SZ3,
-    FILTER_SZIP, FILTER_ZFP, FILTER_ZSTD,
+    FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_LZF, FILTER_NBIT, FILTER_SCALEOFFSET, FILTER_SHUFFLE,
+    FILTER_SZ3, FILTER_SZIP, FILTER_ZFP, FILTER_ZSTD,
 };
 
 use crate::{Error, Result};
@@ -253,6 +253,10 @@ fn apply_one_filter(
             *dst = encoded;
             Ok(())
         }
+        FILTER_LZF => {
+            hdf5_core::lzf::compress_into(src, dst);
+            Ok(())
+        }
         FILTER_BZIP2 => {
             let level = filter.client_data.first().copied().unwrap_or(9);
             let encoded = hdf5_core::bzip2::compress(src, level)
@@ -385,6 +389,7 @@ pub(crate) fn reverse_write_filters(
             FILTER_DEFLATE if has_next_active => zlib_compress_bound(bound)?,
             FILTER_DEFLATE => bound,
             FILTER_ZSTD | FILTER_BZIP2 | FILTER_BLOSC | FILTER_BLOSC2 | FILTER_BITSHUFFLE
+            | FILTER_LZF
                 if has_next_active =>
             {
                 conservative_nested_bound(bound)?
@@ -432,6 +437,10 @@ pub(crate) fn reverse_write_filters(
             }
             FILTER_ZSTD => {
                 hdf5_core::zstd::decompress(&current, stage_bound).map_err(map_codec_err)?
+            }
+            FILTER_LZF => {
+                hdf5_core::lzf::decompress_filter(&current, &filter.client_data, stage_bound)
+                    .map_err(map_codec_err)?
             }
             FILTER_BZIP2 => {
                 hdf5_core::bzip2::decompress(&current, stage_bound).map_err(map_codec_err)?

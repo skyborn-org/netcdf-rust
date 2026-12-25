@@ -2,9 +2,11 @@ pub mod bitshuffle;
 pub mod blosc;
 pub mod bzip2;
 pub mod deflate;
+pub mod fcidecomp;
 pub mod fletcher32;
 #[cfg(feature = "lz4")]
 pub mod lz4;
+pub mod lzf;
 pub mod nbit;
 pub mod scaleoffset;
 pub mod shuffle;
@@ -21,9 +23,9 @@ use crate::messages::filter_pipeline::FilterDescription;
 use crate::SecurityLimits;
 pub use hdf5_core::{
     format_filter_id, registered_filter_name, FilterCapability, FILTER_BITSHUFFLE, FILTER_BLOSC,
-    FILTER_BLOSC2, FILTER_BZIP2, FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_LZ4, FILTER_NBIT,
-    FILTER_SCALEOFFSET, FILTER_SHUFFLE, FILTER_SZ, FILTER_SZ3, FILTER_SZIP, FILTER_ZFP,
-    FILTER_ZSTD,
+    FILTER_BLOSC2, FILTER_BZIP2, FILTER_DEFLATE, FILTER_FCIDECOMP, FILTER_FCIDECOMP_JPEGLS,
+    FILTER_FLETCHER32, FILTER_LZ4, FILTER_LZF, FILTER_NBIT, FILTER_SCALEOFFSET, FILTER_SHUFFLE,
+    FILTER_SZ, FILTER_SZ3, FILTER_SZIP, FILTER_ZFP, FILTER_ZSTD,
 };
 
 thread_local! {
@@ -69,6 +71,9 @@ impl FilterRegistry {
         registry.register_builtin(FILTER_BLOSC2);
         registry.register_builtin(FILTER_BITSHUFFLE);
         registry.register_builtin(FILTER_ZSTD);
+        registry.register_builtin(FILTER_LZF);
+        registry.register_builtin(FILTER_FCIDECOMP);
+        registry.register_builtin(FILTER_FCIDECOMP_JPEGLS);
         registry.register_builtin(FILTER_ZFP);
         registry.register_builtin(FILTER_SZ3);
         #[cfg(feature = "lz4")]
@@ -630,6 +635,10 @@ fn apply_builtin_filter_with_options(
             bitshuffle::decompress_with_limit(data, &filter.client_data, element_size, limit)
         }
         FILTER_ZSTD => zstd::decompress_with_limit(data, limit),
+        FILTER_LZF => lzf::decompress_with_limit(data, &filter.client_data, limit),
+        FILTER_FCIDECOMP | FILTER_FCIDECOMP_JPEGLS => {
+            fcidecomp::decompress_with_limit(data, &filter.client_data, element_size, limit)
+        }
         FILTER_ZFP => zfp::decompress_with_limit(data, &filter.client_data, element_size, limit),
         FILTER_SZ3 => sz3::decompress_with_limit(data, &filter.client_data, element_size, limit),
         #[cfg(feature = "lz4")]
@@ -934,5 +943,57 @@ mod tests {
         let err = apply_pipeline_into(&bad_z, &filters, 0, 4, None, Some(payload.len()), &mut out);
         assert!(err.is_err());
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn lzf_and_fcidecomp_decode_through_pipeline_and_enforce_security_limits() {
+        let raw = vec![0x42u8; 256];
+        let lzf_bytes = hdf5_core::lzf::compress(&raw);
+        let lzf_filter = [FilterDescription {
+            id: FILTER_LZF,
+            name: Some("lzf".into()),
+            client_data: vec![4, 261, 256],
+        }];
+        let reg = FilterRegistry::new();
+        assert_eq!(
+            apply_pipeline_with_limit(&lzf_bytes, &lzf_filter, 0, 1, Some(&reg), Some(256))
+                .unwrap(),
+            raw
+        );
+        let strict = SecurityLimits::default().with_max_filter_expansion_ratio(2);
+        let mut out = Vec::new();
+        let err = apply_pipeline_into_with_security(
+            &lzf_bytes,
+            &lzf_filter,
+            0,
+            1,
+            Some(&reg),
+            Some(256),
+            Some(&strict),
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::ResourceLimit(_) | Error::DecompressionError(_)),
+            "{err:?}"
+        );
+
+        // 4x4 8-bit constant-zero JPEG-LS bitstream through both 32011 and 32018.
+        let jls_zero = [
+            0xFF, 0xD8, 0xFF, 0xF7, 0x00, 0x0B, 8, 0x00, 0x04, 0x00, 0x04, 1, 1, 0x11, 0, 0xFF,
+            0xDA, 0x00, 0x08, 1, 1, 0, 0, 0, 0, 0xFF, 0x40, 0xFF, 0xD9,
+        ];
+        let cd = vec![1, 1, 4, 4, 8, 1, 0, 0, 0, 0, 0, 0, 0];
+        for fid in [FILTER_FCIDECOMP, FILTER_FCIDECOMP_JPEGLS] {
+            let f = [FilterDescription {
+                id: fid,
+                name: Some("fcidecomp".into()),
+                client_data: cd.clone(),
+            }];
+            assert_eq!(
+                apply_pipeline_with_limit(&jls_zero, &f, 0, 1, Some(&reg), Some(16)).unwrap(),
+                vec![0u8; 16]
+            );
+        }
     }
 }
