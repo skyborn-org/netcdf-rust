@@ -170,7 +170,7 @@ pub fn parse_nczarr_uri(uri: &str) -> Result<NczarrUri> {
                 StoreKind::File
             }
         }
-        "s3" => StoreKind::S3,
+        "s3" | "gs" | "gcs" | "az" | "abfs" | "abfss" => StoreKind::S3,
         "http" | "https" => StoreKind::Http,
         "memory" => StoreKind::Bytes,
         other => {

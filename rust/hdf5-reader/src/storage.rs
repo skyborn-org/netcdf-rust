@@ -1947,6 +1947,64 @@ impl Storage for BlockCacheStorage {
         self.copy_blocks_into(offset, end, first_block, last_block, dst)
     }
 
+    fn read_ranges_into(&self, ops: &mut [(u64, &mut [u8])]) -> Result<()> {
+        if ops.len() <= 1 {
+            for (offset, dst) in ops.iter_mut() {
+                self.read_range_into(*offset, dst)?;
+            }
+            return Ok(());
+        }
+        let block_size = self.block_size.get() as u64;
+        let max_batch = self.max_blocks.get();
+        let mut missing_blocks: Vec<u64> = Vec::new();
+        {
+            let state = self.state.lock();
+            for (offset, dst) in ops.iter() {
+                if dst.is_empty() || self.read_prefix_slice(*offset, dst.len()).is_some() {
+                    continue;
+                }
+                let end = check_storage_range(self.len(), *offset, dst.len())?;
+                let first = *offset / block_size;
+                let last = (end - 1) / block_size;
+                for bidx in first..=last {
+                    if missing_blocks.len() >= max_batch {
+                        break;
+                    }
+                    if !state.lru.contains(bidx)
+                        && !state.in_flight.contains_key(&bidx)
+                        && !missing_blocks.contains(&bidx)
+                    {
+                        missing_blocks.push(bidx);
+                    }
+                }
+            }
+        }
+        if missing_blocks.len() > 1 {
+            let mut fetches: Vec<(u64, u64, Vec<u8>)> = Vec::with_capacity(missing_blocks.len());
+            for bidx in missing_blocks {
+                let (bstart, blen) =
+                    block_fetch_range(bidx, self.block_size.get(), self.inner.len())?;
+                fetches.push((bidx, bstart, vec![0u8; blen]));
+            }
+            let mut batch_ops: Vec<(u64, &mut [u8])> = fetches
+                .iter_mut()
+                .map(|(_, bstart, buf)| (*bstart, buf.as_mut_slice()))
+                .collect();
+            self.inner.read_ranges_into(&mut batch_ops)?;
+            let mut state = self.state.lock();
+            for (bidx, _, buf) in fetches {
+                state.lru.record_miss();
+                state
+                    .lru
+                    .insert(bidx, Arc::<[u8]>::from(buf), self.max_blocks.get());
+            }
+        }
+        for (offset, dst) in ops.iter_mut() {
+            self.read_range_into(*offset, dst)?;
+        }
+        Ok(())
+    }
+
     fn read_range_into_uninit(&self, offset: u64, dst: &mut [MaybeUninit<u8>]) -> Result<()> {
         let end = check_storage_range(self.len(), offset, dst.len())?;
         if dst.is_empty() {
