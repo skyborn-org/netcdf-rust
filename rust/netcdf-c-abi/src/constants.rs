@@ -1,6 +1,6 @@
 //! Standard `<netcdf.h>` ABI constants and error-to-status mapping.
 
-use std::ffi::{c_char, c_int};
+use std::ffi::{c_char, c_int, c_void};
 
 use netcdf_core::{NcFormat, NcType};
 use netcdf_reader::Error;
@@ -24,6 +24,15 @@ pub const NC_VLEN: c_int = 13;
 pub const NC_OPAQUE: c_int = 14;
 pub const NC_ENUM: c_int = 15;
 pub const NC_COMPOUND: c_int = 16;
+pub const NC_FIRSTUSERTYPEID: c_int = 32;
+
+/// Variable-length data element descriptor matching `<netcdf.h>` `nc_vlen_t`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct nc_vlen_t {
+    pub len: usize,
+    pub p: *mut c_void,
+}
 
 // Special selectors and limits.
 pub const NC_GLOBAL: c_int = -1;
@@ -42,6 +51,25 @@ pub const NC_NETCDF4: c_int = 0x1000;
 // Fill mode constants (`nc_def_var_fill`).
 pub const NC_FILL: c_int = 0;
 pub const NC_NOFILL: c_int = 0x0100;
+
+// Checksum constants (`nc_def_var_fletcher32`).
+pub const NC_NOCHECKSUM: c_int = 0;
+pub const NC_FLETCHER32: c_int = 1;
+
+// Endianness constants (`nc_def_var_endian`).
+pub const NC_ENDIAN_NATIVE: c_int = 0;
+pub const NC_ENDIAN_LITTLE: c_int = 1;
+pub const NC_ENDIAN_BIG: c_int = 2;
+
+// Quantization constants (`nc_def_var_quantize`).
+pub const NC_NOQUANTIZE: c_int = 0;
+pub const NC_QUANTIZE_BITGROOM: c_int = 1;
+pub const NC_QUANTIZE_GRANULARBR: c_int = 2;
+pub const NC_QUANTIZE_BITROUND: c_int = 3;
+pub const NC_QUANTIZE_MAX_FLOAT_NSD: c_int = 7;
+pub const NC_QUANTIZE_MAX_FLOAT_NSB: c_int = 23;
+pub const NC_QUANTIZE_MAX_DOUBLE_NSD: c_int = 15;
+pub const NC_QUANTIZE_MAX_DOUBLE_NSB: c_int = 52;
 
 // Format constants (`nc_inq_format`).
 pub const NC_FORMAT_CLASSIC: c_int = 1;
@@ -92,9 +120,50 @@ pub const NC_ECANTCREATE: c_int = -104;
 pub const NC_ENOTNC4: c_int = -111;
 pub const NC_EBADGRPID: c_int = -116;
 pub const NC_ENOGRP: c_int = -125;
+pub const NC_EVARMETA: c_int = -108;
+pub const NC_EFILTER: c_int = -132;
+pub const NC_ENOFILTER: c_int = -136;
 
 /// Static NUL-terminated library version string returned by `nc_inq_libvers`.
 pub const LIBVERS_CSTR: &std::ffi::CStr = c"0.3.1 (netcdf-rust C-ABI)";
+
+/// Map an atomic `<netcdf.h>` type code to its canonical NetCDF name and C byte size.
+pub fn atomic_type_name_and_size(xtype: c_int) -> Option<(&'static str, usize)> {
+    match xtype {
+        NC_BYTE => Some(("byte", 1)),
+        NC_CHAR => Some(("char", 1)),
+        NC_SHORT => Some(("short", 2)),
+        NC_INT => Some(("int", 4)),
+        NC_FLOAT => Some(("float", 4)),
+        NC_DOUBLE => Some(("double", 8)),
+        NC_UBYTE => Some(("ubyte", 1)),
+        NC_USHORT => Some(("ushort", 2)),
+        NC_UINT => Some(("uint", 4)),
+        NC_INT64 => Some(("int64", 8)),
+        NC_UINT64 => Some(("uint64", 8)),
+        NC_STRING => Some(("string", std::mem::size_of::<*mut c_char>())),
+        _ => None,
+    }
+}
+
+/// Map a canonical atomic type name (such as `"int"`, `"double"`, `"string"`) to its `nc_type`.
+pub fn atomic_type_from_name(name: &str) -> Option<c_int> {
+    match name {
+        "byte" => Some(NC_BYTE),
+        "char" => Some(NC_CHAR),
+        "short" => Some(NC_SHORT),
+        "int" => Some(NC_INT),
+        "float" => Some(NC_FLOAT),
+        "double" => Some(NC_DOUBLE),
+        "ubyte" => Some(NC_UBYTE),
+        "ushort" => Some(NC_USHORT),
+        "uint" => Some(NC_UINT),
+        "int64" => Some(NC_INT64),
+        "uint64" => Some(NC_UINT64),
+        "string" => Some(NC_STRING),
+        _ => None,
+    }
+}
 
 /// Map a `netcdf_core::NcType` to its `<netcdf.h>` `nc_type` integer code.
 pub fn nc_type_code(dtype: &NcType) -> c_int {
@@ -255,6 +324,9 @@ pub fn error_message_ptr(ncerr: c_int) -> *const c_char {
         NC_ENOTNC4 => c"NetCDF: Attempting netcdf-4 operation on netcdf-3 file",
         NC_EBADGRPID => c"NetCDF: Bad group ID",
         NC_ENOGRP => c"NetCDF: Group not found",
+        NC_EVARMETA => c"NetCDF: Problem with variable metadata",
+        NC_EFILTER => c"NetCDF: Filter operation failed",
+        NC_ENOFILTER => c"NetCDF: Filter not defined on variable",
         _ => c"NetCDF: Unknown error",
     };
     msg.as_ptr()

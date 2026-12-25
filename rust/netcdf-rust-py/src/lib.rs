@@ -3238,6 +3238,17 @@ impl NcFileHandle {
         }
     }
 
+    #[pyo3(signature = (group_path=None))]
+    fn group_links(
+        &self,
+        py: Python<'_>,
+        group_path: Option<&str>,
+    ) -> PyResult<Vec<(String, String, String, Option<String>)>> {
+        let file = Arc::clone(&self.file);
+        let rel = cf::normalize_group_arg(group_path);
+        detach_serial(py, move || file.group_links(&rel)).map_err(nc_err_to_py)
+    }
+
     #[pyo3(signature = (group_path=None, schema_version=1))]
     fn walk_groups_metadata<'py>(
         &self,

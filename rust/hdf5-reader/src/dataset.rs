@@ -1212,6 +1212,11 @@ impl Dataset {
         &self.name
     }
 
+    /// Underlying random-access storage backing this dataset.
+    pub fn storage(&self) -> &dyn crate::storage::Storage {
+        self.context.storage.as_ref()
+    }
+
     /// The object header address used to parse this dataset.
     /// Useful as an opaque identifier or for NC4 data_offset.
     pub fn address(&self) -> u64 {

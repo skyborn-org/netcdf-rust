@@ -588,6 +588,55 @@ impl Group {
         Ok(None)
     }
 
+    /// Return raw link messages stored directly in this group without following targets.
+    ///
+    /// Includes hard, soft (including dangling), and external links from compact,
+    /// dense, or legacy symbol-table group storage.
+    pub fn raw_links(&self) -> Result<Vec<LinkMessage>> {
+        let header = self.cached_header(self.address)?;
+        let mut link_info: Option<LinkInfoMessage> = None;
+        let mut links: Vec<LinkMessage> = Vec::new();
+
+        for msg in &header.messages {
+            match msg {
+                HdfMessage::SymbolTable(st) => {
+                    let entries = self.old_group_entries(st)?;
+                    return Ok(entries
+                        .entries
+                        .iter()
+                        .map(|(name, target)| LinkMessage {
+                            name: name.clone(),
+                            creation_order: None,
+                            target: match target {
+                                OldStyleTarget::Hard(address) => {
+                                    LinkTarget::Hard { address: *address }
+                                }
+                                OldStyleTarget::Soft(path) => {
+                                    LinkTarget::Soft { path: path.clone() }
+                                }
+                            },
+                        })
+                        .collect());
+                }
+                HdfMessage::Link(link) => links.push(link.clone()),
+                HdfMessage::LinkInfo(li) => link_info = Some(li.clone()),
+                _ => {}
+            }
+        }
+
+        if let Some(ref li) = link_info {
+            if !Cursor::is_undefined_offset(li.fractal_heap_address, self.offset_size()) {
+                let mut seen: HashSet<String> = links.iter().map(|l| l.name.clone()).collect();
+                for link in self.collect_dense_links_storage(li)? {
+                    if seen.insert(link.name.clone()) {
+                        links.push(link);
+                    }
+                }
+            }
+        }
+        Ok(links)
+    }
+
     /// Resolve children with a shared link walk to prevent cycles.
     fn resolve_children_with_link_depth(&self, walk: &LinkWalk) -> Result<Vec<ChildEntry>> {
         let header = self.cached_header(self.address)?;
@@ -903,11 +952,7 @@ impl Group {
         Ok(children)
     }
 
-    fn resolve_dense_links_storage(
-        &self,
-        link_info: &LinkInfoMessage,
-        walk: &LinkWalk,
-    ) -> Result<Vec<ChildEntry>> {
+    fn collect_dense_links_storage(&self, link_info: &LinkInfoMessage) -> Result<Vec<LinkMessage>> {
         let heap = FractalHeap::parse_at_storage(
             self.context.storage.as_ref(),
             link_info.fractal_heap_address,
@@ -932,7 +977,7 @@ impl Group {
             None,
         )?;
 
-        let mut children = Vec::new();
+        let mut links = Vec::new();
         let mut direct_block_cache = FractalHeapDirectBlockCache::default();
         for record in &records {
             let heap_id = match record {
@@ -961,12 +1006,23 @@ impl Group {
                 self.length_size(),
                 managed_bytes.len(),
             )?;
+            links.push(link_msg);
+        }
 
+        Ok(links)
+    }
+
+    fn resolve_dense_links_storage(
+        &self,
+        link_info: &LinkInfoMessage,
+        walk: &LinkWalk,
+    ) -> Result<Vec<ChildEntry>> {
+        let mut children = Vec::new();
+        for link_msg in self.collect_dense_links_storage(link_info)? {
             if let Some(child) = self.resolve_link_message_target(&link_msg, walk, true)? {
                 children.push(child);
             }
         }
-
         Ok(children)
     }
 

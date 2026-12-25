@@ -285,23 +285,39 @@ fn read_classic_edit_be_bytes(
     Ok(out)
 }
 
+pub(crate) unsafe fn resolve_read_sel(
+    shape: &[u64],
+    sel: ReadSel,
+) -> Result<ResolvedSelection, c_int> {
+    // SAFETY: pointer validity is forwarded from the enclosing `extern "C"` entrypoint.
+    unsafe {
+        match sel {
+            ReadSel::Full => resolve_selection(
+                shape,
+                &[],
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                false,
+                false,
+            ),
+            ReadSel::Slice {
+                startp,
+                countp,
+                stridep,
+            } => resolve_selection(shape, &[], startp, countp, stridep, true, false),
+            ReadSel::Index { indexp } => resolve_index_selection(shape, &[], indexp),
+        }
+    }
+}
+
 unsafe fn prepare_var_read_slice<T>(
     shape: &[u64],
     sel: ReadSel,
     out_ptr: *const T,
 ) -> Result<Option<ResolvedSelection>, c_int> {
-    // SAFETY: validated inside `resolve_selection`.
-    let resolved = unsafe {
-        resolve_selection(
-            shape,
-            &[],
-            sel.startp,
-            sel.countp,
-            sel.stridep,
-            sel.use_slice,
-            false,
-        )?
-    };
+    // SAFETY: validated inside `resolve_read_sel`.
+    let resolved = unsafe { resolve_read_sel(shape, sel)? };
     if resolved.total_elems == 0 {
         return Ok(None);
     }
@@ -472,20 +488,25 @@ where
 }
 
 /// Hyperslab pointer bundle shared by numeric variable reader entrypoints.
-struct ReadSel {
-    startp: *const usize,
-    countp: *const usize,
-    stridep: *const isize,
-    use_slice: bool,
+pub(crate) enum ReadSel {
+    Full,
+    Slice {
+        startp: *const usize,
+        countp: *const usize,
+        stridep: *const isize,
+    },
+    Index {
+        indexp: *const usize,
+    },
 }
 
-/// Core generic numeric variable reader supporting full, `vara`, and `vars` access.
+/// Core generic numeric variable reader supporting full, `vara`, `vars`, and `var1` access.
 ///
 /// # Safety
 ///
-/// When `sel.use_slice` is true and rank > 0, `startp`/`countp`/`stridep` follow C-ABI bounds.
+/// Pointer arguments must satisfy the `<netcdf.h>` contract for the selected read mode.
 /// When the selected element count is non-zero, `out` must be writable for that many `Dst` items.
-unsafe fn read_var_numeric<Dst: NcReadable + NcCastFrom>(
+pub(crate) unsafe fn read_var_numeric<Dst: NcReadable + NcCastFrom>(
     ncid: c_int,
     varid: c_int,
     expected_code: c_int,
@@ -629,7 +650,7 @@ unsafe fn read_var_numeric<Dst: NcReadable + NcCastFrom>(
 /// # Safety
 ///
 /// `name` must be NUL-terminated; when attribute length > 0, `out` must be writable.
-unsafe fn read_att_numeric<Dst: NcCastFrom>(
+pub(crate) unsafe fn read_att_numeric<Dst: NcCastFrom>(
     ncid: c_int,
     varid: c_int,
     name: *const c_char,
@@ -681,7 +702,7 @@ unsafe fn read_att_numeric_from_attr<Dst: NcCastFrom>(
 }
 
 macro_rules! define_numeric_read_fns {
-    ($ty:ty, $nc_code:expr, $var_fn:ident, $vara_fn:ident, $vars_fn:ident, $att_fn:ident) => {
+    ($ty:ty, $nc_code:expr, $var_fn:ident, $vara_fn:ident, $vars_fn:ident, $var1_fn:ident, $att_fn:ident) => {
         /// Read all elements of a variable into caller-provided storage with type conversion.
         ///
         /// # Safety
@@ -690,20 +711,7 @@ macro_rules! define_numeric_read_fns {
         #[no_mangle]
         pub unsafe extern "C" fn $var_fn(ncid: c_int, varid: c_int, ip: *mut $ty) -> c_int {
             // SAFETY: delegates pointer checks and reads to `read_var_numeric`.
-            unsafe {
-                read_var_numeric::<$ty>(
-                    ncid,
-                    varid,
-                    $nc_code,
-                    ReadSel {
-                        startp: ptr::null(),
-                        countp: ptr::null(),
-                        stridep: ptr::null(),
-                        use_slice: false,
-                    },
-                    ip,
-                )
-            }
+            unsafe { read_var_numeric::<$ty>(ncid, varid, $nc_code, ReadSel::Full, ip) }
         }
 
         /// Read a contiguous hyperslab of a variable with type conversion.
@@ -725,11 +733,10 @@ macro_rules! define_numeric_read_fns {
                     ncid,
                     varid,
                     $nc_code,
-                    ReadSel {
+                    ReadSel::Slice {
                         startp,
                         countp,
                         stridep: ptr::null(),
-                        use_slice: true,
                     },
                     ip,
                 )
@@ -756,15 +763,30 @@ macro_rules! define_numeric_read_fns {
                     ncid,
                     varid,
                     $nc_code,
-                    ReadSel {
+                    ReadSel::Slice {
                         startp,
                         countp,
                         stridep,
-                        use_slice: true,
                     },
                     ip,
                 )
             }
+        }
+
+        /// Read a single element of a variable with type conversion.
+        ///
+        /// # Safety
+        ///
+        /// When rank > 0, `indexp` must hold `ndims` entries; `ip` must hold one writable element.
+        #[no_mangle]
+        pub unsafe extern "C" fn $var1_fn(
+            ncid: c_int,
+            varid: c_int,
+            indexp: *const usize,
+            ip: *mut $ty,
+        ) -> c_int {
+            // SAFETY: delegates pointer checks and reads to `read_var_numeric`.
+            unsafe { read_var_numeric::<$ty>(ncid, varid, $nc_code, ReadSel::Index { indexp }, ip) }
         }
 
         /// Read an attribute's values with type conversion.
@@ -791,6 +813,7 @@ define_numeric_read_fns!(
     nc_get_var_schar,
     nc_get_vara_schar,
     nc_get_vars_schar,
+    nc_get_var1_schar,
     nc_get_att_schar
 );
 define_numeric_read_fns!(
@@ -799,6 +822,7 @@ define_numeric_read_fns!(
     nc_get_var_uchar,
     nc_get_vara_uchar,
     nc_get_vars_uchar,
+    nc_get_var1_uchar,
     nc_get_att_uchar
 );
 define_numeric_read_fns!(
@@ -807,6 +831,7 @@ define_numeric_read_fns!(
     nc_get_var_short,
     nc_get_vara_short,
     nc_get_vars_short,
+    nc_get_var1_short,
     nc_get_att_short
 );
 define_numeric_read_fns!(
@@ -815,6 +840,7 @@ define_numeric_read_fns!(
     nc_get_var_ushort,
     nc_get_vara_ushort,
     nc_get_vars_ushort,
+    nc_get_var1_ushort,
     nc_get_att_ushort
 );
 define_numeric_read_fns!(
@@ -823,6 +849,7 @@ define_numeric_read_fns!(
     nc_get_var_int,
     nc_get_vara_int,
     nc_get_vars_int,
+    nc_get_var1_int,
     nc_get_att_int
 );
 define_numeric_read_fns!(
@@ -831,6 +858,7 @@ define_numeric_read_fns!(
     nc_get_var_uint,
     nc_get_vara_uint,
     nc_get_vars_uint,
+    nc_get_var1_uint,
     nc_get_att_uint
 );
 define_numeric_read_fns!(
@@ -839,6 +867,7 @@ define_numeric_read_fns!(
     nc_get_var_longlong,
     nc_get_vara_longlong,
     nc_get_vars_longlong,
+    nc_get_var1_longlong,
     nc_get_att_longlong
 );
 define_numeric_read_fns!(
@@ -847,6 +876,7 @@ define_numeric_read_fns!(
     nc_get_var_ulonglong,
     nc_get_vara_ulonglong,
     nc_get_vars_ulonglong,
+    nc_get_var1_ulonglong,
     nc_get_att_ulonglong
 );
 define_numeric_read_fns!(
@@ -855,6 +885,7 @@ define_numeric_read_fns!(
     nc_get_var_float,
     nc_get_vara_float,
     nc_get_vars_float,
+    nc_get_var1_float,
     nc_get_att_float
 );
 define_numeric_read_fns!(
@@ -863,6 +894,7 @@ define_numeric_read_fns!(
     nc_get_var_double,
     nc_get_vara_double,
     nc_get_vars_double,
+    nc_get_var1_double,
     nc_get_att_double
 );
 
@@ -871,7 +903,12 @@ define_numeric_read_fns!(
 /// # Safety
 ///
 /// Pointer arguments follow the `<netcdf.h>` `nc_get_vars_text` contract.
-unsafe fn read_var_text(ncid: c_int, varid: c_int, sel: ReadSel, tp: *mut c_char) -> c_int {
+pub(crate) unsafe fn read_var_text(
+    ncid: c_int,
+    varid: c_int,
+    sel: ReadSel,
+    tp: *mut c_char,
+) -> c_int {
     ffi_guard(|| {
         let (target, gid) = lookup_read_target(ncid)?;
         match target {
@@ -935,19 +972,7 @@ unsafe fn read_var_text(ncid: c_int, varid: c_int, sel: ReadSel, tp: *mut c_char
 #[no_mangle]
 pub unsafe extern "C" fn nc_get_var_text(ncid: c_int, varid: c_int, tp: *mut c_char) -> c_int {
     // SAFETY: delegated to `read_var_text`.
-    unsafe {
-        read_var_text(
-            ncid,
-            varid,
-            ReadSel {
-                startp: ptr::null(),
-                countp: ptr::null(),
-                stridep: ptr::null(),
-                use_slice: false,
-            },
-            tp,
-        )
-    }
+    unsafe { read_var_text(ncid, varid, ReadSel::Full, tp) }
 }
 
 /// Read a contiguous hyperslab of an `NC_CHAR` variable.
@@ -968,11 +993,10 @@ pub unsafe extern "C" fn nc_get_vara_text(
         read_var_text(
             ncid,
             varid,
-            ReadSel {
+            ReadSel::Slice {
                 startp,
                 countp,
                 stridep: ptr::null(),
-                use_slice: true,
             },
             tp,
         )
@@ -998,15 +1022,30 @@ pub unsafe extern "C" fn nc_get_vars_text(
         read_var_text(
             ncid,
             varid,
-            ReadSel {
+            ReadSel::Slice {
                 startp,
                 countp,
                 stridep,
-                use_slice: true,
             },
             tp,
         )
     }
+}
+
+/// Read a single character from an `NC_CHAR` variable.
+///
+/// # Safety
+///
+/// When rank > 0, `indexp` must hold `ndims` entries; `tp` must hold one writable byte.
+#[no_mangle]
+pub unsafe extern "C" fn nc_get_var1_text(
+    ncid: c_int,
+    varid: c_int,
+    indexp: *const usize,
+    tp: *mut c_char,
+) -> c_int {
+    // SAFETY: delegated to `read_var_text`.
+    unsafe { read_var_text(ncid, varid, ReadSel::Index { indexp }, tp) }
 }
 
 /// Read raw bytes of an `NC_CHAR` attribute (without appending a NUL terminator).
@@ -1068,7 +1107,12 @@ unsafe fn copy_att_text(text: &str, tp: *mut c_char) -> Result<c_int, c_int> {
 /// # Safety
 ///
 /// Pointer arguments follow the `<netcdf.h>` `nc_get_vars_string` contract.
-unsafe fn read_var_string(ncid: c_int, varid: c_int, sel: ReadSel, ip: *mut *mut c_char) -> c_int {
+pub(crate) unsafe fn read_var_string(
+    ncid: c_int,
+    varid: c_int,
+    sel: ReadSel,
+    ip: *mut *mut c_char,
+) -> c_int {
     ffi_guard(|| {
         let (target, gid) = lookup_read_target(ncid)?;
         let open_file = match target {
@@ -1091,18 +1135,8 @@ unsafe fn read_var_string(ncid: c_int, varid: c_int, sel: ReadSel, ip: *mut *mut
             return Err(NC_EBADTYPE);
         }
         let shape = var.shape();
-        // SAFETY: validated inside `resolve_selection`.
-        let sel = unsafe {
-            resolve_selection(
-                &shape,
-                &[],
-                sel.startp,
-                sel.countp,
-                sel.stridep,
-                sel.use_slice,
-                false,
-            )?
-        };
+        // SAFETY: validated inside `resolve_read_sel`.
+        let sel = unsafe { resolve_read_sel(&shape, sel)? };
         if sel.total_elems == 0 {
             return Ok(NC_NOERR);
         }
@@ -1137,19 +1171,7 @@ pub unsafe extern "C" fn nc_get_var_string(
     ip: *mut *mut c_char,
 ) -> c_int {
     // SAFETY: delegated to `read_var_string`.
-    unsafe {
-        read_var_string(
-            ncid,
-            varid,
-            ReadSel {
-                startp: ptr::null(),
-                countp: ptr::null(),
-                stridep: ptr::null(),
-                use_slice: false,
-            },
-            ip,
-        )
-    }
+    unsafe { read_var_string(ncid, varid, ReadSel::Full, ip) }
 }
 
 /// Read a contiguous hyperslab of an `NC_STRING` variable.
@@ -1170,11 +1192,10 @@ pub unsafe extern "C" fn nc_get_vara_string(
         read_var_string(
             ncid,
             varid,
-            ReadSel {
+            ReadSel::Slice {
                 startp,
                 countp,
                 stridep: ptr::null(),
-                use_slice: true,
             },
             ip,
         )
@@ -1200,15 +1221,30 @@ pub unsafe extern "C" fn nc_get_vars_string(
         read_var_string(
             ncid,
             varid,
-            ReadSel {
+            ReadSel::Slice {
                 startp,
                 countp,
                 stridep,
-                use_slice: true,
             },
             ip,
         )
     }
+}
+
+/// Read a single element of an `NC_STRING` variable.
+///
+/// # Safety
+///
+/// When rank > 0, `indexp` must hold `ndims` entries; `ip` must hold one writable pointer slot.
+#[no_mangle]
+pub unsafe extern "C" fn nc_get_var1_string(
+    ncid: c_int,
+    varid: c_int,
+    indexp: *const usize,
+    ip: *mut *mut c_char,
+) -> c_int {
+    // SAFETY: delegated to `read_var_string`.
+    unsafe { read_var_string(ncid, varid, ReadSel::Index { indexp }, ip) }
 }
 
 /// Read an `NC_STRING` attribute into a caller-supplied array of `char*` pointers.

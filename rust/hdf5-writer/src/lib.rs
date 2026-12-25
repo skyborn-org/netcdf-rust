@@ -276,6 +276,8 @@ pub struct WriteOptions {
     pub archival_profile: Option<ArchivalProfile>,
     /// Verify superblock, object-header, and Fletcher-32 checksums before finishing.
     pub verify_on_close: bool,
+    /// Optional HDF5 userblock byte size (`0`, or power of 2 `>= 512`).
+    pub userblock_size: u64,
 }
 
 impl Default for WriteOptions {
@@ -292,6 +294,7 @@ impl Default for WriteOptions {
             ext_array_params: ExtArrayParams::default(),
             archival_profile: None,
             verify_on_close: false,
+            userblock_size: 0,
         }
     }
 }
@@ -344,6 +347,11 @@ impl WriteOptions {
 
     pub fn with_verify_on_close(mut self, enabled: bool) -> Self {
         self.verify_on_close = enabled;
+        self
+    }
+
+    pub fn with_userblock_size(mut self, userblock_size: u64) -> Self {
+        self.userblock_size = userblock_size;
         self
     }
 
@@ -2355,10 +2363,41 @@ fn encode_vlen_heap_references(refs: &[VLenHeapReference], heap: HeapLayout<'_>)
     raw_data
 }
 
+/// Validate an HDF5 userblock byte size (`0`, or a power of two `>= 512`).
+pub fn validate_userblock_size(userblock_size: u64) -> Result<()> {
+    if userblock_size == 0 || (userblock_size >= 512 && userblock_size.is_power_of_two()) {
+        return Ok(());
+    }
+    Err(Error::InvalidDefinition(format!(
+        "HDF5 userblock_size must be 0 or a power of 2 >= 512, got {userblock_size}"
+    )))
+}
+
+trait WriteSeek: Write + Seek {}
+impl<T: Write + Seek + ?Sized> WriteSeek for T {}
+
 fn write_hdf5_plan<W: Write + Seek>(
     plan: &Hdf5WritePlan,
     options: WriteOptions,
     sink: &mut W,
+) -> Result<()> {
+    validate_userblock_size(options.userblock_size)?;
+    if options.userblock_size == 0 {
+        return write_hdf5_plan_body(plan, options, sink);
+    }
+    sink.seek(SeekFrom::Start(0))?;
+    let _ = pad_sink_to(sink, 0, options.userblock_size)?;
+    let mut offset_sink = append::BaseOffsetStream {
+        inner: sink,
+        base_address: options.userblock_size,
+    };
+    write_hdf5_plan_body(plan, options, &mut offset_sink)
+}
+
+fn write_hdf5_plan_body(
+    plan: &Hdf5WritePlan,
+    options: WriteOptions,
+    sink: &mut dyn WriteSeek,
 ) -> Result<()> {
     if options.variant != Hdf5Variant::Modern {
         return Err(Error::UnsupportedFeature(format!(
@@ -4891,7 +4930,7 @@ fn encode_global_heap_collection_with_patches(
     Ok((bytes, patches))
 }
 
-fn encode_superblock_v2(root_address: u64, eof_address: u64) -> Vec<u8> {
+pub(crate) fn encode_superblock_v2(root_address: u64, eof_address: u64) -> Vec<u8> {
     encode_superblock_with_version(2, 0, UNDEFINED_ADDRESS, root_address, eof_address)
 }
 
@@ -6826,8 +6865,8 @@ fn unfiltered_chunked_total_bytes(
     clippy::too_many_arguments,
     reason = "streams unfiltered chunks straight to a seekable sink without materializing a duplicate full-dataset buffer"
 )]
-fn stream_unfiltered_chunks_to_sink<W: Write + Seek>(
-    sink: &mut W,
+fn stream_unfiltered_chunks_to_sink(
+    sink: &mut dyn WriteSeek,
     mut written: u64,
     data_address: u64,
     aligned_chunks: &[(u64, usize, u64)],
@@ -7300,7 +7339,11 @@ pub(crate) fn write_uvar(value: u64, width: usize, dst: &mut Vec<u8>) {
     dst.extend_from_slice(&bytes[..width]);
 }
 
-pub(crate) fn pad_sink_to<W: Write + Seek>(sink: &mut W, current: u64, target: u64) -> Result<u64> {
+pub(crate) fn pad_sink_to<W: Write + ?Sized>(
+    sink: &mut W,
+    current: u64,
+    target: u64,
+) -> Result<u64> {
     if current > target {
         return Err(Error::InvalidDefinition(format!(
             "internal HDF5 layout overlap: current offset {current} exceeds target {target}"

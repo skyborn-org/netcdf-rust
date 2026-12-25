@@ -84,18 +84,108 @@ export type WasmSliceElement =
   | { kind: "index"; index: number }
   | { kind: "slice"; start?: number; end?: number | null; step?: number };
 
+export type TypedArray =
+  | Float32Array
+  | Float64Array
+  | Int8Array
+  | Uint8Array
+  | Int16Array
+  | Uint16Array
+  | Int32Array
+  | Uint32Array
+  | BigInt64Array
+  | BigUint64Array;
+
 export interface ReadSliceOptions {
+  /**
+   * Apply CF `_FillValue`/`missing_value` masking and `scale_factor`/`add_offset` unpacking.
+   * When `true`, numeric variables are returned as `Float64Array` (while `NC_STRING` and `NC_CHAR`
+   * remain `string[]` and `Uint8Array`).
+   */
   cfDecode?: boolean;
+  /** When `cfDecode` is `true`, also mask NetCDF implicit default fill values (default `true`). */
   maskDefaultFill?: boolean;
+  /** Coerce numeric slices to `Float64Array` instead of preserving native TypedArrays (default `false`). */
+  asFloat64?: boolean;
+  /** Force raw native storage dtypes without CF decoding (cannot be combined with `cfDecode: true`). */
+  raw?: boolean;
 }
 
 export interface SliceResult {
   variable: string;
+  /** NetCDF schema dtype (`"f32"`, `"f64"`, `"i8"`, `"u8"`, `"i16"`, `"u16"`, `"i32"`, `"u32"`, `"i64"`, `"u64"`, `"char"`, `"string"`, ...). */
   dtype: string;
+  /** Output element dtype of `data` (`"f64"` when `cfDecode` or `asFloat64` is enabled; `"u8"` for `char`; `"string"` for `NC_STRING`). */
+  output_dtype: string;
   shape: number[];
   len: number;
-  data: Float64Array;
+  data: TypedArray | string[];
   stats: RangeBudgetStats;
+}
+
+export interface CdlExportOptions {
+  /** Emit CDL header metadata only without a `data:` section (default `true`). */
+  headerOnly?: boolean;
+  /** Convenience inverse of `headerOnly` (`true` emits the `data:` section). */
+  includeData?: boolean;
+  /** Emit virtual special attributes (`_Format`, `_Storage`, `_ChunkSizes`, ...). */
+  specialAttrs?: boolean;
+  /** Restrict CDL output to the named variables (leaf name or group path). */
+  variables?: string[];
+  /** Significant-digit precision `[floatDigits, doubleDigits]`. */
+  precision?: [number, number];
+  /** Dataset name printed after `netcdf ` (default `"data"`). */
+  datasetName?: string;
+}
+
+export interface ManifestFilter {
+  id: number;
+  name: string | null;
+  client_data: number[];
+}
+
+export interface ManifestChunk {
+  chunk_coords: number[];
+  offsets: number[];
+  offset: number;
+  length: number;
+  filter_mask: number;
+}
+
+export interface VariableChunkManifest {
+  variable: string;
+  dimensions: string[];
+  dataset_shape: number[];
+  chunk_grid_shape: number[];
+  chunk_shape: number[];
+  dtype: string;
+  byte_order: "little" | "big" | null;
+  element_size: number;
+  fill_value: number[] | null;
+  layout:
+    | "chunked"
+    | "contiguous"
+    | "compact"
+    | "external"
+    | "virtual"
+    | "classic_contiguous"
+    | "classic_record";
+  filters: ManifestFilter[];
+  chunks: ManifestChunk[];
+  inline_data: number[] | null;
+  record_stride: number | null;
+  stats?: RangeBudgetStats;
+}
+
+export interface ChunkManifestReport {
+  format: DatasetSummary["format"];
+  manifests: VariableChunkManifest[];
+  stats: RangeBudgetStats;
+}
+
+export interface ChunkManifestOptions {
+  variable?: string;
+  virtualChunkBytes?: number;
 }
 
 export interface OpenRemoteOptions {
@@ -113,6 +203,13 @@ export declare class RemoteNetcdfDataset {
     slices?: WasmSliceElement[],
     options?: ReadSliceOptions,
   ): Promise<SliceResult>;
+  toCdl(options?: CdlExportOptions): Promise<string>;
+  cdl(options?: CdlExportOptions): Promise<string>;
+  chunkManifest(options?: ChunkManifestOptions): Promise<ChunkManifestReport>;
+  chunkManifest(
+    variable: string,
+    options?: Omit<ChunkManifestOptions, "variable">,
+  ): Promise<VariableChunkManifest>;
   stats(): RangeBudgetStats;
   close(): void;
 }

@@ -523,19 +523,23 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         self.sync()
     }
 
-    pub(crate) fn promote_superblock_v2_to_v3(&mut self) -> Result<()> {
+    pub fn superblock_version(&self) -> u8 {
+        self.h5.superblock_version()
+    }
+
+    pub fn promote_superblock_v2_to_v3(&mut self) -> Result<()> {
         self.h5
             .promote_superblock_v2_to_v3()
             .map_err(hdf5_error_to_unsupported)
     }
 
-    pub(crate) fn enter_swmr_write(&mut self) -> Result<()> {
+    pub fn enter_swmr_write(&mut self) -> Result<()> {
         self.h5
             .enter_swmr_write()
             .map_err(hdf5_error_to_unsupported)
     }
 
-    pub(crate) fn is_swmr_active(&self) -> bool {
+    pub fn is_swmr_active(&self) -> bool {
         self.h5.is_swmr_active()
     }
 
@@ -543,11 +547,11 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         self.h5.consistency_flags()
     }
 
-    pub(crate) fn swmr_flush(&mut self) -> Result<()> {
+    pub fn swmr_flush(&mut self) -> Result<()> {
         self.h5.swmr_flush().map_err(hdf5_error_to_unsupported)
     }
 
-    pub(crate) fn exit_swmr_write(&mut self) -> Result<()> {
+    pub fn exit_swmr_write(&mut self) -> Result<()> {
         self.h5.exit_swmr_write().map_err(hdf5_error_to_unsupported)
     }
 
@@ -1481,6 +1485,67 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         self.h5
             .create_group(path)
             .map_err(hdf5_error_to_unsupported)
+    }
+
+    /// Add an explicit HDF5 hard, soft, or external link in place.
+    pub fn add_link(&mut self, link: &hdf5_writer::LinkBuilder) -> Result<()> {
+        let translated;
+        let effective = match link {
+            hdf5_writer::LinkBuilder::Hard {
+                link_path,
+                target_path,
+            } => {
+                let tkey = target_path.trim_matches('/');
+                let mapped_target = self
+                    .var_h5_paths
+                    .get(tkey)
+                    .map(String::as_str)
+                    .unwrap_or(tkey);
+                translated = hdf5_writer::LinkBuilder::hard(link_path, mapped_target);
+                &translated
+            }
+            other => other,
+        };
+        self.h5
+            .add_link(effective)
+            .map_err(hdf5_error_to_unsupported)
+    }
+
+    /// Resize a chunked variable in place (grow or shrink within `max_shape`),
+    /// syncing unshared dimension scales so reopened readers observe the new shape.
+    pub fn resize_dataset_shape(&mut self, name: &str, new_shape: &[u64]) -> Result<()> {
+        let var_key = validate_path_name(name.to_string(), "variable")?;
+        let h5_key = self.h5_path_for(&var_key).to_string();
+        let dnames =
+            self.var_dims.get(&var_key).cloned().ok_or_else(|| {
+                Error::InvalidDefinition(format!("variable '{var_key}' not found"))
+            })?;
+        self.h5
+            .resize_dataset_shape(&h5_key, new_shape)
+            .map_err(hdf5_error_to_unsupported)?;
+        for (dname, &new_dim) in dnames.iter().zip(new_shape) {
+            let shared = self
+                .var_dims
+                .iter()
+                .any(|(other_v, other_dims)| other_v != &var_key && other_dims.contains(dname));
+            if shared {
+                continue;
+            }
+            let scale_info = if let Some(dim) = self.dims.get_mut(dname) {
+                dim.size = new_dim;
+                (!dim.is_coordinate_var).then(|| dim.scale_path.clone())
+            } else {
+                None
+            };
+            if let Some(scale_path) = scale_info {
+                if scale_path != h5_key {
+                    self.h5
+                        .resize_dataset_shape(&scale_path, &[new_dim])
+                        .map_err(hdf5_error_to_unsupported)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Add a brand-new NetCDF-4 dimension-only scale dataset in place without

@@ -8,23 +8,179 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+use crate::cdl::WasmCdlOptions;
 use crate::config::WasmRangeConfig;
 use crate::error::{Result, WasmError};
-use crate::inspect::{RemoteNetcdfSession, SessionStep, WasmSliceRequest};
+use crate::inspect::{
+    RemoteNetcdfSession, SessionStep, WasmChunkManifestRequest, WasmSliceValues,
+    WasmTypedSliceRequest,
+};
 
 const STATUS_OK: i32 = 0;
 const STATUS_NEED_RANGE: i32 = 1;
 const STATUS_ERROR: i32 = -1;
+
+enum BinarySliceBuf {
+    Empty,
+    #[cfg(target_endian = "little")]
+    I8(Vec<i8>),
+    #[cfg(target_endian = "little")]
+    U8(Vec<u8>),
+    #[cfg(target_endian = "little")]
+    I16(Vec<i16>),
+    #[cfg(target_endian = "little")]
+    U16(Vec<u16>),
+    #[cfg(target_endian = "little")]
+    I32(Vec<i32>),
+    #[cfg(target_endian = "little")]
+    U32(Vec<u32>),
+    #[cfg(target_endian = "little")]
+    I64(Vec<i64>),
+    #[cfg(target_endian = "little")]
+    U64(Vec<u64>),
+    #[cfg(target_endian = "little")]
+    F32(Vec<f32>),
+    #[cfg(target_endian = "little")]
+    F64(Vec<f64>),
+    #[cfg(not(target_endian = "little"))]
+    AlignedBytes(Vec<u64>, usize),
+}
+
+impl BinarySliceBuf {
+    fn from_values(values: WasmSliceValues) -> Self {
+        #[cfg(target_endian = "little")]
+        {
+            match values {
+                WasmSliceValues::F32(v) => Self::F32(v),
+                WasmSliceValues::F64(v) => Self::F64(v),
+                WasmSliceValues::I8(v) => Self::I8(v),
+                WasmSliceValues::U8(v) | WasmSliceValues::Char(v) => Self::U8(v),
+                WasmSliceValues::I16(v) => Self::I16(v),
+                WasmSliceValues::U16(v) => Self::U16(v),
+                WasmSliceValues::I32(v) => Self::I32(v),
+                WasmSliceValues::U32(v) => Self::U32(v),
+                WasmSliceValues::I64(v) => Self::I64(v),
+                WasmSliceValues::U64(v) => Self::U64(v),
+                WasmSliceValues::Strings(_) => Self::Empty,
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut raw = Vec::new();
+            match values {
+                WasmSliceValues::F32(v) => {
+                    for x in v {
+                        raw.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                WasmSliceValues::F64(v) => {
+                    for x in v {
+                        raw.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                WasmSliceValues::I8(v) => {
+                    for x in v {
+                        raw.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                WasmSliceValues::U8(v) | WasmSliceValues::Char(v) => raw = v,
+                WasmSliceValues::I16(v) => {
+                    for x in v {
+                        raw.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                WasmSliceValues::U16(v) => {
+                    for x in v {
+                        raw.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                WasmSliceValues::I32(v) => {
+                    for x in v {
+                        raw.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                WasmSliceValues::U32(v) => {
+                    for x in v {
+                        raw.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                WasmSliceValues::I64(v) => {
+                    for x in v {
+                        raw.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                WasmSliceValues::U64(v) => {
+                    for x in v {
+                        raw.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                WasmSliceValues::Strings(_) => return Self::Empty,
+            }
+            if raw.is_empty() {
+                return Self::Empty;
+            }
+            let byte_len = raw.len();
+            let mut words = Vec::with_capacity(byte_len.div_ceil(8));
+            for chunk in raw.chunks(8) {
+                let mut padded = [0u8; 8];
+                padded[..chunk.len()].copy_from_slice(chunk);
+                words.push(u64::from_ne_bytes(padded));
+            }
+            Self::AlignedBytes(words, byte_len)
+        }
+    }
+
+    fn as_ptr_and_len(&self) -> (*const u8, usize) {
+        #[cfg(target_endian = "little")]
+        {
+            match self {
+                Self::Empty => (std::ptr::null(), 0),
+                Self::I8(v) => slice_ptr_len(v),
+                Self::U8(v) => slice_ptr_len(v),
+                Self::I16(v) => slice_ptr_len(v),
+                Self::U16(v) => slice_ptr_len(v),
+                Self::I32(v) => slice_ptr_len(v),
+                Self::U32(v) => slice_ptr_len(v),
+                Self::I64(v) => slice_ptr_len(v),
+                Self::U64(v) => slice_ptr_len(v),
+                Self::F32(v) => slice_ptr_len(v),
+                Self::F64(v) => slice_ptr_len(v),
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            match self {
+                Self::Empty => (std::ptr::null(), 0),
+                Self::AlignedBytes(words, byte_len) => {
+                    if *byte_len == 0 {
+                        (std::ptr::null(), 0)
+                    } else {
+                        (words.as_ptr().cast::<u8>(), *byte_len)
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_endian = "little")]
+fn slice_ptr_len<T>(v: &[T]) -> (*const u8, usize) {
+    if v.is_empty() {
+        (std::ptr::null(), 0)
+    } else {
+        (
+            v.as_ptr().cast::<u8>(),
+            v.len().saturating_mul(std::mem::size_of::<T>()),
+        )
+    }
+}
 
 struct SessionSlot {
     session: RemoteNetcdfSession,
     pending_offset: u64,
     pending_len: usize,
     result_buf: Vec<u8>,
-    #[cfg(target_endian = "little")]
-    binary_f64: Vec<f64>,
-    #[cfg(not(target_endian = "little"))]
-    binary_le: Vec<u8>,
+    binary: BinarySliceBuf,
 }
 
 impl SessionSlot {
@@ -213,10 +369,7 @@ pub unsafe extern "C" fn netcdf_wasm_session_new(
             pending_offset: 0,
             pending_len: 0,
             result_buf: Vec::new(),
-            #[cfg(target_endian = "little")]
-            binary_f64: Vec::new(),
-            #[cfg(not(target_endian = "little"))]
-            binary_le: Vec::new(),
+            binary: BinarySliceBuf::Empty,
         },
     );
     handle
@@ -319,8 +472,9 @@ pub extern "C" fn netcdf_wasm_summary_json(handle: u32) -> i32 {
 
 /// Advance reading a variable slice (`0` = ready, `1` = need range, `-1` = error).
 ///
-/// On `0`, the session's result buffer holds JSON metadata and its binary buffer
-/// holds contiguous little-endian `f64` element bytes (zero-copy on little-endian targets).
+/// On `0`, the session's result buffer holds JSON metadata (`WasmSliceMetaJson`) and
+/// its binary buffer holds contiguous little-endian native element bytes (or is empty
+/// for `NC_STRING` variables, whose strings live in `meta.strings`).
 ///
 /// # Safety
 /// When `req_json_len > 0`, `req_json_ptr` must reference `req_json_len` readable UTF-8 bytes.
@@ -331,7 +485,7 @@ pub unsafe extern "C" fn netcdf_wasm_step_read_slice(
     req_json_len: usize,
 ) -> i32 {
     // SAFETY: Caller satisfies UTF-8 buffer invariants documented on `netcdf_wasm_step_read_slice`.
-    let req: WasmSliceRequest = match unsafe { read_utf8_slice(req_json_ptr, req_json_len) }
+    let req: WasmTypedSliceRequest = match unsafe { read_utf8_slice(req_json_ptr, req_json_len) }
         .and_then(|raw| serde_json::from_str(raw).map_err(WasmError::from))
     {
         Ok(r) => r,
@@ -342,21 +496,96 @@ pub unsafe extern "C" fn netcdf_wasm_step_read_slice(
             return STATUS_ERROR;
         }
     };
-    with_session_mut(handle, |slot| match slot.session.step_read_slice(&req)? {
-        SessionStep::Ready(data) => {
+    with_session_mut(handle, |slot| {
+        match slot.session.step_read_typed_slice(&req)? {
+            SessionStep::Ready(data) => {
+                slot.clear_pending();
+                slot.result_buf = serde_json::to_vec(&data.to_meta_json())?;
+                slot.binary = BinarySliceBuf::from_values(data.values);
+                Ok(STATUS_OK)
+            }
+            SessionStep::NeedRange { offset, len } => Ok(slot.record_need_range(offset, len)),
+        }
+    })
+}
+
+/// Advance exporting CDL text (`0` = ready, `1` = need range, `-1` = error).
+///
+/// On `0`, the session's result buffer holds the UTF-8 CDL string.
+///
+/// # Safety
+/// When `opts_json_len > 0`, `opts_json_ptr` must reference `opts_json_len` readable UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn netcdf_wasm_step_to_cdl(
+    handle: u32,
+    opts_json_ptr: *const u8,
+    opts_json_len: usize,
+) -> i32 {
+    // SAFETY: Caller satisfies UTF-8 buffer invariants documented on `netcdf_wasm_step_to_cdl`.
+    let opts: WasmCdlOptions = match unsafe { read_utf8_slice(opts_json_ptr, opts_json_len) }
+        .and_then(|raw| {
+            if raw.trim().is_empty() {
+                Ok(WasmCdlOptions::default())
+            } else {
+                serde_json::from_str(raw).map_err(WasmError::from)
+            }
+        }) {
+        Ok(o) => o,
+        Err(err) => {
+            if let Ok(mut guard) = registry().lock() {
+                guard.set_error(err.to_string());
+            }
+            return STATUS_ERROR;
+        }
+    };
+    with_session_mut(handle, |slot| match slot.session.step_to_cdl(&opts)? {
+        SessionStep::Ready(cdl) => {
             slot.clear_pending();
-            slot.result_buf = serde_json::to_vec(&data.to_meta_json())?;
-            #[cfg(target_endian = "little")]
-            {
-                slot.binary_f64 = data.values;
-            }
-            #[cfg(not(target_endian = "little"))]
-            {
-                slot.binary_le = data.to_f64_le_bytes();
-            }
+            slot.result_buf = cdl.into_bytes();
             Ok(STATUS_OK)
         }
         SessionStep::NeedRange { offset, len } => Ok(slot.record_need_range(offset, len)),
+    })
+}
+
+/// Advance exporting chunk / byte-range manifest(s) (`0` = ready, `1` = need range, `-1` = error).
+///
+/// On `0`, the session's result buffer holds JSON (`WasmChunkManifestReport`).
+///
+/// # Safety
+/// When `req_json_len > 0`, `req_json_ptr` must reference `req_json_len` readable UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn netcdf_wasm_step_chunk_manifest(
+    handle: u32,
+    req_json_ptr: *const u8,
+    req_json_len: usize,
+) -> i32 {
+    // SAFETY: Caller satisfies UTF-8 buffer invariants documented on `netcdf_wasm_step_chunk_manifest`.
+    let req: WasmChunkManifestRequest = match unsafe { read_utf8_slice(req_json_ptr, req_json_len) }
+        .and_then(|raw| {
+            if raw.trim().is_empty() {
+                Ok(WasmChunkManifestRequest::default())
+            } else {
+                serde_json::from_str(raw).map_err(WasmError::from)
+            }
+        }) {
+        Ok(r) => r,
+        Err(err) => {
+            if let Ok(mut guard) = registry().lock() {
+                guard.set_error(err.to_string());
+            }
+            return STATUS_ERROR;
+        }
+    };
+    with_session_mut(handle, |slot| {
+        match slot.session.step_chunk_manifest(&req)? {
+            SessionStep::Ready(report) => {
+                slot.clear_pending();
+                slot.result_buf = serde_json::to_vec(&report)?;
+                Ok(STATUS_OK)
+            }
+            SessionStep::NeedRange { offset, len } => Ok(slot.record_need_range(offset, len)),
+        }
     })
 }
 
@@ -387,40 +616,16 @@ pub extern "C" fn netcdf_wasm_result_len(handle: u32) -> usize {
     read_session_field(handle, 0, |slot| slot.result_buf.len())
 }
 
-/// Pointer to the session's little-endian `f64` binary slice buffer.
+/// Pointer to the session's little-endian binary slice buffer.
 #[no_mangle]
 pub extern "C" fn netcdf_wasm_binary_ptr(handle: u32) -> *const u8 {
     read_session_field(handle, std::ptr::null(), |slot| {
-        #[cfg(target_endian = "little")]
-        {
-            if slot.binary_f64.is_empty() {
-                std::ptr::null()
-            } else {
-                slot.binary_f64.as_ptr().cast::<u8>()
-            }
-        }
-        #[cfg(not(target_endian = "little"))]
-        {
-            if slot.binary_le.is_empty() {
-                std::ptr::null()
-            } else {
-                slot.binary_le.as_ptr()
-            }
-        }
+        slot.binary.as_ptr_and_len().0
     })
 }
 
-/// Byte length of the session's little-endian `f64` binary slice buffer.
+/// Byte length of the session's little-endian binary slice buffer.
 #[no_mangle]
 pub extern "C" fn netcdf_wasm_binary_len(handle: u32) -> usize {
-    read_session_field(handle, 0, |slot| {
-        #[cfg(target_endian = "little")]
-        {
-            slot.binary_f64.len().saturating_mul(8)
-        }
-        #[cfg(not(target_endian = "little"))]
-        {
-            slot.binary_le.len()
-        }
-    })
+    read_session_field(handle, 0, |slot| slot.binary.as_ptr_and_len().1)
 }

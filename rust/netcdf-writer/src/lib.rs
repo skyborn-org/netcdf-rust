@@ -49,7 +49,7 @@ pub use hdf5_writer::{
     ArchivalProfile as H5ArchivalProfile, VerificationReport,
 };
 #[cfg(feature = "netcdf4")]
-pub use hdf5_writer::{Hdf5SwmrWriter, OnionWriter, OnionWriterOptions};
+pub use hdf5_writer::{Hdf5SwmrWriter, LinkBuilder, OnionWriter, OnionWriterOptions};
 #[cfg(feature = "netcdf4")]
 pub use swmr::{Nc4OnionWriter, Nc4SwmrWriter};
 #[cfg(feature = "netcdf4")]
@@ -593,6 +593,10 @@ pub struct NcFileBuilder {
     chunk_index_format: ChunkIndexFormat,
     #[cfg(feature = "netcdf4")]
     explicit_committed_types: Vec<(String, NcType)>,
+    #[cfg(feature = "netcdf4")]
+    links: Vec<hdf5_writer::LinkBuilder>,
+    #[cfg(feature = "netcdf4")]
+    userblock_size: u64,
 }
 
 impl NcFileBuilder {
@@ -632,6 +636,22 @@ impl NcFileBuilder {
     /// Return `true` when post-write verification is enabled directly or by `archival_profile`.
     pub fn effective_verify_on_close(&self) -> bool {
         self.verify_on_close || self.archival_profile.is_some_and(|p| p.verify_on_close)
+    }
+
+    /// Add an explicit HDF5 hard, soft, or external link (NetCDF-4 only).
+    #[cfg(feature = "netcdf4")]
+    pub fn add_link(&mut self, link: hdf5_writer::LinkBuilder) -> Result<()> {
+        link.validate().map_err(hdf5_error_to_unsupported)?;
+        self.links.push(link);
+        Ok(())
+    }
+
+    /// Configure the HDF5 userblock byte size (`0`, or power of 2 `>= 512`).
+    #[cfg(feature = "netcdf4")]
+    pub fn set_userblock_size(&mut self, userblock_size: u64) -> Result<()> {
+        hdf5_writer::validate_userblock_size(userblock_size).map_err(hdf5_error_to_unsupported)?;
+        self.userblock_size = userblock_size;
+        Ok(())
     }
 
     pub fn add_dimension(&mut self, name: impl Into<String>, size: u64) -> Result<DimensionId> {
@@ -2448,6 +2468,7 @@ impl NcFileBuilder {
             .with_chunk_index_format(self.chunk_index_format)
             .with_archival_profile(self.archival_profile.map(|p| p.hdf5))
             .with_verify_on_close(self.effective_verify_on_close())
+            .with_userblock_size(self.userblock_size)
     }
 
     #[cfg(feature = "netcdf4")]
@@ -2965,6 +2986,9 @@ impl NcFileBuilder {
             }
 
             builder = builder.dataset(dataset);
+        }
+        for link in &self.links {
+            builder = builder.link(link.clone());
         }
 
         builder.into_plan().map_err(hdf5_error_to_unsupported)

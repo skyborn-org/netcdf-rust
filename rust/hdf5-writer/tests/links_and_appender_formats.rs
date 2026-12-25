@@ -8,9 +8,9 @@ use hdf5_core::{jenkins_lookup3, LinkTarget};
 use hdf5_reader::messages::HdfMessage;
 use hdf5_reader::Hdf5File;
 use hdf5_writer::{
-    AppenderOptions, AttributeBuilder, DatasetBuilder, FilterDescription, Hdf5Appender,
-    Hdf5Builder, Hdf5Writer, LinkBuilder, RegionReferenceTarget, WriteOptions, FILTER_DEFLATE,
-    UNLIMITED,
+    AppenderOptions, AttributeBuilder, ChunkIndexFormat, DatasetBuilder, FilterDescription,
+    Hdf5Appender, Hdf5Builder, Hdf5Writer, LinkBuilder, RegionReferenceTarget, WriteOptions,
+    FILTER_DEFLATE, UNLIMITED,
 };
 
 #[test]
@@ -888,4 +888,54 @@ fn create_group_and_rename_link_reject_collisions_and_empty_segments_without_mut
         &[3, 4]
     );
     assert!(reopened.dataset("/y").is_err());
+}
+
+#[test]
+fn v4_single_chunk_shrink_resize_masks_tail_without_resurrection() {
+    let init: Vec<i32> = (1..=12).collect();
+    let plan = Hdf5Builder::new()
+        .dataset(
+            DatasetBuilder::typed_data("single", vec![4, 3], &init)
+                .unwrap()
+                .max_shape(vec![4, 3])
+                .chunked(vec![4, 3])
+                .fill_value((-77_i32).to_le_bytes().to_vec())
+                .filter(FilterDescription {
+                    id: FILTER_DEFLATE,
+                    name: None,
+                    client_data: vec![3],
+                }),
+        )
+        .into_plan()
+        .unwrap();
+    let bytes = Hdf5Writer::new(
+        Cursor::new(Vec::new()),
+        WriteOptions::default().with_chunk_index_format(ChunkIndexFormat::V4SingleChunk),
+    )
+    .finish(plan)
+    .unwrap()
+    .into_inner();
+
+    let mut app = Hdf5Appender::open(Cursor::new(bytes)).unwrap();
+    app.resize_dataset_shape("/single", &[2, 2]).unwrap();
+    app.resize_dataset_shape("/single", &[4, 3]).unwrap();
+    let out = app.finish_verified().unwrap().into_inner();
+
+    let r = Hdf5File::from_bytes(&out).unwrap();
+    let got = r.dataset("/single").unwrap().read_array::<i32>().unwrap();
+    assert_eq!(got.shape(), &[4, 3]);
+    assert_eq!(
+        got.as_slice().unwrap(),
+        &[1, 2, -77, 4, 5, -77, -77, -77, -77, -77, -77, -77]
+    );
+
+    // Shrink to zero elements along axis 0, then regrow: every element must read fill value.
+    let mut app2 = Hdf5Appender::open(Cursor::new(out)).unwrap();
+    app2.resize_dataset_shape("/single", &[0, 3]).unwrap();
+    app2.resize_dataset_shape("/single", &[2, 3]).unwrap();
+    let out2 = app2.finish_verified().unwrap().into_inner();
+    let r2 = Hdf5File::from_bytes(&out2).unwrap();
+    let got2 = r2.dataset("/single").unwrap().read_array::<i32>().unwrap();
+    assert_eq!(got2.shape(), &[2, 3]);
+    assert_eq!(got2.as_slice().unwrap(), &[-77, -77, -77, -77, -77, -77]);
 }

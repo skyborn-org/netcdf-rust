@@ -34,7 +34,7 @@ def parse_header_symbols(header_path: pathlib.Path) -> list[str]:
         names.append(match.group(1))
     if "NETCDF_RUST_DECL_TYPED_READERS(" in text:
         for suffix in TYPED_SUFFIXES:
-            for prefix in ("nc_get_var_", "nc_get_vara_", "nc_get_vars_", "nc_get_att_"):
+            for prefix in ("nc_get_var_", "nc_get_vara_", "nc_get_vars_", "nc_get_var1_", "nc_get_att_"):
                 names.append(f"{prefix}{suffix}")
     if "NETCDF_RUST_DECL_TYPED_WRITERS(" in text:
         for suffix in TYPED_SUFFIXES:
@@ -82,6 +82,26 @@ def main(argv: list[str]) -> int:
         lib.nc_get_var_double.restype = ctypes.c_int
         lib.nc_get_var_float.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_float)]
         lib.nc_get_var_float.restype = ctypes.c_int
+        lib.nc_inq_var_zstd.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        lib.nc_inq_var_zstd.restype = ctypes.c_int
+        lib.nc_inq_var_quantize.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        lib.nc_inq_var_quantize.restype = ctypes.c_int
+        lib.nc_inq_var_fletcher32.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        lib.nc_inq_var_fletcher32.restype = ctypes.c_int
 
         for fixture, expected_fmt, var_name in (
             (argv[3], 1, b"temp"),
@@ -102,6 +122,14 @@ def main(argv: list[str]) -> int:
                 buf_f = (ctypes.c_float * 24)()
                 assert lib.nc_get_var_float(ncid.value, varid.value, buf_f) == 0
                 assert list(buf_f)[0] == 0.0 and list(buf_f)[-1] == 11.5
+                has_z = ctypes.c_int()
+                z_lvl = ctypes.c_int()
+                q_mode = ctypes.c_int()
+                q_nsd = ctypes.c_int()
+                fletch = ctypes.c_int()
+                assert lib.nc_inq_var_zstd(ncid.value, varid.value, ctypes.byref(has_z), ctypes.byref(z_lvl)) == 0
+                assert lib.nc_inq_var_quantize(ncid.value, varid.value, ctypes.byref(q_mode), ctypes.byref(q_nsd)) == 0
+                assert lib.nc_inq_var_fletcher32(ncid.value, varid.value, ctypes.byref(fletch)) == 0
             assert lib.nc_close(ncid.value) == 0
 
     print(f"ABI_SYMBOLS_OK count={len(symbols)} vers={vers.decode()}")

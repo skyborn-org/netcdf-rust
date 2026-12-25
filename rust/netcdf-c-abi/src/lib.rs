@@ -15,6 +15,7 @@ mod convert;
 mod handles;
 pub mod inquiry;
 pub mod read;
+pub mod udt;
 pub mod write;
 
 use std::ffi::c_int;
@@ -23,6 +24,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 pub use constants::*;
 pub use inquiry::*;
 pub use read::*;
+pub use udt::*;
 pub use write::*;
 
 /// Execute an FFI operation while preventing any Rust panic from unwinding across `extern "C"`.
