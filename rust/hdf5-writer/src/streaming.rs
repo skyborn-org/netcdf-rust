@@ -31,7 +31,7 @@ use crate::{
     Hdf5Variant, HeapLayout, PlannedLayout, WriteOptions, HDF5_MAX_RANK, SUPERBLOCK_V2_SIZE,
     UNDEFINED_ADDRESS,
 };
-use crate::{Error, Result};
+use crate::{DeflateProfile, Error, Result};
 
 /// Schema definition for a dataset written through [`StreamingHdf5Writer`].
 #[derive(Debug, Clone)]
@@ -42,6 +42,7 @@ pub struct StreamingDatasetDef {
     pub(crate) max_shape: Option<Vec<u64>>,
     pub(crate) layout: PlannedLayout,
     pub(crate) filters: Vec<FilterDescription>,
+    pub(crate) deflate_profile: Option<DeflateProfile>,
     pub(crate) fill_value: Option<Vec<u8>>,
     pub(crate) fill_time: Option<FillTime>,
     pub(crate) alloc_time: Option<AllocTime>,
@@ -58,6 +59,7 @@ impl StreamingDatasetDef {
             max_shape: None,
             layout: PlannedLayout::Contiguous,
             filters: Vec::new(),
+            deflate_profile: None,
             fill_value: None,
             fill_time: None,
             alloc_time: None,
@@ -205,6 +207,7 @@ struct StreamingDatasetState {
     chunk_shape: Option<Vec<u64>>,
     chunk_bytes: usize,
     filters: Vec<FilterDescription>,
+    deflate_profile: crate::DeflateProfile,
     fill_time: FillTime,
     alloc_time: AllocTime,
     current_shape: Vec<u64>,
@@ -384,7 +387,10 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             dense_storage: init.dense_storage,
             chunk_index_format: init.chunk_index_format,
             guards,
-            batch_config: CompressionBatchConfig::default(),
+            batch_config: CompressionBatchConfig {
+                deflate_profile: options.deflate_profile,
+                ..CompressionBatchConfig::default()
+            },
         })
     }
 }
@@ -702,11 +708,13 @@ fn create_streaming_hdf5_init(
             )?,
             8,
         );
+        let deflate_profile = ds.deflate_profile.unwrap_or(options.deflate_profile);
         ds_meta.push((
             element_size,
             chunk_shape,
             chunk_bytes,
             filters,
+            deflate_profile,
             fill_time,
             alloc_time,
             header_len,
@@ -898,7 +906,7 @@ fn create_streaming_hdf5_init(
     );
     let mut contiguous_addrs = vec![UNDEFINED_ADDRESS; datasets.len()];
     for (idx, meta) in ds_meta.iter().enumerate() {
-        let contiguous_bytes = meta.7;
+        let contiguous_bytes = meta.8;
         if meta.1.is_none() && contiguous_bytes > 0 && !datasets[idx].unallocated {
             data_cursor = file_space::align_and_place_allocation(
                 data_cursor,
@@ -926,6 +934,7 @@ fn create_streaming_hdf5_init(
             chunk_shape,
             chunk_bytes,
             filters,
+            deflate_profile,
             fill_time,
             alloc_time,
             header_len,
@@ -993,6 +1002,7 @@ fn create_streaming_hdf5_init(
             chunk_shape,
             chunk_bytes,
             filters,
+            deflate_profile,
             fill_time,
             alloc_time,
             current_shape,
@@ -1220,7 +1230,16 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         if chunks.is_empty() {
             return Ok(());
         }
-        let (chunk_shape, chunk_bytes, element_size, filters, max_shape, base_shape, name) = {
+        let (
+            chunk_shape,
+            chunk_bytes,
+            element_size,
+            filters,
+            deflate_profile,
+            max_shape,
+            base_shape,
+            name,
+        ) = {
             let state = self.dataset(id)?;
             let Some(chunk_shape) = state.chunk_shape.clone() else {
                 return Err(Error::InvalidDefinition(format!(
@@ -1233,6 +1252,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                 state.chunk_bytes,
                 state.element_size,
                 state.filters.clone(),
+                state.deflate_profile,
                 state.def.max_shape.clone(),
                 state.def.shape.clone(),
                 state.def.name.clone(),
@@ -1262,7 +1282,10 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             return Ok(());
         }
 
-        let batch_config = self.batch_config;
+        let batch_config = CompressionBatchConfig {
+            deflate_profile,
+            ..self.batch_config
+        };
         let _ = encode_chunks_batched(
             chunks.len(),
             chunk_bytes,
@@ -1310,7 +1333,16 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         if chunks.is_empty() {
             return Ok(0);
         }
-        let (chunk_shape, chunk_bytes, element_size, filters, max_shape, base_shape, name) = {
+        let (
+            chunk_shape,
+            chunk_bytes,
+            element_size,
+            filters,
+            deflate_profile,
+            max_shape,
+            base_shape,
+            name,
+        ) = {
             let state = self.dataset(id)?;
             let Some(chunk_shape) = state.chunk_shape.clone() else {
                 return Err(Error::InvalidDefinition(format!(
@@ -1323,6 +1355,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                 state.chunk_bytes,
                 state.element_size,
                 state.filters.clone(),
+                state.deflate_profile,
                 state.def.max_shape.clone(),
                 state.def.shape.clone(),
                 state.def.name.clone(),
@@ -1361,6 +1394,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                 per_batch.min(self.batch_config.max_batch_chunks.unwrap_or(usize::MAX)),
             ),
             max_batch_bytes: Some(max_batch_bytes.max(1)),
+            deflate_profile,
             ..self.batch_config
         };
         encode_chunks_batched(
@@ -1414,7 +1448,16 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         if chunks.is_empty() {
             return Ok(0);
         }
-        let (chunk_shape, chunk_bytes, element_size, filters, max_shape, base_shape, name) = {
+        let (
+            chunk_shape,
+            chunk_bytes,
+            element_size,
+            filters,
+            deflate_profile,
+            max_shape,
+            base_shape,
+            name,
+        ) = {
             let state = self.dataset(id)?;
             let Some(chunk_shape) = state.chunk_shape.clone() else {
                 return Err(Error::InvalidDefinition(format!(
@@ -1427,6 +1470,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                 state.chunk_bytes,
                 state.element_size,
                 state.filters.clone(),
+                state.deflate_profile,
                 state.def.max_shape.clone(),
                 state.def.shape.clone(),
                 state.def.name.clone(),
@@ -1471,9 +1515,10 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                 None
             } else {
                 Some(session.execute(None, || {
-                    crate::filters::encode_chunks_indexed(
+                    crate::filters::encode_chunks_indexed_with_profile(
                         slice.len(),
                         chunk_bytes,
+                        deflate_profile,
                         |scratch, idx| {
                             let mut out = Vec::new();
                             scratch.apply_filters_into(
@@ -1978,7 +2023,11 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         self.emit_batched_chunks(id, completed_partials, &filters, element_size, chunk_bytes)?;
 
         if !full_coords.is_empty() {
-            let batch_config = self.batch_config;
+            let deflate_profile = self.dataset(id)?.deflate_profile;
+            let batch_config = CompressionBatchConfig {
+                deflate_profile,
+                ..self.batch_config
+            };
             let _ = encode_chunks_batched(
                 full_coords.len(),
                 chunk_bytes,
@@ -2059,7 +2108,11 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             }
             return Ok(());
         }
-        let batch_config = self.batch_config;
+        let deflate_profile = self.dataset(id)?.deflate_profile;
+        let batch_config = CompressionBatchConfig {
+            deflate_profile,
+            ..self.batch_config
+        };
         batch_config.validate()?;
         let batch_size = batch_config.resolve_batch_size(chunk_bytes)?;
         let mut cursor = 0usize;

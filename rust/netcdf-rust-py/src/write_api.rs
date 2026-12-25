@@ -23,6 +23,7 @@ use crate::compat_write::{
 };
 use crate::exceptions::io_err_to_py;
 use crate::ffi_detach::detach_serial;
+use crate::filters::parse_deflate_profile_opt;
 use crate::ops::{extract_byte_payload, extract_untagged_attr_value, parse_nc_type_name};
 
 fn ops_err_to_py(err: OpsError) -> PyErr {
@@ -178,6 +179,7 @@ fn apply_var_filters(
     let complevel: Option<u32> = get_opt("complevel")?.map(|o| o.extract()).transpose()?;
     let blosc_shuffle: Option<i64> = get_opt("blosc_shuffle")?.map(|o| o.extract()).transpose()?;
     let blocksize: Option<u32> = get_opt("blocksize")?.map(|o| o.extract()).transpose()?;
+    let deflate_profile = parse_deflate_profile_opt(vd.get_item("deflate_profile")?.as_ref())?;
 
     let (eff_shuffle, eff_deflate, eff_fletcher32, extra) = resolve_variable_filters(
         compression.as_deref(),
@@ -191,6 +193,11 @@ fn apply_var_filters(
         None,
         dtype.size().unwrap_or(1).max(1),
     )?;
+    if let Some(dp) = deflate_profile {
+        schema
+            .set_variable_deflate_profile(vid, dp)
+            .map_err(writer_err_to_py)?;
+    }
     if let Some(level) = eff_deflate {
         schema
             .set_variable_deflate(vid, Some(level), eff_shuffle)

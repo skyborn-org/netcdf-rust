@@ -243,6 +243,28 @@ impl StreamingNcSchema {
         self.inner.set_variable_deflate(variable, level, shuffle)
     }
 
+    /// Override the [`crate::DeflateProfile`] for `variable`.
+    #[cfg(feature = "netcdf4")]
+    pub fn set_variable_deflate_profile(
+        &mut self,
+        variable: VariableId,
+        profile: crate::DeflateProfile,
+    ) -> Result<()> {
+        self.inner.set_variable_deflate_profile(variable, profile)
+    }
+
+    /// Set the default [`crate::DeflateProfile`] on this streaming schema.
+    #[cfg(feature = "netcdf4")]
+    pub fn set_deflate_profile(&mut self, profile: crate::DeflateProfile) {
+        self.inner.set_deflate_profile(profile);
+    }
+
+    /// Return the default [`crate::DeflateProfile`] configured on this schema.
+    #[cfg(feature = "netcdf4")]
+    pub fn deflate_profile(&self) -> crate::DeflateProfile {
+        self.inner.deflate_profile()
+    }
+
     pub fn set_variable_fletcher32(&mut self, variable: VariableId, enabled: bool) -> Result<()> {
         self.inner.set_variable_fletcher32(variable, enabled)
     }
@@ -2122,6 +2144,7 @@ fn prepare_nc4_stream_plan(builder: &NcFileBuilder, format: NcFormat) -> Result<
         for filter in streaming_nc4_filters(variable) {
             def = def.filter(filter);
         }
+        def = def.deflate_profile_opt(variable.storage.deflate_profile);
 
         if builder.variable_is_coordinate_scale(variable)? {
             let dim_id = variable.dim_ids[0];

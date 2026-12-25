@@ -125,6 +125,9 @@ mf = ncr.open_mfdataset("runs/model_*.nc", combine="by_coords", parallel=True, c
 tree = ncr.open_mfdatatree("runs/swath_*.nc", group_policy="strict", dask_fusion=True, chunks={"time": 4})
 
 # Write atomically with cloud-optimized paged space (1 MiB pages) or incremental append.
+# Defaults deflate to `complevel=4` with `deflate_profile="balanced"` (preserving any
+# explicit `complevel` in HDF5 filter metadata while tuning pure-Rust `zlib-rs` effort;
+# also accepts `"fast"` or `"compact"`).
 # Note: xarray restricts `ds.to_netcdf(..., engine=...)` via WRITEABLE_STORES, so
 # `xr.Dataset.to_netcdf(..., engine="netcdf-rust")` is blocked by xarray; use
 # `netcdfrust.to_netcdf(ds, ...)` (which also auto-creates missing parent directories).
@@ -134,7 +137,7 @@ ncr.to_netcdf(
     format="NETCDF4",
     cloud_optimized=True,
     file_space_page_size=1024 * 1024,
-    encoding={"t2m": {"zlib": True, "complevel": 4, "shuffle": True}},
+    encoding={"t2m": {"zlib": True, "complevel": 4, "shuffle": True, "deflate_profile": "balanced"}},
 )
 raw_bytes = ncr.to_bytes(ds, format="NETCDF3_64BIT_DATA")
 ```

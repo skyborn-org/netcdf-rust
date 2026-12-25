@@ -2,8 +2,8 @@ use std::io::Cursor;
 
 use hdf5_reader::Hdf5File;
 use hdf5_writer::{
-    AllocTime, DatasetBuilder, FillTime, FilterDescription, Hdf5Builder, Hdf5Writer, WriteOptions,
-    FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_SHUFFLE,
+    AllocTime, DatasetBuilder, DeflateProfile, FillTime, FilterDescription, Hdf5Builder,
+    Hdf5Writer, WriteOptions, FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_SHUFFLE,
 };
 use proptest::prelude::*;
 
@@ -333,4 +333,72 @@ proptest! {
         prop_assert_eq!(actual.shape(), &[rows as usize, cols as usize]);
         prop_assert_eq!(actual.as_slice_memory_order().unwrap(), values.as_slice());
     }
+}
+
+#[test]
+fn deflate_profile_preserves_filter_metadata_and_orders_sizes() {
+    let shape = vec![16u64, 48u64, 48u64];
+    let n = 16usize * 48 * 48;
+    let mut values = Vec::with_capacity(n);
+    for t in 0..16usize {
+        for y in 0..48usize {
+            for x in 0..48usize {
+                let lat_band = 285.0_f32 - 20.0_f32 * ((y as f32 - 24.0) / 24.0).powi(2);
+                let wave = 1.5_f32 * ((x as f32 * 0.2) + (t as f32 * 0.15)).sin();
+                values.push(lat_band + wave);
+            }
+        }
+    }
+
+    let mut file_sizes = Vec::new();
+    for profile in [
+        DeflateProfile::Fast,
+        DeflateProfile::Balanced,
+        DeflateProfile::Compact,
+    ] {
+        let ds = DatasetBuilder::typed_data("temp", shape.clone(), &values)
+            .unwrap()
+            .chunked(vec![8, 48, 48])
+            .deflate_profile(profile)
+            .filter(FilterDescription {
+                id: FILTER_SHUFFLE,
+                name: None,
+                client_data: Vec::new(),
+            })
+            .filter(FilterDescription {
+                id: FILTER_DEFLATE,
+                name: None,
+                client_data: vec![1],
+            });
+        let bytes = Hdf5Builder::new()
+            .dataset(ds)
+            .into_plan()
+            .unwrap()
+            .encode(WriteOptions::default())
+            .unwrap();
+        let file = Hdf5File::from_bytes(&bytes).unwrap();
+        let h5ds = file.dataset("/temp").unwrap();
+        let deflate_flt = h5ds
+            .filters()
+            .iter()
+            .find(|f| f.id == FILTER_DEFLATE)
+            .expect("expected FILTER_DEFLATE metadata");
+        assert_eq!(deflate_flt.client_data, vec![1]);
+        let actual = h5ds.read_array::<f32>().unwrap();
+        assert_eq!(actual.as_slice_memory_order().unwrap(), values.as_slice());
+        file_sizes.push(bytes.len());
+    }
+    assert!(
+        file_sizes[2] <= file_sizes[1] && file_sizes[1] <= file_sizes[0],
+        "expected compact ({}) <= balanced ({}) <= fast ({})",
+        file_sizes[2],
+        file_sizes[1],
+        file_sizes[0]
+    );
+    assert!(
+        file_sizes[1] < file_sizes[0],
+        "expected balanced ({}) < fast ({})",
+        file_sizes[1],
+        file_sizes[0]
+    );
 }

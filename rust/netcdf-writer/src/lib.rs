@@ -46,7 +46,9 @@ pub use append::{AppendVarSlice, AppendVariableSpec, Nc4Appender};
 #[cfg(feature = "netcdf4")]
 pub use hdf5_writer::{
     verify_hdf5_bytes, verify_hdf5_file, verify_hdf5_path, verify_hdf5_storage,
-    ArchivalProfile as H5ArchivalProfile, VerificationReport,
+    ArchivalProfile as H5ArchivalProfile, DeflateProfile, VerificationReport,
+    DEFAULT_DEFLATE_BALANCED_LEVEL_MAP, DEFAULT_DEFLATE_COMPACT_LEVEL_MAP,
+    DEFAULT_DEFLATE_FAST_LEVEL_MAP,
 };
 #[cfg(feature = "netcdf4")]
 pub use hdf5_writer::{Hdf5SwmrWriter, LinkBuilder, OnionWriter, OnionWriterOptions};
@@ -542,6 +544,8 @@ struct VariableStorageDef {
     chunk_policy: Option<ChunkPolicy>,
     shuffle: bool,
     deflate_level: Option<u8>,
+    #[cfg(feature = "netcdf4")]
+    deflate_profile: Option<DeflateProfile>,
     fletcher32: bool,
     #[cfg(feature = "netcdf4")]
     extra_filters: Vec<H5FilterDescription>,
@@ -588,6 +592,8 @@ pub struct NcFileBuilder {
     archival_profile: Option<NcArchivalProfile>,
     verify_on_close: bool,
     #[cfg(feature = "netcdf4")]
+    deflate_profile: DeflateProfile,
+    #[cfg(feature = "netcdf4")]
     dense_storage: Option<DenseStorageConfig>,
     #[cfg(feature = "netcdf4")]
     chunk_index_format: ChunkIndexFormat,
@@ -608,6 +614,19 @@ impl NcFileBuilder {
     pub fn set_archival_profile(&mut self, profile: Option<NcArchivalProfile>) -> &mut Self {
         self.archival_profile = profile;
         self
+    }
+
+    /// Set the default [`DeflateProfile`] used for NetCDF-4 `FILTER_DEFLATE` chunks.
+    #[cfg(feature = "netcdf4")]
+    pub fn set_deflate_profile(&mut self, profile: DeflateProfile) -> &mut Self {
+        self.deflate_profile = profile;
+        self
+    }
+
+    /// Return the default [`DeflateProfile`] configured on this builder.
+    #[cfg(feature = "netcdf4")]
+    pub fn deflate_profile(&self) -> DeflateProfile {
+        self.deflate_profile
     }
 
     /// Fluent setter for [`Self::set_archival_profile`].
@@ -1016,6 +1035,20 @@ impl NcFileBuilder {
         reject_scalar_filtered_variable(variable)?;
         variable.storage.deflate_level = level;
         variable.storage.shuffle = shuffle;
+        Ok(())
+    }
+
+    /// Override the [`DeflateProfile`] used when encoding `FILTER_DEFLATE` chunks
+    /// for `variable`.
+    #[cfg(feature = "netcdf4")]
+    pub fn set_variable_deflate_profile(
+        &mut self,
+        variable: VariableId,
+        profile: DeflateProfile,
+    ) -> Result<()> {
+        let variable = self.variable_mut(variable)?;
+        reject_scalar_filtered_variable(variable)?;
+        variable.storage.deflate_profile = Some(profile);
         Ok(())
     }
 
@@ -2479,6 +2512,7 @@ impl NcFileBuilder {
             .with_archival_profile(self.archival_profile.map(|p| p.hdf5))
             .with_verify_on_close(self.effective_verify_on_close())
             .with_userblock_size(self.userblock_size)
+            .with_deflate_profile(self.deflate_profile)
     }
 
     #[cfg(feature = "netcdf4")]
@@ -2946,6 +2980,7 @@ impl NcFileBuilder {
                 for filter in nc4_variable_filters(variable) {
                     dataset = dataset.filter(filter);
                 }
+                dataset = dataset.deflate_profile_opt(variable.storage.deflate_profile);
             }
 
             if self.variable_is_coordinate_scale(variable)? {

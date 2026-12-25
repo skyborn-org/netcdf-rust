@@ -14,8 +14,8 @@ use hdf5_core::{
 };
 use hdf5_writer::{
     bfloat16_datatype, complex_compound_datatype, complex_datatype, ieee_float16_datatype,
-    quantize_f32_le_in_place, quantize_f64_le_in_place, AttributeBuilder, FillTime, Hdf5Appender,
-    QuantizeConfig, QuantizeFloatType, StreamingDatasetDef, UNLIMITED,
+    quantize_f32_le_in_place, quantize_f64_le_in_place, AttributeBuilder, DeflateProfile, FillTime,
+    Hdf5Appender, QuantizeConfig, QuantizeFloatType, StreamingDatasetDef, UNLIMITED,
 };
 use netcdf_core::{
     complex_compound_component_size, NcAttrValue, NcAttribute, NcFormat, NcType, NC_FILL_DOUBLE,
@@ -26,7 +26,8 @@ use netcdf_reader::NcFile;
 use netcdf_writer::{
     compute_packing_params, compute_packing_params_f32, pack_f32_to_le_bytes, pack_f64_to_le_bytes,
     AppendVarSlice, AppendVariableSpec, CfPackingConfig, FileSpaceStrategy, Nc4Appender,
-    NcFileBuilder, NcWriteFormat, NcWriteOptions, StreamingNcSchema, StreamingNetcdfWriter,
+    NcEndianness, NcFileBuilder, NcWriteFormat, NcWriteOptions, StreamingNcSchema,
+    StreamingNetcdfWriter,
 };
 
 use crate::common::{
@@ -160,6 +161,7 @@ pub struct VarEncodingOptions {
     pub blosc_shuffle: Option<i64>,
     pub blocksize: Option<u32>,
     pub quantize: Option<QuantizeConfig>,
+    pub deflate_profile: Option<DeflateProfile>,
 }
 
 /// Extended 16-bit floating-point storage formats outside classic NetCDF-4 primitives.
@@ -250,6 +252,7 @@ struct PreparedWriteVar<'a> {
     attributes: Cow<'a, [NcAttribute]>,
     effective_chunk: Option<Vec<u64>>,
     filters: Vec<FilterDescription>,
+    deflate_profile: Option<DeflateProfile>,
     builder_quantize: Option<QuantizeConfig>,
     cf_container: Option<CfQuantContainer>,
     h5_datatype: Option<Datatype>,
@@ -879,6 +882,7 @@ fn prepare_write_var<'a>(
         attributes,
         effective_chunk,
         filters,
+        deflate_profile: enc.and_then(|e| e.deflate_profile),
         builder_quantize,
         cf_container,
         h5_datatype,
@@ -1169,6 +1173,15 @@ fn write_region_update(
     }
     drop(existing_nc);
     let mut appender = Nc4Appender::open_path(path)?;
+    for var in vars {
+        if let Some(dp) = options
+            .var_encodings
+            .get(var.name)
+            .and_then(|e| e.deflate_profile)
+        {
+            let _ = appender.set_variable_deflate_profile(var.name, dp);
+        }
+    }
     for (name, dtype, origin, shape, payload) in &staged {
         appender.write_region_bytes(name, dtype.clone(), origin, shape, payload)?;
     }
@@ -1327,6 +1340,15 @@ fn write_append_dim_update(
         .map(|(name, dtype, bytes)| AppendVarSlice::from_le_bytes(name, dtype.clone(), bytes))
         .collect();
     let mut appender = Nc4Appender::open_path(path)?;
+    for var in vars {
+        if let Some(dp) = options
+            .var_encodings
+            .get(var.name)
+            .and_then(|e| e.deflate_profile)
+        {
+            let _ = appender.set_variable_deflate_profile(var.name, dp);
+        }
+    }
     appender.append_along_dim(dim_key, count, &slices)?;
     appender.finish()?;
     Ok(WriteDatasetReport {
@@ -1424,7 +1446,21 @@ fn write_add_new_vars(
         if has_fill {
             spec.fill_time = Some(netcdf_writer::NcFillTime::IfSet);
         }
-        appender.add_variable_raw_le(&spec, Some(&eff_data))?;
+        if let Some(dp) = options
+            .var_encodings
+            .get(raw_var.name)
+            .and_then(|e| e.deflate_profile)
+        {
+            appender.add_variable_raw_le_with_deflate_profile(
+                &spec,
+                Some(&eff_data),
+                &[],
+                NcEndianness::Little,
+                Some(dp),
+            )?;
+        } else {
+            appender.add_variable_raw_le(&spec, Some(&eff_data))?;
+        }
     }
     appender.finish()?;
     Ok(WriteDatasetReport {
@@ -1533,6 +1569,9 @@ fn write_add_new_vars_filtered(
         }
         for f in &prep.filters {
             def = def.filter(f.clone());
+        }
+        if let Some(dp) = prep.deflate_profile {
+            def = def.deflate_profile(dp);
         }
         def = def.attribute(AttributeBuilder::vlen_object_references(
             "DIMENSION_LIST",
@@ -1699,6 +1738,9 @@ pub fn write_dataset_bytes_refs_ext<'a>(
                 if has_fletcher {
                     builder.set_variable_fletcher32(vid, true)?;
                 }
+            }
+            if let Some(dp) = prep.deflate_profile {
+                builder.set_variable_deflate_profile(vid, dp)?;
             }
             if let Some(qcfg) = prep.builder_quantize {
                 builder.set_variable_quantize(vid, qcfg)?;
@@ -2091,6 +2133,9 @@ fn write_nc4_sink_to_writer(
             fill_time,
             attributes: p.attributes.as_ref().to_vec(),
         });
+        if let Some(dp) = p.deflate_profile {
+            sb.set_var_deflate_profile(vidx, dp);
+        }
         if let Some(raw_fill) = &p.raw_fill_attr {
             sb.add_var_raw_attr(vidx, raw_fill.clone());
         }
@@ -2745,6 +2790,9 @@ fn write_classic_or_default_nc4(
         }
         if has_fletcher {
             schema.set_variable_fletcher32(vid, true)?;
+        }
+        if let Some(dp) = p.deflate_profile {
+            schema.set_variable_deflate_profile(vid, dp)?;
         }
         if let Some(fv) = p.fill_value_le.as_deref() {
             set_fill_value_from_le!(&mut schema, vid, &p.dtype, fv);

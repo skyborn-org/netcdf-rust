@@ -16,7 +16,9 @@ use hdf5_core::{
     FILTER_ZFP, FILTER_ZSTD,
 };
 use netcdf_core::{NcAttribute, NcType};
-use netcdf_writer::{DimensionId, NcFileBuilder, NcWriteFormat, NcWriteOptions, VariableId};
+use netcdf_writer::{
+    DeflateProfile, DimensionId, NcFileBuilder, NcWriteFormat, NcWriteOptions, VariableId,
+};
 
 const SO_SCALE_FLOAT_DSCALE: u32 = 0;
 const SO_SCALE_INT: u32 = 2;
@@ -527,6 +529,7 @@ pub struct VariableWriteSpec {
     pub blosc_shuffle: Option<i64>,
     pub blocksize: Option<u32>,
     pub fletcher32: Option<bool>,
+    pub deflate_profile: Option<DeflateProfile>,
     pub attrs: Vec<NcAttribute>,
 }
 
@@ -712,6 +715,7 @@ fn write_encoding_via_unified_pipeline(
                 blosc_shuffle: spec.blosc_shuffle,
                 blocksize: spec.blocksize,
                 quantize: None,
+                deflate_profile: spec.deflate_profile,
             },
         );
     }
@@ -837,6 +841,9 @@ fn write_encoding_with_udt_builder(
                     }
                     _ => builder.add_variable_filter(var_id, f)?,
                 }
+            }
+            if let Some(dp) = spec.deflate_profile {
+                builder.set_variable_deflate_profile(var_id, dp)?;
             }
         }
         write_builder_var_bytes_le(&mut builder, var_id, &spec.dtype, &spec.data_le)?;

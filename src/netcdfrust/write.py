@@ -206,6 +206,26 @@ def _resolve_compression_value(var_name: str, compression_raw: Any) -> Any:
     return compression_raw
 
 
+def _normalize_deflate_profile_value(var_name: str, raw_val: Any) -> str | None:
+    if raw_val is None:
+        return None
+    if hasattr(raw_val, "name") and hasattr(raw_val, "effective_level"):
+        norm = str(raw_val.name).strip().lower()
+    elif isinstance(raw_val, str):
+        norm = raw_val.strip().lower()
+    else:
+        raise ValueError(
+            f"variable {var_name!r} invalid deflate_profile {raw_val!r}; "
+            "expected 'balanced', 'fast', or 'compact'"
+        )
+    if norm not in {"balanced", "fast", "compact"}:
+        raise ValueError(
+            f"variable {var_name!r} invalid deflate_profile {raw_val!r}; "
+            "expected 'balanced', 'fast', or 'compact'"
+        )
+    return norm
+
+
 def _normalize_compression_encoding(var_name: str, raw: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize h5netcdf-style and ``compression=`` encoding keys with conflict checking."""
     active_flags = [k for k in _H5_BOOL_COMPRESSION_KEYS if bool(raw.get(k, False))]
@@ -272,6 +292,7 @@ def _normalize_compression_encoding(var_name: str, raw: Mapping[str, Any]) -> di
     fletcher32 = bool(fletcher32_opt) if fletcher32_opt is not None else False
     shuffle_opt = bool(raw["shuffle"]) if raw.get("shuffle") is not None else None
     shuffle = bool(shuffle_opt) if shuffle_opt is not None else False
+    deflate_profile = _normalize_deflate_profile_value(var_name, raw.get("deflate_profile"))
     uses_h5_shuffle = (
         deflate_level is not None
         or fletcher32
@@ -283,6 +304,7 @@ def _normalize_compression_encoding(var_name: str, raw: Mapping[str, Any]) -> di
     return {
         "zlib": zlib_out,
         "deflate_level": deflate_level,
+        "deflate_profile": deflate_profile,
         "compression": extra_comp,
         "complevel": extra_complevel,
         "blosc_shuffle": blosc_shuffle,
@@ -438,6 +460,7 @@ def _extract_encoding_from_raw(
         "chunksizes": chunks_list,
         "zlib": zlib,
         "deflate_level": deflate_level,
+        "deflate_profile": comp["deflate_profile"],
         "complevel": complevel,
         "shuffle": shuffle,
         "shuffle_opt": comp["shuffle_opt"],
@@ -673,6 +696,7 @@ _STORAGE_ENC_KEYS: frozenset[str] = frozenset(
         "blosc",
         "complevel",
         "blosc_clevel",
+        "deflate_profile",
         "shuffle",
         "fletcher32",
         "compression",
@@ -1175,6 +1199,7 @@ def _add_nc4_editor_variable(
         blosc_shuffle=storage.get("blosc_shuffle"),
         blocksize=storage.get("blocksize"),
         endian=endian,
+        deflate_profile=storage.get("deflate_profile"),
     )
 
 
@@ -1525,6 +1550,7 @@ def _collect_dataset_payload(
                     "chunksizes": enc["chunksizes"],
                     "zlib": enc["zlib"],
                     "deflate_level": enc["deflate_level"],
+                    "deflate_profile": enc["deflate_profile"],
                     "complevel": enc["complevel"],
                     "shuffle": enc["shuffle"],
                     "shuffle_opt": enc["shuffle_opt"],
@@ -1585,6 +1611,7 @@ def _collect_dataset_payload(
                 "chunksizes": enc["chunksizes"],
                 "zlib": enc["zlib"],
                 "deflate_level": enc["deflate_level"],
+                "deflate_profile": enc["deflate_profile"],
                 "complevel": enc["complevel"],
                 "shuffle": enc["shuffle"],
                 "shuffle_opt": enc["shuffle_opt"],
@@ -1662,6 +1689,7 @@ def _build_compat_var_spec(
     blocksize: int | None,
     endian: str | None,
     attrs: list[tuple[str, str | None, Any]],
+    deflate_profile: str | None = None,
 ) -> dict[str, Any]:
     return {
         "name": name,
@@ -1670,6 +1698,7 @@ def _build_compat_var_spec(
         "data": data,
         "chunks": chunks,
         "deflate_level": deflate_level,
+        "deflate_profile": deflate_profile,
         "shuffle": shuffle,
         "fletcher32": fletcher32,
         "no_fill": no_fill,
@@ -1791,6 +1820,7 @@ def _pack_and_build_compat_var_spec(
         blocksize=vs["blocksize"],
         endian=vs["byte_order"],
         attrs=attr_tuples,
+        deflate_profile=vs.get("deflate_profile"),
     )
 
 
@@ -2594,6 +2624,7 @@ def _stream_into_nc4_editor_from_base(
                 "chunksizes": enc["chunksizes"],
                 "zlib": enc["zlib"],
                 "deflate_level": enc["deflate_level"],
+                "deflate_profile": enc["deflate_profile"],
                 "complevel": enc["complevel"],
                 "shuffle": enc["shuffle"],
                 "fletcher32": enc["fletcher32"],
@@ -2761,6 +2792,7 @@ def _execute_streaming_write(
                 "dtype": item["dtype"],
                 "chunksizes": enc["chunksizes"],
                 "deflate_level": enc["deflate_level"],
+                "deflate_profile": enc["deflate_profile"],
                 "shuffle": enc["shuffle"],
                 "fletcher32": enc["fletcher32"],
                 "compression": enc["compression"],
@@ -2847,6 +2879,7 @@ def _execute_write_materialized_fallback(
                 "chunksizes": enc["chunksizes"],
                 "zlib": enc["zlib"],
                 "deflate_level": enc["deflate_level"],
+                "deflate_profile": enc["deflate_profile"],
                 "complevel": enc["complevel"],
                 "shuffle": enc["shuffle"],
                 "shuffle_opt": enc["shuffle_opt"],
@@ -3330,6 +3363,9 @@ def to_netcdf(
     (``compute=False``), cloud-optimized paged layout (``cloud_optimized=True`` /
     ``file_space_page_size=...``), planner-governed streaming writes
     (``max_mem_bytes=...``), CF linear integer packing via ``encoding=``,
+    DEFLATE effort profiles via per-variable ``encoding[var]["deflate_profile"]``
+    (``"balanced"`` [default], ``"fast"``, or ``"compact"``; defaults ``complevel=4`` when
+    unspecified while preserving user-specified HDF5 ``complevel`` metadata),
     strict archival conformance (``profile="archival_nc4_classic"``,
     ``verify_on_close=True``), and incremental ``append_dim`` / ``region`` updates
     on existing NetCDF-4 files.

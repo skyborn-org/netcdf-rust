@@ -489,6 +489,7 @@ fn write_dataset_append_handles_packing_and_szip_validation() {
         blosc_shuffle: None,
         blocksize: Some(16),
         fletcher32: None,
+        deflate_profile: None,
         attrs: Vec::new(),
     };
     write_netcdf_with_encoding(

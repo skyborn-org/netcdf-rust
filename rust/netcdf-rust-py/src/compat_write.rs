@@ -14,15 +14,17 @@ use netcdf_ops::parse_compression_spec;
 use netcdf_ops::unique_temp_path;
 use netcdf_ops::writer::{
     quantize_slab_le_in_place, replace_file_with_retry, AppendVarSlice, AppendVariableSpec,
-    AtomicReplacePolicy, DimensionId, H5FilterDescription, LinkBuilder, Nc4Appender, Nc4SwmrWriter,
-    NcArchivalProfile, NcEndianness, NcFileBuilder, NcFillMode, NcWriteFormat, NcWriteOptions,
-    QuantizeConfig, QuantizeFloatType, QuantizeMode, VariableId, H5_FILTER_DEFLATE, H5_FILTER_SZIP,
+    AtomicReplacePolicy, DeflateProfile, DimensionId, H5FilterDescription, LinkBuilder,
+    Nc4Appender, Nc4SwmrWriter, NcArchivalProfile, NcEndianness, NcFileBuilder, NcFillMode,
+    NcWriteFormat, NcWriteOptions, QuantizeConfig, QuantizeFloatType, QuantizeMode, VariableId,
+    H5_FILTER_DEFLATE, H5_FILTER_SZIP,
 };
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
 use crate::exceptions::{guard_err_to_py, io_err_to_py};
+use crate::filters::parse_deflate_profile_opt;
 use crate::ops::{
     extract_byte_payload, extract_untagged_attr_value, parse_nc_type_name, PyBytePayload,
 };
@@ -702,6 +704,7 @@ fn add_variable_from_dict(
         .filter(|o| !o.is_none())
         .map(|o| o.extract::<Vec<(u16, Vec<u32>)>>())
         .transpose()?;
+    let deflate_profile = parse_deflate_profile_opt(vd.get_item("deflate_profile")?.as_ref())?;
     let (eff_shuffle, eff_deflate, eff_fletcher32, extra_filters) = resolve_variable_filters(
         compression.as_deref(),
         complevel,
@@ -714,6 +717,11 @@ fn add_variable_from_dict(
         raw_extra_filters,
         nc_type_filter_elem_size(&dtype),
     )?;
+    if let Some(dp) = deflate_profile {
+        builder
+            .set_variable_deflate_profile(vid, dp)
+            .map_err(writer_err_to_py)?;
+    }
     if let Some(level) = eff_deflate {
         builder
             .set_variable_deflate(vid, Some(level), eff_shuffle)
@@ -878,6 +886,10 @@ fn write_nc_dataset_spec<'py>(
                 populated_groups.insert(gkey.to_string());
             }
         }
+    }
+
+    if let Some(dp) = parse_deflate_profile_opt(spec.get_item("deflate_profile")?.as_ref())? {
+        builder.set_deflate_profile(dp);
     }
 
     if let Some(vars_obj) = spec.get_item("vars")?.filter(|o| !o.is_none()) {
@@ -1454,6 +1466,7 @@ impl Nc4Editor {
         blosc_shuffle=None,
         blocksize=None,
         endian=None,
+        deflate_profile=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
@@ -1480,9 +1493,12 @@ impl Nc4Editor {
         blosc_shuffle: Option<i64>,
         blocksize: Option<u32>,
         endian: Option<&str>,
+        deflate_profile: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
         let dtype = parse_dtype_spec(dtype_spec)?;
         let endianness = parse_endianness(endian)?;
+        let parsed_deflate_profile: Option<DeflateProfile> =
+            parse_deflate_profile_opt(deflate_profile)?;
         let (eff_shuffle, eff_deflate, eff_fletcher32, extra_filters) = resolve_variable_filters(
             compression,
             complevel,
@@ -1561,8 +1577,14 @@ impl Nc4Editor {
         let qkey = name.trim_matches('/').to_string();
         let init_slice = init_bytes.as_ref().map(PyBytePayload::as_slice);
         self.with_editor_detached(py, move |app, quantized| {
-            app.add_variable_raw_le_with_options(&spec, init_slice, &extra_filters, endianness)
-                .map_err(writer_err_to_py)?;
+            app.add_variable_raw_le_with_deflate_profile(
+                &spec,
+                init_slice,
+                &extra_filters,
+                endianness,
+                parsed_deflate_profile,
+            )
+            .map_err(writer_err_to_py)?;
             if let Some(st) = qstate {
                 quantized.insert(qkey, st);
             }
