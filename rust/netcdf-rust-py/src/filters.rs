@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use netcdf_ops::writer::DeflateProfile;
 use netcdf_reader::{
     registered_filter_name, FilterDescription, FilterRegistry as RsFilterRegistry,
 };
@@ -142,7 +143,91 @@ impl FilterRegistry {
     }
 }
 
+/// Deflate compression profile mapping user-requested `complevel` (`0..=9`)
+/// to internal `zlib-rs` compression effort while preserving HDF5 metadata.
+#[pyclass(
+    frozen,
+    eq,
+    name = "DeflateProfile",
+    module = "netcdfrust._netcdfrust_rs",
+    from_py_object
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PyDeflateProfile(pub(crate) DeflateProfile);
+
+#[pymethods]
+impl PyDeflateProfile {
+    #[staticmethod]
+    fn balanced() -> Self {
+        Self(DeflateProfile::Balanced)
+    }
+
+    #[staticmethod]
+    fn fast() -> Self {
+        Self(DeflateProfile::Fast)
+    }
+
+    #[staticmethod]
+    fn compact() -> Self {
+        Self(DeflateProfile::Compact)
+    }
+
+    #[new]
+    #[pyo3(signature = (name="balanced"))]
+    fn new(name: &str) -> PyResult<Self> {
+        DeflateProfile::parse(name)
+            .map(Self)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    #[getter]
+    fn name(&self) -> &'static str {
+        self.0.as_str()
+    }
+
+    fn level_map(&self) -> [u32; 10] {
+        self.0.level_map().map(u32::from)
+    }
+
+    fn effective_level(&self, requested: u32) -> PyResult<u32> {
+        self.0
+            .effective_level(requested)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    fn __repr__(&self) -> String {
+        format!("DeflateProfile({:?})", self.0.as_str())
+    }
+
+    fn __str__(&self) -> &'static str {
+        self.0.as_str()
+    }
+}
+
+pub(crate) fn parse_deflate_profile_opt(
+    obj: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<DeflateProfile>> {
+    let Some(val) = obj else {
+        return Ok(None);
+    };
+    if val.is_none() {
+        return Ok(None);
+    }
+    if let Ok(p) = val.extract::<PyRef<'_, PyDeflateProfile>>() {
+        return Ok(Some(p.0));
+    }
+    if let Ok(s) = val.extract::<String>() {
+        return DeflateProfile::parse(&s)
+            .map(Some)
+            .map_err(|e| PyValueError::new_err(e.to_string()));
+    }
+    Err(PyTypeError::new_err(
+        "deflate_profile must be 'balanced', 'fast', 'compact', or DeflateProfile",
+    ))
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<FilterRegistry>()?;
+    m.add_class::<PyDeflateProfile>()?;
     Ok(())
 }

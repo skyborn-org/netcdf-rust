@@ -29,7 +29,9 @@ use hdf5_reader::superblock::Superblock;
 use hdf5_reader::{Hdf5File, OpenOptions as ReaderOpenOptions};
 use io_guard::{FileLockingMode, WriterGuards};
 
-use crate::filters::{encode_chunks_batched, reverse_write_filters, CompressionBatchConfig};
+use crate::filters::{
+    encode_chunks_batched, reverse_write_filters, CompressionBatchConfig, DeflateProfile,
+};
 use crate::free_space::{FreeSpaceConfig, FreeSpaceList};
 use crate::streaming::{fill_slice_in_place, make_fill_buffer, StreamingDatasetDef};
 use crate::{
@@ -95,6 +97,8 @@ pub struct AppenderOptions {
     pub archival_profile: Option<crate::ArchivalProfile>,
     /// Verify superblock, object-header, and Fletcher-32 checksums on [`Hdf5Appender::finish_verified`].
     pub verify_on_close: bool,
+    /// Default [`DeflateProfile`] governing `FILTER_DEFLATE` encoding effort.
+    pub deflate_profile: DeflateProfile,
 }
 
 impl Default for AppenderOptions {
@@ -108,6 +112,7 @@ impl Default for AppenderOptions {
             max_reader_snapshot_bytes: DEFAULT_MAX_READER_SNAPSHOT_BYTES,
             archival_profile: None,
             verify_on_close: false,
+            deflate_profile: DeflateProfile::Balanced,
         }
     }
 }
@@ -433,6 +438,7 @@ pub struct Hdf5Appender<F: Read + Write + Seek> {
     swmr_active: bool,
     swmr_deferred_frees: Vec<(u64, u64)>,
     reader_state: ReaderState<F>,
+    dataset_deflate_profiles: BTreeMap<String, DeflateProfile>,
 }
 
 impl Hdf5Appender<File> {
@@ -615,6 +621,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 swmr_active: false,
                 swmr_deferred_frees: Vec::new(),
                 reader_state,
+                dataset_deflate_profiles: BTreeMap::new(),
             });
         }
 
@@ -654,7 +661,45 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             swmr_active: false,
             swmr_deferred_frees: Vec::new(),
             reader_state,
+            dataset_deflate_profiles: BTreeMap::new(),
         })
+    }
+
+    /// Return the default [`DeflateProfile`] configured on this appender.
+    pub fn deflate_profile(&self) -> DeflateProfile {
+        self.options.deflate_profile
+    }
+
+    /// Update the default [`DeflateProfile`] used for subsequent chunk writes.
+    pub fn set_deflate_profile(&mut self, profile: DeflateProfile) {
+        self.options.deflate_profile = profile;
+        self.options.batch_config.deflate_profile = profile;
+    }
+
+    /// Override the [`DeflateProfile`] for a single dataset path.
+    pub fn set_dataset_deflate_profile(&mut self, path: &str, profile: DeflateProfile) {
+        self.dataset_deflate_profiles
+            .insert(normalize_path(path), profile);
+    }
+
+    fn dataset_deflate_profile(&self, normalized_key: &str) -> DeflateProfile {
+        self.dataset_deflate_profiles
+            .get(normalized_key)
+            .copied()
+            .unwrap_or(self.options.deflate_profile)
+    }
+
+    fn batch_config_for(&self, normalized_key: &str) -> CompressionBatchConfig {
+        CompressionBatchConfig {
+            deflate_profile: self.dataset_deflate_profile(normalized_key),
+            ..self.options.batch_config
+        }
+    }
+
+    fn scratch_for(&self, normalized_key: &str) -> crate::filters::FilterScratch {
+        crate::filters::FilterScratch::with_deflate_profile(
+            self.dataset_deflate_profile(normalized_key),
+        )
     }
 
     /// Active advisory write-locking mode, if opened via a guarded file constructor.
@@ -1292,7 +1337,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         let mut pending_frees: Vec<(u64, u64)> = Vec::new();
         let slab_strides = row_major_strides(plan.slab_shape, "slab stride")?;
         let chunk_strides = row_major_strides(plan.chunk_shape, "chunk stride")?;
-        let batch_config = self.options.batch_config;
+        let batch_config = self.batch_config_for(&plan.key);
 
         let (write_filter_mask, active_filters) = effective_write_filters(plan.entry);
         self.with_mutation_guard(|this| {
@@ -1451,7 +1496,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         let slab_strides = row_major_strides(plan.slab_shape, "slab stride")?;
         let chunk_strides = row_major_strides(plan.chunk_shape, "chunk stride")?;
         let mut pending_frees = Vec::new();
-        let mut scratch = crate::filters::FilterScratch::default();
+        let mut scratch = self.scratch_for(&plan.key);
 
         let (write_filter_mask, active_filters) = effective_write_filters(plan.entry);
         let payload = if let Some(job) = full_jobs.first() {
@@ -1654,8 +1699,8 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         let slab_strides = row_major_strides(plan.slab_shape, "slab stride")?;
         let chunk_strides = row_major_strides(plan.chunk_shape, "chunk stride")?;
         let (_, active_filters) = effective_write_filters(plan.entry);
+        let mut scratch = self.scratch_for(&plan.key);
         self.with_mutation_guard(|this| {
-            let mut scratch = crate::filters::FilterScratch::default();
             for job in &full_jobs {
                 let payload = encode_full_job(
                     &mut scratch,
@@ -1829,7 +1874,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         let slab_strides = row_major_strides(plan.slab_shape, "slab stride")?;
         let chunk_strides = row_major_strides(plan.chunk_shape, "chunk stride")?;
         let mut pending_frees = Vec::new();
-        let batch_config = self.options.batch_config;
+        let batch_config = self.batch_config_for(&plan.key);
 
         let (write_filter_mask, active_filters) = effective_write_filters(plan.entry);
         self.with_mutation_guard(|this| {
@@ -2015,8 +2060,8 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         // Encode all chunks in bounded windows first and verify every touched
         // chunk already exists with matching byte length before overwriting.
         let (write_filter_mask, active_filters) = effective_write_filters(plan.entry);
+        let mut scratch = self.scratch_for(&plan.key);
         let mut writes: Vec<(u64, Vec<u8>)> = Vec::new();
-        let mut scratch = crate::filters::FilterScratch::default();
         for job in &full_jobs {
             let Some(&prev) = chunk_map.get(&job.coords) else {
                 return Err(Error::UnsupportedFeature(format!(
@@ -2113,7 +2158,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         if partial_jobs.is_empty() {
             return Ok(());
         }
-        let batch_config = self.options.batch_config;
+        let batch_config = self.batch_config_for(&plan.key);
         let window = batch_config.resolve_batch_size(plan.chunk_bytes)?;
         for slice in partial_jobs.chunks(window) {
             let mut decoded_batch = Vec::with_capacity(slice.len());
@@ -2484,7 +2529,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                         entry.info.element_size,
                         entry.info.fill_value.as_deref(),
                     )?;
-                    let mut scratch = crate::filters::FilterScratch::default();
+                    let mut scratch = self.scratch_for(&key);
                     let mut encoded = Vec::new();
                     scratch.apply_filters_into(
                         &decoded,
@@ -2617,7 +2662,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 )?;
                 let (write_filter_mask, active_filters_cow) = effective_write_filters(&entry);
                 let active_filters: Vec<FilterDescription> = active_filters_cow.into_owned();
-                let mut scratch = crate::filters::FilterScratch::default();
+                let mut scratch = self.scratch_for(&key);
                 let mut encoded = Vec::new();
                 scratch.apply_filters_into(
                     &decoded,
@@ -2746,7 +2791,8 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             self.validate_group_path_creatable(parent)?;
         }
 
-        self.with_mutation_guard(|this| {
+        let ds_deflate_profile = def.deflate_profile.unwrap_or(self.options.deflate_profile);
+        let ds_addr = self.with_mutation_guard(|this| {
             if let Some(parent) = parent_path(&key) {
                 this.ensure_group_path(parent)?;
             }
@@ -2829,6 +2875,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                                 &filters,
                                 def.fill_value.as_deref(),
                                 chunk_cursor,
+                                ds_deflate_profile,
                             )?;
                             let data_end = checked_add_u64(
                                 chunk_cursor,
@@ -2931,10 +2978,14 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 &mut ro_reason,
             )?;
             if let Some(entry) = dummy_datasets.remove(&key) {
-                this.datasets.insert(key, entry);
+                this.datasets.insert(key.clone(), entry);
             }
             Ok(dataset_addr)
-        })
+        })?;
+        if let Some(profile) = def.deflate_profile {
+            self.dataset_deflate_profiles.insert(key, profile);
+        }
+        Ok(ds_addr)
     }
 
     /// Create a group path (and any missing intermediate groups) in place without

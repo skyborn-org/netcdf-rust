@@ -2479,8 +2479,11 @@ class Group(_AttrObject):
         quantize_mode: str | None = None,
         fill_value: Any = None,
         compression: str | None = None,
+        deflate_profile: Any = None,
         **kwargs: Any,
     ) -> Variable:
+        from .write import _normalize_deflate_profile_value
+
         _ = kwargs
         if endian not in {"native", "little", "big"}:
             raise ValueError(f"unsupported endian value {endian!r}")
@@ -2509,8 +2512,10 @@ class Group(_AttrObject):
                 quantize_mode=quantize_mode,
                 fill_value=fill_value,
                 compression=compression,
+                deflate_profile=deflate_profile,
                 **kwargs,
             )
+        eff_deflate_profile = _normalize_deflate_profile_value(varname, deflate_profile)
         if varname in self.variables:
             raise RuntimeError(f"NetCDF: String match to name in use: {varname!r}")
         dim_tuple = (dimensions,) if isinstance(dimensions, str) else tuple(dimensions)
@@ -2552,6 +2557,7 @@ class Group(_AttrObject):
             "dtype_spec": dtype_spec,
             "chunks": eff_chunks,
             "deflate_level": eff_deflate,
+            "deflate_profile": eff_deflate_profile,
             "shuffle": eff_shuffle,
             "fletcher32": bool(fletcher32),
             "no_fill": no_fill,
@@ -2637,6 +2643,7 @@ class Group(_AttrObject):
                 blosc_shuffle=write_spec["blosc_shuffle"],
                 blocksize=write_spec["blocksize"],
                 endian=endian,
+                deflate_profile=eff_deflate_profile,
             )
         if write_spec["quantize_digits"] is not None:
             q_mode_key = (quantize_mode or "bitgroom").strip().lower()
@@ -2971,6 +2978,7 @@ class Group(_AttrObject):
                     "data": data_payload,
                     "chunks": spec.get("chunks"),
                     "deflate_level": spec.get("deflate_level"),
+                    "deflate_profile": spec.get("deflate_profile"),
                     "shuffle": spec.get("shuffle"),
                     "fletcher32": spec.get("fletcher32"),
                     "no_fill": spec.get("no_fill"),
