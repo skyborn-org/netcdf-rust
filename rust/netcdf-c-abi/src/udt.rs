@@ -112,7 +112,7 @@ pub(crate) fn mark_type_in_use(guard: &mut WriteSession, typeid: c_int) {
     }
 }
 
-fn c_udt_size(dtype: &NcType) -> Result<usize, c_int> {
+pub(crate) fn c_udt_size(dtype: &NcType) -> Result<usize, c_int> {
     match dtype {
         NcType::VLen { .. } => Ok(std::mem::size_of::<nc_vlen_t>()),
         NcType::String => Ok(std::mem::size_of::<*mut c_char>()),
@@ -1758,7 +1758,7 @@ fn decode_nc_value_to_c_bytes(dtype: &NcType, val: &NcValue, dst: &mut [u8]) -> 
     }
 }
 
-fn decode_c_bytes_to_nc_value(dtype: &NcType, src: &[u8]) -> Result<NcValue, c_int> {
+pub(crate) fn decode_c_bytes_to_nc_value(dtype: &NcType, src: &[u8]) -> Result<NcValue, c_int> {
     macro_rules! read_prim {
         ($t:ty, $n:expr, $var:ident) => {{
             if src.len() < $n {
@@ -2396,9 +2396,18 @@ pub unsafe extern "C" fn nc_put_att(
                         &src[i * elem_c..(i + 1) * elem_c],
                     )?);
                 }
-                let attr_val = NcAttrValue::UserDefined { dtype, values };
+                let attr_val = NcAttrValue::UserDefined {
+                    dtype: dtype.clone(),
+                    values,
+                };
                 if att_name == "_FillValue" && varid != NC_GLOBAL {
                     let slot = guard.var_slot(gid, varid)?;
+                    if guard.vars[slot].has_written_data {
+                        return Err(NC_EINVAL);
+                    }
+                    if guard.vars[slot].dtype != dtype {
+                        return Err(NC_EBADTYPE);
+                    }
                     if len != 1 {
                         return Err(NC_EINVAL);
                     }

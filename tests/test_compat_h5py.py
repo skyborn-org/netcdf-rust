@@ -12,6 +12,7 @@ import threading
 import numpy as np
 import pytest
 
+import netcdfrust
 from netcdfrust import ResourceLimitError, SecurityLimits
 from netcdfrust.compat import h5py
 
@@ -813,6 +814,91 @@ def test_h5py_shrink_resize_and_reextend(tmp_path: pathlib.Path) -> None:
         assert d[:].shape == (0, 3)
         d.resize((2, 3))
         np.testing.assert_array_equal(d[:], np.full((2, 3), -77, dtype=np.int32))
+
+
+def test_h5py_post_flush_softlink_create_dataset_and_assign_link(
+    tmp_path: pathlib.Path,
+) -> None:
+    path = tmp_path / "softlink_post_flush.h5"
+    vals_w = np.arange(4, dtype=np.float32) + 1.5
+    vals_rp = np.arange(4, dtype=np.float32) + 10.0
+
+    with h5py.File(path, "w") as f:
+        f.create_group("real_grp")
+        f["alias"] = h5py.SoftLink("/real_grp")
+        f.flush()
+        d = f.create_dataset("/alias/vec", shape=(4,), dtype="f4")
+        d[:] = vals_w
+        f["/alias/nested_link"] = h5py.SoftLink("/real_grp/vec")
+
+    with h5py.File(path, "r+") as f:
+        d2 = f.create_dataset("/alias/vec_rp", shape=(4,), dtype="f4")
+        d2[:] = vals_rp
+
+    with h5py.File(path, "r") as r:
+        np.testing.assert_array_equal(r["/real_grp/vec"][:], vals_w)
+        np.testing.assert_array_equal(r["/alias/vec"][:], vals_w)
+        np.testing.assert_array_equal(r["/real_grp/nested_link"][:], vals_w)
+        np.testing.assert_array_equal(r["/real_grp/vec_rp"][:], vals_rp)
+
+
+def test_h5py_zero_sized_fixed_dataset_write_and_netcdf_validation(
+    tmp_path: pathlib.Path,
+) -> None:
+    h5_path = tmp_path / "zero_fixed.h5"
+    with h5py.File(h5_path, "w") as f:
+        d = f.create_dataset("empty", shape=(0, 4), dtype=np.float32)
+        d_chunk = f.create_dataset(
+            "empty_chunked", shape=(0, 4), chunks=(2, 4), dtype=np.int32
+        )
+        assert d.shape == (0, 4)
+        assert d.maxshape == (0, 4)
+        assert d_chunk.shape == (0, 4)
+
+    with h5py.File(h5_path, "r") as r:
+        assert r["empty"].shape == (0, 4)
+        assert r["empty"].maxshape == (0, 4)
+        assert r["empty"][:].shape == (0, 4)
+        assert r["empty_chunked"].shape == (0, 4)
+        assert r["empty_chunked"][:].shape == (0, 4)
+
+    # NetCDF spec without HDF5 allow_zero_fixed_dims must still reject 0-sized fixed dims.
+    bad_nc_path = tmp_path / "bad_zero_fixed.nc"
+    with pytest.raises(ValueError, match="non-zero size"):
+        netcdfrust._netcdfrust_rs.write_nc_dataset_spec(
+            str(bad_nc_path),
+            {
+                "format": "NETCDF4",
+                "dims": [("bad_zero", 0, False)],
+                "attrs": [],
+                "vars": [],
+                "groups": [],
+            },
+            diskless_bytes=False,
+        )
+
+
+def test_nc4_editor_resize_coordinate_backed_dimension(tmp_path: pathlib.Path) -> None:
+    nc_path = tmp_path / "editor_resize_coord.nc"
+    with netcdfrust.Dataset(nc_path, "w") as ds:
+        ds.createDimension("time", None)
+        t = ds.createVariable("time", "f8", ("time",))
+        v = ds.createVariable("v", "f4", ("time",))
+        t[:] = np.array([0.0, 1.0, 2.0, 3.0], dtype=np.float64)
+        v[:] = np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float32)
+
+    ed = netcdfrust._netcdfrust_rs.Nc4Editor.open(str(nc_path))
+    ed.resize_dataset("time", [2])
+    ed.resize_dataset("v", [2])
+    assert ed.dimension_size("time") == 2
+    ed.close()
+
+    with netcdfrust.Dataset(nc_path, "r") as ds:
+        assert len(ds.dimensions["time"]) == 2
+        np.testing.assert_array_equal(ds.variables["time"][:], np.array([0.0, 1.0]))
+        np.testing.assert_array_equal(
+            ds.variables["v"][:], np.array([10.0, 20.0], dtype=np.float32)
+        )
 
 
 

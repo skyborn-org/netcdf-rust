@@ -20,12 +20,13 @@ use netcdf_writer::{NcWriteFormat, NcWriteOptions, StreamingNcSchema, StreamingN
 use crate::common::{
     apply_classic_fill_attr, atomic_write_file, build_canonical_filters, check_chunk_nonzero,
     checked_product_u64, classic_write_slab_bytes, collect_groups, default_fill_bytes_le,
-    extract_fill_bytes_le, for_each_box_row, format_label, increment_coords, is_classic_format,
-    is_coord_var, is_little_endian_datatype, is_nc4_write_format, join_path,
-    maybe_append_history_attr, nc_format_to_write, nc_type_to_h5, normalize_rel_path,
-    path_basename, read_var_all_bytes_le, read_var_slab_bytes_le, resolve_dim_path_in_ancestors,
-    resolve_h5_dataset, resolve_target_nc_format, schema_add_variable, slice_for_box,
-    split_parent_leaf, validate_attr_for_format, validate_dtype_for_format, ClassicFormatVar,
+    extract_fill_bytes_le, filters_embed_chunk_dims, for_each_box_row, format_label,
+    increment_coords, is_classic_format, is_coord_var, is_little_endian_datatype,
+    is_nc4_write_format, join_path, maybe_append_history_attr, nc_format_to_write, nc_type_to_h5,
+    normalize_rel_path, path_basename, read_var_all_bytes_le, read_var_slab_bytes_le,
+    refresh_filters_for_chunk_shape, resolve_dim_path_in_ancestors, resolve_h5_dataset,
+    resolve_target_nc_format, schema_add_variable, slice_for_box, split_parent_leaf,
+    validate_attr_for_format, validate_dtype_for_format, ClassicFormatVar,
 };
 use crate::nc4_sink::{Nc4SinkBuilder, SinkVar};
 use crate::telemetry::{log_message, LogLevel};
@@ -706,7 +707,9 @@ fn concat_netcdf_inner(
                 .position(|dn| dn == &opts.dim || split_parent_leaf(dn).1 == opts.dim);
             let raw_ok = le_ok
                 && match (&cs, opts.mode, agg_axis) {
-                    (Some(_), ConcatMode::NewDim, _) => true,
+                    (Some(_), ConcatMode::NewDim, _) => {
+                        is_coord_var(&lv.var) || !filters_embed_chunk_dims(&filters)
+                    }
                     (Some(c), ConcatMode::Record, Some(0)) => {
                         inputs.len() == 1 || first_dim_len_for(&lv.var, 0) % c[0] == 0
                     }
@@ -824,7 +827,9 @@ fn concat_netcdf_inner(
                         let last_file = file_pos + 1 == inputs.len();
                         last_file || first_dim_len_for(&lv.var, 0) % c[0] == 0
                     }
-                    (Some(_), ConcatMode::NewDim, _) => true,
+                    (Some(_), ConcatMode::NewDim, _) => {
+                        is_coord_var(&lv.var) || !filters_embed_chunk_dims(&filters)
+                    }
                     (Some(_), ConcatMode::Record, None) => true,
                     _ => false,
                 };
@@ -1155,10 +1160,15 @@ fn concat_nc4(
             let elem_sz = lv.var.dtype.size().unwrap_or(1);
             let fill_value = extract_fill_bytes_le(&lv.var.attributes, &lv.var.dtype, elem_sz)
                 .or_else(|| default_fill_bytes_le(&lv.var.dtype));
-            let filters = per_var_filters
+            let base_filters = per_var_filters
                 .get(&lv.rel_path)
                 .cloned()
                 .unwrap_or_default();
+            let filters = if opts.mode == ConcatMode::NewDim && agg_axis.is_some() {
+                refresh_filters_for_chunk_shape(&base_filters, chunk_shape.as_deref(), elem_sz)?
+            } else {
+                base_filters
+            };
             let raw_ok = per_var_raw_ok.get(&lv.rel_path).copied().unwrap_or(false);
             let datatype = nc_type_to_h5(&lv.var.dtype)?;
             sink_builder.add_var(SinkVar {
@@ -2022,9 +2032,12 @@ fn convert_netcdf_inner(
         } else {
             override_cs.or_else(|| src_cs.clone())
         };
-        let out_fl = if is_scalar { Vec::new() } else { candidate_fl };
+        let mut out_fl = if is_scalar { Vec::new() } else { candidate_fl };
         if is_nc4_write_format(opts.kind) && !is_scalar && out_cs.is_none() && !out_fl.is_empty() {
             out_cs = Some(var_shape.iter().map(|&s| s.clamp(1, 64)).collect());
+        }
+        if !is_scalar && out_cs != src_cs {
+            out_fl = refresh_filters_for_chunk_shape(&out_fl, out_cs.as_deref(), elem_sz)?;
         }
         let le_ok = h5
             .and_then(|f| resolve_h5_dataset(f, &lv.rel_path).ok())

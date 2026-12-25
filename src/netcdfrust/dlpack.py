@@ -1335,10 +1335,11 @@ def _execute_cuda_transfer(
                 order=order,
             )
 
+    norm_sel = _normalize_selections(selections, plan.dataset_shape) if selections is not None else None
     cpu_tensor = handle.read_tensor(
         var_name,
         group_path=eff_group,
-        selections=selections,
+        selections=norm_sel,
         order=order,
         read_only=read_only,
     )
@@ -1370,6 +1371,27 @@ def _resolve_device_and_handle(
     return eff_device, handle, eff_group
 
 
+def _normalize_handle_selections(
+    handle: Any,
+    source: Any,
+    var_name: str,
+    eff_group: str | None,
+    selections: list[tuple[bool, int, int, int]] | None,
+) -> list[tuple[bool, int, int, int]] | None:
+    if selections is None:
+        return None
+    if hasattr(handle, "variable_manifest"):
+        manifest = handle.variable_manifest(var_name, group_path=eff_group)
+        dataset_shape = tuple(int(d) for d in manifest.get("dataset_shape", ()))
+        return _normalize_selections(selections, dataset_shape)
+    vars_map = getattr(source, "variables", None)
+    if isinstance(vars_map, Mapping) and var_name in vars_map:
+        shape = getattr(vars_map[var_name], "shape", None)
+        if shape is not None:
+            return _normalize_selections(selections, tuple(int(d) for d in shape))
+    return selections
+
+
 def read_tensor(
     source: Any,
     var_name: str,
@@ -1387,10 +1409,13 @@ def read_tensor(
         source, group, device, staging_config
     )
     if eff_device == (K_DL_CPU, 0):
+        norm_sel = _normalize_handle_selections(
+            handle, source, var_name, eff_group, selections
+        )
         return handle.read_tensor(
             var_name,
             group_path=eff_group,
-            selections=selections,
+            selections=norm_sel,
             order=order,
             read_only=read_only,
         )
@@ -1448,10 +1473,13 @@ def read_dlpack(
         source, group, device, staging_config
     )
     if eff_device == (K_DL_CPU, 0):
+        norm_sel = _normalize_handle_selections(
+            handle, source, var_name, eff_group, selections
+        )
         return handle.read_dlpack(
             var_name,
             group_path=eff_group,
-            selections=selections,
+            selections=norm_sel,
             order=order,
             read_only=read_only,
             max_version=max_version,

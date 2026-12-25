@@ -6,6 +6,7 @@ import datetime as _dt
 import importlib
 import itertools
 import math
+import numbers
 import os
 from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from typing import Any
@@ -168,6 +169,42 @@ def _encode_fill_value_le(
 
 _H5_BOOL_COMPRESSION_KEYS: tuple[str, ...] = ("zlib", "zstd", "bzip2", "szip", "blosc")
 
+_NUMERIC_COMPRESSION_ID_MAP: dict[int, str] = {
+    1: "deflate",
+    4: "szip",
+    5: "nbit",
+    6: "scaleoffset",
+    307: "bzip2",
+    32000: "lzf",
+    32001: "blosc",
+    32004: "lz4",
+    32008: "bitshuffle",
+    32011: "fcidecomp",
+    32013: "zfp",
+    32015: "zstd",
+    32017: "sz",
+    32018: "fcidecomp",
+    32024: "sz3",
+    32026: "blosc2",
+}
+
+
+def _resolve_compression_value(var_name: str, compression_raw: Any) -> Any:
+    if compression_raw is None:
+        return None
+    if isinstance(compression_raw, bool):
+        raise ValueError(
+            f"variable {var_name!r} invalid boolean compression={compression_raw!r}"
+        )
+    if isinstance(compression_raw, numbers.Integral):
+        mapped = _NUMERIC_COMPRESSION_ID_MAP.get(int(compression_raw))
+        if mapped is None:
+            raise ValueError(
+                f"variable {var_name!r} unsupported numeric HDF5 compression filter id {compression_raw}"
+            )
+        return mapped
+    return compression_raw
+
 
 def _normalize_compression_encoding(var_name: str, raw: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize h5netcdf-style and ``compression=`` encoding keys with conflict checking."""
@@ -176,7 +213,7 @@ def _normalize_compression_encoding(var_name: str, raw: Mapping[str, Any]) -> di
         raise ValueError(
             f"variable {var_name!r} specifies conflicting compression flags: {active_flags!r}"
         )
-    compression_raw = raw.get("compression")
+    compression_raw = _resolve_compression_value(var_name, raw.get("compression"))
     comp_norm = str(compression_raw).strip().lower() if compression_raw is not None else None
     eff_comp: Any = None
     if comp_norm in {"", "none"}:

@@ -505,7 +505,11 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
     /// Snapshot the current backing NetCDF-4 file bytes without consuming `self`.
     pub fn read_file_bytes(&mut self) -> Result<Vec<u8>> {
         self.h5.sync().map_err(hdf5_error_to_unsupported)?;
-        let buf_len = self.h5.current_eof();
+        let buf_len = self
+            .h5
+            .base_address()
+            .checked_add(self.h5.current_eof())
+            .ok_or_else(|| Error::InvalidDefinition("NetCDF-4 file length overflow".into()))?;
         let mut out = vec![
             0u8;
             usize::try_from(buf_len).map_err(|_| {
@@ -513,7 +517,7 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
             })?
         ];
         self.h5
-            .read_raw_range(0, &mut out)
+            .read_physical_range(0, &mut out)
             .map_err(hdf5_error_to_unsupported)?;
         Ok(out)
     }
@@ -1512,7 +1516,8 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
     }
 
     /// Resize a chunked variable in place (grow or shrink within `max_shape`),
-    /// syncing unshared dimension scales so reopened readers observe the new shape.
+    /// recomputing affected dimension extents across referencing variables and
+    /// syncing hidden dimension scales so reopened readers observe the new shape.
     pub fn resize_dataset_shape(&mut self, name: &str, new_shape: &[u64]) -> Result<()> {
         let var_key = validate_path_name(name.to_string(), "variable")?;
         let h5_key = self.h5_path_for(&var_key).to_string();
@@ -1523,15 +1528,29 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         self.h5
             .resize_dataset_shape(&h5_key, new_shape)
             .map_err(hdf5_error_to_unsupported)?;
-        for (dname, &new_dim) in dnames.iter().zip(new_shape) {
-            let shared = self
-                .var_dims
-                .iter()
-                .any(|(other_v, other_dims)| other_v != &var_key && other_dims.contains(dname));
-            if shared {
+        let mut seen_dims = BTreeSet::new();
+        for dname in dnames {
+            if !seen_dims.insert(dname.clone()) {
                 continue;
             }
-            let scale_info = if let Some(dim) = self.dims.get_mut(dname) {
+            let mut max_extent: Option<u64> = None;
+            for (vkey, vdnames) in &self.var_dims {
+                let vh5 = self.h5_path_for(vkey);
+                let Some(info) = self.h5.dataset_info(vh5) else {
+                    continue;
+                };
+                for (axis, vd) in vdnames.iter().enumerate() {
+                    if vd == &dname {
+                        if let Some(&ext) = info.shape.get(axis) {
+                            max_extent = Some(max_extent.map_or(ext, |m| m.max(ext)));
+                        }
+                    }
+                }
+            }
+            let Some(new_dim) = max_extent else {
+                continue;
+            };
+            let scale_info = if let Some(dim) = self.dims.get_mut(&dname) {
                 dim.size = new_dim;
                 (!dim.is_coordinate_var).then(|| dim.scale_path.clone())
             } else {
@@ -1539,9 +1558,15 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
             };
             if let Some(scale_path) = scale_info {
                 if scale_path != h5_key {
-                    self.h5
-                        .resize_dataset_shape(&scale_path, &[new_dim])
-                        .map_err(hdf5_error_to_unsupported)?;
+                    let cur_scale_size = self
+                        .h5
+                        .dataset_info(&scale_path)
+                        .and_then(|i| i.shape.first().copied());
+                    if cur_scale_size != Some(new_dim) {
+                        self.h5
+                            .resize_dataset_shape(&scale_path, &[new_dim])
+                            .map_err(hdf5_error_to_unsupported)?;
+                    }
                 }
             }
         }
