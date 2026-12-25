@@ -239,6 +239,31 @@ fn apply_fill_from_attr_value(
             guard.record_synced_fill_attr(slot, attr_val);
             Ok(())
         }
+        NcAttrValue::UserDefined {
+            dtype: ref attr_dt,
+            ref values,
+        } => {
+            if values.len() != 1 {
+                return Err(NC_EINVAL);
+            }
+            if !matches!(
+                attr_dt,
+                NcType::Enum { .. }
+                    | NcType::Compound { .. }
+                    | NcType::Opaque { .. }
+                    | NcType::Array { .. }
+            ) || *attr_dt != guard.vars[slot].dtype
+            {
+                return Err(NC_EBADTYPE);
+            }
+            let builder_id = guard.vars[slot].builder_id;
+            guard
+                .builder
+                .set_variable_attribute(builder_id, "_FillValue", attr_val.clone())
+                .map_err(|e| map_writer_error(&e))?;
+            guard.record_synced_fill_attr(slot, attr_val);
+            Ok(())
+        }
         _ => Err(NC_EINVAL),
     }
 }
@@ -361,7 +386,7 @@ fn attr_value_nc_type(attr: &NcAttrValue) -> Option<NcType> {
         NcAttrValue::Doubles(_) => Some(NcType::Double),
         NcAttrValue::Chars(_) => Some(NcType::Char),
         NcAttrValue::Strings(_) => Some(NcType::String),
-        _ => None,
+        NcAttrValue::UserDefined { dtype, .. } => Some(dtype.clone()),
     }
 }
 
@@ -383,6 +408,18 @@ fn attr_value_to_pending_fill_le(attr: &NcAttrValue) -> Result<Option<Vec<u8>>, 
             if v[0].as_bytes().contains(&0) {
                 return Err(NC_EINVAL);
             }
+            return Ok(None);
+        }
+        NcAttrValue::UserDefined { dtype, values }
+            if values.len() == 1
+                && matches!(
+                    dtype,
+                    NcType::Enum { .. }
+                        | NcType::Compound { .. }
+                        | NcType::Opaque { .. }
+                        | NcType::Array { .. }
+                ) =>
+        {
             return Ok(None);
         }
         _ => return Err(NC_EINVAL),
@@ -455,6 +492,19 @@ fn decode_fill_c_void(dtype: &NcType, fill_value: *const c_void) -> Result<NcAtt
                 let inner = ptr::read_unaligned(fill_value.cast::<*const c_char>());
                 let s = read_c_str(inner)?;
                 Ok(NcAttrValue::Strings(vec![s.to_owned()]))
+            }
+            dtype @ (NcType::Enum { .. }
+            | NcType::Compound { .. }
+            | NcType::Opaque { .. }
+            | NcType::Array { .. }) => {
+                let elem_c = crate::udt::c_udt_size(dtype)?;
+                // SAFETY: caller guarantees `fill_value` holds `elem_c` readable bytes.
+                let src = std::slice::from_raw_parts(fill_value.cast::<u8>(), elem_c);
+                let val = crate::udt::decode_c_bytes_to_nc_value(dtype, src)?;
+                Ok(NcAttrValue::UserDefined {
+                    dtype: dtype.clone(),
+                    values: vec![val],
+                })
             }
             _ => Err(NC_EBADTYPE),
         }

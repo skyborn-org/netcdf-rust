@@ -1335,10 +1335,11 @@ def _execute_cuda_transfer(
                 order=order,
             )
 
+    norm_sel = _normalize_selections(selections, plan.dataset_shape) if selections is not None else None
     cpu_tensor = handle.read_tensor(
         var_name,
         group_path=eff_group,
-        selections=selections,
+        selections=norm_sel,
         order=order,
         read_only=read_only,
     )

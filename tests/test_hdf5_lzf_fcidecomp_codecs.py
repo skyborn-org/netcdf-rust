@@ -158,3 +158,34 @@ def test_fcidecomp_differential_oracle_with_hdf5plugin(tmp_path: pathlib.Path) -
     with ncr_h5py.File(path, "r") as r:
         assert r["radiance"].compression == "fcidecomp"
         np.testing.assert_array_equal(r["radiance"][:], radiance)
+
+
+def test_to_netcdf_and_datatree_accept_numeric_lzf_filter_id(
+    tmp_path: pathlib.Path,
+) -> None:
+    xr = pytest.importorskip("xarray")
+    arr = np.arange(16, dtype=np.float32).reshape(4, 4)
+    ds = xr.Dataset({"v": (("y", "x"), arr)})
+
+    nc_path = tmp_path / "num_lzf.nc"
+    ncr.to_netcdf(
+        ds,
+        nc_path,
+        encoding={"v": {"chunksizes": (2, 2), "compression": 32000}},
+    )
+    with ncr.open(nc_path) as r:
+        np.testing.assert_array_equal(r["v"][:], arr)
+
+    dt_cls = getattr(xr, "DataTree", None)
+    if dt_cls is not None:
+        from netcdfrust.mfdatatree import datatree_to_netcdf
+
+        dt = dt_cls(dataset=ds)
+        dt_path = tmp_path / "dt_num_lzf.nc"
+        datatree_to_netcdf(
+            dt,
+            dt_path,
+            encoding={"/": {"v": {"chunksizes": (2, 2), "compression": 32000}}},
+        )
+        with ncr.open_datatree(dt_path) as rdt:
+            np.testing.assert_array_equal(rdt["v"].values, arr)
