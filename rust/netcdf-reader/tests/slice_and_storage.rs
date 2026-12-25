@@ -208,3 +208,64 @@ fn classic_char_string_slice_honors_encoding() {
         vec![b"bet\0".to_vec()]
     );
 }
+
+#[cfg(feature = "netcdf4")]
+#[test]
+fn nc4_multi_var_read_and_slice_share_chunk_cache_entries() {
+    use netcdf_reader::{BatchPolicy, ReadRequest};
+
+    let bytes = include_bytes!("../../../testdata/netcdf4/nc4_compressed.nc");
+    let nc = NcFile::from_bytes(bytes).unwrap();
+    let var = nc
+        .variables()
+        .unwrap()
+        .into_iter()
+        .find(|v| !v.dimensions.is_empty())
+        .unwrap();
+    let var_name = var.name().to_string();
+    let shape = var.shape().to_vec();
+
+    // 1. Batch read populates the dataset chunk cache via decode_and_cache_raw_chunk;
+    //    subsequent variable slice read must hit those entries without re-decoding.
+    nc.set_var_chunk_cache(&var_name, 8 * 1024 * 1024, 1021, 0.25)
+        .unwrap();
+    let batched = nc
+        .read_batch(&[ReadRequest::full(&var_name)], BatchPolicy::default())
+        .unwrap();
+    assert_eq!(batched.len(), 1);
+    let after_batch = nc.var_chunk_cache_stats(&var_name).unwrap().unwrap();
+    assert!(after_batch.entries > 0);
+    assert_eq!(after_batch.misses, 0);
+
+    let sel = NcSliceInfo {
+        selections: shape
+            .iter()
+            .map(|&d| NcSliceInfoElem::Slice {
+                start: 0,
+                end: d,
+                step: 1,
+            })
+            .collect(),
+    };
+    let sliced = nc.read_variable_slice_as_f64(&var_name, &sel).unwrap();
+    assert_eq!(sliced.len(), shape.iter().product::<u64>() as usize);
+    let after_slice = nc.var_chunk_cache_stats(&var_name).unwrap().unwrap();
+    assert_eq!(
+        after_slice.misses, after_batch.misses,
+        "slice read must hit chunks cached by batch reader"
+    );
+    assert!(after_slice.hits > after_batch.hits);
+
+    // 2. Reverse direction: slice read populates the cache; batch lookup_cached_chunk must hit.
+    nc.set_var_chunk_cache(&var_name, 8 * 1024 * 1024, 1021, 0.25)
+        .unwrap();
+    let _ = nc.read_variable_slice_as_f64(&var_name, &sel).unwrap();
+    let after_first_slice = nc.var_chunk_cache_stats(&var_name).unwrap().unwrap();
+    assert!(after_first_slice.entries > 0);
+    let _ = nc
+        .read_batch(&[ReadRequest::full(&var_name)], BatchPolicy::default())
+        .unwrap();
+    let after_second_batch = nc.var_chunk_cache_stats(&var_name).unwrap().unwrap();
+    assert_eq!(after_second_batch.inserts, after_first_slice.inserts);
+    assert!(after_second_batch.hits > after_first_slice.hits);
+}

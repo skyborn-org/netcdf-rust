@@ -273,3 +273,87 @@ fn file_level_and_persistent_var_chunk_cache_api_tracks_hits_without_redecode() 
     assert_eq!(after_err.inserts, 0);
     let _ = ds_isolated;
 }
+
+#[test]
+fn chunk_cache_keys_match_across_internal_reads_lookup_and_raw_decode() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata/hdf5/chunked_gzip.h5");
+    if !fixture.exists() {
+        return;
+    }
+    let file = Hdf5File::open(&fixture).unwrap();
+    let manifests = file.chunk_manifests().unwrap();
+    let Some((path, _)) = manifests
+        .iter()
+        .find(|(_, m)| m.layout == hdf5_reader::ManifestLayout::Chunked && !m.chunks.is_empty())
+    else {
+        return;
+    };
+
+    // 1. read_raw_bytes() populates the cache; lookup_cached_chunk() must hit.
+    file.set_var_chunk_cache(path, 8 * 1024 * 1024, 1021, 0.25)
+        .unwrap();
+    let ds = file.dataset(path).unwrap();
+    let manifest = ds.chunk_manifest().unwrap();
+    let first = &manifest.chunks[0];
+    let _ = ds.read_raw_bytes().unwrap();
+    let after_raw = file.var_chunk_cache_stats(path).unwrap();
+    assert!(after_raw.entries > 0);
+    let cached = ds.lookup_cached_chunk(&first.offsets);
+    assert!(
+        cached.is_some(),
+        "lookup_cached_chunk must hit entry inserted by read_raw_bytes"
+    );
+    let after_lookup = file.var_chunk_cache_stats(path).unwrap();
+    assert_eq!(after_lookup.misses, after_raw.misses);
+    assert!(after_lookup.hits > after_raw.hits);
+
+    // 2. decode_and_cache_raw_chunk() populates the cache; read_raw_slice_bytes() must hit.
+    file.set_var_chunk_cache(path, 8 * 1024 * 1024, 1021, 0.25)
+        .unwrap();
+    let ds_fresh = file.dataset(path).unwrap();
+    let coords: Vec<u64> = first
+        .offsets
+        .iter()
+        .zip(manifest.chunk_shape.iter())
+        .map(|(&off, &cs)| off / cs)
+        .collect();
+    let raw_chunk = ds_fresh.read_raw_chunk(&coords).unwrap().unwrap();
+    let decoded = ds_fresh
+        .decode_and_cache_raw_chunk(
+            &raw_chunk.data,
+            &first.offsets,
+            raw_chunk.filter_mask,
+            &manifest.chunk_shape,
+            manifest.element_size,
+        )
+        .unwrap();
+    assert!(!decoded.is_empty());
+    let before_slice = file.var_chunk_cache_stats(path).unwrap();
+    assert_eq!(before_slice.misses, 0);
+    assert_eq!(before_slice.entries, 1);
+
+    let shape = ds_fresh.shape();
+    let selections = first
+        .offsets
+        .iter()
+        .zip(manifest.chunk_shape.iter())
+        .zip(shape.iter())
+        .map(|((&off, &cs), &dim)| hdf5_reader::SliceInfoElem::Slice {
+            start: off,
+            end: (off + cs).min(dim),
+            step: 1,
+        })
+        .collect();
+    let slice_bytes = ds_fresh
+        .read_raw_slice_bytes(&hdf5_reader::SliceInfo { selections })
+        .unwrap();
+    assert!(!slice_bytes.is_empty());
+    let after_slice = file.var_chunk_cache_stats(path).unwrap();
+    assert_eq!(
+        after_slice.misses, before_slice.misses,
+        "read_raw_slice_bytes must hit the chunk populated by decode_and_cache_raw_chunk"
+    );
+    assert!(after_slice.hits > before_slice.hits);
+    assert_eq!(after_slice.entries, before_slice.entries);
+}

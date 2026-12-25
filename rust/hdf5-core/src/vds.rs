@@ -515,13 +515,24 @@ fn decode_selection(data: &[u8], pos: &mut usize) -> Result<VirtualSelection> {
                 let _length = read_u32_le(data, pos)?;
                 let rank_u32 = read_u32_le(data, pos)?;
                 let rank = checked_rank(rank_u32)?;
+                let num_blocks = read_u32_le(data, pos)?;
+                if num_blocks == 0 {
+                    return Err(Error::InvalidData(
+                        "v1 VDS hyperslab selection has zero blocks".into(),
+                    ));
+                }
+                if num_blocks > 1 {
+                    return Err(Error::InvalidData(format!(
+                        "multi-block v1 VDS hyperslab selections (num_blocks = {num_blocks}) are not supported"
+                    )));
+                }
                 let mut start = Vec::with_capacity(rank);
                 let mut end = Vec::with_capacity(rank);
                 for _ in 0..rank {
-                    start.push(read_u64_le(data, pos)?);
+                    start.push(u64::from(read_u32_le(data, pos)?));
                 }
                 for _ in 0..rank {
-                    end.push(read_u64_le(data, pos)?);
+                    end.push(u64::from(read_u32_le(data, pos)?));
                 }
                 let mut block = Vec::with_capacity(rank);
                 for d in 0..rank {
@@ -533,12 +544,14 @@ fn decode_selection(data: &[u8], pos: &mut usize) -> Result<VirtualSelection> {
                         })?;
                     block.push(span);
                 }
-                Ok(VirtualSelection::Hyperslab {
+                let sel = VirtualSelection::Hyperslab {
                     start,
                     stride: vec![1; rank],
                     count: vec![1; rank],
                     block,
-                })
+                };
+                sel.validate()?;
+                Ok(sel)
             }
             other => Err(Error::InvalidData(format!(
                 "unsupported H5S_SEL_HYPERSLABS selection version {other}"
@@ -772,5 +785,74 @@ mod tests {
         let cksum = jenkins_lookup3(&padded_body);
         padded_body.extend_from_slice(&cksum.to_le_bytes());
         assert!(decode_virtual_mappings(&padded_body).is_err());
+    }
+
+    fn build_v1_vds_mapping_table(
+        rank: u32,
+        num_blocks: u32,
+        blocks: &[(&[u32], &[u32])],
+    ) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.push(VDS_MAPPING_VERSION);
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        bytes.extend_from_slice(b"src_0.h5\0");
+        bytes.extend_from_slice(b"x\0");
+        // source_selection = H5S_SEL_ALL
+        bytes.extend_from_slice(&SEL_TYPE_ALL.to_le_bytes());
+        bytes.extend_from_slice(&SEL_VERSION_1.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        // virtual_selection = H5S_SEL_HYPERSLABS v1
+        let body_len = 8u32 + num_blocks * rank * 8;
+        bytes.extend_from_slice(&SEL_TYPE_HYPERSLABS.to_le_bytes());
+        bytes.extend_from_slice(&SEL_VERSION_1.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        bytes.extend_from_slice(&body_len.to_le_bytes());
+        bytes.extend_from_slice(&rank.to_le_bytes());
+        bytes.extend_from_slice(&num_blocks.to_le_bytes());
+        for (starts, ends) in blocks {
+            for &s in *starts {
+                bytes.extend_from_slice(&s.to_le_bytes());
+            }
+            for &e in *ends {
+                bytes.extend_from_slice(&e.to_le_bytes());
+            }
+        }
+        let cksum = jenkins_lookup3(&bytes);
+        bytes.extend_from_slice(&cksum.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn decodes_v1_single_block_hyperslab_and_rejects_zero_or_multi_block_v1() {
+        let payload = build_v1_vds_mapping_table(2, 1, &[(&[0, 0], &[3, 3])]);
+        let decoded = decode_virtual_mappings(&payload).unwrap();
+        assert_eq!(
+            decoded,
+            vec![VirtualMapping {
+                source_file: "src_0.h5".into(),
+                source_dataset: "x".into(),
+                source_selection: VirtualSelection::All,
+                virtual_selection: VirtualSelection::Hyperslab {
+                    start: vec![0, 0],
+                    stride: vec![1, 1],
+                    count: vec![1, 1],
+                    block: vec![4, 4],
+                },
+            }]
+        );
+
+        let zero_blocks = build_v1_vds_mapping_table(2, 0, &[]);
+        assert!(matches!(
+            decode_virtual_mappings(&zero_blocks),
+            Err(Error::InvalidData(_))
+        ));
+
+        let multi_blocks =
+            build_v1_vds_mapping_table(2, 2, &[(&[0, 0], &[1, 1]), (&[2, 2], &[3, 3])]);
+        assert!(matches!(
+            decode_virtual_mappings(&multi_blocks),
+            Err(Error::InvalidData(_))
+        ));
     }
 }

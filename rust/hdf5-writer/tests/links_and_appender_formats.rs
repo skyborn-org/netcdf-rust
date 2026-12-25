@@ -693,3 +693,199 @@ fn libhdf5_oracle_links_and_appender() {
         std::fs::write(dir.join("links_and_refs.h5"), out).unwrap();
     }
 }
+
+#[test]
+fn rename_link_cross_group_relocating_ancestor_with_free_space_and_padding() {
+    for n_pad in [0usize, 1, 8] {
+        let mut builder = Hdf5Builder::new()
+            .dataset(DatasetBuilder::typed_data("x", vec![4], &[10_i32, 20, 30, 40]).unwrap())
+            .dataset(DatasetBuilder::typed_data("g/y", vec![2], &[7_i32, 8]).unwrap());
+        for i in 0..n_pad {
+            builder = builder.dataset(
+                DatasetBuilder::typed_data(&format!("pad_{i}"), vec![1], &[i as i32]).unwrap(),
+            );
+        }
+        let plan = builder.into_plan().unwrap();
+        let base = Hdf5Writer::new(Cursor::new(Vec::new()), WriteOptions::default())
+            .finish(plan)
+            .unwrap()
+            .into_inner();
+
+        let mut app = Hdf5Appender::open_with_options(
+            Cursor::new(base),
+            AppenderOptions {
+                free_space: hdf5_writer::FreeSpaceConfig {
+                    enabled: true,
+                    ..hdf5_writer::FreeSpaceConfig::default()
+                },
+                ..AppenderOptions::default()
+            },
+        )
+        .unwrap();
+
+        // Relocates root header "" while creating "newdir" and reuses free space.
+        app.rename_link("x", "newdir/x").unwrap();
+        // Relocates intermediate group "g" while creating "g/sub".
+        app.rename_link("g/y", "g/sub/y").unwrap();
+
+        let out = app.finish_verified().unwrap().into_inner();
+        let reopened = Hdf5File::from_bytes(&out).unwrap();
+        let root = reopened.root_group().unwrap();
+        assert!(root.datasets().unwrap().iter().all(|d| d.name() != "x"));
+        assert!(root.groups().unwrap().iter().any(|g| g.name() == "newdir"));
+        assert!(reopened.dataset("/x").is_err());
+        assert_eq!(
+            reopened
+                .dataset("/newdir/x")
+                .unwrap()
+                .read_array::<i32>()
+                .unwrap()
+                .as_slice()
+                .unwrap(),
+            &[10, 20, 30, 40]
+        );
+        assert!(reopened.dataset("/g/y").is_err());
+        assert_eq!(
+            reopened
+                .dataset("/g/sub/y")
+                .unwrap()
+                .read_array::<i32>()
+                .unwrap()
+                .as_slice()
+                .unwrap(),
+            &[7, 8]
+        );
+        for i in 0..n_pad {
+            assert_eq!(
+                reopened
+                    .dataset(&format!("/pad_{i}"))
+                    .unwrap()
+                    .read_array::<i32>()
+                    .unwrap()
+                    .as_slice()
+                    .unwrap(),
+                &[i as i32]
+            );
+        }
+    }
+}
+
+#[test]
+fn create_group_runs_under_mutation_guard_and_updates_superblock_immediately() {
+    let plan = Hdf5Builder::new()
+        .dataset(DatasetBuilder::typed_data("x", vec![2], &[1_i32, 2]).unwrap())
+        .into_plan()
+        .unwrap();
+    let base = Hdf5Writer::new(Cursor::new(Vec::new()), WriteOptions::default())
+        .finish(plan)
+        .unwrap()
+        .into_inner();
+
+    let mut sb_before = [0u8; 48];
+    sb_before.copy_from_slice(&base[..48]);
+    let eof_before = u64::from_le_bytes(sb_before[28..36].try_into().unwrap());
+    let root_before = u64::from_le_bytes(sb_before[36..44].try_into().unwrap());
+
+    let mut app = Hdf5Appender::open(Cursor::new(base)).unwrap();
+    app.create_group("a/b").unwrap();
+
+    // Superblock on disk must already reflect the new root header and EOF before finish().
+    let mut sb_mid = [0u8; 48];
+    app.read_raw_range(0, &mut sb_mid).unwrap();
+    let consistency_mid = sb_mid[11];
+    let eof_mid = u64::from_le_bytes(sb_mid[28..36].try_into().unwrap());
+    let root_mid = u64::from_le_bytes(sb_mid[36..44].try_into().unwrap());
+    assert_eq!(
+        consistency_mid, 0,
+        "mutation guard must clear write-access flag"
+    );
+    assert_ne!(root_mid, root_before, "superblock root address must update");
+    assert!(eof_mid > eof_before, "superblock EOF must advance");
+
+    let mut mid_bytes = vec![0u8; eof_mid as usize];
+    app.read_raw_range(0, &mut mid_bytes).unwrap();
+    let mid_file = Hdf5File::from_bytes(&mid_bytes).unwrap();
+    assert!(mid_file.group("/a/b").is_ok());
+
+    let final_bytes = app.finish_verified().unwrap().into_inner();
+    let final_file = Hdf5File::from_bytes(&final_bytes).unwrap();
+    assert!(final_file.group("/a/b").is_ok());
+}
+
+#[test]
+fn create_group_and_rename_link_reject_collisions_and_empty_segments_without_mutating() {
+    let plan = Hdf5Builder::new()
+        .dataset(DatasetBuilder::typed_data("x", vec![2], &[1_i32, 2]).unwrap())
+        .dataset(DatasetBuilder::typed_data("y", vec![2], &[3_i32, 4]).unwrap())
+        .link(LinkBuilder::soft("s", "/x"))
+        .into_plan()
+        .unwrap();
+    let base = Hdf5Writer::new(Cursor::new(Vec::new()), WriteOptions::default())
+        .finish(plan)
+        .unwrap()
+        .into_inner();
+    let eof_before = u64::from_le_bytes(base[28..36].try_into().unwrap());
+    let root_before = u64::from_le_bytes(base[36..44].try_into().unwrap());
+
+    let mut app = Hdf5Appender::open(Cursor::new(base)).unwrap();
+
+    // Dataset and non-group link collisions must fail cleanly before mutating disk.
+    for bad in ["x", "x/b", "s", "s/b", "a//b"] {
+        assert!(
+            app.create_group(bad).is_err(),
+            "create_group({bad:?}) must be rejected"
+        );
+    }
+    for (src, dst) in [
+        ("y", "x/b/y"),
+        ("y", "s/b/y"),
+        ("y", "s"),
+        ("y", "a//b/y"),
+        ("a//b", "z"),
+    ] {
+        assert!(
+            app.rename_link(src, dst).is_err(),
+            "rename_link({src:?}, {dst:?}) must be rejected"
+        );
+    }
+
+    // Superblock, consistency_flags, EOF, and root address must remain untouched.
+    let mut sb_mid = [0u8; 48];
+    app.read_raw_range(0, &mut sb_mid).unwrap();
+    assert_eq!(sb_mid[11], 0);
+    assert_eq!(
+        u64::from_le_bytes(sb_mid[28..36].try_into().unwrap()),
+        eof_before
+    );
+    assert_eq!(
+        u64::from_le_bytes(sb_mid[36..44].try_into().unwrap()),
+        root_before
+    );
+
+    // Subsequent valid mutations must succeed (mutation_failed was not poisoned).
+    app.create_group("valid/sub").unwrap();
+    app.rename_link("y", "valid/sub/y").unwrap();
+    let out = app.finish_verified().unwrap().into_inner();
+    let reopened = Hdf5File::from_bytes(&out).unwrap();
+    assert_eq!(
+        reopened
+            .dataset("/x")
+            .unwrap()
+            .read_array::<i32>()
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[1, 2]
+    );
+    assert_eq!(
+        reopened
+            .dataset("/valid/sub/y")
+            .unwrap()
+            .read_array::<i32>()
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[3, 4]
+    );
+    assert!(reopened.dataset("/y").is_err());
+}
