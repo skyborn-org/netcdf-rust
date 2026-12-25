@@ -811,3 +811,81 @@ fn create_group_runs_under_mutation_guard_and_updates_superblock_immediately() {
     let final_file = Hdf5File::from_bytes(&final_bytes).unwrap();
     assert!(final_file.group("/a/b").is_ok());
 }
+
+#[test]
+fn create_group_and_rename_link_reject_collisions_and_empty_segments_without_mutating() {
+    let plan = Hdf5Builder::new()
+        .dataset(DatasetBuilder::typed_data("x", vec![2], &[1_i32, 2]).unwrap())
+        .dataset(DatasetBuilder::typed_data("y", vec![2], &[3_i32, 4]).unwrap())
+        .link(LinkBuilder::soft("s", "/x"))
+        .into_plan()
+        .unwrap();
+    let base = Hdf5Writer::new(Cursor::new(Vec::new()), WriteOptions::default())
+        .finish(plan)
+        .unwrap()
+        .into_inner();
+    let eof_before = u64::from_le_bytes(base[28..36].try_into().unwrap());
+    let root_before = u64::from_le_bytes(base[36..44].try_into().unwrap());
+
+    let mut app = Hdf5Appender::open(Cursor::new(base)).unwrap();
+
+    // Dataset and non-group link collisions must fail cleanly before mutating disk.
+    for bad in ["x", "x/b", "s", "s/b", "a//b"] {
+        assert!(
+            app.create_group(bad).is_err(),
+            "create_group({bad:?}) must be rejected"
+        );
+    }
+    for (src, dst) in [
+        ("y", "x/b/y"),
+        ("y", "s/b/y"),
+        ("y", "s"),
+        ("y", "a//b/y"),
+        ("a//b", "z"),
+    ] {
+        assert!(
+            app.rename_link(src, dst).is_err(),
+            "rename_link({src:?}, {dst:?}) must be rejected"
+        );
+    }
+
+    // Superblock, consistency_flags, EOF, and root address must remain untouched.
+    let mut sb_mid = [0u8; 48];
+    app.read_raw_range(0, &mut sb_mid).unwrap();
+    assert_eq!(sb_mid[11], 0);
+    assert_eq!(
+        u64::from_le_bytes(sb_mid[28..36].try_into().unwrap()),
+        eof_before
+    );
+    assert_eq!(
+        u64::from_le_bytes(sb_mid[36..44].try_into().unwrap()),
+        root_before
+    );
+
+    // Subsequent valid mutations must succeed (mutation_failed was not poisoned).
+    app.create_group("valid/sub").unwrap();
+    app.rename_link("y", "valid/sub/y").unwrap();
+    let out = app.finish_verified().unwrap().into_inner();
+    let reopened = Hdf5File::from_bytes(&out).unwrap();
+    assert_eq!(
+        reopened
+            .dataset("/x")
+            .unwrap()
+            .read_array::<i32>()
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[1, 2]
+    );
+    assert_eq!(
+        reopened
+            .dataset("/valid/sub/y")
+            .unwrap()
+            .read_array::<i32>()
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[3, 4]
+    );
+    assert!(reopened.dataset("/y").is_err());
+}

@@ -2318,6 +2318,10 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             ));
         }
 
+        if let Some(parent) = parent_path(&key) {
+            self.validate_group_path_creatable(parent)?;
+        }
+
         self.with_mutation_guard(|this| {
             if let Some(parent) = parent_path(&key) {
                 this.ensure_group_path(parent)?;
@@ -2514,9 +2518,14 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
     pub fn create_group(&mut self, path: &str) -> Result<()> {
         self.ensure_writable()?;
         let key = normalize_path(path);
-        if key.is_empty() || self.groups.contains_key(&key) {
+        if key.is_empty() {
             return Ok(());
         }
+        Self::validate_path_segments(&key, path)?;
+        if self.groups.contains_key(&key) {
+            return Ok(());
+        }
+        self.validate_group_path_creatable(&key)?;
         self.with_mutation_guard(|this| this.ensure_group_path(&key))
     }
 
@@ -2654,6 +2663,8 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 "cannot rename root group '/'".into(),
             ));
         }
+        Self::validate_path_segments(&old_key, old_path)?;
+        Self::validate_path_segments(&new_key, new_path)?;
         if old_key == new_key {
             return Ok(());
         }
@@ -2680,32 +2691,34 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         let new_parent_key = parent_path(&new_key).unwrap_or("").to_string();
         let new_leaf = path_basename(&new_key).to_string();
         crate::validate_name(&new_leaf)?;
+        if let Some(new_parent) = self.groups.get(&new_parent_key) {
+            if group_has_link(new_parent, &new_leaf)? {
+                return Err(Error::InvalidDefinition(format!(
+                    "HDF5 object '{new_key}' already exists"
+                )));
+            }
+        }
+        if old_parent_key != new_parent_key {
+            self.validate_group_path_creatable(&new_parent_key)?;
+        }
 
-        let old_parent = self
-            .groups
-            .get(&old_parent_key)
-            .ok_or_else(|| {
-                Error::InvalidDefinition(format!("parent group '{old_parent_key}' not found"))
-            })?
-            .clone();
-        let old_parent_hdr = old_parent.header.as_ref().ok_or_else(|| {
-            Error::UnsupportedFeature(format!(
-                "parent group '{old_parent_key}' uses a read-only object header"
-            ))
-        })?;
-        let link_msg = find_hard_link_message(old_parent_hdr, &old_leaf)?;
-        let (target_addr, orig_co) = parse_hard_link_target_and_order(&link_msg.payload)?;
-        let new_payload =
-            crate::encode_hard_link_message_with_order(&new_leaf, target_addr, orig_co)?;
-        let hdr_len = if old_parent_hdr.track_order {
-            6usize
-        } else {
-            4usize
+        let (old_parent_addr, old_parent_hdr) = {
+            let (addr, hdr) = self.editable_group_header(&old_parent_key)?;
+            (addr, hdr.clone())
         };
-        let new_total_len = hdr_len + new_payload.len();
+        let link_msg = find_hard_link_message(&old_parent_hdr, &old_leaf)?;
+        let (target_addr, orig_co) = parse_hard_link_target_and_order(&link_msg.payload)?;
 
         self.with_mutation_guard(|this| {
             if old_parent_key == new_parent_key {
+                let new_payload =
+                    crate::encode_hard_link_message_with_order(&new_leaf, target_addr, orig_co)?;
+                let hdr_len = if old_parent_hdr.track_order {
+                    6usize
+                } else {
+                    4usize
+                };
+                let new_total_len = hdr_len + new_payload.len();
                 // Fast path 1: overwrite the existing link slot (+ optional MSG_NIL).
                 if link_msg.msg_total_len >= new_total_len
                     && (link_msg.msg_total_len - new_total_len == 0
@@ -2738,7 +2751,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                     this.file.seek(SeekFrom::Start(link_msg.msg_offset))?;
                     this.file.write_all(&buf)?;
                     this.recompute_chunk_checksum(&old_parent_hdr.chunks[link_msg.chunk_index])?;
-                    this.refresh_group(&old_parent_key, old_parent.address)?;
+                    this.refresh_group(&old_parent_key, old_parent_addr)?;
                 } else {
                     // Replace old link message inside parent group header (reusing free space).
                     this.replace_group_link_message(&old_parent_key, &old_leaf, new_payload)?;
@@ -2754,44 +2767,20 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 // Re-fetch old_parent after destination updates: creating an
                 // intermediate group may relocate an ancestor group's OHDR and
                 // free its previous header chunks.
-                let active_old_parent = this
-                    .groups
-                    .get(&old_parent_key)
-                    .ok_or_else(|| {
-                        Error::InvalidDefinition(format!(
-                            "parent group '{old_parent_key}' not found"
-                        ))
-                    })?
-                    .clone();
-                let active_old_parent_hdr = active_old_parent.header.as_ref().ok_or_else(|| {
-                    Error::UnsupportedFeature(format!(
-                        "parent group '{old_parent_key}' uses a read-only object header"
-                    ))
-                })?;
-                let active_link_msg = find_hard_link_message(active_old_parent_hdr, &old_leaf)?;
-                let active_hdr_len = if active_old_parent_hdr.track_order {
-                    6usize
-                } else {
-                    4usize
+                let (active_addr, active_hdr) = {
+                    let (addr, hdr) = this.editable_group_header(&old_parent_key)?;
+                    (addr, hdr.clone())
                 };
-                let mut nil_msg = Vec::with_capacity(active_link_msg.msg_total_len);
-                push_raw_header_message(
-                    &mut nil_msg,
-                    &RawHeaderMessage {
-                        type_id: MSG_NIL,
-                        flags: 0,
-                        creation_order: active_old_parent_hdr.track_order.then_some(0),
-                        payload: vec![0u8; active_link_msg.msg_total_len - active_hdr_len],
-                    },
-                    active_old_parent_hdr.track_order,
+                let active_link_msg = find_hard_link_message(&active_hdr, &old_leaf)?;
+                let nil_msg = encode_nil_header_message(
+                    active_link_msg.msg_total_len,
+                    active_hdr.track_order,
                 )?;
                 this.file
                     .seek(SeekFrom::Start(active_link_msg.msg_offset))?;
                 this.file.write_all(&nil_msg)?;
-                this.recompute_chunk_checksum(
-                    &active_old_parent_hdr.chunks[active_link_msg.chunk_index],
-                )?;
-                this.refresh_group(&old_parent_key, active_old_parent.address)?;
+                this.recompute_chunk_checksum(&active_hdr.chunks[active_link_msg.chunk_index])?;
+                this.refresh_group(&old_parent_key, active_addr)?;
             }
 
             // Re-key cached dataset/group entries without re-reading payload bytes.
@@ -2887,23 +2876,9 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         let Some(target) = match_msg.cloned() else {
             return Ok(false);
         };
-        let hdr_len = if header.track_order { 6usize } else { 4usize };
-        let payload_len = target.msg_total_len.checked_sub(hdr_len).ok_or_else(|| {
-            Error::InvalidDefinition("attribute message shorter than header".into())
-        })?;
+        let nil_msg = encode_nil_header_message(target.msg_total_len, header.track_order)?;
 
         self.with_mutation_guard(|this| {
-            let mut nil_msg = Vec::with_capacity(target.msg_total_len);
-            push_raw_header_message(
-                &mut nil_msg,
-                &RawHeaderMessage {
-                    type_id: MSG_NIL,
-                    flags: 0,
-                    creation_order: header.track_order.then_some(0),
-                    payload: vec![0u8; payload_len],
-                },
-                header.track_order,
-            )?;
             this.file.seek(SeekFrom::Start(target.msg_offset))?;
             this.file.write_all(&nil_msg)?;
             this.recompute_chunk_checksum(&header.chunks[target.chunk_index])?;
@@ -3753,9 +3728,69 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         Ok(())
     }
 
-    fn ensure_group_path(&mut self, path: &str) -> Result<()> {
+    fn editable_group_header(&self, group_key: &str) -> Result<(u64, &ParsedHeader)> {
+        let group = self
+            .groups
+            .get(group_key)
+            .ok_or_else(|| Error::InvalidDefinition(format!("group '{group_key}' not found")))?;
+        let hdr = group.header.as_ref().ok_or_else(|| {
+            Error::UnsupportedFeature(format!(
+                "group '{group_key}' uses a read-only object header"
+            ))
+        })?;
+        Ok((group.address, hdr))
+    }
+
+    fn validate_path_segments(key: &str, raw_path: &str) -> Result<()> {
+        for component in key.split('/') {
+            if component.is_empty() {
+                return Err(Error::InvalidDefinition(format!(
+                    "HDF5 path '{raw_path}' contains an empty path segment"
+                )));
+            }
+            crate::validate_name(component)?;
+        }
+        Ok(())
+    }
+
+    fn validate_group_path_creatable(&self, group_key: &str) -> Result<()> {
+        if group_key.is_empty() {
+            return Ok(());
+        }
+        Self::validate_path_segments(group_key, group_key)?;
         let mut current = String::new();
-        for component in path.split('/').filter(|s| !s.is_empty()) {
+        for component in group_key.split('/') {
+            let next = if current.is_empty() {
+                component.to_string()
+            } else {
+                format!("{current}/{component}")
+            };
+            if self.datasets.contains_key(&next) {
+                return Err(Error::InvalidDefinition(format!(
+                    "HDF5 object '{next}' already exists as a dataset"
+                )));
+            }
+            if !self.groups.contains_key(&next) {
+                if let Some(parent) = self.groups.get(&current) {
+                    if group_has_link(parent, component)? {
+                        return Err(Error::InvalidDefinition(format!(
+                            "HDF5 link '{next}' already exists as a non-group object"
+                        )));
+                    }
+                }
+            }
+            current = next;
+        }
+        Ok(())
+    }
+
+    fn ensure_group_path(&mut self, path: &str) -> Result<()> {
+        if path.is_empty() {
+            return Ok(());
+        }
+        self.validate_group_path_creatable(path)?;
+        let mut current = String::new();
+        for component in path.split('/') {
             let next = if current.is_empty() {
                 component.to_string()
             } else {
@@ -5383,6 +5418,48 @@ fn walk_object<F: Read + Seek>(
             read_only_reason,
         )
     }
+}
+
+fn encode_nil_header_message(msg_total_len: usize, track_order: bool) -> Result<Vec<u8>> {
+    let hdr_len = if track_order { 6usize } else { 4usize };
+    let payload_len = msg_total_len
+        .checked_sub(hdr_len)
+        .ok_or_else(|| Error::InvalidDefinition("header message shorter than header".into()))?;
+    let mut buf = Vec::with_capacity(msg_total_len);
+    push_raw_header_message(
+        &mut buf,
+        &RawHeaderMessage {
+            type_id: MSG_NIL,
+            flags: 0,
+            creation_order: track_order.then_some(0),
+            payload: vec![0u8; payload_len],
+        },
+        track_order,
+    )?;
+    Ok(buf)
+}
+
+fn group_has_link(group: &ParsedGroup, leaf: &str) -> Result<bool> {
+    if let Some(header) = group.header.as_ref() {
+        for msg in &header.messages {
+            if msg.type_id != MSG_LINK {
+                continue;
+            }
+            if (msg.flags & MSG_FLAG_SHARED) != 0 {
+                return Err(Error::UnsupportedFeature(
+                    "shared link messages are not supported by incremental append".into(),
+                ));
+            }
+            let parsed =
+                reader_link::parse(&mut HdfCursor::new(&msg.payload), 8, 8, msg.payload.len())
+                    .map_err(reader_err)?;
+            if parsed.name == leaf {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    Ok(group.links.iter().any(|l| l.name == leaf))
 }
 
 fn find_hard_link_message(header: &ParsedHeader, leaf: &str) -> Result<ParsedMessage> {
