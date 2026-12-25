@@ -2491,3 +2491,309 @@ fn edit_classic_and_nc4_strided_vars_coalesced_roundtrip() {
         exercise_strided(&nc4_fix.path);
     }
 }
+
+#[test]
+fn edit_classic_validates_fill_value_dtype_and_scalar_length() {
+    for fmt in [
+        NcWriteFormat::Classic,
+        NcWriteFormat::Offset64,
+        NcWriteFormat::Cdf5,
+    ] {
+        let mut b = NcFileBuilder::new();
+        let x = b.add_dimension("x", 3).unwrap();
+        let vf = b.add_variable::<f32>("vf", &[x]).unwrap();
+        let vc = b.add_char_variable("vc", &[x]).unwrap();
+        b.write_variable(vf, &[1.0_f32, 2.0, 3.0]).unwrap();
+        b.write_char_variable(vc, b"abc").unwrap();
+        let (_, bytes) = b.to_vec(NcWriteOptions { format: fmt }).unwrap();
+        let fix = TempFixture::write("edit_classic_fill", &bytes);
+        let cpath = fix.c_path();
+
+        let mut ncid = -1;
+        let mut vf_id = -1;
+        let mut vc_id = -1;
+        // SAFETY: valid C strings and stack storage.
+        unsafe {
+            assert_eq!(nc_open(cpath.as_ptr(), NC_WRITE, &mut ncid), NC_NOERR);
+            assert_eq!(nc_inq_varid(ncid, c"vf".as_ptr(), &mut vf_id), NC_NOERR);
+            assert_eq!(nc_inq_varid(ncid, c"vc".as_ptr(), &mut vc_id), NC_NOERR);
+            assert_eq!(nc_redef(ncid), NC_NOERR);
+
+            let bad_f64 = -999.0_f64;
+            assert_eq!(
+                nc_put_att_double(ncid, vf_id, c"_FillValue".as_ptr(), NC_DOUBLE, 1, &bad_f64),
+                NC_EBADTYPE
+            );
+            let two_f32 = [1.0_f32, 2.0];
+            assert_eq!(
+                nc_put_att_float(
+                    ncid,
+                    vf_id,
+                    c"_FillValue".as_ptr(),
+                    NC_FLOAT,
+                    2,
+                    two_f32.as_ptr()
+                ),
+                NC_EINVAL
+            );
+            assert_eq!(
+                nc_put_att_float(
+                    ncid,
+                    vf_id,
+                    c"_FillValue".as_ptr(),
+                    NC_FLOAT,
+                    0,
+                    ptr::null()
+                ),
+                NC_EINVAL
+            );
+            assert_eq!(
+                nc_put_att_text(ncid, vf_id, c"_FillValue".as_ptr(), 1, c"X".as_ptr()),
+                NC_EBADTYPE
+            );
+            assert_eq!(
+                nc_put_att_text(ncid, vc_id, c"_FillValue".as_ptr(), 2, c"XY".as_ptr()),
+                NC_EINVAL
+            );
+
+            // Matching scalar `_FillValue` and global `_FillValue` remain valid.
+            let good_f32 = -99.5_f32;
+            assert_eq!(
+                nc_put_att_float(ncid, vf_id, c"_FillValue".as_ptr(), NC_FLOAT, 1, &good_f32),
+                NC_NOERR
+            );
+            assert_eq!(
+                nc_put_att_text(ncid, vc_id, c"_FillValue".as_ptr(), 1, c"Z".as_ptr()),
+                NC_NOERR
+            );
+            let g_vals = [1_i32, 2];
+            assert_eq!(
+                nc_put_att_int(
+                    ncid,
+                    NC_GLOBAL,
+                    c"_FillValue".as_ptr(),
+                    NC_INT,
+                    2,
+                    g_vals.as_ptr()
+                ),
+                NC_NOERR
+            );
+
+            assert_eq!(nc_enddef(ncid), NC_NOERR);
+            assert_eq!(nc_close(ncid), NC_NOERR);
+        }
+    }
+}
+
+#[cfg(feature = "netcdf4")]
+#[test]
+fn nc_inq_var_chunking_reports_nc_chunked_for_implicitly_chunked_nc4_vars() {
+    let out = fresh_output_path("nc4_implicit_chunking");
+    let cpath = out.c_path();
+    let mut ncid = -1;
+    let mut tdim = -1;
+    let mut fdim = -1;
+    let mut vt = -1;
+    let mut vf = -1;
+    let mut vt2 = -1;
+    let mut vc = -1;
+
+    // SAFETY: valid C strings and stack pointers.
+    unsafe {
+        assert_eq!(
+            nc_create(cpath.as_ptr(), NC_NETCDF4 | NC_CLOBBER, &mut ncid),
+            NC_NOERR
+        );
+        assert_eq!(nc_def_dim(ncid, c"t".as_ptr(), 0, &mut tdim), NC_NOERR);
+        assert_eq!(nc_def_dim(ncid, c"f".as_ptr(), 10, &mut fdim), NC_NOERR);
+        assert_eq!(
+            nc_def_var(ncid, c"vt".as_ptr(), NC_FLOAT, 1, &tdim, &mut vt),
+            NC_NOERR
+        );
+        assert_eq!(
+            nc_def_var(ncid, c"vf".as_ptr(), NC_FLOAT, 1, &fdim, &mut vf),
+            NC_NOERR
+        );
+        assert_eq!(nc_def_var_deflate(ncid, vf, 0, 1, 4), NC_NOERR);
+        let dims2 = [tdim, fdim];
+        assert_eq!(
+            nc_def_var(ncid, c"vt2".as_ptr(), NC_INT, 2, dims2.as_ptr(), &mut vt2),
+            NC_NOERR
+        );
+        assert_eq!(
+            nc_def_var(ncid, c"vc".as_ptr(), NC_INT, 1, &fdim, &mut vc),
+            NC_NOERR
+        );
+
+        let check_write_handle = |h: c_int| {
+            let mut st = -1;
+            let mut c1 = [0usize; 1];
+            assert_eq!(
+                nc_inq_var_chunking(h, vt, &mut st, c1.as_mut_ptr()),
+                NC_NOERR
+            );
+            assert_eq!((st, c1), (NC_CHUNKED, [1024]));
+
+            st = -1;
+            c1 = [0];
+            assert_eq!(
+                nc_inq_var_chunking(h, vf, &mut st, c1.as_mut_ptr()),
+                NC_NOERR
+            );
+            assert_eq!((st, c1), (NC_CHUNKED, [10]));
+
+            let mut c2 = [0usize; 2];
+            st = -1;
+            assert_eq!(
+                nc_inq_var_chunking(h, vt2, &mut st, c2.as_mut_ptr()),
+                NC_NOERR
+            );
+            assert_eq!((st, c2), (NC_CHUNKED, [1, 10]));
+
+            st = -1;
+            assert_eq!(
+                nc_inq_var_chunking(h, vc, &mut st, ptr::null_mut()),
+                NC_NOERR
+            );
+            assert_eq!(st, NC_CONTIGUOUS);
+        };
+
+        check_write_handle(ncid);
+        assert_eq!(nc_enddef(ncid), NC_NOERR);
+        check_write_handle(ncid);
+        assert_eq!(
+            nc_put_vara_float(
+                ncid,
+                vt,
+                [0usize].as_ptr(),
+                [1usize].as_ptr(),
+                [1.0_f32].as_ptr()
+            ),
+            NC_NOERR
+        );
+        assert_eq!(nc_put_var_float(ncid, vf, [0.0_f32; 10].as_ptr()), NC_NOERR);
+        assert_eq!(
+            nc_put_vara_int(
+                ncid,
+                vt2,
+                [0usize, 0].as_ptr(),
+                [1usize, 10].as_ptr(),
+                [0_i32; 10].as_ptr()
+            ),
+            NC_NOERR
+        );
+        assert_eq!(nc_put_var_int(ncid, vc, [0_i32; 10].as_ptr()), NC_NOERR);
+        check_write_handle(ncid);
+        assert_eq!(nc_close(ncid), NC_NOERR);
+    }
+
+    // Reopen read-only and verify on-disk storage matches live Write handle inquiry.
+    let rncid = open_ro(&out.path);
+    // SAFETY: valid pointers on reopened read handle.
+    unsafe {
+        let mut r_vt = -1;
+        let mut r_vf = -1;
+        let mut r_vt2 = -1;
+        let mut r_vc = -1;
+        assert_eq!(nc_inq_varid(rncid, c"vt".as_ptr(), &mut r_vt), NC_NOERR);
+        assert_eq!(nc_inq_varid(rncid, c"vf".as_ptr(), &mut r_vf), NC_NOERR);
+        assert_eq!(nc_inq_varid(rncid, c"vt2".as_ptr(), &mut r_vt2), NC_NOERR);
+        assert_eq!(nc_inq_varid(rncid, c"vc".as_ptr(), &mut r_vc), NC_NOERR);
+        let mut st = -1;
+        let mut c1 = [0usize; 1];
+        assert_eq!(
+            nc_inq_var_chunking(rncid, r_vt, &mut st, c1.as_mut_ptr()),
+            NC_NOERR
+        );
+        assert_eq!((st, c1), (NC_CHUNKED, [1024]));
+        assert_eq!(
+            nc_inq_var_chunking(rncid, r_vf, &mut st, c1.as_mut_ptr()),
+            NC_NOERR
+        );
+        assert_eq!((st, c1), (NC_CHUNKED, [10]));
+        let mut c2 = [0usize; 2];
+        assert_eq!(
+            nc_inq_var_chunking(rncid, r_vt2, &mut st, c2.as_mut_ptr()),
+            NC_NOERR
+        );
+        assert_eq!((st, c2), (NC_CHUNKED, [1, 10]));
+        assert_eq!(
+            nc_inq_var_chunking(rncid, r_vc, &mut st, ptr::null_mut()),
+            NC_NOERR
+        );
+        assert_eq!(st, NC_CONTIGUOUS);
+        assert_eq!(nc_close(rncid), NC_NOERR);
+    }
+
+    // Pending variables added under `NC_WRITE` (`EditNc4`) must report the same before `nc_enddef`.
+    let mut edit_id = -1;
+    let mut e_t = -1;
+    let mut e_f = -1;
+    let mut p_vt = -1;
+    let mut p_vf = -1;
+    // SAFETY: valid C strings and stack pointers.
+    unsafe {
+        assert_eq!(nc_open(cpath.as_ptr(), NC_WRITE, &mut edit_id), NC_NOERR);
+        assert_eq!(nc_inq_dimid(edit_id, c"t".as_ptr(), &mut e_t), NC_NOERR);
+        assert_eq!(nc_inq_dimid(edit_id, c"f".as_ptr(), &mut e_f), NC_NOERR);
+        assert_eq!(nc_redef(edit_id), NC_NOERR);
+        assert_eq!(
+            nc_def_var(edit_id, c"pvt".as_ptr(), NC_FLOAT, 1, &e_t, &mut p_vt),
+            NC_NOERR
+        );
+        assert_eq!(
+            nc_def_var(edit_id, c"pvf".as_ptr(), NC_FLOAT, 1, &e_f, &mut p_vf),
+            NC_NOERR
+        );
+        assert_eq!(nc_def_var_deflate(edit_id, p_vf, 1, 1, 3), NC_NOERR);
+
+        let mut st = -1;
+        let mut c1 = [0usize; 1];
+        assert_eq!(
+            nc_inq_var_chunking(edit_id, p_vt, &mut st, c1.as_mut_ptr()),
+            NC_NOERR
+        );
+        assert_eq!((st, c1), (NC_CHUNKED, [1024]));
+
+        st = -1;
+        c1 = [0];
+        assert_eq!(
+            nc_inq_var_chunking(edit_id, p_vf, &mut st, c1.as_mut_ptr()),
+            NC_NOERR
+        );
+        assert_eq!((st, c1), (NC_CHUNKED, [10]));
+
+        assert_eq!(nc_enddef(edit_id), NC_NOERR);
+        st = -1;
+        c1 = [0];
+        assert_eq!(
+            nc_inq_var_chunking(edit_id, p_vt, &mut st, c1.as_mut_ptr()),
+            NC_NOERR
+        );
+        assert_eq!((st, c1), (NC_CHUNKED, [1024]));
+        assert_eq!(nc_close(edit_id), NC_NOERR);
+    }
+
+    // Classic unlimited variable remains NC_CONTIGUOUS on Write handle.
+    let classic_out = fresh_output_path("classic_unlim_contig");
+    let ccpath = classic_out.c_path();
+    let mut cncid = -1;
+    let mut ctdim = -1;
+    let mut cvt = -1;
+    // SAFETY: valid C strings and stack pointers.
+    unsafe {
+        assert_eq!(nc_create(ccpath.as_ptr(), NC_CLOBBER, &mut cncid), NC_NOERR);
+        assert_eq!(nc_def_dim(cncid, c"t".as_ptr(), 0, &mut ctdim), NC_NOERR);
+        assert_eq!(
+            nc_def_var(cncid, c"vt".as_ptr(), NC_FLOAT, 1, &ctdim, &mut cvt),
+            NC_NOERR
+        );
+        let mut st = -1;
+        assert_eq!(
+            nc_inq_var_chunking(cncid, cvt, &mut st, ptr::null_mut()),
+            NC_NOERR
+        );
+        assert_eq!(st, NC_CONTIGUOUS);
+        assert_eq!(nc_close(cncid), NC_NOERR);
+    }
+}

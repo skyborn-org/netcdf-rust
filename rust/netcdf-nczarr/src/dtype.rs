@@ -460,6 +460,10 @@ pub fn json_to_nc_attr(val: &Value, type_hint: Option<&str>) -> NcAttrValue {
         return NcAttrValue::Chars(s.to_string());
     }
     if let Some(arr) = val.as_array() {
+        if arr.is_empty() {
+            return try_typed_numeric_slice(arr, type_hint)
+                .unwrap_or_else(|| NcAttrValue::Strings(Vec::new()));
+        }
         if arr.iter().all(Value::is_string) {
             if is_float_hint
                 && arr
@@ -486,69 +490,70 @@ pub fn json_to_nc_attr(val: &Value, type_hint: Option<&str>) -> NcAttrValue {
     NcAttrValue::Chars(val.to_string())
 }
 
-fn numeric_slice_to_nc_attr(vals: &[Value], type_hint: Option<&str>) -> NcAttrValue {
-    match type_hint {
-        Some("<i1") | Some(">i1") | Some("|i1") => NcAttrValue::Bytes(
+fn try_typed_numeric_slice(vals: &[Value], type_hint: Option<&str>) -> Option<NcAttrValue> {
+    Some(match type_hint? {
+        "<i1" | ">i1" | "|i1" => NcAttrValue::Bytes(
             vals.iter()
                 .filter_map(json_to_i64)
                 .map(|x| x as i8)
                 .collect(),
         ),
-        Some("<u1") | Some(">u1") | Some("|u1") => NcAttrValue::UBytes(
+        "<u1" | ">u1" | "|u1" => NcAttrValue::UBytes(
             vals.iter()
                 .filter_map(json_to_u64)
                 .map(|x| x as u8)
                 .collect(),
         ),
-        Some("<i2") | Some(">i2") => NcAttrValue::Shorts(
+        "<i2" | ">i2" => NcAttrValue::Shorts(
             vals.iter()
                 .filter_map(json_to_i64)
                 .map(|x| x as i16)
                 .collect(),
         ),
-        Some("<u2") | Some(">u2") => NcAttrValue::UShorts(
+        "<u2" | ">u2" => NcAttrValue::UShorts(
             vals.iter()
                 .filter_map(json_to_u64)
                 .map(|x| x as u16)
                 .collect(),
         ),
-        Some("<i4") | Some(">i4") => NcAttrValue::Ints(
+        "<i4" | ">i4" => NcAttrValue::Ints(
             vals.iter()
                 .filter_map(json_to_i64)
                 .map(|x| x as i32)
                 .collect(),
         ),
-        Some("<u4") | Some(">u4") => NcAttrValue::UInts(
+        "<u4" | ">u4" => NcAttrValue::UInts(
             vals.iter()
                 .filter_map(json_to_u64)
                 .map(|x| x as u32)
                 .collect(),
         ),
-        Some("<i8") | Some(">i8") => {
-            NcAttrValue::Int64s(vals.iter().filter_map(json_to_i64).collect())
-        }
-        Some("<u8") | Some(">u8") => {
-            NcAttrValue::UInt64s(vals.iter().filter_map(json_to_u64).collect())
-        }
-        Some("<f4") | Some(">f4") => {
+        "<i8" | ">i8" => NcAttrValue::Int64s(vals.iter().filter_map(json_to_i64).collect()),
+        "<u8" | ">u8" => NcAttrValue::UInt64s(vals.iter().filter_map(json_to_u64).collect()),
+        "<f4" | ">f4" => {
             NcAttrValue::Floats(vals.iter().filter_map(|v| json_to_f32(v).ok()).collect())
         }
-        Some("<f8") | Some(">f8") => {
+        "<f8" | ">f8" => {
             NcAttrValue::Doubles(vals.iter().filter_map(|v| json_to_f64(v).ok()).collect())
         }
-        _ => {
-            if vals.iter().all(|v| v.is_i64() || v.is_u64()) {
-                if vals.iter().all(|v| v.as_i64().is_some()) {
-                    NcAttrValue::Int64s(vals.iter().filter_map(json_to_i64).collect())
-                } else if vals.iter().all(|v| json_to_u64(v).is_some()) {
-                    NcAttrValue::UInt64s(vals.iter().filter_map(json_to_u64).collect())
-                } else {
-                    NcAttrValue::Doubles(vals.iter().filter_map(|v| json_to_f64(v).ok()).collect())
-                }
-            } else {
-                NcAttrValue::Doubles(vals.iter().filter_map(|v| json_to_f64(v).ok()).collect())
-            }
+        _ => return None,
+    })
+}
+
+fn numeric_slice_to_nc_attr(vals: &[Value], type_hint: Option<&str>) -> NcAttrValue {
+    if let Some(typed) = try_typed_numeric_slice(vals, type_hint) {
+        return typed;
+    }
+    if vals.iter().all(|v| v.is_i64() || v.is_u64()) {
+        if vals.iter().all(|v| v.as_i64().is_some()) {
+            NcAttrValue::Int64s(vals.iter().filter_map(json_to_i64).collect())
+        } else if vals.iter().all(|v| json_to_u64(v).is_some()) {
+            NcAttrValue::UInt64s(vals.iter().filter_map(json_to_u64).collect())
+        } else {
+            NcAttrValue::Doubles(vals.iter().filter_map(|v| json_to_f64(v).ok()).collect())
         }
+    } else {
+        NcAttrValue::Doubles(vals.iter().filter_map(|v| json_to_f64(v).ok()).collect())
     }
 }
 

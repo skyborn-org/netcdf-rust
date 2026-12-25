@@ -379,8 +379,13 @@ pub fn encode_pipeline(
     elem_size: usize,
     registry: &CodecRegistry,
 ) -> Result<Vec<u8>> {
+    let mut owned_shape: Option<Vec<usize>> = None;
     for codec in codecs {
-        data = encode_single(data, codec, chunk_shape, elem_size, registry)?;
+        let cur_shape = owned_shape.as_deref().unwrap_or(chunk_shape);
+        data = encode_single(data, codec, cur_shape, elem_size, registry)?;
+        if let CodecSpec::Transpose { order } = codec {
+            owned_shape = Some(order.iter().map(|&ax| cur_shape[ax]).collect());
+        }
     }
     Ok(data)
 }
@@ -402,11 +407,32 @@ pub fn decode_pipeline(
             limits.max_chunk_bytes
         )));
     }
-    for codec in codecs.iter().rev() {
+    let step_shapes = if codecs
+        .iter()
+        .any(|c| matches!(c, CodecSpec::Transpose { .. }))
+    {
+        let mut shapes = Vec::with_capacity(codecs.len());
+        let mut cur_shape = chunk_shape.to_vec();
+        for codec in codecs {
+            shapes.push(cur_shape.clone());
+            if let CodecSpec::Transpose { order } = codec {
+                validate_permutation(order, cur_shape.len())?;
+                cur_shape = order.iter().map(|&ax| cur_shape[ax]).collect();
+            }
+        }
+        Some(shapes)
+    } else {
+        None
+    };
+    for (idx, codec) in codecs.iter().rev().enumerate() {
+        let step_shape = match &step_shapes {
+            Some(shapes) => &shapes[codecs.len() - 1 - idx],
+            None => chunk_shape,
+        };
         data = decode_single(
             data,
             codec,
-            chunk_shape,
+            step_shape,
             elem_size,
             expected_len,
             limits,
