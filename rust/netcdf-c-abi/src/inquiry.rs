@@ -2137,7 +2137,11 @@ pub unsafe extern "C" fn nc_inq_var_endian(
             OpenHandle::Write(session) => {
                 let guard = session.lock().unwrap_or_else(|e| e.into_inner());
                 let slot = guard.var_slot(gid, varid)?;
-                guard.vars[slot].endianness.unwrap_or(NC_ENDIAN_NATIVE)
+                if !guard.supports_nc4_storage() {
+                    NC_ENDIAN_BIG
+                } else {
+                    guard.vars[slot].endianness.unwrap_or(NC_ENDIAN_NATIVE)
+                }
             }
             OpenHandle::EditClassic(session) => {
                 let guard = session.lock().unwrap_or_else(|e| e.into_inner());

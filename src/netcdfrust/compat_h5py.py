@@ -264,6 +264,9 @@ def _detect_hdf5_userblock_size(
             lambda off, n: bytes(mv[off : off + n]), len(mv), max_userblock_bytes
         )
     if isinstance(target, io.IOBase):
+        read_fn: Any = getattr(target, "read", None)
+        if not callable(read_fn):
+            return 0
         saved = target.tell() if target.seekable() else 0
         try:
             target.seek(0, io.SEEK_END)
@@ -271,7 +274,7 @@ def _detect_hdf5_userblock_size(
 
             def _read_stream(off: int, n: int) -> bytes:
                 target.seek(off)
-                return bytes(target.read(n) or b"")
+                return bytes(read_fn(n) or b"")
 
             return _scan_userblock_bytes(_read_stream, total, max_userblock_bytes)
         finally:
@@ -335,12 +338,16 @@ class Datatype:
 
 def _normalize_hdf5_path(base_path: str, key: str) -> str:
     raw = str(key)
-    if raw.startswith("/"):
-        parts = [p for p in raw.split("/") if p and p != "."]
-    else:
-        base_parts = [p for p in base_path.split("/") if p]
-        rel_parts = [p for p in raw.split("/") if p and p != "."]
-        parts = base_parts + rel_parts
+    tokens = raw.split("/") if raw.startswith("/") else (base_path.split("/") + raw.split("/"))
+    parts: list[str] = []
+    for tok in tokens:
+        if not tok or tok == ".":
+            continue
+        if tok == "..":
+            if parts:
+                parts.pop()
+            continue
+        parts.append(tok)
     return "/" + "/".join(parts) if parts else "/"
 
 
@@ -1547,7 +1554,7 @@ class Group(Mapping[str, Any]):
         self._require_open()
         if key in ("", "/"):
             return self.file if key == "/" else self
-        if "/" not in key:
+        if "/" not in key and key not in (".", ".."):
             if key in self._children:
                 return self._children[key]
             if key in self._links:
@@ -1715,6 +1722,19 @@ class Group(Mapping[str, Any]):
                         raise ValueError(f"Unable to create group (name already exists: {norm!r})")
                     cur = existing
                     continue
+                if part in cur._links:
+                    if is_last:
+                        raise ValueError(f"Unable to create group (name already exists: {norm!r})")
+                    try:
+                        resolved = cur._resolve_link(cur, cur._links[part])
+                    except KeyError as exc:
+                        raise ValueError(
+                            f"Unable to create group (name already exists: {norm!r})"
+                        ) from exc
+                    if not isinstance(resolved, Group):
+                        raise ValueError(f"Unable to create group (name already exists: {norm!r})")
+                    cur = resolved
+                    continue
                 child_path = f"{cur._name.rstrip('/')}/{part}" if cur._name != "/" else f"/{part}"
                 if root._editor is not None:
                     root._editor.create_group(child_path)
@@ -1738,6 +1758,14 @@ class Group(Mapping[str, Any]):
                     if not isinstance(existing, Group):
                         raise TypeError(f"Incompatible object already exists at {norm!r}")
                     cur = existing
+                elif part in cur._links:
+                    try:
+                        resolved = cur._resolve_link(cur, cur._links[part])
+                    except KeyError as exc:
+                        raise TypeError(f"Incompatible link already exists at {norm!r}") from exc
+                    if not isinstance(resolved, Group):
+                        raise TypeError(f"Incompatible object already exists at {norm!r}")
+                    cur = resolved
                 else:
                     cur = cur.create_group(part)
             return cur
@@ -2005,7 +2033,7 @@ class Group(Mapping[str, Any]):
             if len(parts) > 1:
                 target_group = self.file.require_group("/" + "/".join(parts[:-1]))
             leaf = parts[-1]
-            if leaf in target_group._children:
+            if leaf in target_group._children or leaf in target_group._links:
                 raise ValueError(f"Unable to create dataset (name already exists: {norm!r})")
 
             eff_shape, dtype_spec, np_dtype, h5_kind, arr_data = (
@@ -2133,6 +2161,13 @@ class Group(Mapping[str, Any]):
         self._attrs_dict.clear()
         self._attrs_dict.update(attrs)
         self._children.clear()
+        self._links.clear()
+        if hasattr(handle, "group_links"):
+            for lname, lkind, ltarget, lfile in handle.group_links(self._rel_path()):
+                if lkind == "soft":
+                    self._links[str(lname)] = SoftLink(str(ltarget))
+                elif lkind == "external" and lfile is not None:
+                    self._links[str(lname)] = ExternalLink(str(lfile), str(ltarget))
         unlim_set = {str(dn) for dn, _dsz, is_unlim in dims_list if is_unlim}
         for entry in vars_list:
             vname = str(entry["name"])

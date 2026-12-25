@@ -13,7 +13,8 @@ program f90_harness
     integer(c_int) :: has_zstd, zlevel, qmode, qnsd, fletch
     real(c_float) :: data_f(3, 2), got_f(3, 2)
     real(c_double) :: data_d(3), got_d(3), scalar_d, got_scalar_d
-    integer(c_int) :: data_i(3, 2), got_i(3, 2), sub_i(2, 2)
+    integer(c_int) :: data_i(3, 2), got_i(3, 2), sub_i(2, 2), big_i(5, 4)
+    integer(c_int) :: empty_i(0, 2)
     integer :: i, j
 
     if (command_argument_count() /= 1) then
@@ -150,6 +151,21 @@ program f90_harness
     status = nf90_get_var(ncid, var_i, sub_i, start=[2, 1], count=[2, 2])
     call check(status, "nf90_get_var slice grid_i")
     if (any(sub_i /= data_i(2:3, 1:2))) stop 1
+
+    ! Oversized buffer read must populate only 1:2, 1:2 and preserve sentinels elsewhere
+    big_i = -999
+    status = nf90_get_var(ncid, var_i, big_i, start=[2, 1], count=[2, 2])
+    call check(status, "nf90_get_var oversized grid_i")
+    if (any(big_i(1:2, 1:2) /= data_i(2:3, 1:2))) stop 1
+    if (any(big_i(3:5, :) /= -999) .or. any(big_i(:, 3:4) /= -999)) stop 1
+
+    ! Undersized buffer must be rejected with nf90_einval instead of overflowing
+    status = nf90_get_var(ncid, var_i, sub_i, start=[1, 1], count=[3, 2])
+    if (status /= nf90_einval) stop 1
+
+    ! Zero-length slice must succeed safely without OOB indexing
+    status = nf90_get_var(ncid, var_i, empty_i, start=[1, 1], count=[0, 2])
+    call check(status, "nf90_get_var empty slice")
 
     status = nf90_inq_varid(ncid, "scalar_d", var_s)
     call check(status, "nf90_inq_varid scalar_d")

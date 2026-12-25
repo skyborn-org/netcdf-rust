@@ -14,10 +14,9 @@ use netcdf_ops::parse_compression_spec;
 use netcdf_ops::unique_temp_path;
 use netcdf_ops::writer::{
     quantize_slab_le_in_place, replace_file_with_retry, AppendVarSlice, AppendVariableSpec,
-    AtomicReplacePolicy, DimensionId, H5FilterDescription, LinkBuilder, Nc4Appender,
-    Nc4SwmrWriter, NcArchivalProfile, NcEndianness, NcFileBuilder, NcFillMode, NcWriteFormat,
-    NcWriteOptions, QuantizeConfig, QuantizeFloatType, QuantizeMode, VariableId, H5_FILTER_DEFLATE,
-    H5_FILTER_SZIP,
+    AtomicReplacePolicy, DimensionId, H5FilterDescription, LinkBuilder, Nc4Appender, Nc4SwmrWriter,
+    NcArchivalProfile, NcEndianness, NcFileBuilder, NcFillMode, NcWriteFormat, NcWriteOptions,
+    QuantizeConfig, QuantizeFloatType, QuantizeMode, VariableId, H5_FILTER_DEFLATE, H5_FILTER_SZIP,
 };
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;

@@ -1162,6 +1162,50 @@ impl NcFile {
         self.group_committed_types(group_path)
     }
 
+    /// Return raw non-hard HDF5 links (`(name, kind, target_path, ext_filename)`)
+    /// stored directly in `group_path` (`""` or `"/"` for root).
+    ///
+    /// Includes dangling soft links and unresolved external links. Always returns
+    /// empty for classic files.
+    pub fn group_links(
+        &self,
+        group_path: &str,
+    ) -> Result<Vec<(String, String, String, Option<String>)>> {
+        match &self.inner {
+            NcFileInner::Classic(_) => {
+                let _ = group_path;
+                Ok(Vec::new())
+            }
+            #[cfg(feature = "netcdf4")]
+            NcFileInner::Nc4(n) => {
+                let hdf5 = &n.hdf5;
+                let trimmed = group_path.trim_matches('/');
+                let grp = if trimmed.is_empty() {
+                    hdf5.root_group()
+                } else {
+                    hdf5.group(trimmed)
+                }
+                .map_err(|e| Error::InvalidData(e.to_string()))?;
+                let raw = grp
+                    .raw_links()
+                    .map_err(|e| Error::InvalidData(e.to_string()))?;
+                let mut out = Vec::new();
+                for link in raw {
+                    match link.target {
+                        hdf5_reader::messages::link::LinkTarget::Soft { path } => {
+                            out.push((link.name, "soft".to_string(), path, None));
+                        }
+                        hdf5_reader::messages::link::LinkTarget::External { filename, path } => {
+                            out.push((link.name, "external".to_string(), path, Some(filename)));
+                        }
+                        hdf5_reader::messages::link::LinkTarget::Hard { .. } => {}
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+
     /// Read a full variable under a [`netcdf_planner::PlannedSession`]'s scoped Rayon pool.
     #[cfg(feature = "planner")]
     pub fn read_variable_with_session<T: NcReadable>(

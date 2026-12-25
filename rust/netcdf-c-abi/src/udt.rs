@@ -743,6 +743,21 @@ pub unsafe extern "C" fn nc_def_compound(
     })
 }
 
+fn validate_c_abi_fixed_udt_member(dtype: &NcType) -> Result<(), c_int> {
+    match dtype {
+        NcType::String | NcType::VLen { .. } => Err(NC_EBADTYPE),
+        NcType::Array { base, .. } => validate_c_abi_fixed_udt_member(base),
+        NcType::Compound { fields, .. } => {
+            for field in fields {
+                validate_c_abi_fixed_udt_member(&field.dtype)?;
+            }
+            Ok(())
+        }
+        NcType::Enum { base, .. } => validate_c_abi_fixed_udt_member(base),
+        _ => Ok(()),
+    }
+}
+
 unsafe fn insert_compound_field_impl(
     ncid: c_int,
     xtype: c_int,
@@ -783,6 +798,7 @@ unsafe fn insert_compound_field_impl(
                     return Err(NC_EINVAL);
                 }
                 let (base_dt, _) = resolve_type_for_write_session(&guard, field_typeid)?;
+                validate_c_abi_fixed_udt_member(&base_dt)?;
                 let field_dt = if dims.is_empty() {
                     base_dt
                 } else {
@@ -1170,6 +1186,7 @@ pub unsafe extern "C" fn nc_def_vlen(
                 // SAFETY: validated non-NULL inside `read_object_name_for_format`.
                 let tname = unsafe { read_object_name_for_format(name, true)? };
                 let (base_dt, _) = resolve_type_for_write_session(&guard, base_typeid)?;
+                validate_c_abi_fixed_udt_member(&base_dt)?;
                 let dtype = NcType::VLen {
                     base: Box::new(base_dt),
                 };
@@ -1399,6 +1416,168 @@ fn encode_c_udt_element_to_le(dtype: &NcType, src: &[u8], dst: &mut [u8]) -> Res
     }
 }
 
+fn free_c_udt_allocations(dtype: &NcType, bytes: &mut [u8]) {
+    match dtype {
+        NcType::String => {
+            let ptr_size = std::mem::size_of::<*mut c_char>();
+            if bytes.len() >= ptr_size {
+                // SAFETY: `bytes` holds an initialized `*mut c_char` written by `alloc_c_string` (or NULL).
+                let raw = unsafe { ptr::read_unaligned(bytes.as_ptr().cast::<*mut c_char>()) };
+                if !raw.is_null() {
+                    // SAFETY: `raw` was produced by `CString::into_raw` inside `alloc_c_string`.
+                    let _ = unsafe { std::ffi::CString::from_raw(raw) };
+                }
+                bytes[..ptr_size].fill(0);
+            }
+        }
+        NcType::VLen { base } => {
+            let vl_size = std::mem::size_of::<nc_vlen_t>();
+            if bytes.len() >= vl_size {
+                // SAFETY: `bytes` holds an initialized `nc_vlen_t` written by `decode_nc_value_to_c_bytes`.
+                let mut vl = unsafe { ptr::read_unaligned(bytes.as_ptr().cast::<nc_vlen_t>()) };
+                if !vl.p.is_null() && vl.len > 0 {
+                    if let Ok(elem_c) = c_udt_size(base) {
+                        if let Some(byte_len) = vl.len.checked_mul(elem_c) {
+                            // SAFETY: `vl.p` points to `byte_len` bytes allocated by `alloc_vlen_buf`.
+                            let inner = unsafe {
+                                std::slice::from_raw_parts_mut(vl.p.cast::<u8>(), byte_len)
+                            };
+                            for i in 0..vl.len {
+                                free_c_udt_allocations(
+                                    base,
+                                    &mut inner[i * elem_c..(i + 1) * elem_c],
+                                );
+                            }
+                        }
+                    }
+                }
+                free_one_vlen(&mut vl);
+                // SAFETY: `bytes` has `vl_size` writable bytes.
+                unsafe { ptr::write_unaligned(bytes.as_mut_ptr().cast::<nc_vlen_t>(), vl) };
+            }
+        }
+        NcType::Array { base, dims } => {
+            if let Ok(elem_c) = c_udt_size(base) {
+                let count = dims
+                    .iter()
+                    .try_fold(1usize, |acc, &d| {
+                        usize::try_from(d).ok().and_then(|du| acc.checked_mul(du))
+                    })
+                    .unwrap_or(0);
+                for i in 0..count {
+                    let off = i.saturating_mul(elem_c);
+                    if off.saturating_add(elem_c) <= bytes.len() {
+                        free_c_udt_allocations(base, &mut bytes[off..off + elem_c]);
+                    }
+                }
+            }
+        }
+        NcType::Compound { fields, .. } => {
+            for field in fields {
+                if let (Ok(off), Ok(fc)) = (usize::try_from(field.offset), c_udt_size(&field.dtype))
+                {
+                    if off.saturating_add(fc) <= bytes.len() {
+                        free_c_udt_allocations(&field.dtype, &mut bytes[off..off + fc]);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn decode_nc_values_to_c_buf<'a>(
+    dtype: &NcType,
+    values: impl IntoIterator<Item = &'a NcValue>,
+    dst: &mut [u8],
+) -> Result<(), c_int> {
+    let elem_c = c_udt_size(dtype)?;
+    for (idx, val) in values.into_iter().enumerate() {
+        let off = idx * elem_c;
+        if let Err(err) = decode_nc_value_to_c_bytes(dtype, val, &mut dst[off..off + elem_c]) {
+            for prev in 0..idx {
+                let prev_off = prev * elem_c;
+                free_c_udt_allocations(dtype, &mut dst[prev_off..prev_off + elem_c]);
+            }
+            dst[off..].fill(0);
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// Encode `total_elems` C `nc_vlen_t` entries at `op` into little-endian byte sequences.
+///
+/// # Safety
+///
+/// `op` must point to `total_elems` readable `nc_vlen_t` structs whose non-empty `.p` pointers
+/// hold `vl.len * c_udt_size(base)` readable bytes.
+unsafe fn encode_vlen_c_to_le_sequences(
+    base: &NcType,
+    op: *const c_void,
+    total_elems: usize,
+) -> Result<Vec<Vec<u8>>, c_int> {
+    check_slice_byte_len::<nc_vlen_t>(total_elems)?;
+    // SAFETY: caller guarantees `op` holds `total_elems` `nc_vlen_t` items.
+    let vlens = unsafe { std::slice::from_raw_parts(op.cast::<nc_vlen_t>(), total_elems) };
+    let elem_c = c_udt_size(base)?;
+    let elem_le = base.size().map_err(|_| NC_EBADTYPE)?;
+    let mut sequences = Vec::with_capacity(vlens.len());
+    for vl in vlens {
+        if vl.len == 0 {
+            sequences.push(Vec::new());
+            continue;
+        }
+        if vl.p.is_null() {
+            return Err(NC_EINVAL);
+        }
+        let c_bytes_len = vl.len.checked_mul(elem_c).ok_or(NC_ENOMEM)?;
+        let le_bytes_len = vl.len.checked_mul(elem_le).ok_or(NC_ENOMEM)?;
+        // SAFETY: `vl.p` holds `c_bytes_len` readable bytes per `<netcdf.h>`.
+        let src = unsafe { std::slice::from_raw_parts(vl.p.cast::<u8>(), c_bytes_len) };
+        let mut dst = vec![0u8; le_bytes_len];
+        for i in 0..vl.len {
+            encode_c_udt_element_to_le(
+                base,
+                &src[i * elem_c..(i + 1) * elem_c],
+                &mut dst[i * elem_le..(i + 1) * elem_le],
+            )?;
+        }
+        sequences.push(dst);
+    }
+    Ok(sequences)
+}
+
+/// Encode `total_elems` fixed-size C UDT elements at `op` into a packed little-endian buffer.
+///
+/// # Safety
+///
+/// `op` must point to `total_elems * c_udt_size(dtype)` readable bytes.
+unsafe fn encode_udt_c_slice_to_le(
+    dtype: &NcType,
+    op: *const c_void,
+    total_elems: usize,
+) -> Result<(usize, Vec<u8>), c_int> {
+    let elem_c = c_udt_size(dtype)?;
+    let elem_le = dtype.size().map_err(|_| NC_EBADTYPE)?;
+    let total_c = total_elems.checked_mul(elem_c).ok_or(NC_ENOMEM)?;
+    let total_le = total_elems.checked_mul(elem_le).ok_or(NC_ENOMEM)?;
+    if total_c > isize::MAX as usize {
+        return Err(NC_ENOMEM);
+    }
+    // SAFETY: caller guarantees `op` holds `total_c` readable bytes.
+    let src = unsafe { std::slice::from_raw_parts(op.cast::<u8>(), total_c) };
+    let mut le_buf = vec![0u8; total_le];
+    for i in 0..total_elems {
+        encode_c_udt_element_to_le(
+            dtype,
+            &src[i * elem_c..(i + 1) * elem_c],
+            &mut le_buf[i * elem_le..(i + 1) * elem_le],
+        )?;
+    }
+    Ok((elem_le, le_buf))
+}
+
 fn decode_nc_value_to_c_bytes(dtype: &NcType, val: &NcValue, dst: &mut [u8]) -> Result<(), c_int> {
     dst.fill(0);
     match (dtype, val) {
@@ -1462,9 +1641,19 @@ fn decode_nc_value_to_c_bytes(dtype: &NcType, val: &NcValue, dst: &mut [u8]) -> 
             for (i, item) in arr.values.iter().enumerate() {
                 let off = i * elem_c;
                 if off + elem_c > dst.len() {
+                    for prev in 0..i {
+                        free_c_udt_allocations(base, &mut dst[prev * elem_c..(prev + 1) * elem_c]);
+                    }
                     return Err(NC_EINVAL);
                 }
-                decode_nc_value_to_c_bytes(base, item, &mut dst[off..off + elem_c])?;
+                if let Err(err) =
+                    decode_nc_value_to_c_bytes(base, item, &mut dst[off..off + elem_c])
+                {
+                    for prev in 0..i {
+                        free_c_udt_allocations(base, &mut dst[prev * elem_c..(prev + 1) * elem_c]);
+                    }
+                    return Err(err);
+                }
             }
             Ok(())
         }
@@ -1473,14 +1662,59 @@ fn decode_nc_value_to_c_bytes(dtype: &NcType, val: &NcValue, dst: &mut [u8]) -> 
                 let off = usize::try_from(field.offset).map_err(|_| NC_EINVAL)?;
                 let fc = c_udt_size(&field.dtype)?;
                 if off + fc > dst.len() {
+                    for prev_field in &fields[..idx] {
+                        if let (Ok(poff), Ok(pfc)) = (
+                            usize::try_from(prev_field.offset),
+                            c_udt_size(&prev_field.dtype),
+                        ) {
+                            if poff + pfc <= dst.len() {
+                                free_c_udt_allocations(
+                                    &prev_field.dtype,
+                                    &mut dst[poff..poff + pfc],
+                                );
+                            }
+                        }
+                    }
                     return Err(NC_EINVAL);
                 }
-                let fval = vals
+                let Some(fval) = vals
                     .iter()
                     .find(|v| v.name == field.name)
                     .or_else(|| vals.get(idx))
-                    .ok_or(NC_EINVAL)?;
-                decode_nc_value_to_c_bytes(&field.dtype, &fval.value, &mut dst[off..off + fc])?;
+                else {
+                    for prev_field in &fields[..idx] {
+                        if let (Ok(poff), Ok(pfc)) = (
+                            usize::try_from(prev_field.offset),
+                            c_udt_size(&prev_field.dtype),
+                        ) {
+                            if poff + pfc <= dst.len() {
+                                free_c_udt_allocations(
+                                    &prev_field.dtype,
+                                    &mut dst[poff..poff + pfc],
+                                );
+                            }
+                        }
+                    }
+                    return Err(NC_EINVAL);
+                };
+                if let Err(err) =
+                    decode_nc_value_to_c_bytes(&field.dtype, &fval.value, &mut dst[off..off + fc])
+                {
+                    for prev_field in &fields[..idx] {
+                        if let (Ok(poff), Ok(pfc)) = (
+                            usize::try_from(prev_field.offset),
+                            c_udt_size(&prev_field.dtype),
+                        ) {
+                            if poff + pfc <= dst.len() {
+                                free_c_udt_allocations(
+                                    &prev_field.dtype,
+                                    &mut dst[poff..poff + pfc],
+                                );
+                            }
+                        }
+                    }
+                    return Err(err);
+                }
             }
             Ok(())
         }
@@ -1497,6 +1731,12 @@ fn decode_nc_value_to_c_bytes(dtype: &NcType, val: &NcValue, dst: &mut [u8]) -> 
                         item,
                         &mut buf[i * elem_c..(i + 1) * elem_c],
                     ) {
+                        for prev in 0..i {
+                            free_c_udt_allocations(
+                                base,
+                                &mut buf[prev * elem_c..(prev + 1) * elem_c],
+                            );
+                        }
                         let mut tmp = nc_vlen_t {
                             len: elems.len(),
                             p,
@@ -1709,38 +1949,9 @@ unsafe fn put_var_generic_impl(
                 let builder_id = guard.vars[slot].builder_id;
                 match &var_dtype {
                     NcType::VLen { base } => {
-                        check_slice_byte_len::<nc_vlen_t>(sel.total_elems)?;
                         // SAFETY: caller guarantees `op` holds `sel.total_elems` `nc_vlen_t` items.
-                        let vlens = unsafe {
-                            std::slice::from_raw_parts(op.cast::<nc_vlen_t>(), sel.total_elems)
-                        };
-                        let elem_c = c_udt_size(base)?;
-                        let elem_le = base.size().map_err(|_| NC_EBADTYPE)?;
-                        let mut sequences = Vec::with_capacity(vlens.len());
-                        for vl in vlens {
-                            if vl.len == 0 {
-                                sequences.push(Vec::new());
-                                continue;
-                            }
-                            if vl.p.is_null() {
-                                return Err(NC_EINVAL);
-                            }
-                            let c_bytes_len = vl.len.checked_mul(elem_c).ok_or(NC_ENOMEM)?;
-                            let le_bytes_len = vl.len.checked_mul(elem_le).ok_or(NC_ENOMEM)?;
-                            // SAFETY: `vl.p` holds `c_bytes_len` readable bytes per `<netcdf.h>`.
-                            let src = unsafe {
-                                std::slice::from_raw_parts(vl.p.cast::<u8>(), c_bytes_len)
-                            };
-                            let mut dst = vec![0u8; le_bytes_len];
-                            for i in 0..vl.len {
-                                encode_c_udt_element_to_le(
-                                    base,
-                                    &src[i * elem_c..(i + 1) * elem_c],
-                                    &mut dst[i * elem_le..(i + 1) * elem_le],
-                                )?;
-                            }
-                            sequences.push(dst);
-                        }
+                        let sequences =
+                            unsafe { encode_vlen_c_to_le_sequences(base, op, sel.total_elems)? };
                         match &sel.slice {
                             None => guard
                                 .builder
@@ -1752,23 +1963,9 @@ unsafe fn put_var_generic_impl(
                         .map_err(|e| map_writer_error(&e))?;
                     }
                     _ => {
-                        let elem_c = c_udt_size(&var_dtype)?;
-                        let elem_le = var_dtype.size().map_err(|_| NC_EBADTYPE)?;
-                        let total_c = sel.total_elems.checked_mul(elem_c).ok_or(NC_ENOMEM)?;
-                        let total_le = sel.total_elems.checked_mul(elem_le).ok_or(NC_ENOMEM)?;
-                        if total_c > isize::MAX as usize {
-                            return Err(NC_ENOMEM);
-                        }
-                        // SAFETY: caller guarantees `op` holds `total_c` readable bytes.
-                        let src = unsafe { std::slice::from_raw_parts(op.cast::<u8>(), total_c) };
-                        let mut le_buf = vec![0u8; total_le];
-                        for i in 0..sel.total_elems {
-                            encode_c_udt_element_to_le(
-                                &var_dtype,
-                                &src[i * elem_c..(i + 1) * elem_c],
-                                &mut le_buf[i * elem_le..(i + 1) * elem_le],
-                            )?;
-                        }
+                        // SAFETY: caller guarantees `op` holds `sel.total_elems` elements of `var_dtype`.
+                        let (_, le_buf) =
+                            unsafe { encode_udt_c_slice_to_le(&var_dtype, op, sel.total_elems)? };
                         match &sel.slice {
                             None => guard
                                 .builder
@@ -1801,37 +1998,9 @@ unsafe fn put_var_generic_impl(
                 };
                 match &var_dtype {
                     NcType::VLen { base } => {
-                        check_slice_byte_len::<nc_vlen_t>(sel.total_elems)?;
                         // SAFETY: caller guarantees `op` holds `sel.total_elems` `nc_vlen_t` items.
-                        let vlens = unsafe {
-                            std::slice::from_raw_parts(op.cast::<nc_vlen_t>(), sel.total_elems)
-                        };
-                        let elem_c = c_udt_size(base)?;
-                        let elem_le = base.size().map_err(|_| NC_EBADTYPE)?;
-                        let mut sequences = Vec::with_capacity(vlens.len());
-                        for vl in vlens {
-                            if vl.len == 0 {
-                                sequences.push(Vec::new());
-                                continue;
-                            }
-                            if vl.p.is_null() {
-                                return Err(NC_EINVAL);
-                            }
-                            let c_len = vl.len.checked_mul(elem_c).ok_or(NC_ENOMEM)?;
-                            let le_len = vl.len.checked_mul(elem_le).ok_or(NC_ENOMEM)?;
-                            // SAFETY: `vl.p` holds `c_len` readable bytes.
-                            let src =
-                                unsafe { std::slice::from_raw_parts(vl.p.cast::<u8>(), c_len) };
-                            let mut dst = vec![0u8; le_len];
-                            for i in 0..vl.len {
-                                encode_c_udt_element_to_le(
-                                    base,
-                                    &src[i * elem_c..(i + 1) * elem_c],
-                                    &mut dst[i * elem_le..(i + 1) * elem_le],
-                                )?;
-                            }
-                            sequences.push(dst);
-                        }
+                        let sequences =
+                            unsafe { encode_vlen_c_to_le_sequences(base, op, sel.total_elems)? };
                         let app = guard.appender_mut()?;
                         dispatch_edit_strided_write(&sel, &shape, 1, |org, shp, range| {
                             app.write_vlen_region(
@@ -1845,23 +2014,9 @@ unsafe fn put_var_generic_impl(
                         })?;
                     }
                     _ => {
-                        let elem_c = c_udt_size(&var_dtype)?;
-                        let elem_le = var_dtype.size().map_err(|_| NC_EBADTYPE)?;
-                        let total_c = sel.total_elems.checked_mul(elem_c).ok_or(NC_ENOMEM)?;
-                        let total_le = sel.total_elems.checked_mul(elem_le).ok_or(NC_ENOMEM)?;
-                        if total_c > isize::MAX as usize {
-                            return Err(NC_ENOMEM);
-                        }
-                        // SAFETY: caller guarantees `op` holds `total_c` readable bytes.
-                        let src = unsafe { std::slice::from_raw_parts(op.cast::<u8>(), total_c) };
-                        let mut le_buf = vec![0u8; total_le];
-                        for i in 0..sel.total_elems {
-                            encode_c_udt_element_to_le(
-                                &var_dtype,
-                                &src[i * elem_c..(i + 1) * elem_c],
-                                &mut le_buf[i * elem_le..(i + 1) * elem_le],
-                            )?;
-                        }
+                        // SAFETY: caller guarantees `op` holds `sel.total_elems` elements of `var_dtype`.
+                        let (elem_le, le_buf) =
+                            unsafe { encode_udt_c_slice_to_le(&var_dtype, op, sel.total_elems)? };
                         let app = guard.appender_mut()?;
                         dispatch_edit_strided_write(&sel, &shape, elem_le, |org, shp, range| {
                             app.write_region_bytes(
@@ -1986,25 +2141,7 @@ unsafe fn get_var_generic_impl(
             }
             // SAFETY: caller guarantees `ip` holds `total_c` writable bytes.
             let dst = unsafe { std::slice::from_raw_parts_mut(ip.cast::<u8>(), total_c) };
-            let is_vlen = matches!(var.dtype, NcType::VLen { .. });
-            for (idx, val) in arr.iter().enumerate() {
-                let off = idx * elem_c;
-                if let Err(err) =
-                    decode_nc_value_to_c_bytes(&var.dtype, val, &mut dst[off..off + elem_c])
-                {
-                    if is_vlen {
-                        for prev in 0..idx {
-                            // SAFETY: `prev < idx` slots were initialized with valid `nc_vlen_t` structs.
-                            unsafe {
-                                let mut vl = ptr::read_unaligned(ip.cast::<nc_vlen_t>().add(prev));
-                                free_one_vlen(&mut vl);
-                                ptr::write_unaligned(ip.cast::<nc_vlen_t>().add(prev), vl);
-                            }
-                        }
-                    }
-                    return Err(err);
-                }
-            }
+            decode_nc_values_to_c_buf(&var.dtype, arr.iter(), dst)?;
             Ok(NC_NOERR)
         }
     })
@@ -2354,9 +2491,7 @@ pub unsafe extern "C" fn nc_get_att(
         }
         // SAFETY: caller guarantees `ip` holds `total_c` writable bytes.
         let dst = unsafe { std::slice::from_raw_parts_mut(ip.cast::<u8>(), total_c) };
-        for (i, v) in values.iter().enumerate() {
-            decode_nc_value_to_c_bytes(dtype, v, &mut dst[i * elem_c..(i + 1) * elem_c])?;
-        }
+        decode_nc_values_to_c_buf(dtype, values, dst)?;
         Ok(NC_NOERR)
     })
 }

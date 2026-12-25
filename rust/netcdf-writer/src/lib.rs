@@ -649,11 +649,7 @@ impl NcFileBuilder {
     /// Configure the HDF5 userblock byte size (`0`, or power of 2 `>= 512`).
     #[cfg(feature = "netcdf4")]
     pub fn set_userblock_size(&mut self, userblock_size: u64) -> Result<()> {
-        if userblock_size != 0 && (userblock_size < 512 || !userblock_size.is_power_of_two()) {
-            return Err(Error::InvalidDefinition(format!(
-                "HDF5 userblock_size must be 0 or a power of 2 >= 512, got {userblock_size}"
-            )));
-        }
+        hdf5_writer::validate_userblock_size(userblock_size).map_err(hdf5_error_to_unsupported)?;
         self.userblock_size = userblock_size;
         Ok(())
     }

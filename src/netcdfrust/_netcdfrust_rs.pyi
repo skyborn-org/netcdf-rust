@@ -554,6 +554,10 @@ class NcFileHandle:
         enum_mode: str = "object",
     ) -> Any: ...
     def group_paths(self, group_path: str | None = None) -> list[str]: ...
+    def group_links(
+        self,
+        group_path: str | None = None,
+    ) -> list[tuple[str, str, str, str | None]]: ...
     def walk_groups_metadata(
         self,
         group_path: str | None = None,

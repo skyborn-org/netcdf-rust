@@ -2363,7 +2363,8 @@ fn encode_vlen_heap_references(refs: &[VLenHeapReference], heap: HeapLayout<'_>)
     raw_data
 }
 
-pub(crate) fn validate_userblock_size(userblock_size: u64) -> Result<()> {
+/// Validate an HDF5 userblock byte size (`0`, or a power of two `>= 512`).
+pub fn validate_userblock_size(userblock_size: u64) -> Result<()> {
     if userblock_size == 0 || (userblock_size >= 512 && userblock_size.is_power_of_two()) {
         return Ok(());
     }
@@ -2372,36 +2373,8 @@ pub(crate) fn validate_userblock_size(userblock_size: u64) -> Result<()> {
     )))
 }
 
-struct BaseOffsetSink<'a, W> {
-    inner: &'a mut W,
-    base: u64,
-}
-
-impl<W: Write> Write for BaseOffsetSink<'_, W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.inner.write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-impl<W: Seek> Seek for BaseOffsetSink<'_, W> {
-    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-        let translated = match pos {
-            SeekFrom::Start(offset) => {
-                let target = self.base.checked_add(offset).ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "userblock seek overflow")
-                })?;
-                SeekFrom::Start(target)
-            }
-            other => other,
-        };
-        let abs = self.inner.seek(translated)?;
-        Ok(abs.saturating_sub(self.base))
-    }
-}
+trait WriteSeek: Write + Seek {}
+impl<T: Write + Seek + ?Sized> WriteSeek for T {}
 
 fn write_hdf5_plan<W: Write + Seek>(
     plan: &Hdf5WritePlan,
@@ -2414,17 +2387,17 @@ fn write_hdf5_plan<W: Write + Seek>(
     }
     sink.seek(SeekFrom::Start(0))?;
     let _ = pad_sink_to(sink, 0, options.userblock_size)?;
-    let mut offset_sink = BaseOffsetSink {
+    let mut offset_sink = append::BaseOffsetStream {
         inner: sink,
-        base: options.userblock_size,
+        base_address: options.userblock_size,
     };
     write_hdf5_plan_body(plan, options, &mut offset_sink)
 }
 
-fn write_hdf5_plan_body<W: Write + Seek>(
+fn write_hdf5_plan_body(
     plan: &Hdf5WritePlan,
     options: WriteOptions,
-    sink: &mut W,
+    sink: &mut dyn WriteSeek,
 ) -> Result<()> {
     if options.variant != Hdf5Variant::Modern {
         return Err(Error::UnsupportedFeature(format!(
@@ -6892,8 +6865,8 @@ fn unfiltered_chunked_total_bytes(
     clippy::too_many_arguments,
     reason = "streams unfiltered chunks straight to a seekable sink without materializing a duplicate full-dataset buffer"
 )]
-fn stream_unfiltered_chunks_to_sink<W: Write + Seek>(
-    sink: &mut W,
+fn stream_unfiltered_chunks_to_sink(
+    sink: &mut dyn WriteSeek,
     mut written: u64,
     data_address: u64,
     aligned_chunks: &[(u64, usize, u64)],
@@ -7366,7 +7339,11 @@ pub(crate) fn write_uvar(value: u64, width: usize, dst: &mut Vec<u8>) {
     dst.extend_from_slice(&bytes[..width]);
 }
 
-pub(crate) fn pad_sink_to<W: Write + Seek>(sink: &mut W, current: u64, target: u64) -> Result<u64> {
+pub(crate) fn pad_sink_to<W: Write + ?Sized>(
+    sink: &mut W,
+    current: u64,
+    target: u64,
+) -> Result<u64> {
     if current > target {
         return Err(Error::InvalidDefinition(format!(
             "internal HDF5 layout overlap: current offset {current} exceeds target {target}"

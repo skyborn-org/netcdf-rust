@@ -874,6 +874,111 @@ fn classic_rejects_udt_and_nc4_filters() {
         assert_eq!(nc_enddef(ncid), NC_NOERR);
         let data = [1.0_f32, 2.0, 3.0, 4.0];
         assert_eq!(nc_put_var_float(ncid, var, data.as_ptr()), NC_NOERR);
+        let mut classic_end = -1;
+        assert_eq!(nc_inq_var_endian(ncid, var, &mut classic_end), NC_NOERR);
+        assert_eq!(classic_end, NC_ENDIAN_BIG);
         assert_eq!(nc_close(ncid), NC_NOERR);
+    }
+}
+
+#[cfg(feature = "netcdf4")]
+#[test]
+fn udt_validation_and_pending_var_endian_defaults() {
+    let out = TempNcFile::new("udt_val_endian");
+    let cpath = out.c_path();
+    let mut ncid = -1;
+    let mut dim = -1;
+    let mut var = -1;
+    let mut vlen_int = -1;
+    let mut bad_tid = -1;
+    let mut comp_id = -1;
+
+    // SAFETY: valid C strings and stack pointers.
+    unsafe {
+        assert_eq!(
+            nc_create(cpath.as_ptr(), NC_CLOBBER | NC_NETCDF4, &mut ncid),
+            NC_NOERR
+        );
+        assert_eq!(nc_def_dim(ncid, c"x".as_ptr(), 3, &mut dim), NC_NOERR);
+        assert_eq!(
+            nc_def_var(ncid, c"v".as_ptr(), NC_INT, 1, &dim, &mut var),
+            NC_NOERR
+        );
+        // Unconfigured NC4 variable reports NC_ENDIAN_NATIVE.
+        let mut end = -1;
+        assert_eq!(nc_inq_var_endian(ncid, var, &mut end), NC_NOERR);
+        assert_eq!(end, NC_ENDIAN_NATIVE);
+
+        // VLen of NC_STRING and nested VLen<VLen<int>> are rejected at definition time.
+        assert_eq!(
+            nc_def_vlen(ncid, c"vl_str".as_ptr(), NC_STRING, &mut bad_tid),
+            NC_EBADTYPE
+        );
+        assert_eq!(
+            nc_def_vlen(ncid, c"vl_i".as_ptr(), NC_INT, &mut vlen_int),
+            NC_NOERR
+        );
+        assert_eq!(
+            nc_def_vlen(ncid, c"vl_nested".as_ptr(), vlen_int, &mut bad_tid),
+            NC_EBADTYPE
+        );
+
+        // Compound fields of NC_STRING or NC_VLEN (scalar or array) are rejected at insert time.
+        assert_eq!(
+            nc_def_compound(ncid, 32, c"c_bad".as_ptr(), &mut comp_id),
+            NC_NOERR
+        );
+        assert_eq!(
+            nc_insert_compound(ncid, comp_id, c"s".as_ptr(), 0, NC_STRING),
+            NC_EBADTYPE
+        );
+        assert_eq!(
+            nc_insert_compound(ncid, comp_id, c"vl".as_ptr(), 0, vlen_int),
+            NC_EBADTYPE
+        );
+        let arr_dims = [2_i32];
+        assert_eq!(
+            nc_insert_array_compound(
+                ncid,
+                comp_id,
+                c"vl_arr".as_ptr(),
+                0,
+                vlen_int,
+                1,
+                arr_dims.as_ptr(),
+            ),
+            NC_EBADTYPE
+        );
+        // Compound remains valid after rejected inserts; add a valid primitive field before close.
+        assert_eq!(
+            nc_insert_compound(ncid, comp_id, c"ok".as_ptr(), 0, NC_INT),
+            NC_NOERR
+        );
+
+        assert_eq!(nc_enddef(ncid), NC_NOERR);
+        let vals = [1_i32, 2, 3];
+        assert_eq!(nc_put_var_int(ncid, var, vals.as_ptr()), NC_NOERR);
+        assert_eq!(nc_close(ncid), NC_NOERR);
+
+        // Open NC_WRITE, define a pending variable, and confirm NC_ENDIAN_NATIVE default.
+        let mut encid = -1;
+        assert_eq!(nc_open(cpath.as_ptr(), NC_WRITE, &mut encid), NC_NOERR);
+        assert_eq!(nc_redef(encid), NC_NOERR);
+        let mut edim = -1;
+        assert_eq!(nc_inq_dimid(encid, c"x".as_ptr(), &mut edim), NC_NOERR);
+        let mut pvar = -1;
+        assert_eq!(
+            nc_def_var(encid, c"pending_v".as_ptr(), NC_INT, 1, &edim, &mut pvar),
+            NC_NOERR
+        );
+        let mut pend_end = -1;
+        assert_eq!(nc_inq_var_endian(encid, pvar, &mut pend_end), NC_NOERR);
+        assert_eq!(pend_end, NC_ENDIAN_NATIVE);
+        assert_eq!(nc_def_var_endian(encid, pvar, NC_ENDIAN_BIG), NC_NOERR);
+        assert_eq!(nc_inq_var_endian(encid, pvar, &mut pend_end), NC_NOERR);
+        assert_eq!(pend_end, NC_ENDIAN_BIG);
+        assert_eq!(nc_enddef(encid), NC_NOERR);
+        assert_eq!(nc_put_var_int(encid, pvar, vals.as_ptr()), NC_NOERR);
+        assert_eq!(nc_close(encid), NC_NOERR);
     }
 }

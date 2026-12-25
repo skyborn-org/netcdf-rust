@@ -252,9 +252,9 @@ struct DatasetEntry {
     header: Option<ParsedHeader>,
 }
 
-struct BaseOffsetStream<F> {
-    inner: F,
-    base_address: u64,
+pub(crate) struct BaseOffsetStream<F> {
+    pub(crate) inner: F,
+    pub(crate) base_address: u64,
 }
 
 impl<F: Read> Read for BaseOffsetStream<F> {
@@ -1506,57 +1506,91 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 this.update_eof(this.eof)?;
                 this.flush_or_sync()?;
             }
-            let mut shape_bytes = Vec::with_capacity(plan.new_shape.len() * 8);
-            for &dim in plan.new_shape {
-                shape_bytes.extend_from_slice(&dim.to_le_bytes());
-            }
-            let addr_bytes = loc.address.to_le_bytes();
-            let size_bytes = loc.size.to_le_bytes();
-            let mask_bytes = loc.filter_mask.to_le_bytes();
-            let mut patches: Vec<(u64, &[u8])> = vec![
-                (plan.shape_offset, &shape_bytes),
-                (address_offset, &addr_bytes),
-            ];
-            let mut touched_chunks = BTreeSet::new();
-            touched_chunks.insert(find_header_chunk_index(plan.header, plan.shape_offset)?);
-            touched_chunks.insert(find_header_chunk_index(plan.header, address_offset)?);
-            if let Some(fs_off) = filtered_size_offset {
-                let width = usize::from(chunk_size_len);
-                patches.push((fs_off, &size_bytes[..width]));
-                touched_chunks.insert(find_header_chunk_index(plan.header, fs_off)?);
-            }
-            if let Some(fm_off) = filter_mask_offset {
-                patches.push((fm_off, &mask_bytes));
-                touched_chunks.insert(find_header_chunk_index(plan.header, fm_off)?);
-            }
-            for idx in touched_chunks {
-                this.write_header_chunk_atomic(&plan.header.chunks[idx], &patches)?;
-            }
-            if this.swmr_active {
-                this.flush_or_sync()?;
-            }
+            this.patch_v4_single_chunk_header(
+                plan.header,
+                plan.shape_offset,
+                plan.new_shape,
+                address_offset,
+                filtered_size_offset,
+                filter_mask_offset,
+                chunk_size_len,
+                loc,
+            )?;
             for (addr, len) in pending_frees {
                 this.free_span(addr, len);
             }
-            let ds_addr = plan.entry.info.address;
-            for ds in this.datasets.values_mut() {
-                if ds.info.address == ds_addr {
-                    ds.info.shape = plan.new_shape.to_vec();
-                    if let LayoutKind::V4SingleChunk {
-                        address: ref mut a,
-                        filtered_size: ref mut fs,
-                        filter_mask: ref mut fm,
-                        ..
-                    } = ds.layout.kind
-                    {
-                        *a = loc.address;
-                        *fs = loc.size;
-                        *fm = loc.filter_mask;
-                    }
-                }
-            }
+            this.update_v4_single_chunk_entries(plan.entry.info.address, plan.new_shape, loc);
             Ok(())
         })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "v4 single-chunk header patch writes shape, address, optional filtered size, and filter mask atomically"
+    )]
+    fn patch_v4_single_chunk_header(
+        &mut self,
+        header: &ParsedHeader,
+        shape_offset: u64,
+        new_shape: &[u64],
+        address_offset: u64,
+        filtered_size_offset: Option<u64>,
+        filter_mask_offset: Option<u64>,
+        chunk_size_len: u8,
+        loc: ChunkLocation,
+    ) -> Result<()> {
+        let mut shape_bytes = Vec::with_capacity(new_shape.len() * 8);
+        for &dim in new_shape {
+            shape_bytes.extend_from_slice(&dim.to_le_bytes());
+        }
+        let addr_bytes = loc.address.to_le_bytes();
+        let size_bytes = loc.size.to_le_bytes();
+        let mask_bytes = loc.filter_mask.to_le_bytes();
+        let mut patches: Vec<(u64, &[u8])> =
+            vec![(shape_offset, &shape_bytes), (address_offset, &addr_bytes)];
+        let mut touched_chunks = BTreeSet::new();
+        touched_chunks.insert(find_header_chunk_index(header, shape_offset)?);
+        touched_chunks.insert(find_header_chunk_index(header, address_offset)?);
+        if let Some(fs_off) = filtered_size_offset {
+            let width = usize::from(chunk_size_len);
+            patches.push((fs_off, &size_bytes[..width]));
+            touched_chunks.insert(find_header_chunk_index(header, fs_off)?);
+        }
+        if let Some(fm_off) = filter_mask_offset {
+            patches.push((fm_off, &mask_bytes));
+            touched_chunks.insert(find_header_chunk_index(header, fm_off)?);
+        }
+        for idx in touched_chunks {
+            self.write_header_chunk_atomic(&header.chunks[idx], &patches)?;
+        }
+        if self.swmr_active {
+            self.flush_or_sync()?;
+        }
+        Ok(())
+    }
+
+    fn update_v4_single_chunk_entries(
+        &mut self,
+        ds_addr: u64,
+        new_shape: &[u64],
+        loc: ChunkLocation,
+    ) {
+        for ds in self.datasets.values_mut() {
+            if ds.info.address == ds_addr {
+                ds.info.shape = new_shape.to_vec();
+                if let LayoutKind::V4SingleChunk {
+                    address: ref mut a,
+                    filtered_size: ref mut fs,
+                    filter_mask: ref mut fm,
+                    ..
+                } = ds.layout.kind
+                {
+                    *a = loc.address;
+                    *fs = loc.size;
+                    *fm = loc.filter_mask;
+                }
+            }
+        }
     }
 
     fn write_slab_v4_implicit(&mut self, plan: &SlabPlan<'_>, base_address: u64) -> Result<()> {
@@ -2351,6 +2385,19 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 "dataset '{key}' is not chunked and cannot be resized"
             )));
         }
+        let chunk_shape =
+            entry.info.chunk_shape.clone().ok_or_else(|| {
+                Error::InvalidDefinition(format!("dataset '{key}' is not chunked"))
+            })?;
+        if matches!(entry.layout.kind, LayoutKind::V4SingleChunk { .. }) {
+            for (d, (&new_dim, &cs_dim)) in new_shape.iter().zip(&chunk_shape).enumerate() {
+                if new_dim > cs_dim {
+                    return Err(Error::UnsupportedFeature(format!(
+                        "dataset '{key}' uses v4 SingleChunk layout and cannot extend past chunk dimension {d} ({cs_dim})"
+                    )));
+                }
+            }
+        }
         let shrinks = new_shape
             .iter()
             .zip(&entry.info.shape)
@@ -2359,10 +2406,6 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             return self.patch_dataspace_shape_only(&key, new_shape);
         }
 
-        let chunk_shape =
-            entry.info.chunk_shape.clone().ok_or_else(|| {
-                Error::InvalidDefinition(format!("dataset '{key}' is not chunked"))
-            })?;
         let chunk_bytes = checked_chunk_bytes(&chunk_shape, entry.info.element_size)?;
         let header = entry.header.as_ref().ok_or_else(|| {
             Error::UnsupportedFeature(format!("dataset '{key}' uses a read-only object header"))
@@ -2521,10 +2564,114 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                     Ok(())
                 })
             }
-            LayoutKind::V4SingleChunk { .. } => {
-                // Single-chunk datasets share one chunk <= chunk_shape; shrinking logical bounds
-                // only updates the dataspace shape unless a subsequent grow/write overwrites it.
-                self.patch_dataspace_shape_only(&key, new_shape)
+            LayoutKind::V4SingleChunk {
+                address,
+                address_offset,
+                filtered_size_offset,
+                filter_mask_offset,
+                chunk_size_len,
+                filtered_size,
+                filter_mask,
+            } => {
+                if address == UNDEFINED_ADDRESS {
+                    return self.patch_dataspace_shape_only(&key, new_shape);
+                }
+                let _ = find_header_chunk_index(header, address_offset)?;
+                if let Some(fs_off) = filtered_size_offset {
+                    let _ = find_header_chunk_index(header, fs_off)?;
+                }
+                if let Some(fm_off) = filter_mask_offset {
+                    let _ = find_header_chunk_index(header, fm_off)?;
+                }
+                let file_len = self.file.seek(SeekFrom::End(0))?.max(self.eof);
+                let stored_len_u64 = if filtered_size_offset.is_some() {
+                    filtered_size
+                } else {
+                    u64::try_from(chunk_bytes).map_err(|_| {
+                        Error::InvalidDefinition("single chunk size exceeds u64".into())
+                    })?
+                };
+                let stored_len = checked_usize(stored_len_u64, "existing single chunk size")?;
+                let stored = read_exact_at(&mut self.file, file_len, address, stored_len)?;
+                let mut decoded = reverse_write_filters(
+                    &stored,
+                    &entry.info.filters,
+                    filter_mask,
+                    entry.info.element_size,
+                    chunk_bytes,
+                )?;
+                if decoded.len() != chunk_bytes {
+                    return Err(Error::InvalidDefinition(format!(
+                        "decoded chunk size mismatch in dataset '{key}': expected {chunk_bytes} bytes, got {}",
+                        decoded.len()
+                    )));
+                }
+                let zero_coords = vec![0u64; chunk_shape.len()];
+                mask_shrunk_chunk_tail(
+                    &mut decoded,
+                    &zero_coords,
+                    &chunk_shape,
+                    new_shape,
+                    entry.info.element_size,
+                    entry.info.fill_value.as_deref(),
+                )?;
+                let (write_filter_mask, active_filters_cow) = effective_write_filters(&entry);
+                let active_filters: Vec<FilterDescription> = active_filters_cow.into_owned();
+                let mut scratch = crate::filters::FilterScratch::default();
+                let mut encoded = Vec::new();
+                scratch.apply_filters_into(
+                    &decoded,
+                    &active_filters,
+                    entry.info.element_size,
+                    &mut encoded,
+                )?;
+                if filtered_size_offset.is_some() {
+                    let max_val = if chunk_size_len >= 8 {
+                        u64::MAX
+                    } else {
+                        (1u64 << (u32::from(chunk_size_len) * 8)) - 1
+                    };
+                    if u64::try_from(encoded.len()).unwrap_or(u64::MAX) > max_val {
+                        return Err(Error::UnsupportedFeature(format!(
+                            "filtered single chunk size {} exceeds {chunk_size_len}-byte layout field",
+                            encoded.len()
+                        )));
+                    }
+                }
+                let prev = ChunkLocation {
+                    address,
+                    size: stored_len_u64,
+                    filter_mask,
+                };
+                let mut pending_frees = Vec::new();
+                self.with_mutation_guard(|this| {
+                    let new_loc = this.write_chunk_payload(
+                        &active_filters,
+                        write_filter_mask,
+                        Some(prev),
+                        &encoded,
+                        &mut pending_frees,
+                    )?;
+                    if this.swmr_active {
+                        this.update_eof(this.eof)?;
+                        this.flush_or_sync()?;
+                    }
+                    this.patch_v4_single_chunk_header(
+                        header,
+                        shape_offset,
+                        new_shape,
+                        address_offset,
+                        filtered_size_offset,
+                        filter_mask_offset,
+                        chunk_size_len,
+                        new_loc,
+                    )?;
+                    for (addr, len) in pending_frees {
+                        this.free_span(addr, len);
+                    }
+                    this.update_v4_single_chunk_entries(entry.info.address, new_shape, new_loc);
+                    Ok(())
+                })
             }
             _ => Err(Error::UnsupportedFeature(format!(
                 "shrinking dataset '{key}' with its current chunk index layout is not supported"

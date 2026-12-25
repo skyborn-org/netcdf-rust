@@ -871,16 +871,22 @@ contains
         status = c_nc_inq_var_fletcher32(ncid, varid, c_loc(fletcher32))
     end function nf90_inq_var_fletcher32
 
-    subroutine prepare_reversed_slice(nd, val_shape, start, count, stride, c_start, c_count, c_stride, ok)
+    subroutine prepare_reversed_slice( &
+        nd, val_shape, start, count, stride, c_start, c_count, c_stride, slice_shape, n_elems, ok)
         integer, intent(in) :: nd
         integer, intent(in) :: val_shape(nd)
         integer(c_int), intent(in), optional :: start(:), count(:), stride(:)
         integer(c_size_t), allocatable, intent(out) :: c_start(:), c_count(:)
         integer(c_ptrdiff_t), allocatable, intent(out) :: c_stride(:)
+        integer, intent(out) :: slice_shape(nd)
+        integer, intent(out) :: n_elems
         logical, intent(out) :: ok
-        integer :: i, fi
+        integer :: i, fi, st_val, cnt_val, str_val
+        integer(c_int64_t) :: prod_elems
 
         ok = .false.
+        n_elems = 0
+        slice_shape = 0
         if (present(start)) then
             if (size(start) < nd) return
         end if
@@ -891,6 +897,31 @@ contains
             if (size(stride) < nd) return
         end if
 
+        prod_elems = 1_c_int64_t
+        do fi = 1, nd
+            if (present(start)) then
+                st_val = int(start(fi))
+                if (st_val < 1) return
+            end if
+            if (present(count)) then
+                cnt_val = int(count(fi))
+            else
+                cnt_val = val_shape(fi)
+            end if
+            if (cnt_val < 0 .or. cnt_val > val_shape(fi)) return
+            if (present(stride)) then
+                str_val = int(stride(fi))
+                if (str_val < 1) return
+            end if
+            slice_shape(fi) = cnt_val
+            if (cnt_val == 0) then
+                prod_elems = 0_c_int64_t
+            else if (prod_elems > 0_c_int64_t) then
+                if (prod_elems > int(huge(0), c_int64_t) / int(cnt_val, c_int64_t)) return
+                prod_elems = prod_elems * int(cnt_val, c_int64_t)
+            end if
+        end do
+
         allocate(c_start(nd), c_count(nd), c_stride(nd))
         do i = 1, nd
             fi = nd - i + 1
@@ -899,17 +930,14 @@ contains
             else
                 c_start(i) = 0_c_size_t
             end if
-            if (present(count)) then
-                c_count(i) = int(count(fi), c_size_t)
-            else
-                c_count(i) = int(val_shape(fi), c_size_t)
-            end if
+            c_count(i) = int(slice_shape(fi), c_size_t)
             if (present(stride)) then
                 c_stride(i) = int(stride(fi), c_ptrdiff_t)
             else
                 c_stride(i) = 1_c_ptrdiff_t
             end if
         end do
+        n_elems = int(prod_elems)
         ok = .true.
     end subroutine prepare_reversed_slice
 
@@ -929,18 +957,26 @@ contains
         integer(c_int), intent(in), optional :: start(:), count(:), stride(:)
         integer(c_int) :: status
         real(c_float), allocatable, target :: buf(:)
+        real(c_float), target :: dummy
         integer(c_size_t), allocatable, target :: cs(:), cc(:)
         integer(c_ptrdiff_t), allocatable, target :: cst(:)
+        integer :: s(1), n_elems
         logical :: ok
-        call prepare_reversed_slice(1, shape(values), start, count, stride, cs, cc, cst, ok)
+        call prepare_reversed_slice(1, shape(values), start, count, stride, cs, cc, cst, s, n_elems, ok)
         if (.not. ok) then
             status = nf90_einval
             return
         end if
-        allocate(buf(size(values)))
-        buf = values
-        status = c_nc_put_vars_float(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
-        deallocate(buf, cs, cc, cst)
+        if (n_elems == 0) then
+            dummy = 0.0_c_float
+            status = c_nc_put_vars_float(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(dummy))
+        else
+            allocate(buf(n_elems))
+            buf = values(1:s(1))
+            status = c_nc_put_vars_float(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
+            deallocate(buf)
+        end if
+        deallocate(cs, cc, cst)
     end function nf90_put_var_1d_real
 
     function nf90_put_var_2d_real(ncid, varid, values, start, count, stride) result(status)
@@ -949,18 +985,26 @@ contains
         integer(c_int), intent(in), optional :: start(:), count(:), stride(:)
         integer(c_int) :: status
         real(c_float), allocatable, target :: buf(:)
+        real(c_float), target :: dummy
         integer(c_size_t), allocatable, target :: cs(:), cc(:)
         integer(c_ptrdiff_t), allocatable, target :: cst(:)
+        integer :: s(2), n_elems
         logical :: ok
-        call prepare_reversed_slice(2, shape(values), start, count, stride, cs, cc, cst, ok)
+        call prepare_reversed_slice(2, shape(values), start, count, stride, cs, cc, cst, s, n_elems, ok)
         if (.not. ok) then
             status = nf90_einval
             return
         end if
-        allocate(buf(size(values)))
-        buf = reshape(values, [size(values)])
-        status = c_nc_put_vars_float(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
-        deallocate(buf, cs, cc, cst)
+        if (n_elems == 0) then
+            dummy = 0.0_c_float
+            status = c_nc_put_vars_float(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(dummy))
+        else
+            allocate(buf(n_elems))
+            buf = reshape(values(1:s(1), 1:s(2)), [n_elems])
+            status = c_nc_put_vars_float(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
+            deallocate(buf)
+        end if
+        deallocate(cs, cc, cst)
     end function nf90_put_var_2d_real
 
     function nf90_put_var_3d_real(ncid, varid, values, start, count, stride) result(status)
@@ -969,18 +1013,26 @@ contains
         integer(c_int), intent(in), optional :: start(:), count(:), stride(:)
         integer(c_int) :: status
         real(c_float), allocatable, target :: buf(:)
+        real(c_float), target :: dummy
         integer(c_size_t), allocatable, target :: cs(:), cc(:)
         integer(c_ptrdiff_t), allocatable, target :: cst(:)
+        integer :: s(3), n_elems
         logical :: ok
-        call prepare_reversed_slice(3, shape(values), start, count, stride, cs, cc, cst, ok)
+        call prepare_reversed_slice(3, shape(values), start, count, stride, cs, cc, cst, s, n_elems, ok)
         if (.not. ok) then
             status = nf90_einval
             return
         end if
-        allocate(buf(size(values)))
-        buf = reshape(values, [size(values)])
-        status = c_nc_put_vars_float(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
-        deallocate(buf, cs, cc, cst)
+        if (n_elems == 0) then
+            dummy = 0.0_c_float
+            status = c_nc_put_vars_float(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(dummy))
+        else
+            allocate(buf(n_elems))
+            buf = reshape(values(1:s(1), 1:s(2), 1:s(3)), [n_elems])
+            status = c_nc_put_vars_float(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
+            deallocate(buf)
+        end if
+        deallocate(cs, cc, cst)
     end function nf90_put_var_3d_real
 
     function nf90_put_var_4d_real(ncid, varid, values, start, count, stride) result(status)
@@ -989,18 +1041,26 @@ contains
         integer(c_int), intent(in), optional :: start(:), count(:), stride(:)
         integer(c_int) :: status
         real(c_float), allocatable, target :: buf(:)
+        real(c_float), target :: dummy
         integer(c_size_t), allocatable, target :: cs(:), cc(:)
         integer(c_ptrdiff_t), allocatable, target :: cst(:)
+        integer :: s(4), n_elems
         logical :: ok
-        call prepare_reversed_slice(4, shape(values), start, count, stride, cs, cc, cst, ok)
+        call prepare_reversed_slice(4, shape(values), start, count, stride, cs, cc, cst, s, n_elems, ok)
         if (.not. ok) then
             status = nf90_einval
             return
         end if
-        allocate(buf(size(values)))
-        buf = reshape(values, [size(values)])
-        status = c_nc_put_vars_float(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
-        deallocate(buf, cs, cc, cst)
+        if (n_elems == 0) then
+            dummy = 0.0_c_float
+            status = c_nc_put_vars_float(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(dummy))
+        else
+            allocate(buf(n_elems))
+            buf = reshape(values(1:s(1), 1:s(2), 1:s(3), 1:s(4)), [n_elems])
+            status = c_nc_put_vars_float(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
+            deallocate(buf)
+        end if
+        deallocate(cs, cc, cst)
     end function nf90_put_var_4d_real
 
     function nf90_get_var_0d_real(ncid, varid, values) result(status)
@@ -1014,82 +1074,120 @@ contains
 
     function nf90_get_var_1d_real(ncid, varid, values, start, count, stride) result(status)
         integer(c_int), intent(in) :: ncid, varid
-        real(c_float), intent(out) :: values(:)
+        real(c_float), intent(inout) :: values(:)
         integer(c_int), intent(in), optional :: start(:), count(:), stride(:)
         integer(c_int) :: status
         real(c_float), allocatable, target :: buf(:)
+        real(c_float), target :: dummy
         integer(c_size_t), allocatable, target :: cs(:), cc(:)
         integer(c_ptrdiff_t), allocatable, target :: cst(:)
+        integer :: s(1), n_elems
         logical :: ok
-        call prepare_reversed_slice(1, shape(values), start, count, stride, cs, cc, cst, ok)
+        call prepare_reversed_slice(1, shape(values), start, count, stride, cs, cc, cst, s, n_elems, ok)
         if (.not. ok) then
             status = nf90_einval
             return
         end if
-        allocate(buf(size(values)))
-        status = c_nc_get_vars_float(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
-        if (status == nf90_noerr .or. status == nf90_erange) values = buf
-        deallocate(buf, cs, cc, cst)
+        if (n_elems == 0) then
+            dummy = 0.0_c_float
+            status = c_nc_get_vars_float(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(dummy))
+        else
+            allocate(buf(n_elems))
+            status = c_nc_get_vars_float(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
+            if (status == nf90_noerr .or. status == nf90_erange) values(1:s(1)) = buf
+            deallocate(buf)
+        end if
+        deallocate(cs, cc, cst)
     end function nf90_get_var_1d_real
 
     function nf90_get_var_2d_real(ncid, varid, values, start, count, stride) result(status)
         integer(c_int), intent(in) :: ncid, varid
-        real(c_float), intent(out) :: values(:,:)
+        real(c_float), intent(inout) :: values(:,:)
         integer(c_int), intent(in), optional :: start(:), count(:), stride(:)
         integer(c_int) :: status
         real(c_float), allocatable, target :: buf(:)
+        real(c_float), target :: dummy
         integer(c_size_t), allocatable, target :: cs(:), cc(:)
         integer(c_ptrdiff_t), allocatable, target :: cst(:)
+        integer :: s(2), n_elems
         logical :: ok
-        call prepare_reversed_slice(2, shape(values), start, count, stride, cs, cc, cst, ok)
+        call prepare_reversed_slice(2, shape(values), start, count, stride, cs, cc, cst, s, n_elems, ok)
         if (.not. ok) then
             status = nf90_einval
             return
         end if
-        allocate(buf(size(values)))
-        status = c_nc_get_vars_float(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
-        if (status == nf90_noerr .or. status == nf90_erange) values = reshape(buf, shape(values))
-        deallocate(buf, cs, cc, cst)
+        if (n_elems == 0) then
+            dummy = 0.0_c_float
+            status = c_nc_get_vars_float(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(dummy))
+        else
+            allocate(buf(n_elems))
+            status = c_nc_get_vars_float(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
+            if (status == nf90_noerr .or. status == nf90_erange) then
+                values(1:s(1), 1:s(2)) = reshape(buf, s)
+            end if
+            deallocate(buf)
+        end if
+        deallocate(cs, cc, cst)
     end function nf90_get_var_2d_real
 
     function nf90_get_var_3d_real(ncid, varid, values, start, count, stride) result(status)
         integer(c_int), intent(in) :: ncid, varid
-        real(c_float), intent(out) :: values(:,:,:)
+        real(c_float), intent(inout) :: values(:,:,:)
         integer(c_int), intent(in), optional :: start(:), count(:), stride(:)
         integer(c_int) :: status
         real(c_float), allocatable, target :: buf(:)
+        real(c_float), target :: dummy
         integer(c_size_t), allocatable, target :: cs(:), cc(:)
         integer(c_ptrdiff_t), allocatable, target :: cst(:)
+        integer :: s(3), n_elems
         logical :: ok
-        call prepare_reversed_slice(3, shape(values), start, count, stride, cs, cc, cst, ok)
+        call prepare_reversed_slice(3, shape(values), start, count, stride, cs, cc, cst, s, n_elems, ok)
         if (.not. ok) then
             status = nf90_einval
             return
         end if
-        allocate(buf(size(values)))
-        status = c_nc_get_vars_float(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
-        if (status == nf90_noerr .or. status == nf90_erange) values = reshape(buf, shape(values))
-        deallocate(buf, cs, cc, cst)
+        if (n_elems == 0) then
+            dummy = 0.0_c_float
+            status = c_nc_get_vars_float(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(dummy))
+        else
+            allocate(buf(n_elems))
+            status = c_nc_get_vars_float(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
+            if (status == nf90_noerr .or. status == nf90_erange) then
+                values(1:s(1), 1:s(2), 1:s(3)) = reshape(buf, s)
+            end if
+            deallocate(buf)
+        end if
+        deallocate(cs, cc, cst)
     end function nf90_get_var_3d_real
 
     function nf90_get_var_4d_real(ncid, varid, values, start, count, stride) result(status)
         integer(c_int), intent(in) :: ncid, varid
-        real(c_float), intent(out) :: values(:,:,:,:)
+        real(c_float), intent(inout) :: values(:,:,:,:)
         integer(c_int), intent(in), optional :: start(:), count(:), stride(:)
         integer(c_int) :: status
         real(c_float), allocatable, target :: buf(:)
+        real(c_float), target :: dummy
         integer(c_size_t), allocatable, target :: cs(:), cc(:)
         integer(c_ptrdiff_t), allocatable, target :: cst(:)
+        integer :: s(4), n_elems
         logical :: ok
-        call prepare_reversed_slice(4, shape(values), start, count, stride, cs, cc, cst, ok)
+        call prepare_reversed_slice(4, shape(values), start, count, stride, cs, cc, cst, s, n_elems, ok)
         if (.not. ok) then
             status = nf90_einval
             return
         end if
-        allocate(buf(size(values)))
-        status = c_nc_get_vars_float(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
-        if (status == nf90_noerr .or. status == nf90_erange) values = reshape(buf, shape(values))
-        deallocate(buf, cs, cc, cst)
+        if (n_elems == 0) then
+            dummy = 0.0_c_float
+            status = c_nc_get_vars_float(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(dummy))
+        else
+            allocate(buf(n_elems))
+            status = c_nc_get_vars_float(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
+            if (status == nf90_noerr .or. status == nf90_erange) then
+                values(1:s(1), 1:s(2), 1:s(3), 1:s(4)) = reshape(buf, s)
+            end if
+            deallocate(buf)
+        end if
+        deallocate(cs, cc, cst)
     end function nf90_get_var_4d_real
 
     ! --- real(c_double) put/get ---
@@ -1108,18 +1206,26 @@ contains
         integer(c_int), intent(in), optional :: start(:), count(:), stride(:)
         integer(c_int) :: status
         real(c_double), allocatable, target :: buf(:)
+        real(c_double), target :: dummy
         integer(c_size_t), allocatable, target :: cs(:), cc(:)
         integer(c_ptrdiff_t), allocatable, target :: cst(:)
+        integer :: s(1), n_elems
         logical :: ok
-        call prepare_reversed_slice(1, shape(values), start, count, stride, cs, cc, cst, ok)
+        call prepare_reversed_slice(1, shape(values), start, count, stride, cs, cc, cst, s, n_elems, ok)
         if (.not. ok) then
             status = nf90_einval
             return
         end if
-        allocate(buf(size(values)))
-        buf = values
-        status = c_nc_put_vars_double(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
-        deallocate(buf, cs, cc, cst)
+        if (n_elems == 0) then
+            dummy = 0.0_c_double
+            status = c_nc_put_vars_double(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(dummy))
+        else
+            allocate(buf(n_elems))
+            buf = values(1:s(1))
+            status = c_nc_put_vars_double(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
+            deallocate(buf)
+        end if
+        deallocate(cs, cc, cst)
     end function nf90_put_var_1d_double
 
     function nf90_put_var_2d_double(ncid, varid, values, start, count, stride) result(status)
@@ -1128,18 +1234,26 @@ contains
         integer(c_int), intent(in), optional :: start(:), count(:), stride(:)
         integer(c_int) :: status
         real(c_double), allocatable, target :: buf(:)
+        real(c_double), target :: dummy
         integer(c_size_t), allocatable, target :: cs(:), cc(:)
         integer(c_ptrdiff_t), allocatable, target :: cst(:)
+        integer :: s(2), n_elems
         logical :: ok
-        call prepare_reversed_slice(2, shape(values), start, count, stride, cs, cc, cst, ok)
+        call prepare_reversed_slice(2, shape(values), start, count, stride, cs, cc, cst, s, n_elems, ok)
         if (.not. ok) then
             status = nf90_einval
             return
         end if
-        allocate(buf(size(values)))
-        buf = reshape(values, [size(values)])
-        status = c_nc_put_vars_double(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
-        deallocate(buf, cs, cc, cst)
+        if (n_elems == 0) then
+            dummy = 0.0_c_double
+            status = c_nc_put_vars_double(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(dummy))
+        else
+            allocate(buf(n_elems))
+            buf = reshape(values(1:s(1), 1:s(2)), [n_elems])
+            status = c_nc_put_vars_double(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
+            deallocate(buf)
+        end if
+        deallocate(cs, cc, cst)
     end function nf90_put_var_2d_double
 
     function nf90_put_var_3d_double(ncid, varid, values, start, count, stride) result(status)
@@ -1148,18 +1262,26 @@ contains
         integer(c_int), intent(in), optional :: start(:), count(:), stride(:)
         integer(c_int) :: status
         real(c_double), allocatable, target :: buf(:)
+        real(c_double), target :: dummy
         integer(c_size_t), allocatable, target :: cs(:), cc(:)
         integer(c_ptrdiff_t), allocatable, target :: cst(:)
+        integer :: s(3), n_elems
         logical :: ok
-        call prepare_reversed_slice(3, shape(values), start, count, stride, cs, cc, cst, ok)
+        call prepare_reversed_slice(3, shape(values), start, count, stride, cs, cc, cst, s, n_elems, ok)
         if (.not. ok) then
             status = nf90_einval
             return
         end if
-        allocate(buf(size(values)))
-        buf = reshape(values, [size(values)])
-        status = c_nc_put_vars_double(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
-        deallocate(buf, cs, cc, cst)
+        if (n_elems == 0) then
+            dummy = 0.0_c_double
+            status = c_nc_put_vars_double(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(dummy))
+        else
+            allocate(buf(n_elems))
+            buf = reshape(values(1:s(1), 1:s(2), 1:s(3)), [n_elems])
+            status = c_nc_put_vars_double(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
+            deallocate(buf)
+        end if
+        deallocate(cs, cc, cst)
     end function nf90_put_var_3d_double
 
     function nf90_put_var_4d_double(ncid, varid, values, start, count, stride) result(status)
@@ -1168,18 +1290,26 @@ contains
         integer(c_int), intent(in), optional :: start(:), count(:), stride(:)
         integer(c_int) :: status
         real(c_double), allocatable, target :: buf(:)
+        real(c_double), target :: dummy
         integer(c_size_t), allocatable, target :: cs(:), cc(:)
         integer(c_ptrdiff_t), allocatable, target :: cst(:)
+        integer :: s(4), n_elems
         logical :: ok
-        call prepare_reversed_slice(4, shape(values), start, count, stride, cs, cc, cst, ok)
+        call prepare_reversed_slice(4, shape(values), start, count, stride, cs, cc, cst, s, n_elems, ok)
         if (.not. ok) then
             status = nf90_einval
             return
         end if
-        allocate(buf(size(values)))
-        buf = reshape(values, [size(values)])
-        status = c_nc_put_vars_double(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
-        deallocate(buf, cs, cc, cst)
+        if (n_elems == 0) then
+            dummy = 0.0_c_double
+            status = c_nc_put_vars_double(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(dummy))
+        else
+            allocate(buf(n_elems))
+            buf = reshape(values(1:s(1), 1:s(2), 1:s(3), 1:s(4)), [n_elems])
+            status = c_nc_put_vars_double(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
+            deallocate(buf)
+        end if
+        deallocate(cs, cc, cst)
     end function nf90_put_var_4d_double
 
     function nf90_get_var_0d_double(ncid, varid, values) result(status)
@@ -1193,82 +1323,120 @@ contains
 
     function nf90_get_var_1d_double(ncid, varid, values, start, count, stride) result(status)
         integer(c_int), intent(in) :: ncid, varid
-        real(c_double), intent(out) :: values(:)
+        real(c_double), intent(inout) :: values(:)
         integer(c_int), intent(in), optional :: start(:), count(:), stride(:)
         integer(c_int) :: status
         real(c_double), allocatable, target :: buf(:)
+        real(c_double), target :: dummy
         integer(c_size_t), allocatable, target :: cs(:), cc(:)
         integer(c_ptrdiff_t), allocatable, target :: cst(:)
+        integer :: s(1), n_elems
         logical :: ok
-        call prepare_reversed_slice(1, shape(values), start, count, stride, cs, cc, cst, ok)
+        call prepare_reversed_slice(1, shape(values), start, count, stride, cs, cc, cst, s, n_elems, ok)
         if (.not. ok) then
             status = nf90_einval
             return
         end if
-        allocate(buf(size(values)))
-        status = c_nc_get_vars_double(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
-        if (status == nf90_noerr .or. status == nf90_erange) values = buf
-        deallocate(buf, cs, cc, cst)
+        if (n_elems == 0) then
+            dummy = 0.0_c_double
+            status = c_nc_get_vars_double(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(dummy))
+        else
+            allocate(buf(n_elems))
+            status = c_nc_get_vars_double(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
+            if (status == nf90_noerr .or. status == nf90_erange) values(1:s(1)) = buf
+            deallocate(buf)
+        end if
+        deallocate(cs, cc, cst)
     end function nf90_get_var_1d_double
 
     function nf90_get_var_2d_double(ncid, varid, values, start, count, stride) result(status)
         integer(c_int), intent(in) :: ncid, varid
-        real(c_double), intent(out) :: values(:,:)
+        real(c_double), intent(inout) :: values(:,:)
         integer(c_int), intent(in), optional :: start(:), count(:), stride(:)
         integer(c_int) :: status
         real(c_double), allocatable, target :: buf(:)
+        real(c_double), target :: dummy
         integer(c_size_t), allocatable, target :: cs(:), cc(:)
         integer(c_ptrdiff_t), allocatable, target :: cst(:)
+        integer :: s(2), n_elems
         logical :: ok
-        call prepare_reversed_slice(2, shape(values), start, count, stride, cs, cc, cst, ok)
+        call prepare_reversed_slice(2, shape(values), start, count, stride, cs, cc, cst, s, n_elems, ok)
         if (.not. ok) then
             status = nf90_einval
             return
         end if
-        allocate(buf(size(values)))
-        status = c_nc_get_vars_double(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
-        if (status == nf90_noerr .or. status == nf90_erange) values = reshape(buf, shape(values))
-        deallocate(buf, cs, cc, cst)
+        if (n_elems == 0) then
+            dummy = 0.0_c_double
+            status = c_nc_get_vars_double(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(dummy))
+        else
+            allocate(buf(n_elems))
+            status = c_nc_get_vars_double(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
+            if (status == nf90_noerr .or. status == nf90_erange) then
+                values(1:s(1), 1:s(2)) = reshape(buf, s)
+            end if
+            deallocate(buf)
+        end if
+        deallocate(cs, cc, cst)
     end function nf90_get_var_2d_double
 
     function nf90_get_var_3d_double(ncid, varid, values, start, count, stride) result(status)
         integer(c_int), intent(in) :: ncid, varid
-        real(c_double), intent(out) :: values(:,:,:)
+        real(c_double), intent(inout) :: values(:,:,:)
         integer(c_int), intent(in), optional :: start(:), count(:), stride(:)
         integer(c_int) :: status
         real(c_double), allocatable, target :: buf(:)
+        real(c_double), target :: dummy
         integer(c_size_t), allocatable, target :: cs(:), cc(:)
         integer(c_ptrdiff_t), allocatable, target :: cst(:)
+        integer :: s(3), n_elems
         logical :: ok
-        call prepare_reversed_slice(3, shape(values), start, count, stride, cs, cc, cst, ok)
+        call prepare_reversed_slice(3, shape(values), start, count, stride, cs, cc, cst, s, n_elems, ok)
         if (.not. ok) then
             status = nf90_einval
             return
         end if
-        allocate(buf(size(values)))
-        status = c_nc_get_vars_double(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
-        if (status == nf90_noerr .or. status == nf90_erange) values = reshape(buf, shape(values))
-        deallocate(buf, cs, cc, cst)
+        if (n_elems == 0) then
+            dummy = 0.0_c_double
+            status = c_nc_get_vars_double(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(dummy))
+        else
+            allocate(buf(n_elems))
+            status = c_nc_get_vars_double(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
+            if (status == nf90_noerr .or. status == nf90_erange) then
+                values(1:s(1), 1:s(2), 1:s(3)) = reshape(buf, s)
+            end if
+            deallocate(buf)
+        end if
+        deallocate(cs, cc, cst)
     end function nf90_get_var_3d_double
 
     function nf90_get_var_4d_double(ncid, varid, values, start, count, stride) result(status)
         integer(c_int), intent(in) :: ncid, varid
-        real(c_double), intent(out) :: values(:,:,:,:)
+        real(c_double), intent(inout) :: values(:,:,:,:)
         integer(c_int), intent(in), optional :: start(:), count(:), stride(:)
         integer(c_int) :: status
         real(c_double), allocatable, target :: buf(:)
+        real(c_double), target :: dummy
         integer(c_size_t), allocatable, target :: cs(:), cc(:)
         integer(c_ptrdiff_t), allocatable, target :: cst(:)
+        integer :: s(4), n_elems
         logical :: ok
-        call prepare_reversed_slice(4, shape(values), start, count, stride, cs, cc, cst, ok)
+        call prepare_reversed_slice(4, shape(values), start, count, stride, cs, cc, cst, s, n_elems, ok)
         if (.not. ok) then
             status = nf90_einval
             return
         end if
-        allocate(buf(size(values)))
-        status = c_nc_get_vars_double(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
-        if (status == nf90_noerr .or. status == nf90_erange) values = reshape(buf, shape(values))
-        deallocate(buf, cs, cc, cst)
+        if (n_elems == 0) then
+            dummy = 0.0_c_double
+            status = c_nc_get_vars_double(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(dummy))
+        else
+            allocate(buf(n_elems))
+            status = c_nc_get_vars_double(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
+            if (status == nf90_noerr .or. status == nf90_erange) then
+                values(1:s(1), 1:s(2), 1:s(3), 1:s(4)) = reshape(buf, s)
+            end if
+            deallocate(buf)
+        end if
+        deallocate(cs, cc, cst)
     end function nf90_get_var_4d_double
 
     ! --- integer(c_int) put/get ---
@@ -1287,18 +1455,26 @@ contains
         integer(c_int), intent(in), optional :: start(:), count(:), stride(:)
         integer(c_int) :: status
         integer(c_int), allocatable, target :: buf(:)
+        integer(c_int), target :: dummy
         integer(c_size_t), allocatable, target :: cs(:), cc(:)
         integer(c_ptrdiff_t), allocatable, target :: cst(:)
+        integer :: s(1), n_elems
         logical :: ok
-        call prepare_reversed_slice(1, shape(values), start, count, stride, cs, cc, cst, ok)
+        call prepare_reversed_slice(1, shape(values), start, count, stride, cs, cc, cst, s, n_elems, ok)
         if (.not. ok) then
             status = nf90_einval
             return
         end if
-        allocate(buf(size(values)))
-        buf = values
-        status = c_nc_put_vars_int(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
-        deallocate(buf, cs, cc, cst)
+        if (n_elems == 0) then
+            dummy = 0_c_int
+            status = c_nc_put_vars_int(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(dummy))
+        else
+            allocate(buf(n_elems))
+            buf = values(1:s(1))
+            status = c_nc_put_vars_int(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
+            deallocate(buf)
+        end if
+        deallocate(cs, cc, cst)
     end function nf90_put_var_1d_int
 
     function nf90_put_var_2d_int(ncid, varid, values, start, count, stride) result(status)
@@ -1307,18 +1483,26 @@ contains
         integer(c_int), intent(in), optional :: start(:), count(:), stride(:)
         integer(c_int) :: status
         integer(c_int), allocatable, target :: buf(:)
+        integer(c_int), target :: dummy
         integer(c_size_t), allocatable, target :: cs(:), cc(:)
         integer(c_ptrdiff_t), allocatable, target :: cst(:)
+        integer :: s(2), n_elems
         logical :: ok
-        call prepare_reversed_slice(2, shape(values), start, count, stride, cs, cc, cst, ok)
+        call prepare_reversed_slice(2, shape(values), start, count, stride, cs, cc, cst, s, n_elems, ok)
         if (.not. ok) then
             status = nf90_einval
             return
         end if
-        allocate(buf(size(values)))
-        buf = reshape(values, [size(values)])
-        status = c_nc_put_vars_int(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
-        deallocate(buf, cs, cc, cst)
+        if (n_elems == 0) then
+            dummy = 0_c_int
+            status = c_nc_put_vars_int(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(dummy))
+        else
+            allocate(buf(n_elems))
+            buf = reshape(values(1:s(1), 1:s(2)), [n_elems])
+            status = c_nc_put_vars_int(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
+            deallocate(buf)
+        end if
+        deallocate(cs, cc, cst)
     end function nf90_put_var_2d_int
 
     function nf90_put_var_3d_int(ncid, varid, values, start, count, stride) result(status)
@@ -1327,18 +1511,26 @@ contains
         integer(c_int), intent(in), optional :: start(:), count(:), stride(:)
         integer(c_int) :: status
         integer(c_int), allocatable, target :: buf(:)
+        integer(c_int), target :: dummy
         integer(c_size_t), allocatable, target :: cs(:), cc(:)
         integer(c_ptrdiff_t), allocatable, target :: cst(:)
+        integer :: s(3), n_elems
         logical :: ok
-        call prepare_reversed_slice(3, shape(values), start, count, stride, cs, cc, cst, ok)
+        call prepare_reversed_slice(3, shape(values), start, count, stride, cs, cc, cst, s, n_elems, ok)
         if (.not. ok) then
             status = nf90_einval
             return
         end if
-        allocate(buf(size(values)))
-        buf = reshape(values, [size(values)])
-        status = c_nc_put_vars_int(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
-        deallocate(buf, cs, cc, cst)
+        if (n_elems == 0) then
+            dummy = 0_c_int
+            status = c_nc_put_vars_int(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(dummy))
+        else
+            allocate(buf(n_elems))
+            buf = reshape(values(1:s(1), 1:s(2), 1:s(3)), [n_elems])
+            status = c_nc_put_vars_int(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
+            deallocate(buf)
+        end if
+        deallocate(cs, cc, cst)
     end function nf90_put_var_3d_int
 
     function nf90_put_var_4d_int(ncid, varid, values, start, count, stride) result(status)
@@ -1347,18 +1539,26 @@ contains
         integer(c_int), intent(in), optional :: start(:), count(:), stride(:)
         integer(c_int) :: status
         integer(c_int), allocatable, target :: buf(:)
+        integer(c_int), target :: dummy
         integer(c_size_t), allocatable, target :: cs(:), cc(:)
         integer(c_ptrdiff_t), allocatable, target :: cst(:)
+        integer :: s(4), n_elems
         logical :: ok
-        call prepare_reversed_slice(4, shape(values), start, count, stride, cs, cc, cst, ok)
+        call prepare_reversed_slice(4, shape(values), start, count, stride, cs, cc, cst, s, n_elems, ok)
         if (.not. ok) then
             status = nf90_einval
             return
         end if
-        allocate(buf(size(values)))
-        buf = reshape(values, [size(values)])
-        status = c_nc_put_vars_int(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
-        deallocate(buf, cs, cc, cst)
+        if (n_elems == 0) then
+            dummy = 0_c_int
+            status = c_nc_put_vars_int(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(dummy))
+        else
+            allocate(buf(n_elems))
+            buf = reshape(values(1:s(1), 1:s(2), 1:s(3), 1:s(4)), [n_elems])
+            status = c_nc_put_vars_int(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
+            deallocate(buf)
+        end if
+        deallocate(cs, cc, cst)
     end function nf90_put_var_4d_int
 
     function nf90_get_var_0d_int(ncid, varid, values) result(status)
@@ -1372,82 +1572,120 @@ contains
 
     function nf90_get_var_1d_int(ncid, varid, values, start, count, stride) result(status)
         integer(c_int), intent(in) :: ncid, varid
-        integer(c_int), intent(out) :: values(:)
+        integer(c_int), intent(inout) :: values(:)
         integer(c_int), intent(in), optional :: start(:), count(:), stride(:)
         integer(c_int) :: status
         integer(c_int), allocatable, target :: buf(:)
+        integer(c_int), target :: dummy
         integer(c_size_t), allocatable, target :: cs(:), cc(:)
         integer(c_ptrdiff_t), allocatable, target :: cst(:)
+        integer :: s(1), n_elems
         logical :: ok
-        call prepare_reversed_slice(1, shape(values), start, count, stride, cs, cc, cst, ok)
+        call prepare_reversed_slice(1, shape(values), start, count, stride, cs, cc, cst, s, n_elems, ok)
         if (.not. ok) then
             status = nf90_einval
             return
         end if
-        allocate(buf(size(values)))
-        status = c_nc_get_vars_int(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
-        if (status == nf90_noerr .or. status == nf90_erange) values = buf
-        deallocate(buf, cs, cc, cst)
+        if (n_elems == 0) then
+            dummy = 0_c_int
+            status = c_nc_get_vars_int(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(dummy))
+        else
+            allocate(buf(n_elems))
+            status = c_nc_get_vars_int(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
+            if (status == nf90_noerr .or. status == nf90_erange) values(1:s(1)) = buf
+            deallocate(buf)
+        end if
+        deallocate(cs, cc, cst)
     end function nf90_get_var_1d_int
 
     function nf90_get_var_2d_int(ncid, varid, values, start, count, stride) result(status)
         integer(c_int), intent(in) :: ncid, varid
-        integer(c_int), intent(out) :: values(:,:)
+        integer(c_int), intent(inout) :: values(:,:)
         integer(c_int), intent(in), optional :: start(:), count(:), stride(:)
         integer(c_int) :: status
         integer(c_int), allocatable, target :: buf(:)
+        integer(c_int), target :: dummy
         integer(c_size_t), allocatable, target :: cs(:), cc(:)
         integer(c_ptrdiff_t), allocatable, target :: cst(:)
+        integer :: s(2), n_elems
         logical :: ok
-        call prepare_reversed_slice(2, shape(values), start, count, stride, cs, cc, cst, ok)
+        call prepare_reversed_slice(2, shape(values), start, count, stride, cs, cc, cst, s, n_elems, ok)
         if (.not. ok) then
             status = nf90_einval
             return
         end if
-        allocate(buf(size(values)))
-        status = c_nc_get_vars_int(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
-        if (status == nf90_noerr .or. status == nf90_erange) values = reshape(buf, shape(values))
-        deallocate(buf, cs, cc, cst)
+        if (n_elems == 0) then
+            dummy = 0_c_int
+            status = c_nc_get_vars_int(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(dummy))
+        else
+            allocate(buf(n_elems))
+            status = c_nc_get_vars_int(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
+            if (status == nf90_noerr .or. status == nf90_erange) then
+                values(1:s(1), 1:s(2)) = reshape(buf, s)
+            end if
+            deallocate(buf)
+        end if
+        deallocate(cs, cc, cst)
     end function nf90_get_var_2d_int
 
     function nf90_get_var_3d_int(ncid, varid, values, start, count, stride) result(status)
         integer(c_int), intent(in) :: ncid, varid
-        integer(c_int), intent(out) :: values(:,:,:)
+        integer(c_int), intent(inout) :: values(:,:,:)
         integer(c_int), intent(in), optional :: start(:), count(:), stride(:)
         integer(c_int) :: status
         integer(c_int), allocatable, target :: buf(:)
+        integer(c_int), target :: dummy
         integer(c_size_t), allocatable, target :: cs(:), cc(:)
         integer(c_ptrdiff_t), allocatable, target :: cst(:)
+        integer :: s(3), n_elems
         logical :: ok
-        call prepare_reversed_slice(3, shape(values), start, count, stride, cs, cc, cst, ok)
+        call prepare_reversed_slice(3, shape(values), start, count, stride, cs, cc, cst, s, n_elems, ok)
         if (.not. ok) then
             status = nf90_einval
             return
         end if
-        allocate(buf(size(values)))
-        status = c_nc_get_vars_int(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
-        if (status == nf90_noerr .or. status == nf90_erange) values = reshape(buf, shape(values))
-        deallocate(buf, cs, cc, cst)
+        if (n_elems == 0) then
+            dummy = 0_c_int
+            status = c_nc_get_vars_int(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(dummy))
+        else
+            allocate(buf(n_elems))
+            status = c_nc_get_vars_int(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
+            if (status == nf90_noerr .or. status == nf90_erange) then
+                values(1:s(1), 1:s(2), 1:s(3)) = reshape(buf, s)
+            end if
+            deallocate(buf)
+        end if
+        deallocate(cs, cc, cst)
     end function nf90_get_var_3d_int
 
     function nf90_get_var_4d_int(ncid, varid, values, start, count, stride) result(status)
         integer(c_int), intent(in) :: ncid, varid
-        integer(c_int), intent(out) :: values(:,:,:,:)
+        integer(c_int), intent(inout) :: values(:,:,:,:)
         integer(c_int), intent(in), optional :: start(:), count(:), stride(:)
         integer(c_int) :: status
         integer(c_int), allocatable, target :: buf(:)
+        integer(c_int), target :: dummy
         integer(c_size_t), allocatable, target :: cs(:), cc(:)
         integer(c_ptrdiff_t), allocatable, target :: cst(:)
+        integer :: s(4), n_elems
         logical :: ok
-        call prepare_reversed_slice(4, shape(values), start, count, stride, cs, cc, cst, ok)
+        call prepare_reversed_slice(4, shape(values), start, count, stride, cs, cc, cst, s, n_elems, ok)
         if (.not. ok) then
             status = nf90_einval
             return
         end if
-        allocate(buf(size(values)))
-        status = c_nc_get_vars_int(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
-        if (status == nf90_noerr .or. status == nf90_erange) values = reshape(buf, shape(values))
-        deallocate(buf, cs, cc, cst)
+        if (n_elems == 0) then
+            dummy = 0_c_int
+            status = c_nc_get_vars_int(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(dummy))
+        else
+            allocate(buf(n_elems))
+            status = c_nc_get_vars_int(ncid, varid, c_loc(cs(1)), c_loc(cc(1)), c_loc(cst(1)), c_loc(buf(1)))
+            if (status == nf90_noerr .or. status == nf90_erange) then
+                values(1:s(1), 1:s(2), 1:s(3), 1:s(4)) = reshape(buf, s)
+            end if
+            deallocate(buf)
+        end if
+        deallocate(cs, cc, cst)
     end function nf90_get_var_4d_int
 
 end module netcdf_rust_nf90

@@ -1080,7 +1080,7 @@ pub unsafe extern "C" fn nc_def_var(
                     deflate_level: None,
                     fletcher32: false,
                     zstd_level: None,
-                    endianness: NcEndianness::Little,
+                    endianness: NcEndianness::Native,
                     no_fill: false,
                     fill_value: None,
                     fill_value_le: None,
@@ -1448,6 +1448,16 @@ pub extern "C" fn nc_def_var_fletcher32(ncid: c_int, varid: c_int, fletcher32: c
     })
 }
 
+#[cfg(feature = "netcdf4")]
+fn c_endian_to_writer_endian(endian: c_int) -> Result<NcEndianness, c_int> {
+    match endian {
+        NC_ENDIAN_NATIVE => Ok(NcEndianness::Native),
+        NC_ENDIAN_LITTLE => Ok(NcEndianness::Little),
+        NC_ENDIAN_BIG => Ok(NcEndianness::Big),
+        _ => Err(NC_EINVAL),
+    }
+}
+
 /// Configure on-disk endianness (`NC_ENDIAN_NATIVE`, `NC_ENDIAN_LITTLE`, `NC_ENDIAN_BIG`) for a NetCDF-4 variable.
 #[no_mangle]
 pub extern "C" fn nc_def_var_endian(ncid: c_int, varid: c_int, endian: c_int) -> c_int {
@@ -1476,17 +1486,7 @@ pub extern "C" fn nc_def_var_endian(ncid: c_int, varid: c_int, endian: c_int) ->
                     if guard.vars[slot].has_written_data {
                         return Err(NC_EINVAL);
                     }
-                    let enc = match endian {
-                        NC_ENDIAN_BIG => NcEndianness::Big,
-                        NC_ENDIAN_LITTLE => NcEndianness::Little,
-                        _ => {
-                            if cfg!(target_endian = "big") {
-                                NcEndianness::Big
-                            } else {
-                                NcEndianness::Little
-                            }
-                        }
-                    };
+                    let enc = c_endian_to_writer_endian(endian)?;
                     let builder_id = guard.vars[slot].builder_id;
                     guard
                         .builder
@@ -1505,17 +1505,7 @@ pub extern "C" fn nc_def_var_endian(ncid: c_int, varid: c_int, endian: c_int) ->
                     return Err(NC_ENOTINDEFINE);
                 }
                 let pidx = guard.pending_var_index(gid, varid)?.ok_or(NC_EINVAL)?;
-                guard.pending_vars[pidx].endianness = match endian {
-                    NC_ENDIAN_BIG => NcEndianness::Big,
-                    NC_ENDIAN_LITTLE => NcEndianness::Little,
-                    _ => {
-                        if cfg!(target_endian = "big") {
-                            NcEndianness::Big
-                        } else {
-                            NcEndianness::Little
-                        }
-                    }
-                };
+                guard.pending_vars[pidx].endianness = c_endian_to_writer_endian(endian)?;
                 Ok(NC_NOERR)
             }
         }

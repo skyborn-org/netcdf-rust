@@ -592,9 +592,11 @@ def test_h5py_links_soft_hard_and_external(tmp_path: pathlib.Path) -> None:
     base_vals = np.arange(6, dtype=np.int32).reshape(2, 3)
     with h5py.File(main_path, "w") as f:
         grp = f.create_group("grp")
+        sub = grp.create_group("sub")
         ds = grp.create_dataset("values", data=base_vals)
         f["soft_abs"] = h5py.SoftLink("/grp/values")
         grp["soft_rel"] = h5py.SoftLink("values")
+        sub["soft_up"] = h5py.SoftLink("../values")
         f["hard_obj"] = ds
         f["hard_path"] = h5py.HardLink("/grp/values")
         f["ext_link"] = h5py.ExternalLink("external_target.h5", "/ext_arr")
@@ -609,8 +611,19 @@ def test_h5py_links_soft_hard_and_external(tmp_path: pathlib.Path) -> None:
         with pytest.raises(KeyError):
             _ = f["dangling"]
 
+        # Link names cannot be shadowed by create_group or create_dataset.
+        with pytest.raises(ValueError, match="already exists"):
+            f.create_group("soft_abs")
+        with pytest.raises(ValueError, match="already exists"):
+            f.create_dataset("soft_abs", data=np.array([1], dtype=np.int32))
+        with pytest.raises(ValueError, match="already exists"):
+            f.create_group("dangling")
+        with pytest.raises(ValueError, match="already exists"):
+            f.create_dataset("dangling", data=np.array([1], dtype=np.int32))
+
         np.testing.assert_array_equal(f["soft_abs"][:], base_vals)
         np.testing.assert_array_equal(f["/grp/soft_rel"][:], base_vals)
+        np.testing.assert_array_equal(f["/grp/sub/soft_up"][:], base_vals)
         np.testing.assert_array_equal(f["hard_obj"][:], base_vals)
         np.testing.assert_array_equal(f["hard_path"][:], base_vals)
 
@@ -619,10 +632,29 @@ def test_h5py_links_soft_hard_and_external(tmp_path: pathlib.Path) -> None:
         f["rplus_soft"] = h5py.SoftLink("/grp/values")
         f["rplus_hard"] = h5py.HardLink("/grp/values")
         f["rplus_ext"] = h5py.ExternalLink("external_target.h5", "/ext_arr")
+        with pytest.raises(ValueError, match="already exists"):
+            f.create_group("dangling")
+        with pytest.raises(ValueError, match="already exists"):
+            f.create_dataset("rplus_soft", data=np.array([1], dtype=np.int32))
 
     with h5py.File(main_path, "r", allow_external_links=True) as r:
+        assert isinstance(r.get("soft_abs", getlink=True), h5py.SoftLink)
+        assert r.get("soft_abs", getlink=True).path == "/grp/values"
+        assert isinstance(r.get("ext_link", getlink=True), h5py.ExternalLink)
+        assert r.get("ext_link", getlink=True).filename == "external_target.h5"
+        assert r.get("ext_link", getlink=True).path == "/ext_arr"
+        assert isinstance(r.get("hard_obj", getlink=True), h5py.HardLink)
+        assert "dangling" in r
+        assert isinstance(r.get("dangling", getlink=True), h5py.SoftLink)
+        assert r.get("dangling", getlink=True).path == "/missing_target"
+        assert r.get("dangling", default=None) is None
+        with pytest.raises(KeyError):
+            _ = r["dangling"]
+        assert isinstance(r.get("/grp/sub/soft_up", getlink=True), h5py.SoftLink)
+        assert r.get("/grp/sub/soft_up", getlink=True).path == "../values"
         np.testing.assert_array_equal(r["soft_abs"][:], base_vals)
         np.testing.assert_array_equal(r["/grp/soft_rel"][:], base_vals)
+        np.testing.assert_array_equal(r["/grp/sub/soft_up"][:], base_vals)
         np.testing.assert_array_equal(r["hard_obj"][:], base_vals)
         np.testing.assert_array_equal(r["hard_path"][:], base_vals)
         np.testing.assert_array_equal(r["ext_link"][:], ext_vals)
