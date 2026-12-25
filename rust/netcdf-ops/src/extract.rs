@@ -30,7 +30,7 @@ use netcdf_reader::masked::MaskParams;
 use netcdf_reader::unpack::{SignParams, UnpackDtype, UnpackParams};
 use netcdf_reader::{NcFile, NcOpenOptions};
 
-use crate::common::{h5_path, slice_for_box};
+use crate::common::{resolve_h5_dataset, slice_for_box};
 use crate::telemetry::{
     decode_and_time_filters, enter_phase, enter_variable, open_profiled_nc, IoPhase, IoTelemetry,
 };
@@ -931,7 +931,7 @@ impl ChunkGeom {
         let Some(h5) = nc.hdf5_file() else {
             return geom;
         };
-        let Ok(ds) = h5.dataset(&h5_path(var_path)) else {
+        let Ok(ds) = resolve_h5_dataset(h5, var_path) else {
             return geom;
         };
         geom.chunk_shape = ds

@@ -1091,7 +1091,12 @@ pub fn profile_netcdf_read(
                     ) {
                         continue;
                     }
-                    out.push(crate::common::join_path(&gp, ds.name()));
+                    let logical_leaf = if class_attr.as_deref() == Some("DIMENSION_SCALE") {
+                        ds.name()
+                    } else {
+                        netcdf_reader::nc4::strip_non_coord_prefix_leaf(ds.name())
+                    };
+                    out.push(crate::common::join_path(&gp, logical_leaf));
                 }
                 for child in grp.groups()? {
                     let cp = crate::common::join_path(&gp, child.name());
@@ -1115,11 +1120,10 @@ pub fn profile_netcdf_read(
     let registry = FilterRegistry::new();
 
     for vp in &var_paths {
-        let hp = crate::common::h5_path(vp);
         let ds = {
             let _pg = enter_phase(IoPhase::Metadata);
             let _vg = enter_variable(vp.clone());
-            h5.dataset(&hp)?
+            crate::common::resolve_h5_dataset(&h5, vp)?
         };
         let manifest = {
             let _pg = enter_phase(IoPhase::Index);
@@ -1238,7 +1242,7 @@ pub fn profile_chunk_access_sequence(
     let ds = {
         let _pg = enter_phase(IoPhase::Metadata);
         let _vg = enter_variable(var_name.to_string());
-        h5.dataset(&crate::common::h5_path(var_name))?
+        crate::common::resolve_h5_dataset(&h5, var_name)?
     };
     let manifest = {
         let _pg = enter_phase(IoPhase::Index);

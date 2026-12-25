@@ -616,22 +616,28 @@ impl Nc4File {
         max_slots: usize,
         preemption: f64,
     ) -> Result<()> {
-        let normalized = format!("/{}", path.trim_matches('/'));
+        let normalized = normalize_dataset_path(path)?;
+        let (phys_path, _) = self.resolve_hdf5_dataset_with_path(normalized)?;
+        let h5_path = format!("/{phys_path}");
         Ok(self
             .hdf5
-            .set_var_chunk_cache(&normalized, max_bytes, max_slots, preemption)?)
+            .set_var_chunk_cache(&h5_path, max_bytes, max_slots, preemption)?)
     }
 
     /// Return the active chunk-cache configuration for `path`.
     pub fn get_var_chunk_cache(&self, path: &str) -> Result<hdf5_reader::ChunkCacheConfig> {
-        let normalized = format!("/{}", path.trim_matches('/'));
-        Ok(self.hdf5.get_var_chunk_cache(&normalized)?)
+        let normalized = normalize_dataset_path(path)?;
+        let (phys_path, _) = self.resolve_hdf5_dataset_with_path(normalized)?;
+        let h5_path = format!("/{phys_path}");
+        Ok(self.hdf5.get_var_chunk_cache(&h5_path)?)
     }
 
     /// Return chunk-cache statistics for `path`.
     pub fn var_chunk_cache_stats(&self, path: &str) -> Result<hdf5_reader::ChunkCacheStats> {
-        let normalized = format!("/{}", path.trim_matches('/'));
-        Ok(self.hdf5.var_chunk_cache_stats(&normalized)?)
+        let normalized = normalize_dataset_path(path)?;
+        let (phys_path, _) = self.resolve_hdf5_dataset_with_path(normalized)?;
+        let h5_path = format!("/{phys_path}");
+        Ok(self.hdf5.var_chunk_cache_stats(&h5_path)?)
     }
 
     /// Auto-size and install a per-variable chunk cache tuned for `fastest_axis`.
@@ -642,10 +648,12 @@ impl Nc4File {
         budget_bytes: usize,
         policy: hdf5_reader::ChunkCacheAutoPolicy,
     ) -> Result<hdf5_reader::ChunkCacheConfig> {
-        let normalized = format!("/{}", path.trim_matches('/'));
+        let normalized = normalize_dataset_path(path)?;
+        let (phys_path, _) = self.resolve_hdf5_dataset_with_path(normalized)?;
+        let h5_path = format!("/{phys_path}");
         Ok(self
             .hdf5
-            .auto_size_var_chunk_cache(&normalized, fastest_axis, budget_bytes, policy)?)
+            .auto_size_var_chunk_cache(&h5_path, fastest_axis, budget_bytes, policy)?)
     }
 
     /// Return statistics for the parsed object-header LRU cache.
@@ -691,13 +699,45 @@ impl Nc4File {
 
     /// Extract a metadata-only [`hdf5_reader::ChunkManifest`] for `path` without reading payload bytes.
     pub fn chunk_manifest(&self, path: &str) -> Result<hdf5_reader::ChunkManifest> {
-        let normalized = format!("/{}", path.trim_matches('/'));
-        Ok(self.hdf5.chunk_manifest(&normalized)?)
+        let normalized = normalize_dataset_path(path)?;
+        Ok(self.resolve_hdf5_dataset(normalized)?.chunk_manifest()?)
     }
 
-    /// Extract metadata-only [`hdf5_reader::ChunkManifest`] entries for every dataset in the file.
+    /// Extract metadata-only [`hdf5_reader::ChunkManifest`] entries for every logical variable in the file.
     pub fn chunk_manifests(&self) -> Result<Vec<(String, hdf5_reader::ChunkManifest)>> {
-        Ok(self.hdf5.chunk_manifests()?)
+        if self.is_plain_hdf5 {
+            return Ok(self.hdf5.chunk_manifests()?);
+        }
+        fn collect_group_manifests(
+            file: &Nc4File,
+            group: &NcGroup,
+            prefix: &str,
+            out: &mut Vec<(String, hdf5_reader::ChunkManifest)>,
+        ) -> Result<()> {
+            for var in &group.variables {
+                let rel = if prefix.is_empty() {
+                    var.name.clone()
+                } else {
+                    format!("{prefix}/{}", var.name)
+                };
+                let manifest = file.chunk_manifest(&rel)?;
+                out.push((format!("/{rel}"), manifest));
+            }
+            for child in &group.groups {
+                let child_prefix = if prefix.is_empty() {
+                    child.name.clone()
+                } else {
+                    format!("{prefix}/{}", child.name)
+                };
+                collect_group_manifests(file, child, &child_prefix, out)?;
+            }
+            Ok(())
+        }
+        let root = self.light_root_group()?;
+        let mut out = Vec::new();
+        collect_group_manifests(self, root, "", &mut out)?;
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
     }
 
     /// Return the HDF5 filter pipeline descriptors configured on a variable,
@@ -711,7 +751,7 @@ impl Nc4File {
         path: &str,
     ) -> Result<Vec<(u16, Option<&'static str>, Vec<u32>)>> {
         let normalized = normalize_dataset_path(path)?;
-        let dataset = self.hdf5.dataset(normalized)?;
+        let dataset = self.resolve_hdf5_dataset(normalized)?;
         Ok(dataset
             .filters()
             .iter()
@@ -1117,8 +1157,16 @@ impl Nc4File {
     }
 
     fn resolve_hdf5_dataset(&self, normalized: &str) -> Result<hdf5_reader::Dataset> {
+        self.resolve_hdf5_dataset_with_path(normalized)
+            .map(|(_, ds)| ds)
+    }
+
+    fn resolve_hdf5_dataset_with_path(
+        &self,
+        normalized: &str,
+    ) -> Result<(String, hdf5_reader::Dataset)> {
         if self.is_plain_hdf5 {
-            return Ok(self.hdf5.dataset(normalized)?);
+            return Ok((normalized.to_string(), self.hdf5.dataset(normalized)?));
         }
 
         if let Some(cached) = self
@@ -1129,7 +1177,10 @@ impl Nc4File {
             .cloned()
         {
             return match cached {
-                Some(phys_path) => Ok(self.hdf5.dataset(&phys_path)?),
+                Some(phys_path) => {
+                    let ds = self.hdf5.dataset(&phys_path)?;
+                    Ok((phys_path, ds))
+                }
                 None => Err(Error::VariableNotFound(normalized.to_string())),
             };
         }
@@ -1151,7 +1202,7 @@ impl Nc4File {
                 }
             };
             let result = match &resolved {
-                Some(phys_path) => Ok(self.hdf5.dataset(phys_path)?),
+                Some(phys_path) => Ok((phys_path.clone(), self.hdf5.dataset(phys_path)?)),
                 None => Err(Error::VariableNotFound(normalized.to_string())),
             };
             if result.is_ok() || resolved.is_none() {
@@ -1163,21 +1214,15 @@ impl Nc4File {
             return result;
         }
 
-        let (parent, leaf) = match normalized.rsplit_once('/') {
-            Some((parent, leaf)) => (Some(parent), leaf),
-            None => (None, normalized),
-        };
-        let prefixed = match parent {
-            Some(parent) => format!("{parent}/{}{leaf}", variables::NON_COORD_PREPEND),
-            None => format!("{}{leaf}", variables::NON_COORD_PREPEND),
-        };
+        let leaf = leaf_name(normalized);
+        let prefixed = non_coord_h5_path(normalized);
         match self.hdf5.dataset(&prefixed) {
             Ok(dataset) if !dimensions::is_dimension_scale(&dataset) => {
                 self.resolved_datasets
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(normalized.to_string(), Some(prefixed));
-                return Ok(dataset);
+                    .insert(normalized.to_string(), Some(prefixed.clone()));
+                return Ok((prefixed, dataset));
             }
             Ok(_) => {}
             Err(err) if is_hdf5_dataset_not_found(&err) => {}
@@ -1204,7 +1249,7 @@ impl Nc4File {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(normalized.to_string(), Some(normalized.to_string()));
-        Ok(dataset)
+        Ok((normalized.to_string(), dataset))
     }
 
     fn root_metadata(&self) -> Result<&NcGroup> {
@@ -1499,6 +1544,57 @@ fn resolve_vlen_string_elements(
         payloads.push(dataset.resolve_vlen_reference_bytes(&elem.0[..ref_size], 1)?);
     }
     Ok(payloads)
+}
+
+/// Return `true` when an HDF5 dimension-scale `NAME` attribute denotes a
+/// hidden dimension without a coordinate variable.
+pub fn is_dimension_without_variable_name(name: &str) -> bool {
+    dimensions::is_dimension_without_variable_name(name)
+}
+
+/// Build the HDF5 non-coordinate dataset path (`_nc4_non_coord_<leaf>` or
+/// `<parent>/_nc4_non_coord_<leaf>`) for a logical NetCDF variable path.
+pub fn non_coord_h5_path(logical_path: &str) -> String {
+    let trimmed = logical_path.trim_matches('/');
+    match trimmed.rsplit_once('/') {
+        Some((parent, leaf)) => format!("{parent}/{}{leaf}", variables::NON_COORD_PREPEND),
+        None => format!("{}{trimmed}", variables::NON_COORD_PREPEND),
+    }
+}
+
+/// Strip the NetCDF-4 `_nc4_non_coord_` prefix from a dataset leaf name when present.
+pub fn strip_non_coord_prefix_leaf(leaf: &str) -> &str {
+    leaf.strip_prefix(variables::NON_COORD_PREPEND)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(leaf)
+}
+
+/// Resolve a logical NetCDF-4 variable path (`"lat"` or `"g/lat"`) against an
+/// [`Hdf5File`], falling back to `_nc4_non_coord_<leaf>` when the direct path is
+/// absent or is a hidden dimension-only scale.
+pub fn resolve_hdf5_dataset_in(
+    hdf5: &Hdf5File,
+    path: &str,
+) -> Result<(String, hdf5_reader::Dataset)> {
+    let normalized = normalize_dataset_path(path)?;
+    match hdf5.dataset(normalized) {
+        Ok(ds) => {
+            if !variables::is_dimension_only_scale(&ds, false)? {
+                return Ok((normalized.to_string(), ds));
+            }
+        }
+        Err(err) if is_hdf5_dataset_not_found(&err) => {}
+        Err(err) => return Err(err.into()),
+    }
+    let prefixed = non_coord_h5_path(normalized);
+    match hdf5.dataset(&prefixed) {
+        Ok(ds) if !dimensions::is_dimension_scale(&ds) => Ok((prefixed, ds)),
+        Ok(_) => Err(Error::VariableNotFound(normalized.to_string())),
+        Err(err) if is_hdf5_dataset_not_found(&err) => {
+            Err(Error::VariableNotFound(normalized.to_string()))
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn dataset_nc_type(dataset: &hdf5_reader::Dataset) -> Result<NcType> {
