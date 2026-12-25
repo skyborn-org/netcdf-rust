@@ -1452,10 +1452,16 @@ impl Dataset {
         Ok(config)
     }
 
+    fn chunk_cache_dataset_addr(&self) -> u64 {
+        self.chunk_layout_info()
+            .map(|(index_address, ..)| index_address)
+            .unwrap_or(self.data_address)
+    }
+
     /// Look up a decoded chunk in this dataset's chunk cache without recording a miss.
     pub fn lookup_cached_chunk(&self, chunk_offsets: &[u64]) -> Option<Arc<Vec<u8>>> {
         let key = ChunkKey {
-            dataset_addr: self.data_address,
+            dataset_addr: self.chunk_cache_dataset_addr(),
             chunk_offsets: smallvec::SmallVec::from_slice(chunk_offsets),
         };
         self.chunk_cache.get_hit_only(&key)
@@ -1473,7 +1479,7 @@ impl Dataset {
         elem_size: usize,
     ) -> Result<Arc<Vec<u8>>> {
         let cache_key = ChunkKey {
-            dataset_addr: self.data_address,
+            dataset_addr: self.chunk_cache_dataset_addr(),
             chunk_offsets: smallvec::SmallVec::from_slice(chunk_offsets),
         };
         let (expected_len, filter_output_limit) =
