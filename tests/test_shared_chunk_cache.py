@@ -264,10 +264,13 @@ def test_shared_chunk_cache_security_isolation_and_write_path_invalidation(
             vars=[
                 {
                     "name": "var",
+                    "dtype": "f4",
                     "dims": ["t", "y", "x"],
-                    "data": v3,
-                    "chunks": [2, 8, 8],
-                    "zlib": True,
+                    "shape": [4, 8, 8],
+                    "data": v3.tobytes(order="C"),
+                    "chunksizes": [2, 8, 8],
+                    "deflate_level": 4,
+                    "shuffle": True,
                 }
             ],
             format="NETCDF4",

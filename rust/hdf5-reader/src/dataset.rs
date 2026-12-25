@@ -1529,7 +1529,7 @@ impl Dataset {
     /// Compute the `(file_identity, var_hash)` prefix for the process-wide
     /// [`crate::SharedChunkCache`], or `None` when cross-handle caching is
     /// disabled or unsafe for this dataset.
-    #[inline]
+    #[inline(never)]
     fn shared_cache_context(&self) -> Option<(SharedFileIdentity, u64)> {
         if self.chunk_cache.capacity_bytes() == 0 {
             return None;

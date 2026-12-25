@@ -415,45 +415,34 @@ fn write_packed_i64(dtype: &NcType, slot: &mut [u8], packed: i64) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn store_four_i32(dtype: &NcType, dst: &mut [u8], vals: [i32; 4]) {
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(never)]
+fn store_i32_slice(dtype: &NcType, dst: &mut [u8], vals: &[i32]) {
     match dtype {
         NcType::Byte => {
-            let bytes = [
-                (vals[0] as i8) as u8,
-                (vals[1] as i8) as u8,
-                (vals[2] as i8) as u8,
-                (vals[3] as i8) as u8,
-            ];
-            dst.copy_from_slice(&bytes);
+            for (b, &v) in dst.iter_mut().zip(vals) {
+                *b = (v as i8) as u8;
+            }
         }
         NcType::UByte => {
-            let bytes = [vals[0] as u8, vals[1] as u8, vals[2] as u8, vals[3] as u8];
-            dst.copy_from_slice(&bytes);
+            for (b, &v) in dst.iter_mut().zip(vals) {
+                *b = v as u8;
+            }
         }
         NcType::Short => {
-            let [a0, a1] = (vals[0] as i16).to_le_bytes();
-            let [b0, b1] = (vals[1] as i16).to_le_bytes();
-            let [c0, c1] = (vals[2] as i16).to_le_bytes();
-            let [d0, d1] = (vals[3] as i16).to_le_bytes();
-            dst.copy_from_slice(&[a0, a1, b0, b1, c0, c1, d0, d1]);
+            for (slot, &v) in dst.chunks_exact_mut(2).zip(vals) {
+                slot.copy_from_slice(&(v as i16).to_le_bytes());
+            }
         }
         NcType::UShort => {
-            let [a0, a1] = (vals[0] as u16).to_le_bytes();
-            let [b0, b1] = (vals[1] as u16).to_le_bytes();
-            let [c0, c1] = (vals[2] as u16).to_le_bytes();
-            let [d0, d1] = (vals[3] as u16).to_le_bytes();
-            dst.copy_from_slice(&[a0, a1, b0, b1, c0, c1, d0, d1]);
+            for (slot, &v) in dst.chunks_exact_mut(2).zip(vals) {
+                slot.copy_from_slice(&(v as u16).to_le_bytes());
+            }
         }
         NcType::Int => {
-            let [a0, a1, a2, a3] = vals[0].to_le_bytes();
-            let [b0, b1, b2, b3] = vals[1].to_le_bytes();
-            let [c0, c1, c2, c3] = vals[2].to_le_bytes();
-            let [d0, d1, d2, d3] = vals[3].to_le_bytes();
-            dst.copy_from_slice(&[
-                a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3,
-            ]);
+            for (slot, &v) in dst.chunks_exact_mut(4).zip(vals) {
+                slot.copy_from_slice(&v.to_le_bytes());
+            }
         }
         _ => unreachable!("validated by cf_packed_bounds"),
     }
@@ -461,6 +450,7 @@ fn store_four_i32(dtype: &NcType, dst: &mut [u8], vals: [i32; 4]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+#[inline(never)]
 unsafe fn pack_chunk_avx2(
     src: PackInput<'_>,
     dst: &mut [u8],
@@ -478,6 +468,7 @@ unsafe fn pack_chunk_avx2(
     // Largest f64 strictly less than 0.5 (`0.5_f64.next_down()`), used for exact
     // IEEE-754 round-half-away-from-zero via `trunc(x + copysign(HALF_DOWN, x))`.
     const HALF_DOWN: f64 = f64::from_bits(0x3fdf_ffff_ffff_ffff);
+    const TILE_ELEMS: usize = 64;
 
     let vecs = src.len() / 4;
     let done = vecs * 4;
@@ -492,6 +483,10 @@ unsafe fn pack_chunk_avx2(
     let v_fill = _mm256_set1_pd(p.fill_v as f64);
     let v_half = _mm256_set1_pd(HALF_DOWN);
     let v_sign = _mm256_set1_pd(-0.0);
+
+    let mut tile = [0i32; TILE_ELEMS];
+    let mut run_start = 0usize;
+    let mut run_len = 0usize;
 
     for idx in 0..vecs {
         let base = idx * 4;
@@ -511,23 +506,34 @@ unsafe fn pack_chunk_avx2(
         let le_max = _mm256_cmp_pd::<_CMP_LE_OQ>(rounded, v_max);
         let ne_fill = _mm256_cmp_pd::<_CMP_NEQ_OQ>(rounded, v_fill);
         let ok = _mm256_and_pd(_mm256_and_pd(ge_min, le_max), ne_fill);
-        let (all_ok, out_i32) = if _mm256_movemask_pd(ok) == 0b1111 {
-            let mut lanes = [0i32; 4];
-            // SAFETY: `lanes` holds 4 `i32` (16 writable bytes).
+        if _mm256_movemask_pd(ok) == 0b1111 {
+            if run_len == 0 {
+                run_start = base;
+            }
+            // SAFETY: `run_len + 4 <= TILE_ELEMS` because full tiles are flushed immediately below.
             unsafe {
                 _mm_storeu_si128(
-                    lanes.as_mut_ptr().cast::<__m128i>(),
+                    tile.as_mut_ptr().add(run_len).cast::<__m128i>(),
                     _mm256_cvttpd_epi32(rounded),
                 );
             }
-            (true, lanes)
+            run_len += 4;
+            if run_len == TILE_ELEMS {
+                let off = run_start * elem_size;
+                store_i32_slice(dtype, &mut dst[off..off + run_len * elem_size], &tile);
+                run_len = 0;
+            }
         } else {
-            (false, [0i32; 4])
-        };
-        let byte_off = base * elem_size;
-        if all_ok {
-            store_four_i32(dtype, &mut dst[byte_off..byte_off + 4 * elem_size], out_i32);
-        } else {
+            if run_len > 0 {
+                let off = run_start * elem_size;
+                store_i32_slice(
+                    dtype,
+                    &mut dst[off..off + run_len * elem_size],
+                    &tile[..run_len],
+                );
+                run_len = 0;
+            }
+            let byte_off = base * elem_size;
             pack_chunk_scalar(
                 src.slice(base, base + 4),
                 &mut dst[byte_off..byte_off + 4 * elem_size],
@@ -537,10 +543,19 @@ unsafe fn pack_chunk_avx2(
             )?;
         }
     }
+    if run_len > 0 {
+        let off = run_start * elem_size;
+        store_i32_slice(
+            dtype,
+            &mut dst[off..off + run_len * elem_size],
+            &tile[..run_len],
+        );
+    }
     Ok(done)
 }
 
 #[cfg(target_arch = "aarch64")]
+#[inline(never)]
 fn pack_chunk_neon(
     src: PackInput<'_>,
     dst: &mut [u8],
@@ -554,11 +569,16 @@ fn pack_chunk_neon(
         vreinterpretq_u32_u64, vreinterpretq_u64_u32, vrndaq_f64, vsubq_f64,
     };
 
+    const TILE_ELEMS: usize = 64;
     let pairs = src.len() / 2;
     let done = pairs * 2;
     if dst.len() < done * elem_size {
         return Ok(0);
     }
+
+    let mut tile = [0i32; TILE_ELEMS];
+    let mut run_start = 0usize;
+    let mut run_len = 0usize;
 
     for idx in 0..pairs {
         let base = idx * 2;
@@ -584,20 +604,38 @@ fn pack_chunk_neon(
             let ok = vandq_u64(vandq_u64(ge_min, le_max), ne_fill);
             if vgetq_lane_u64::<0>(ok) != 0 && vgetq_lane_u64::<1>(ok) != 0 {
                 let ints = vcvtq_s64_f64(rounded);
-                (true, vgetq_lane_s64::<0>(ints), vgetq_lane_s64::<1>(ints))
+                (
+                    true,
+                    vgetq_lane_s64::<0>(ints) as i32,
+                    vgetq_lane_s64::<1>(ints) as i32,
+                )
             } else {
                 (false, 0, 0)
             }
         };
-        let byte_off = base * elem_size;
         if all_ok {
-            write_packed_i64(dtype, &mut dst[byte_off..byte_off + elem_size], lane0);
-            write_packed_i64(
-                dtype,
-                &mut dst[byte_off + elem_size..byte_off + 2 * elem_size],
-                lane1,
-            );
+            if run_len == 0 {
+                run_start = base;
+            }
+            tile[run_len] = lane0;
+            tile[run_len + 1] = lane1;
+            run_len += 2;
+            if run_len == TILE_ELEMS {
+                let off = run_start * elem_size;
+                store_i32_slice(dtype, &mut dst[off..off + run_len * elem_size], &tile);
+                run_len = 0;
+            }
         } else {
+            if run_len > 0 {
+                let off = run_start * elem_size;
+                store_i32_slice(
+                    dtype,
+                    &mut dst[off..off + run_len * elem_size],
+                    &tile[..run_len],
+                );
+                run_len = 0;
+            }
+            let byte_off = base * elem_size;
             pack_chunk_scalar(
                 src.slice(base, base + 2),
                 &mut dst[byte_off..byte_off + 2 * elem_size],
@@ -606,6 +644,14 @@ fn pack_chunk_neon(
                 p,
             )?;
         }
+    }
+    if run_len > 0 {
+        let off = run_start * elem_size;
+        store_i32_slice(
+            dtype,
+            &mut dst[off..off + run_len * elem_size],
+            &tile[..run_len],
+        );
     }
     Ok(done)
 }
