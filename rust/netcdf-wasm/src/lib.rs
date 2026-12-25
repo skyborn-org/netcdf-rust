@@ -5,11 +5,13 @@
 //! chunk/fetch budgets via [`WasmRangeConfig`].
 
 pub mod abi;
+pub mod cdl;
 pub mod config;
 pub mod error;
 pub mod inspect;
 pub mod range;
 
+pub use cdl::{format_cdl_summary, WasmCdlOptions};
 pub use config::{
     WasmRangeConfig, WasmSecurityConfig, DEFAULT_WASM_BLOCK_SIZE, DEFAULT_WASM_MAX_CACHED_BLOCKS,
     DEFAULT_WASM_MAX_CHUNK_BYTES, DEFAULT_WASM_MAX_OBJECT_HEADER_BYTES,
@@ -19,8 +21,10 @@ pub use config::{
 pub use error::{Result, WasmError};
 pub use inspect::{
     AsyncRemoteNetcdfReader, RemoteNetcdfReader, RemoteNetcdfSession, SessionStep, WasmAttrValue,
-    WasmAttribute, WasmDimension, WasmGroup, WasmSliceData, WasmSliceElement, WasmSliceJson,
-    WasmSliceMetaJson, WasmSliceRequest, WasmSummary, WasmVariable,
+    WasmAttribute, WasmChunkManifest, WasmChunkManifestReport, WasmChunkManifestRequest,
+    WasmDimension, WasmGroup, WasmManifestChunk, WasmManifestFilter, WasmSliceData,
+    WasmSliceElement, WasmSliceJson, WasmSliceMetaJson, WasmSliceRequest, WasmSliceValues,
+    WasmSummary, WasmTypedSliceData, WasmTypedSliceRequest, WasmVariable,
 };
 pub use range::{
     AsyncByteRangeReader, BoxRangeFuture, BudgetedRangeStorage, ByteRangeReader,

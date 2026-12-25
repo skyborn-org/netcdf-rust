@@ -556,11 +556,21 @@ fn wasm_c_abi_roundtrip_classic_and_netcdf4() {
         let meta: WasmSliceMetaJson = serde_json::from_slice(meta_bytes).expect("slice meta JSON");
         let bin_len = netcdf_wasm_binary_len(handle);
         let bin_ptr = netcdf_wasm_binary_ptr(handle);
-        assert_eq!(bin_len, meta.len * 8);
-        // SAFETY: `bin_ptr..bin_ptr+bin_len` holds little-endian `f64` bytes.
-        let bin_bytes = unsafe { std::slice::from_raw_parts(bin_ptr, bin_len) };
-        let first = f64::from_le_bytes(bin_bytes[0..8].try_into().unwrap());
-        assert!((first - expected_first).abs() < 1e-12);
+        if var_name == "temp" {
+            assert_eq!(meta.output_dtype, "f32");
+            assert_eq!(bin_len, meta.len * 4);
+            // SAFETY: `bin_ptr..bin_ptr+bin_len` holds little-endian `f32` bytes.
+            let bin_bytes = unsafe { std::slice::from_raw_parts(bin_ptr, bin_len) };
+            let first = f32::from_le_bytes(bin_bytes[0..4].try_into().unwrap());
+            assert!((f64::from(first) - expected_first).abs() < 1e-6);
+        } else {
+            assert_eq!(meta.output_dtype, "f64");
+            assert_eq!(bin_len, meta.len * 8);
+            // SAFETY: `bin_ptr..bin_ptr+bin_len` holds little-endian `f64` bytes.
+            let bin_bytes = unsafe { std::slice::from_raw_parts(bin_ptr, bin_len) };
+            let first = f64::from_le_bytes(bin_bytes[0..8].try_into().unwrap());
+            assert!((first - expected_first).abs() < 1e-12);
+        }
 
         assert_eq!(netcdf_wasm_stats_json(handle), 0);
         assert_eq!(netcdf_wasm_last_error_len(), 0);

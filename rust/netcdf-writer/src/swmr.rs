@@ -76,6 +76,16 @@ impl Nc4SwmrWriter {
         self.appender.variable_shape(name)
     }
 
+    /// Borrow the underlying [`Nc4Appender<File>`].
+    pub fn appender(&self) -> &Nc4Appender<File> {
+        &self.appender
+    }
+
+    /// Mutably borrow the underlying [`Nc4Appender<File>`].
+    pub fn appender_mut(&mut self) -> &mut Nc4Appender<File> {
+        &mut self.appender
+    }
+
     /// Append `count` slices along an unlimited dimension (`append_along_dim` semantics).
     pub fn append_along_dim(
         &mut self,

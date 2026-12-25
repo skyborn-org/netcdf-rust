@@ -38,6 +38,7 @@ typedef int nc_type;
 #define NC_OPAQUE    14
 #define NC_ENUM      15
 #define NC_COMPOUND  16
+#define NC_FIRSTUSERTYPEID 32
 
 /* Special selectors and limits */
 #define NC_GLOBAL    (-1)
@@ -74,6 +75,34 @@ typedef int nc_type;
 #define NC_FILL   0
 #define NC_NOFILL 0x100
 
+/* Checksum constants (nc_def_var_fletcher32) */
+#define NC_NOCHECKSUM 0
+#define NC_FLETCHER32 1
+
+/* Endianness constants (nc_def_var_endian) */
+#define NC_ENDIAN_NATIVE 0
+#define NC_ENDIAN_LITTLE 1
+#define NC_ENDIAN_BIG    2
+
+/* Quantization constants (nc_def_var_quantize) */
+#define NC_NOQUANTIZE          0
+#define NC_QUANTIZE_BITGROOM   1
+#define NC_QUANTIZE_GRANULARBR 2
+#define NC_QUANTIZE_BITROUND   3
+
+#define NC_QUANTIZE_MAX_FLOAT_NSD  7
+#define NC_QUANTIZE_MAX_FLOAT_NSB  23
+#define NC_QUANTIZE_MAX_DOUBLE_NSD 15
+#define NC_QUANTIZE_MAX_DOUBLE_NSB 52
+
+/* Variable-length data element descriptor */
+typedef struct {
+    size_t len;
+    void *p;
+} nc_vlen_t;
+
+#define NC_COMPOUND_OFFSET(S, M) (offsetof(S, M))
+
 /* Standard status codes */
 #define NC_NOERR        0
 #define NC_EBADID       (-33)
@@ -107,6 +136,9 @@ typedef int nc_type;
 #define NC_ENOTNC4      (-111)
 #define NC_EBADGRPID    (-116)
 #define NC_ENOGRP       (-125)
+#define NC_EVARMETA     (-108)
+#define NC_EFILTER      (-132)
+#define NC_ENOFILTER    (-136)
 
 /* File lifecycle & format inquiry */
 int nc_create(const char *path, int cmode, int *ncidp);
@@ -152,9 +184,22 @@ int nc_inq_attlen(int ncid, int varid, const char *name, size_t *lenp);
 
 int nc_inq_grps(int ncid, int *numgrps, int *ncids);
 int nc_inq_grp_ncid(int ncid, const char *grp_name, int *grp_ncid);
+int nc_inq_ncid(int ncid, const char *name, int *grp_ncid);
+int nc_inq_grpname(int ncid, char *name);
+int nc_inq_grpname_full(int ncid, size_t *lenp, char *full_name);
+int nc_inq_grpname_len(int ncid, size_t *lenp);
+int nc_inq_grp_parent(int ncid, int *parent_ncid);
+int nc_inq_dimids(int ncid, int *ndims, int *dimids, int include_parents);
+int nc_inq_varids(int ncid, int *nvars, int *varids);
+int nc_inq_unlimdims(int ncid, int *nunlimdimsp, int *unlimdimidsp);
 
 int nc_inq_var_chunking(int ncid, int varid, int *storagep, size_t *chunksizesp);
 int nc_inq_var_deflate(int ncid, int varid, int *shufflep, int *deflatep, int *deflate_levelp);
+int nc_inq_var_zstd(int ncid, int varid, int *hasfilterp, int *levelp);
+int nc_inq_var_zstandard(int ncid, int varid, int *hasfilterp, int *levelp);
+int nc_inq_var_quantize(int ncid, int varid, int *quantize_modep, int *nsdp);
+int nc_inq_var_fletcher32(int ncid, int varid, int *fletcher32p);
+int nc_inq_var_endian(int ncid, int varid, int *endianp);
 int nc_inq_var_fill(int ncid, int varid, int *no_fillp, void *fill_valuep);
 
 /* Schema definition */
@@ -164,7 +209,69 @@ int nc_def_var(int ncid, const char *name, nc_type xtype, int ndims,
                const int *dimidsp, int *varidp);
 int nc_def_var_chunking(int ncid, int varid, int storage, const size_t *chunksizesp);
 int nc_def_var_deflate(int ncid, int varid, int shuffle, int deflate, int deflate_level);
+int nc_def_var_zstd(int ncid, int varid, int level);
+int nc_def_var_zstandard(int ncid, int varid, int level);
+int nc_def_var_quantize(int ncid, int varid, int quantize_mode, int nsd);
+int nc_def_var_fletcher32(int ncid, int varid, int fletcher32);
+int nc_def_var_endian(int ncid, int varid, int endian);
 int nc_def_var_fill(int ncid, int varid, int no_fill, const void *fill_value);
+
+/* User-defined type definition & inquiry (NetCDF-4) */
+int nc_inq_type(int ncid, nc_type xtype, char *name, size_t *size);
+int nc_inq_typeids(int ncid, int *ntypes, int *typeids);
+int nc_inq_typeid(int ncid, const char *name, nc_type *typeidp);
+int nc_inq_type_equal(int ncid1, nc_type typeid1, int ncid2, nc_type typeid2, int *equal);
+int nc_inq_user_type(int ncid, nc_type xtype, char *name, size_t *size,
+                     nc_type *base_nc_typep, size_t *nfieldsp, int *classp);
+
+int nc_def_enum(int ncid, nc_type base_typeid, const char *name, nc_type *typeidp);
+int nc_insert_enum(int ncid, nc_type xtype, const char *name, const void *value);
+int nc_inq_enum(int ncid, nc_type xtype, char *name, nc_type *base_nc_typep,
+                size_t *base_sizep, size_t *num_membersp);
+int nc_inq_enum_member(int ncid, nc_type xtype, int idx, char *name, void *value);
+int nc_inq_enum_ident(int ncid, nc_type xtype, long long value, char *identifier);
+
+int nc_def_compound(int ncid, size_t size, const char *name, nc_type *typeidp);
+int nc_insert_compound(int ncid, nc_type xtype, const char *name,
+                       size_t offset, nc_type field_typeid);
+int nc_insert_array_compound(int ncid, nc_type xtype, const char *name,
+                             size_t offset, nc_type field_typeid,
+                             int ndims, const int *dim_sizes);
+int nc_inq_compound(int ncid, nc_type xtype, char *name, size_t *sizep, size_t *nfieldsp);
+int nc_inq_compound_name(int ncid, nc_type xtype, char *name);
+int nc_inq_compound_size(int ncid, nc_type xtype, size_t *sizep);
+int nc_inq_compound_nfields(int ncid, nc_type xtype, size_t *nfieldsp);
+int nc_inq_compound_field(int ncid, nc_type xtype, int fieldid, char *name,
+                          size_t *offsetp, nc_type *field_typeidp, int *ndimsp,
+                          int *dim_sizesp);
+int nc_inq_compound_fieldname(int ncid, nc_type xtype, int fieldid, char *name);
+int nc_inq_compound_fieldindex(int ncid, nc_type xtype, const char *name, int *fieldidp);
+int nc_inq_compound_fieldoffset(int ncid, nc_type xtype, int fieldid, size_t *offsetp);
+int nc_inq_compound_fieldtype(int ncid, nc_type xtype, int fieldid, nc_type *field_typeidp);
+int nc_inq_compound_fieldndims(int ncid, nc_type xtype, int fieldid, int *ndimsp);
+int nc_inq_compound_fielddim_sizes(int ncid, nc_type xtype, int fieldid, int *dim_sizes);
+
+int nc_def_vlen(int ncid, const char *name, nc_type base_typeid, nc_type *xtypep);
+int nc_inq_vlen(int ncid, nc_type xtype, char *name, size_t *datum_sizep, nc_type *base_nc_typep);
+int nc_free_vlen(nc_vlen_t *vl);
+int nc_free_vlens(size_t nelems, nc_vlen_t vlens[]);
+
+int nc_def_opaque(int ncid, size_t size, const char *name, nc_type *xtypep);
+int nc_inq_opaque(int ncid, nc_type xtype, char *name, size_t *sizep);
+
+/* Generic untyped variable & attribute access (atomic and user-defined types) */
+int nc_put_var(int ncid, int varid, const void *op);
+int nc_get_var(int ncid, int varid, void *ip);
+int nc_put_var1(int ncid, int varid, const size_t *indexp, const void *op);
+int nc_get_var1(int ncid, int varid, const size_t *indexp, void *ip);
+int nc_put_vara(int ncid, int varid, const size_t *startp, const size_t *countp, const void *op);
+int nc_get_vara(int ncid, int varid, const size_t *startp, const size_t *countp, void *ip);
+int nc_put_vars(int ncid, int varid, const size_t *startp, const size_t *countp,
+                const ptrdiff_t *stridep, const void *op);
+int nc_get_vars(int ncid, int varid, const size_t *startp, const size_t *countp,
+                const ptrdiff_t *stridep, void *ip);
+int nc_put_att(int ncid, int varid, const char *name, nc_type xtype, size_t len, const void *op);
+int nc_get_att(int ncid, int varid, const char *name, void *ip);
 
 /* Memory helper for NC_STRING results */
 int nc_free_string(size_t size, char **data);
@@ -174,6 +281,7 @@ int nc_free_string(size_t size, char **data);
     int nc_get_var_##suffix(int ncid, int varid, ctype *ip); \
     int nc_get_vara_##suffix(int ncid, int varid, const size_t *startp, const size_t *countp, ctype *ip); \
     int nc_get_vars_##suffix(int ncid, int varid, const size_t *startp, const size_t *countp, const ptrdiff_t *stridep, ctype *ip); \
+    int nc_get_var1_##suffix(int ncid, int varid, const size_t *indexp, ctype *ip); \
     int nc_get_att_##suffix(int ncid, int varid, const char *name, ctype *ip);
 
 NETCDF_RUST_DECL_TYPED_READERS(schar, signed char)

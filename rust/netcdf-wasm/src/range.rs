@@ -860,14 +860,14 @@ impl Storage for SparseRangeStorage {
             let prefix_arc = cache.get_prefix_arc();
             let start = usize::try_from(offset).map_err(|_| H5Error::OffsetOutOfBounds(offset))?;
             self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(StorageBuffer::from_shared(prefix_arc, start, len)?);
+            return StorageBuffer::from_shared(prefix_arc, start, len);
         }
 
         if let Some((exact_off, exact_buf)) = cache.get_exact_covering(offset, end) {
             let start = usize::try_from(offset.saturating_sub(exact_off))
                 .map_err(|_| H5Error::OffsetOutOfBounds(offset))?;
             self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(StorageBuffer::from_shared(exact_buf, start, len)?);
+            return StorageBuffer::from_shared(exact_buf, start, len);
         }
 
         if blocks_needed > self.config.max_cached_blocks {
@@ -926,7 +926,7 @@ impl Storage for SparseRangeStorage {
                 let start = usize::try_from(offset.saturating_sub(block_start))
                     .map_err(|_| H5Error::OffsetOutOfBounds(offset))?;
                 self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(StorageBuffer::from_shared(block, start, len)?);
+                return StorageBuffer::from_shared(block, start, len);
             }
         }
 

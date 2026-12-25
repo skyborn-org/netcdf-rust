@@ -21,8 +21,9 @@ use netcdf_reader::NcFile;
 #[cfg(feature = "netcdf4")]
 use netcdf_writer::{
     replace_file_with_retry, AppendVariableSpec, AtomicReplacePolicy, ClassicFileEditor,
-    ClassicVarEntry, DimensionId, Nc4Appender, NcEndianness, NcFileBuilder, NcFillMode, NcFillTime,
-    NcWriteFormat, NcWriteOptions, VariableId,
+    ClassicVarEntry, DimensionId, H5FilterDescription, Nc4Appender, NcEndianness, NcFileBuilder,
+    NcFillMode, NcFillTime, NcWriteFormat, NcWriteOptions, QuantizeConfig, QuantizeMode,
+    VariableId, H5_FILTER_ZSTD,
 };
 #[cfg(not(feature = "netcdf4"))]
 use netcdf_writer::{
@@ -31,9 +32,12 @@ use netcdf_writer::{
 };
 
 use crate::constants::{
-    map_reader_error, map_writer_error, NC_EBADGRPID, NC_EBADID, NC_ECANTREAD, NC_ECANTWRITE,
-    NC_EINDEFINE, NC_ENOMEM, NC_ENOTATT, NC_ENOTVAR, NC_EPERM, NC_GLOBAL,
+    map_reader_error, map_writer_error, nc_type_code, NC_EBADGRPID, NC_EBADID, NC_EBADTYPE,
+    NC_ECANTREAD, NC_ECANTWRITE, NC_EINDEFINE, NC_ENOMEM, NC_ENOTATT, NC_ENOTVAR, NC_EPERM,
+    NC_FIRSTUSERTYPEID, NC_GLOBAL,
 };
+#[cfg(feature = "netcdf4")]
+use crate::constants::{NC_QUANTIZE_BITGROOM, NC_QUANTIZE_BITROUND, NC_QUANTIZE_GRANULARBR};
 
 /// Maximum number of distinct file IDs and group indices packed into one `c_int`.
 const MAX_FILE_ID: u16 = 0x7FFF;
@@ -63,11 +67,130 @@ pub struct GroupEntry {
     pub att_by_name: HashMap<String, usize>,
 }
 
+/// Registered NetCDF-4 user-defined type metadata scoped to an open or write file handle.
+#[derive(Clone, Debug)]
+pub struct UserTypeEntry {
+    pub typeid: c_int,
+    pub group_id: u16,
+    pub name: String,
+    pub dtype: NcType,
+    pub in_use: bool,
+    #[cfg(feature = "netcdf4")]
+    pub committed_to_builder: bool,
+}
+
+/// Resolve an `NcType` to an `<netcdf.h>` `nc_type` (atomic code or registered UDT ID).
+pub(crate) fn resolve_type_id_from_entries(
+    user_types: &[UserTypeEntry],
+    parent_of: impl Fn(u16) -> Option<u16>,
+    group_id: u16,
+    dtype: &NcType,
+) -> c_int {
+    if dtype.is_primitive() {
+        return nc_type_code(dtype);
+    }
+    let mut current = Some(group_id);
+    while let Some(gid) = current {
+        if let Some(entry) = user_types
+            .iter()
+            .find(|ut| ut.group_id == gid && &ut.dtype == dtype)
+        {
+            return entry.typeid;
+        }
+        current = parent_of(gid);
+    }
+    if let Some(entry) = user_types.iter().find(|ut| &ut.dtype == dtype) {
+        return entry.typeid;
+    }
+    nc_type_code(dtype)
+}
+
+/// Register a user-defined type (and any nested non-primitive field/base types) if not already tracked.
+fn register_udt_recursive(
+    user_types: &mut Vec<UserTypeEntry>,
+    user_type_by_id: &mut HashMap<c_int, usize>,
+    next_typeid: &mut c_int,
+    group_id: u16,
+    preferred_name: Option<String>,
+    dtype: &NcType,
+) -> Result<(), c_int> {
+    if dtype.is_primitive() {
+        return Ok(());
+    }
+    match dtype {
+        NcType::Array { base, .. } => {
+            return register_udt_recursive(
+                user_types,
+                user_type_by_id,
+                next_typeid,
+                group_id,
+                None,
+                base,
+            );
+        }
+        NcType::Compound { fields, .. } => {
+            for field in fields {
+                register_udt_recursive(
+                    user_types,
+                    user_type_by_id,
+                    next_typeid,
+                    group_id,
+                    None,
+                    &field.dtype,
+                )?;
+            }
+        }
+        NcType::VLen { base } => {
+            register_udt_recursive(
+                user_types,
+                user_type_by_id,
+                next_typeid,
+                group_id,
+                None,
+                base,
+            )?;
+        }
+        _ => {}
+    }
+    if preferred_name.is_none()
+        && user_types
+            .iter()
+            .any(|ut| ut.group_id == group_id && &ut.dtype == dtype)
+    {
+        return Ok(());
+    }
+    if let Some(ref name) = preferred_name {
+        if user_types
+            .iter()
+            .any(|ut| ut.group_id == group_id && ut.name == *name)
+        {
+            return Ok(());
+        }
+    }
+    let typeid = *next_typeid;
+    *next_typeid = next_typeid.checked_add(1).ok_or(NC_ENOMEM)?;
+    let name = preferred_name.unwrap_or_else(|| format!("_udt_{typeid}"));
+    let idx = user_types.len();
+    user_types.push(UserTypeEntry {
+        typeid,
+        group_id,
+        name,
+        dtype: dtype.clone(),
+        in_use: true,
+        #[cfg(feature = "netcdf4")]
+        committed_to_builder: true,
+    });
+    user_type_by_id.insert(typeid, idx);
+    Ok(())
+}
+
 /// Thread-safe handle for one opened NetCDF file and its pre-indexed schema.
 pub struct OpenFile {
     pub file: NcFile,
     pub dims: Vec<DimEntry>,
     pub groups: Vec<GroupEntry>,
+    pub user_types: Vec<UserTypeEntry>,
+    pub user_type_by_id: HashMap<c_int, usize>,
 }
 
 impl OpenFile {
@@ -88,7 +211,89 @@ impl OpenFile {
         let mut dims = Vec::new();
         let mut groups = Vec::new();
         index_group_tree(root, "", None, &mut dims, &mut groups)?;
-        Ok(Self { file, dims, groups })
+        let mut user_types = Vec::new();
+        let mut user_type_by_id = HashMap::new();
+        let mut next_typeid = NC_FIRSTUSERTYPEID;
+
+        for (gid_idx, ge) in groups.iter().enumerate() {
+            let gid = u16::try_from(gid_idx).map_err(|_| NC_ENOMEM)?;
+            let committed = file
+                .group_committed_types(&ge.path)
+                .map_err(|e| map_reader_error(&e))?;
+            for (tname, td) in committed {
+                register_udt_recursive(
+                    &mut user_types,
+                    &mut user_type_by_id,
+                    &mut next_typeid,
+                    gid,
+                    Some(tname),
+                    &td,
+                )?;
+            }
+        }
+        for (gid_idx, ge) in groups.iter().enumerate() {
+            let gid = u16::try_from(gid_idx).map_err(|_| NC_ENOMEM)?;
+            let grp = file.group(&ge.path).map_err(|e| map_reader_error(&e))?;
+            for attr in &grp.attributes {
+                if let NcAttrValue::UserDefined { dtype, .. } = &attr.value {
+                    register_udt_recursive(
+                        &mut user_types,
+                        &mut user_type_by_id,
+                        &mut next_typeid,
+                        gid,
+                        None,
+                        dtype,
+                    )?;
+                }
+            }
+            for var in &grp.variables {
+                if !var.dtype.is_primitive() {
+                    register_udt_recursive(
+                        &mut user_types,
+                        &mut user_type_by_id,
+                        &mut next_typeid,
+                        gid,
+                        None,
+                        &var.dtype,
+                    )?;
+                }
+                for attr in &var.attributes {
+                    if let NcAttrValue::UserDefined { dtype, .. } = &attr.value {
+                        register_udt_recursive(
+                            &mut user_types,
+                            &mut user_type_by_id,
+                            &mut next_typeid,
+                            gid,
+                            None,
+                            dtype,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            file,
+            dims,
+            groups,
+            user_types,
+            user_type_by_id,
+        })
+    }
+
+    /// Resolve a `dtype` to its `<netcdf.h>` `nc_type` code (atomic or UDT ID).
+    pub fn resolve_nc_type_id(&self, group_id: u16, dtype: &NcType) -> c_int {
+        resolve_type_id_from_entries(
+            &self.user_types,
+            |gid| self.groups.get(usize::from(gid)).and_then(|g| g.parent),
+            group_id,
+            dtype,
+        )
+    }
+
+    /// Look up a user-defined type by its `nc_type` ID.
+    pub fn find_user_type(&self, xtype: c_int) -> Result<&UserTypeEntry, c_int> {
+        let &idx = self.user_type_by_id.get(&xtype).ok_or(NC_EBADTYPE)?;
+        self.user_types.get(idx).ok_or(NC_EBADTYPE)
     }
 
     /// Navigate to the `NcGroup` backing `group_id`.
@@ -311,6 +516,7 @@ pub struct WriteVar {
     pub name: String,
     pub builder_id: VariableId,
     pub dtype: NcType,
+    pub user_typeid: Option<c_int>,
     pub dim_ids: Vec<usize>,
     pub attrs: Vec<WriteAttr>,
     pub att_by_name: HashMap<String, usize>,
@@ -319,7 +525,20 @@ pub struct WriteVar {
     pub chunking: Option<Vec<u64>>,
     pub shuffle: bool,
     pub deflate_level: Option<u8>,
+    pub fletcher32: bool,
+    pub zstd_level: Option<c_int>,
+    pub zstd_synced: bool,
+    pub quantize: Option<(c_int, c_int)>,
+    pub quantize_synced: bool,
+    pub endianness: Option<c_int>,
     pub has_written_data: bool,
+}
+
+impl WriteVar {
+    /// Return whether any NetCDF-4 filter requiring chunked storage is active.
+    pub fn has_filters(&self) -> bool {
+        self.shuffle || self.deflate_level.is_some() || self.fletcher32 || self.zstd_level.is_some()
+    }
 }
 
 /// Group metadata tracked by a live write session.
@@ -400,6 +619,9 @@ pub struct WriteSession {
     pub dims: Vec<WriteDim>,
     pub vars: Vec<WriteVar>,
     pub groups: Vec<WriteGroup>,
+    pub user_types: Vec<UserTypeEntry>,
+    pub user_type_by_id: HashMap<c_int, usize>,
+    pub next_user_typeid: c_int,
 }
 
 impl WriteSession {
@@ -426,7 +648,32 @@ impl WriteSession {
             dims: Vec::new(),
             vars: Vec::new(),
             groups: vec![root],
+            user_types: Vec::new(),
+            user_type_by_id: HashMap::new(),
+            next_user_typeid: NC_FIRSTUSERTYPEID,
         }
+    }
+
+    /// Resolve a `dtype` to its `<netcdf.h>` `nc_type` code (atomic or UDT ID).
+    pub fn resolve_nc_type_id(&self, group_id: u16, dtype: &NcType) -> c_int {
+        resolve_type_id_from_entries(
+            &self.user_types,
+            |gid| self.groups.get(usize::from(gid)).and_then(|g| g.parent),
+            group_id,
+            dtype,
+        )
+    }
+
+    /// Look up a user-defined type by `nc_type` ID.
+    pub fn find_user_type(&self, xtype: c_int) -> Result<&UserTypeEntry, c_int> {
+        let &idx = self.user_type_by_id.get(&xtype).ok_or(NC_EBADTYPE)?;
+        self.user_types.get(idx).ok_or(NC_EBADTYPE)
+    }
+
+    /// Look up a mutable user-defined type by `nc_type` ID.
+    pub fn find_user_type_mut(&mut self, xtype: c_int) -> Result<&mut UserTypeEntry, c_int> {
+        let &idx = self.user_type_by_id.get(&xtype).ok_or(NC_EBADTYPE)?;
+        self.user_types.get_mut(idx).ok_or(NC_EBADTYPE)
     }
 
     /// Return whether the target format supports NetCDF-4 group/filter/string features.
@@ -633,10 +880,23 @@ impl WriteSession {
         self.dirty = true;
     }
 
-    /// Commit pending attributes into `NcFileBuilder` and atomically flush to disk.
+    /// Commit pending attributes, user types, filters, and quantize config into
+    /// `NcFileBuilder` and atomically flush to disk.
     pub fn flush(&mut self) -> Result<(), c_int> {
         if !self.dirty && self.has_flushed {
             return Ok(());
+        }
+        #[cfg(feature = "netcdf4")]
+        for idx in 0..self.user_types.len() {
+            if !self.user_types[idx].committed_to_builder {
+                let gid = self.user_types[idx].group_id;
+                let full_path = self.child_path(gid, &self.user_types[idx].name)?;
+                let dtype = self.user_types[idx].dtype.clone();
+                self.builder
+                    .commit_datatype_path(full_path, dtype)
+                    .map_err(|e| map_writer_error(&e))?;
+                self.user_types[idx].committed_to_builder = true;
+            }
         }
         for gid in 0..self.groups.len() {
             let path = self.groups[gid].path.clone();
@@ -660,6 +920,38 @@ impl WriteSession {
         }
         for vid in 0..self.vars.len() {
             let builder_id = self.vars[vid].builder_id;
+            #[cfg(feature = "netcdf4")]
+            if let Some(level) = self.vars[vid].zstd_level {
+                if !self.vars[vid].zstd_synced {
+                    self.builder
+                        .add_variable_filter(
+                            builder_id,
+                            H5FilterDescription {
+                                id: H5_FILTER_ZSTD,
+                                name: Some("zstd".to_owned()),
+                                client_data: vec![level as u32],
+                            },
+                        )
+                        .map_err(|e| map_writer_error(&e))?;
+                    self.vars[vid].zstd_synced = true;
+                }
+            }
+            #[cfg(feature = "netcdf4")]
+            if let Some((mode_code, nsd)) = self.vars[vid].quantize {
+                if !self.vars[vid].quantize_synced {
+                    let mode = match mode_code {
+                        NC_QUANTIZE_BITGROOM => QuantizeMode::BitGroom,
+                        NC_QUANTIZE_GRANULARBR => QuantizeMode::GranularBitRound,
+                        NC_QUANTIZE_BITROUND => QuantizeMode::BitRound,
+                        _ => return Err(crate::constants::NC_EINVAL),
+                    };
+                    let prec = u8::try_from(nsd).map_err(|_| crate::constants::NC_EINVAL)?;
+                    self.builder
+                        .set_variable_quantize(builder_id, QuantizeConfig::new(mode, prec))
+                        .map_err(|e| map_writer_error(&e))?;
+                    self.vars[vid].quantize_synced = true;
+                }
+            }
             let pending: Vec<(usize, NcAttribute)> = self.vars[vid]
                 .attrs
                 .iter()
@@ -772,12 +1064,16 @@ pub struct PendingNc4Var {
     pub full_path: String,
     pub group_id: u16,
     pub dtype: NcType,
+    pub user_typeid: Option<c_int>,
     pub dim_names: Vec<String>,
     pub dim_ids: Vec<usize>,
     pub attrs: Vec<NcAttribute>,
     pub chunk_shape: Option<Vec<u64>>,
     pub shuffle: bool,
     pub deflate_level: Option<u8>,
+    pub fletcher32: bool,
+    pub zstd_level: Option<c_int>,
+    pub endianness: NcEndianness,
     pub no_fill: bool,
     pub fill_value: Option<NcAttrValue>,
     pub fill_value_le: Option<Vec<u8>>,
@@ -817,6 +1113,8 @@ pub struct Nc4EditSession {
     pub dims: Vec<DimEntry>,
     pub groups: Vec<Nc4EditGroup>,
     pub vars: Vec<Nc4EditVar>,
+    pub user_types: Vec<UserTypeEntry>,
+    pub user_type_by_id: HashMap<c_int, usize>,
     pub in_define_mode: bool,
     pub dirty_snapshot: bool,
     pub pending_vars: Vec<PendingNc4Var>,
@@ -827,6 +1125,8 @@ impl Nc4EditSession {
     pub fn new(appender: Nc4Appender<File>, snapshot: OpenFile) -> Result<Self, c_int> {
         let format = snapshot.file.format();
         let dims = snapshot.dims.clone();
+        let user_types = snapshot.user_types.clone();
+        let user_type_by_id = snapshot.user_type_by_id.clone();
         let mut groups = Vec::with_capacity(snapshot.groups.len());
         let mut vars = Vec::new();
         for (gid_idx, ge) in snapshot.groups.iter().enumerate() {
@@ -872,10 +1172,26 @@ impl Nc4EditSession {
             dims,
             groups,
             vars,
+            user_types,
+            user_type_by_id,
             in_define_mode: false,
             dirty_snapshot: false,
             pending_vars: Vec::new(),
         })
+    }
+
+    pub fn resolve_nc_type_id(&self, group_id: u16, dtype: &NcType) -> c_int {
+        resolve_type_id_from_entries(
+            &self.user_types,
+            |gid| self.groups.get(usize::from(gid)).and_then(|g| g.parent),
+            group_id,
+            dtype,
+        )
+    }
+
+    pub fn find_user_type(&self, xtype: c_int) -> Result<&UserTypeEntry, c_int> {
+        let &idx = self.user_type_by_id.get(&xtype).ok_or(NC_EBADTYPE)?;
+        self.user_types.get(idx).ok_or(NC_EBADTYPE)
     }
 
     pub fn appender_mut(&mut self) -> Result<&mut Nc4Appender<File>, c_int> {
@@ -1119,7 +1435,7 @@ impl Nc4EditSession {
                 chunk_shape: var.chunk_shape,
                 shuffle: var.shuffle,
                 deflate_level: var.deflate_level,
-                fletcher32: false,
+                fletcher32: var.fletcher32,
                 fill_mode: if var.no_fill {
                     NcFillMode::NoFill
                 } else {
@@ -1129,8 +1445,16 @@ impl Nc4EditSession {
                 fill_value_le: var.fill_value_le,
                 attributes: var.attrs.clone(),
             };
+            let mut extra_filters = Vec::new();
+            if let Some(level) = var.zstd_level {
+                extra_filters.push(H5FilterDescription {
+                    id: H5_FILTER_ZSTD,
+                    name: Some("zstd".to_owned()),
+                    client_data: vec![level as u32],
+                });
+            }
             self.appender_mut()?
-                .add_variable_raw_le_with_options(&spec, None, &[], NcEndianness::Little)
+                .add_variable_raw_le_with_options(&spec, None, &extra_filters, var.endianness)
                 .map_err(|e| map_writer_error(&e))?;
             let slot = self.vars.len();
             let att_by_name = var

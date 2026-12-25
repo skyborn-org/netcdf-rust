@@ -29,13 +29,20 @@ const ds = await openRemote("https://example.org/era5_sample.nc", {
 });
 
 const meta = await ds.summary();
+// Native TypedArray preservation (Float32Array, Int16Array, BigInt64Array, Uint8Array for char, string[] for NC_STRING)
+const rawLat = await ds.readSlice("lat", [], { raw: true });
+// CF decoding (unpacked/masked Float64Array)
 const slice = await ds.readSlice("t2m", [
   { kind: "index", index: 0 },
   { kind: "slice", start: 0, end: 180, step: 1 },
   { kind: "slice", start: 0, end: 360, step: 1 },
 ], { cfDecode: true });
 
-console.log(meta.format, slice.shape, slice.data, slice.stats);
+// Header-only CDL export (zero extra HTTP Range requests) & chunk manifest
+const cdl = await ds.toCdl({ specialAttrs: true });
+const manifest = await ds.chunkManifest("t2m");
+
+console.log(meta.format, rawLat.data, slice.shape, slice.data, slice.stats, cdl, manifest);
 ds.close();
 ```
 

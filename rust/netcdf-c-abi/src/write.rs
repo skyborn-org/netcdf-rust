@@ -8,6 +8,12 @@ use std::path::Path;
 use std::ptr;
 
 use netcdf_core::{NcAttrValue, NcAttribute, NcSliceInfo, NcType};
+#[cfg(feature = "netcdf4")]
+use netcdf_writer::{
+    ClassicEnddefParams, NcEndianness, NcFileBuilder, NcFillValueType, NcWriteFormat, NcWriteType,
+    QuantizeConfig, QuantizeFloatType, QuantizeMode, VariableId,
+};
+#[cfg(not(feature = "netcdf4"))]
 use netcdf_writer::{
     ClassicEnddefParams, NcFileBuilder, NcFillValueType, NcWriteFormat, NcWriteType, VariableId,
 };
@@ -16,10 +22,13 @@ use crate::constants::{
     map_writer_error, nc_type_code, nc_type_from_code, NC_64BIT_DATA, NC_64BIT_OFFSET, NC_BYTE,
     NC_CHUNKED, NC_CLASSIC_MODEL, NC_CONTIGUOUS, NC_DOUBLE, NC_EBADDIM, NC_EBADTYPE,
     NC_ECANTCREATE, NC_ECHAR, NC_EEXIST, NC_EGLOBAL, NC_EINDEFINE, NC_EINVAL, NC_ENAMEINUSE,
-    NC_ENOMEM, NC_ENOTINDEFINE, NC_ENOTNC4, NC_EPERM, NC_ERANGE, NC_EUNLIMIT, NC_FILL, NC_FLOAT,
-    NC_GLOBAL, NC_INT, NC_INT64, NC_NETCDF4, NC_NOCLOBBER, NC_NOERR, NC_NOFILL, NC_SHORT, NC_UBYTE,
-    NC_UINT, NC_UINT64, NC_USHORT,
+    NC_ENDIAN_BIG, NC_ENDIAN_LITTLE, NC_ENDIAN_NATIVE, NC_ENOMEM, NC_ENOTINDEFINE, NC_ENOTNC4,
+    NC_EPERM, NC_ERANGE, NC_EUNLIMIT, NC_FILL, NC_FLETCHER32, NC_FLOAT, NC_GLOBAL, NC_INT,
+    NC_INT64, NC_NETCDF4, NC_NOCHECKSUM, NC_NOCLOBBER, NC_NOERR, NC_NOFILL, NC_NOQUANTIZE,
+    NC_SHORT, NC_UBYTE, NC_UINT, NC_UINT64, NC_USHORT,
 };
+#[cfg(feature = "netcdf4")]
+use crate::constants::{NC_QUANTIZE_BITGROOM, NC_QUANTIZE_BITROUND, NC_QUANTIZE_GRANULARBR};
 use crate::convert::{convert_to_vec, NcCastFrom, NcCastSource};
 use crate::ffi_guard;
 use crate::handles::{
@@ -35,7 +44,7 @@ use crate::read::{
 };
 
 /// Hyperslab selection style for shared variable write entrypoints.
-enum WriteSel {
+pub(crate) enum WriteSel {
     Full,
     Slice {
         startp: *const usize,
@@ -104,7 +113,7 @@ fn create_target_file(path: &Path, noclobber: bool) -> Result<(), c_int> {
 }
 
 /// Validate `ncid` refers to a live write session in define mode and return its lock handle.
-fn check_define_mode(guard: &WriteSession) -> Result<(), c_int> {
+pub(crate) fn check_define_mode(guard: &WriteSession) -> Result<(), c_int> {
     if !guard.in_define_mode {
         return Err(NC_ENOTINDEFINE);
     }
@@ -112,7 +121,7 @@ fn check_define_mode(guard: &WriteSession) -> Result<(), c_int> {
 }
 
 /// Validate `ncid` refers to a live write session in data mode.
-fn check_data_mode(guard: &WriteSession) -> Result<(), c_int> {
+pub(crate) fn check_data_mode(guard: &WriteSession) -> Result<(), c_int> {
     if guard.in_define_mode {
         return Err(NC_EINDEFINE);
     }
@@ -120,7 +129,11 @@ fn check_data_mode(guard: &WriteSession) -> Result<(), c_int> {
 }
 
 /// Resolve a non-global `varid` on a write session.
-fn require_var_slot(guard: &WriteSession, group_id: u16, varid: c_int) -> Result<usize, c_int> {
+pub(crate) fn require_var_slot(
+    guard: &WriteSession,
+    group_id: u16,
+    varid: c_int,
+) -> Result<usize, c_int> {
     if varid == NC_GLOBAL {
         return Err(NC_EGLOBAL);
     }
@@ -464,10 +477,9 @@ unsafe fn parse_chunk_shape(rank: usize, chunksizesp: *const usize) -> Result<Ve
 fn validate_contiguous(
     has_unlim: bool,
     has_chunking: bool,
-    shuffle: bool,
-    deflate_level: Option<u8>,
+    has_filters: bool,
 ) -> Result<(), c_int> {
-    if has_unlim || has_chunking || shuffle || deflate_level.is_some() {
+    if has_unlim || has_chunking || has_filters {
         return Err(NC_EINVAL);
     }
     Ok(())
@@ -482,7 +494,7 @@ fn classic_edit_write_meta(
     Ok((var.name.clone(), var.dtype.clone(), shape, unlim))
 }
 
-unsafe fn prepare_edit_write_slice<T>(
+pub(crate) unsafe fn prepare_edit_write_slice<T>(
     shape: &[u64],
     unlim: &[bool],
     sel_mode: WriteSel,
@@ -500,7 +512,7 @@ unsafe fn prepare_edit_write_slice<T>(
     Ok(Some(sel))
 }
 
-fn dispatch_edit_strided_write(
+pub(crate) fn dispatch_edit_strided_write(
     sel: &ResolvedSelection,
     shape: &[u64],
     elem_bytes: usize,
@@ -547,7 +559,7 @@ unsafe fn resolve_write_sel_shape(
 /// # Safety
 ///
 /// Callers must uphold the pointer bounds of `resolve_selection` / `resolve_index_selection`.
-unsafe fn resolve_write_sel(
+pub(crate) unsafe fn resolve_write_sel(
     guard: &WriteSession,
     slot: usize,
     sel: WriteSel,
@@ -918,7 +930,6 @@ pub unsafe extern "C" fn nc_def_var(
 ) -> c_int {
     ffi_guard(|| {
         let (handle, _, gid) = lookup_writable_handle(ncid)?;
-        let dtype = nc_type_from_code(xtype)?;
         let rank = usize::try_from(ndims).map_err(|_| NC_EINVAL)?;
         if rank > 0 && dimidsp.is_null() {
             return Err(NC_EINVAL);
@@ -938,7 +949,13 @@ pub unsafe extern "C" fn nc_def_var(
                 // SAFETY: validated non-NULL inside `read_object_name_for_format`.
                 let var_name = unsafe { read_object_name_for_format(name, allow_long)? };
                 check_define_mode(&guard)?;
-                validate_type_for_session(&guard, &dtype)?;
+                let (dtype, user_typeid) =
+                    crate::udt::resolve_type_for_write_session(&guard, xtype)?;
+                if user_typeid.is_none() {
+                    validate_type_for_session(&guard, &dtype)?;
+                } else if !guard.is_netcdf4() {
+                    return Err(NC_ENOTNC4);
+                }
                 if guard.group(gid)?.var_by_name.contains_key(var_name) {
                     return Err(NC_ENAMEINUSE);
                 }
@@ -963,6 +980,9 @@ pub unsafe extern "C" fn nc_def_var(
                     &dtype,
                 )
                 .map_err(|e| map_writer_error(&e))?;
+                if let Some(utid) = user_typeid {
+                    crate::udt::mark_type_in_use(&mut guard, utid);
+                }
                 let slot = guard.vars.len();
                 let local_id = guard.group(gid)?.var_ids.len();
                 let out_id = c_int::try_from(local_id).map_err(|_| NC_ENOMEM)?;
@@ -970,6 +990,7 @@ pub unsafe extern "C" fn nc_def_var(
                     name: var_name.to_owned(),
                     builder_id,
                     dtype,
+                    user_typeid,
                     dim_ids,
                     attrs: Vec::new(),
                     att_by_name: std::collections::HashMap::new(),
@@ -978,6 +999,12 @@ pub unsafe extern "C" fn nc_def_var(
                     chunking: None,
                     shuffle: false,
                     deflate_level: None,
+                    fletcher32: false,
+                    zstd_level: None,
+                    zstd_synced: false,
+                    quantize: None,
+                    quantize_synced: false,
+                    endianness: None,
                     has_written_data: false,
                 });
                 let group = guard.group_mut(gid)?;
@@ -997,6 +1024,7 @@ pub unsafe extern "C" fn nc_def_var(
                 if !guard.in_define_mode {
                     return Err(NC_ENOTINDEFINE);
                 }
+                let (dtype, user_typeid) = crate::udt::resolve_type_for_nc4_edit(&guard, xtype)?;
                 let grp = guard.group_entry(gid)?;
                 if grp.var_by_name.contains_key(var_name)
                     || guard
@@ -1043,12 +1071,16 @@ pub unsafe extern "C" fn nc_def_var(
                     full_path,
                     group_id: gid,
                     dtype,
+                    user_typeid,
                     dim_names,
                     dim_ids,
                     attrs: Vec::new(),
                     chunk_shape: None,
                     shuffle: false,
                     deflate_level: None,
+                    fletcher32: false,
+                    zstd_level: None,
+                    endianness: NcEndianness::Native,
                     no_fill: false,
                     fill_value: None,
                     fill_value_le: None,
@@ -1103,9 +1135,17 @@ fn add_builder_var(
                 builder.add_string_variable_path(path, dims)
             }
         }
-        _ => Err(netcdf_writer::Error::InvalidDefinition(
-            "unsupported variable type".into(),
-        )),
+        NcType::Enum { .. }
+        | NcType::Compound { .. }
+        | NcType::Opaque { .. }
+        | NcType::Array { .. }
+        | NcType::VLen { .. } => {
+            if is_root {
+                builder.add_user_defined_variable(name, dims, dtype.clone())
+            } else {
+                builder.add_user_defined_variable_path(path, dims, dtype.clone())
+            }
+        }
     }
 }
 
@@ -1151,12 +1191,7 @@ pub unsafe extern "C" fn nc_def_var_chunking(
                     NC_CONTIGUOUS => {
                         let var = &guard.vars[slot];
                         let has_unlim = var.dim_ids.iter().any(|&d| guard.dims[d].is_unlimited);
-                        validate_contiguous(
-                            has_unlim,
-                            var.chunking.is_some(),
-                            var.shuffle,
-                            var.deflate_level,
-                        )?;
+                        validate_contiguous(has_unlim, var.chunking.is_some(), var.has_filters())?;
                         guard.dirty = true;
                         Ok(NC_NOERR)
                     }
@@ -1182,12 +1217,11 @@ pub unsafe extern "C" fn nc_def_var_chunking(
                     NC_CONTIGUOUS => {
                         let pv = &guard.pending_vars[pidx];
                         let has_unlim = pv.dim_ids.iter().any(|&d| guard.dims[d].is_unlimited);
-                        validate_contiguous(
-                            has_unlim,
-                            pv.chunk_shape.is_some(),
-                            pv.shuffle,
-                            pv.deflate_level,
-                        )?;
+                        let has_filters = pv.shuffle
+                            || pv.deflate_level.is_some()
+                            || pv.fletcher32
+                            || pv.zstd_level.is_some();
+                        validate_contiguous(has_unlim, pv.chunk_shape.is_some(), has_filters)?;
                         Ok(NC_NOERR)
                     }
                     _ => Err(NC_EINVAL),
@@ -1257,6 +1291,226 @@ pub extern "C" fn nc_def_var_deflate(
     })
 }
 
+/// Configure Zstandard compression for a NetCDF-4 variable (`level` in `0..=22`).
+#[no_mangle]
+pub extern "C" fn nc_def_var_zstd(ncid: c_int, varid: c_int, level: c_int) -> c_int {
+    ffi_guard(|| {
+        if !(0..=22).contains(&level) {
+            return Err(NC_EINVAL);
+        }
+        let (handle, _, gid) = lookup_writable_handle(ncid)?;
+        match handle {
+            WritableHandle::Write(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                check_define_mode(&guard)?;
+                let slot = require_var_slot(&guard, gid, varid)?;
+                if !guard.supports_nc4_storage() {
+                    return Err(NC_ENOTNC4);
+                }
+                if guard.vars[slot].has_written_data || guard.vars[slot].dim_ids.is_empty() {
+                    return Err(NC_EINVAL);
+                }
+                if guard.vars[slot].zstd_synced {
+                    return Err(NC_EPERM);
+                }
+                guard.vars[slot].zstd_level = Some(level);
+                guard.dirty = true;
+                Ok(NC_NOERR)
+            }
+            WritableHandle::EditClassic(_) => Err(NC_ENOTNC4),
+            #[cfg(feature = "netcdf4")]
+            WritableHandle::EditNc4(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.in_define_mode {
+                    return Err(NC_ENOTINDEFINE);
+                }
+                let pidx = guard.pending_var_index(gid, varid)?.ok_or(NC_EINVAL)?;
+                if guard.pending_vars[pidx].dim_ids.is_empty() {
+                    return Err(NC_EINVAL);
+                }
+                guard.pending_vars[pidx].zstd_level = Some(level);
+                Ok(NC_NOERR)
+            }
+        }
+    })
+}
+
+/// Alias for `nc_def_var_zstd` matching `<netcdf_filter.h>`.
+#[no_mangle]
+pub extern "C" fn nc_def_var_zstandard(ncid: c_int, varid: c_int, level: c_int) -> c_int {
+    nc_def_var_zstd(ncid, varid, level)
+}
+
+/// Configure IEEE-754 lossy quantization (`NC_NOQUANTIZE` or `NC_QUANTIZE_*`) on a float/double variable.
+#[no_mangle]
+pub extern "C" fn nc_def_var_quantize(
+    ncid: c_int,
+    varid: c_int,
+    quantize_mode: c_int,
+    nsd: c_int,
+) -> c_int {
+    ffi_guard(|| {
+        let (handle, _, gid) = lookup_writable_handle(ncid)?;
+        match handle {
+            WritableHandle::Write(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                check_define_mode(&guard)?;
+                let slot = require_var_slot(&guard, gid, varid)?;
+                if !guard.is_netcdf4() {
+                    return Err(NC_ENOTNC4);
+                }
+                if guard.vars[slot].has_written_data || guard.vars[slot].quantize_synced {
+                    return Err(NC_EINVAL);
+                }
+                if quantize_mode == NC_NOQUANTIZE {
+                    guard.vars[slot].quantize = None;
+                    guard.dirty = true;
+                    return Ok(NC_NOERR);
+                }
+                #[cfg(feature = "netcdf4")]
+                {
+                    let qtype = match guard.vars[slot].dtype {
+                        NcType::Float => QuantizeFloatType::F32,
+                        NcType::Double => QuantizeFloatType::F64,
+                        _ => return Err(NC_EINVAL),
+                    };
+                    let mode = match quantize_mode {
+                        NC_QUANTIZE_BITGROOM => QuantizeMode::BitGroom,
+                        NC_QUANTIZE_GRANULARBR => QuantizeMode::GranularBitRound,
+                        NC_QUANTIZE_BITROUND => QuantizeMode::BitRound,
+                        _ => return Err(NC_EINVAL),
+                    };
+                    let prec = u8::try_from(nsd).map_err(|_| NC_EINVAL)?;
+                    QuantizeConfig::new(mode, prec)
+                        .validate(qtype)
+                        .map_err(|_| NC_EINVAL)?;
+                    guard.vars[slot].quantize = Some((quantize_mode, nsd));
+                    guard.dirty = true;
+                    Ok(NC_NOERR)
+                }
+                #[cfg(not(feature = "netcdf4"))]
+                {
+                    let _ = nsd;
+                    Err(NC_ENOTNC4)
+                }
+            }
+            WritableHandle::EditClassic(_) => Err(NC_ENOTNC4),
+            #[cfg(feature = "netcdf4")]
+            WritableHandle::EditNc4(_) => Err(NC_EINVAL),
+        }
+    })
+}
+
+/// Configure Fletcher-32 checksum filter (`NC_NOCHECKSUM` or `NC_FLETCHER32`) for a NetCDF-4 variable.
+#[no_mangle]
+pub extern "C" fn nc_def_var_fletcher32(ncid: c_int, varid: c_int, fletcher32: c_int) -> c_int {
+    ffi_guard(|| {
+        if fletcher32 != NC_NOCHECKSUM && fletcher32 != NC_FLETCHER32 {
+            return Err(NC_EINVAL);
+        }
+        let enabled = fletcher32 == NC_FLETCHER32;
+        let (handle, _, gid) = lookup_writable_handle(ncid)?;
+        match handle {
+            WritableHandle::Write(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                check_define_mode(&guard)?;
+                let slot = require_var_slot(&guard, gid, varid)?;
+                if !guard.supports_nc4_storage() {
+                    return Err(NC_ENOTNC4);
+                }
+                if guard.vars[slot].has_written_data || guard.vars[slot].dim_ids.is_empty() {
+                    return Err(NC_EINVAL);
+                }
+                let builder_id = guard.vars[slot].builder_id;
+                guard
+                    .builder
+                    .set_variable_fletcher32(builder_id, enabled)
+                    .map_err(|e| map_writer_error(&e))?;
+                guard.vars[slot].fletcher32 = enabled;
+                guard.dirty = true;
+                Ok(NC_NOERR)
+            }
+            WritableHandle::EditClassic(_) => Err(NC_ENOTNC4),
+            #[cfg(feature = "netcdf4")]
+            WritableHandle::EditNc4(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.in_define_mode {
+                    return Err(NC_ENOTINDEFINE);
+                }
+                let pidx = guard.pending_var_index(gid, varid)?.ok_or(NC_EINVAL)?;
+                if guard.pending_vars[pidx].dim_ids.is_empty() {
+                    return Err(NC_EINVAL);
+                }
+                guard.pending_vars[pidx].fletcher32 = enabled;
+                Ok(NC_NOERR)
+            }
+        }
+    })
+}
+
+#[cfg(feature = "netcdf4")]
+fn c_endian_to_writer_endian(endian: c_int) -> Result<NcEndianness, c_int> {
+    match endian {
+        NC_ENDIAN_NATIVE => Ok(NcEndianness::Native),
+        NC_ENDIAN_LITTLE => Ok(NcEndianness::Little),
+        NC_ENDIAN_BIG => Ok(NcEndianness::Big),
+        _ => Err(NC_EINVAL),
+    }
+}
+
+/// Configure on-disk endianness (`NC_ENDIAN_NATIVE`, `NC_ENDIAN_LITTLE`, `NC_ENDIAN_BIG`) for a NetCDF-4 variable.
+#[no_mangle]
+pub extern "C" fn nc_def_var_endian(ncid: c_int, varid: c_int, endian: c_int) -> c_int {
+    ffi_guard(|| {
+        if endian != NC_ENDIAN_NATIVE && endian != NC_ENDIAN_LITTLE && endian != NC_ENDIAN_BIG {
+            return Err(NC_EINVAL);
+        }
+        let (handle, _, gid) = lookup_writable_handle(ncid)?;
+        match handle {
+            WritableHandle::Write(session) => {
+                #[cfg(not(feature = "netcdf4"))]
+                {
+                    let guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                    check_define_mode(&guard)?;
+                    let _ = require_var_slot(&guard, gid, varid)?;
+                    Err(NC_ENOTNC4)
+                }
+                #[cfg(feature = "netcdf4")]
+                {
+                    let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                    check_define_mode(&guard)?;
+                    let slot = require_var_slot(&guard, gid, varid)?;
+                    if !guard.supports_nc4_storage() {
+                        return Err(NC_ENOTNC4);
+                    }
+                    if guard.vars[slot].has_written_data {
+                        return Err(NC_EINVAL);
+                    }
+                    let enc = c_endian_to_writer_endian(endian)?;
+                    let builder_id = guard.vars[slot].builder_id;
+                    guard
+                        .builder
+                        .set_variable_endianness(builder_id, enc)
+                        .map_err(|e| map_writer_error(&e))?;
+                    guard.vars[slot].endianness = Some(endian);
+                    guard.dirty = true;
+                    Ok(NC_NOERR)
+                }
+            }
+            WritableHandle::EditClassic(_) => Err(NC_ENOTNC4),
+            #[cfg(feature = "netcdf4")]
+            WritableHandle::EditNc4(session) => {
+                let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.in_define_mode {
+                    return Err(NC_ENOTINDEFINE);
+                }
+                let pidx = guard.pending_var_index(gid, varid)?.ok_or(NC_EINVAL)?;
+                guard.pending_vars[pidx].endianness = c_endian_to_writer_endian(endian)?;
+                Ok(NC_NOERR)
+            }
+        }
+    })
+}
 /// Configure fill mode (`NC_FILL` / `NC_NOFILL`) and optional fill value for a variable.
 ///
 /// # Safety
@@ -1334,7 +1588,7 @@ pub unsafe extern "C" fn nc_def_var_fill(
 /// # Safety
 ///
 /// `name` must be NUL-terminated; when `len > 0`, `op` must be readable for `len` elements.
-unsafe fn put_att_numeric<Src: NcCastSource>(
+pub(crate) unsafe fn put_att_numeric<Src: NcCastSource>(
     ncid: c_int,
     varid: c_int,
     name: *const c_char,
@@ -1399,7 +1653,7 @@ unsafe fn put_att_numeric<Src: NcCastSource>(
     })
 }
 
-unsafe fn put_attr_for_edit_handle(
+pub(crate) unsafe fn put_attr_for_edit_handle(
     handle: WritableHandle,
     gid: u16,
     varid: c_int,
@@ -1508,7 +1762,7 @@ fn put_nc4_edit_attr(
 /// # Safety
 ///
 /// Pointer arguments must satisfy the `<netcdf.h>` contract for the selected write mode.
-unsafe fn put_var_numeric<Src: NcWriteType + NcCastSource>(
+pub(crate) unsafe fn put_var_numeric<Src: NcWriteType + NcCastSource>(
     ncid: c_int,
     varid: c_int,
     expected_code: c_int,
@@ -1898,7 +2152,12 @@ define_numeric_write_fns!(
 /// # Safety
 ///
 /// Pointer arguments follow the `<netcdf.h>` contract for the selected write mode.
-unsafe fn put_var_text(ncid: c_int, varid: c_int, sel_mode: WriteSel, tp: *const c_char) -> c_int {
+pub(crate) unsafe fn put_var_text(
+    ncid: c_int,
+    varid: c_int,
+    sel_mode: WriteSel,
+    tp: *const c_char,
+) -> c_int {
     ffi_guard(|| {
         let (handle, _, gid) = lookup_writable_handle(ncid)?;
         match handle {
@@ -2133,7 +2392,7 @@ pub unsafe extern "C" fn nc_put_att_text(
 /// # Safety
 ///
 /// Pointer arguments follow the `<netcdf.h>` contract for the selected write mode.
-unsafe fn put_var_string(
+pub(crate) unsafe fn put_var_string(
     ncid: c_int,
     varid: c_int,
     sel_mode: WriteSel,
