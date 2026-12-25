@@ -2508,16 +2508,7 @@ impl NcFileBuilder {
         if let Some(profile) = self.archival_profile {
             profile.validate_builder(self, format)?;
         } else if format == NcFormat::Nc4Classic {
-            validate_nc4_classic_model(self)?;
-            for variable in &self.variables {
-                validate_classic_type(&variable.dtype)?;
-                for attr in &variable.attributes {
-                    validate_nc4_classic_attr_value(&attr.value)?;
-                }
-            }
-            for attr in &self.attributes {
-                validate_nc4_classic_attr_value(&attr.value)?;
-            }
+            validate_nc4_classic_strict_model(self)?;
         }
         let dimension_sizes = self.nc4_dimension_sizes()?;
         for variable in &self.variables {
@@ -2664,6 +2655,11 @@ impl NcFileBuilder {
         }
 
         for (var_idx, variable) in self.variables.iter().enumerate() {
+            let has_numeric_data = !variable.data.is_empty()
+                || consumed_data
+                    .as_ref()
+                    .and_then(|v| v.get(var_idx))
+                    .is_some_and(|d| !d.is_empty());
             let h5_path = &var_h5_paths[var_idx];
             let shape = variable
                 .dim_ids
@@ -2897,7 +2893,7 @@ impl NcFileBuilder {
             }
             if !is_virtual {
                 let allow_compact = max_shape.is_none()
-                    && (!variable.data.is_empty()
+                    && (has_numeric_data
                         || variable.string_values.is_some()
                         || variable.vlen_values.is_some()
                         || variable.vlen_nested_strings.is_some()
@@ -6507,6 +6503,21 @@ fn validate_nc4_classic_attr_value(value: &NcAttrValue) -> Result<()> {
         return Err(Error::UnsupportedFeature(
             "CDF-5 extended attribute types require full NetCDF-4".into(),
         ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "netcdf4")]
+pub(crate) fn validate_nc4_classic_strict_model(builder: &NcFileBuilder) -> Result<()> {
+    validate_nc4_classic_model(builder)?;
+    for variable in &builder.variables {
+        crate::archival::validate_nc4_classic_strict_type(&variable.dtype)?;
+        for attr in &variable.attributes {
+            validate_nc4_classic_attr_value(&attr.value)?;
+        }
+    }
+    for attr in &builder.attributes {
+        validate_nc4_classic_attr_value(&attr.value)?;
     }
     Ok(())
 }

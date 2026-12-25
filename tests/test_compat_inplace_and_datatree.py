@@ -111,12 +111,11 @@ def test_inplace_renames_dimension_variable_group_and_validation(tmp_path: pathl
         with pytest.raises(RuntimeError, match="already in use|name in use"):
             ds.renameGroup("grp", "shadow")
 
-        # Rename non-coord dimension, coord var, data var (longer name), and nested group.
+        # Rename non-coord dimension, coord var, its detached dimension, data var (longer name), and nested group.
         ds.renameDimension("y", "latitude_index")
         ds.renameVariable("temp", "temperature_2m_long")
         ds.renameVariable("z", "z_coord_orig")
-        with pytest.raises(ValueError, match="shared with a renamed variable"):
-            ds.renameDimension("z", "zeta")
+        ds.renameDimension("z", "zeta")
         ds.renameGroup("grp", "renamed_group")
         assert ds.groups["renamed_group"].groups["deep"].path == "/renamed_group/deep"
         assert ds["temperature_2m_long"].dimensions == ("latitude_index", "x")
@@ -128,11 +127,12 @@ def test_inplace_renames_dimension_variable_group_and_validation(tmp_path: pathl
         assert ds.groups["renamed_group"]["inherited"].dimensions == ("lon",)
         assert ds.groups["shadow"]["local"].dimensions == ("x",)
 
-        # Coordinate rename tracks the in-session rename and keeps the
-        # renameDimension guard active; on disk Nc4Appender intentionally
-        # emits the hidden-scale NAME sentinel per nc4_lifecycle_and_parity.rs.
+        # Coordinate variable demotion + subsequent dimension rename preserve both cleanly.
         assert "z_coord_orig" in ds.variables
         assert "z" not in ds.variables
+        assert "zeta" in ds.dimensions
+        assert "z" not in ds.dimensions
+        assert ds.variables["z_coord_orig"].dimensions == ("zeta",)
 
         # Mutate variable inside renamed nested group after rename.
         ds["/renamed_group/deep/leaf"][:] = np.array([11, 22], dtype=np.int32)
@@ -143,13 +143,25 @@ def test_inplace_renames_dimension_variable_group_and_validation(tmp_path: pathl
     for off, length in zip(before_manifest["offsets"], before_manifest["lengths"], strict=True):
         assert before_bytes[int(off) : int(off) + int(length)] == after_bytes[int(off) : int(off) + int(length)]
 
+    with compat.Dataset(path, "r") as check_rs:
+        assert "zeta" in check_rs.dimensions and check_rs.dimensions["zeta"].size == 3
+        assert "z" not in check_rs.dimensions
+        assert "z_coord_orig" in check_rs.variables
+        assert check_rs.variables["z_coord_orig"].dimensions == ("zeta",)
+        np.testing.assert_array_equal(
+            check_rs.variables["z_coord_orig"][:], np.array([0.0, 1.0, 2.0])
+        )
+
     with netCDF4.Dataset(path, "r") as check:
         assert "temperature_2m_long" in check.variables
         assert "temp" not in check.variables
         assert "latitude_index" in check.dimensions and "y" not in check.dimensions
         assert "lon" in check.dimensions and "x" not in check.dimensions
-        assert "z_coord_orig" in check.dimensions and check.dimensions["z_coord_orig"].size == 3
-        assert "z_coord_orig" not in check.variables
+        assert "zeta" in check.dimensions and check.dimensions["zeta"].size == 3
+        assert "z" not in check.dimensions
+        assert "z_coord_orig" in check.variables
+        assert check["z_coord_orig"].dimensions == ("zeta",)
+        np.testing.assert_array_equal(check["z_coord_orig"][:], np.array([0.0, 1.0, 2.0]))
         assert "renamed_group" in check.groups and "grp" not in check.groups
         assert check["temperature_2m_long"].dimensions == ("latitude_index", "lon")
         np.testing.assert_array_equal(check["temperature_2m_long"][:], base_data)

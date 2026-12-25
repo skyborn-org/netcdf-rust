@@ -2678,3 +2678,43 @@ fn interleaved_slice_writes_with_shared_and_multiple_unlimited_dims_pad_tails() 
         &[10, 20, 30, 40, netcdf_core::NC_FILL_INT]
     );
 }
+
+#[test]
+fn nc4_builder_into_vec_preserves_compact_storage_like_to_vec() {
+    use hdf5_reader::ManifestLayout;
+    use netcdf_writer::ChunkingConfig;
+
+    let build = || {
+        let mut b = NcFileBuilder::new();
+        b.set_chunking_config(ChunkingConfig {
+            compact_threshold_bytes: Some(1024),
+            ..ChunkingConfig::default()
+        });
+        let x = b.add_dimension("x", 4).unwrap();
+        let v = b.add_variable::<i32>("small", &[x]).unwrap();
+        b.write_variable_native(v, &[10_i32, 20, 30, 40]).unwrap();
+        b
+    };
+
+    let opts = nc4_options();
+    let (_, to_vec_bytes) = build().to_vec(opts).unwrap();
+    let (_, into_vec_bytes) = build().into_vec(opts).unwrap();
+
+    for (label, bytes) in [("to_vec", &to_vec_bytes), ("into_vec", &into_vec_bytes)] {
+        let h5 = Hdf5File::from_bytes(bytes).unwrap();
+        assert_eq!(
+            h5.dataset("small").unwrap().layout_kind(),
+            ManifestLayout::Compact,
+            "{label} must preserve Compact layout"
+        );
+        let nc = NcFile::from_bytes(bytes).unwrap();
+        assert_eq!(
+            nc.read_variable::<i32>("small")
+                .unwrap()
+                .as_slice()
+                .unwrap(),
+            &[10, 20, 30, 40],
+            "{label} data roundtrip mismatch"
+        );
+    }
+}

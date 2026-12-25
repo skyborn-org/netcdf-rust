@@ -381,9 +381,24 @@ fn write_variable_data_cdl(
         return Ok(());
     }
 
+    let index_stride = if matches!(var.dtype, NcType::Char) && !var.dimensions.is_empty() {
+        usize::try_from(var.dimensions.last().map_or(1, |d| d.size))
+            .unwrap_or(1)
+            .max(1)
+    } else {
+        1
+    };
+
     if options.iso_times {
         if let Some(time_strs) = try_decode_cf_time_strings(file, var, var_path)? {
-            let mut emitter = RowEmitter::new(out, indent, &var.name, &var.dimensions, options)?;
+            let mut emitter = RowEmitter::new(
+                out,
+                indent,
+                &var.name,
+                &var.dimensions,
+                index_stride,
+                options,
+            )?;
             for entry in &time_strs {
                 match entry {
                     Some(s) => emitter.push(&format_cdl_string(s))?,
@@ -395,7 +410,14 @@ fn write_variable_data_cdl(
         }
     }
 
-    let mut emitter = RowEmitter::new(out, indent, &var.name, &var.dimensions, options)?;
+    let mut emitter = RowEmitter::new(
+        out,
+        indent,
+        &var.name,
+        &var.dimensions,
+        index_stride,
+        options,
+    )?;
     let default_fill = default_fill_i128(&var.dtype);
     let f32_p = options.precision.map(|(f, _)| f);
     let f64_p = options.precision.map(|(_, d)| d);
@@ -533,6 +555,7 @@ struct RowEmitter<'a> {
     out: &'a mut dyn Write,
     var_name: &'a str,
     dims: &'a [NcDimension],
+    index_stride: usize,
     line_length: usize,
     brief: IndexStyle,
     full: IndexStyle,
@@ -549,6 +572,7 @@ impl<'a> RowEmitter<'a> {
         indent: &str,
         var_name: &'a str,
         dims: &'a [NcDimension],
+        index_stride: usize,
         options: &DumpOptions,
     ) -> Result<Self> {
         let prefix = format!("{indent}{} = ", format_cdl_ident(var_name));
@@ -558,6 +582,7 @@ impl<'a> RowEmitter<'a> {
             out,
             var_name,
             dims,
+            index_stride,
             line_length: options.line_length.max(20),
             brief: options.brief_annotation,
             full: options.full_annotation,
@@ -580,7 +605,12 @@ impl<'a> RowEmitter<'a> {
                 writeln!(
                     self.out,
                     ", // {}",
-                    format_index_comment(self.var_name, self.count - 1, self.dims, fortran)
+                    format_index_comment(
+                        self.var_name,
+                        (self.count - 1) * self.index_stride,
+                        self.dims,
+                        fortran
+                    )
                 )?;
                 write!(self.out, "{}", self.cont_indent)?;
             }
@@ -598,7 +628,12 @@ impl<'a> RowEmitter<'a> {
                 writeln!(
                     self.out,
                     ", // {}",
-                    format_index_comment(self.var_name, self.line_first_index, self.dims, fortran)
+                    format_index_comment(
+                        self.var_name,
+                        self.line_first_index * self.index_stride,
+                        self.dims,
+                        fortran
+                    )
                 )?;
             } else {
                 writeln!(self.out, ",")?;
@@ -625,14 +660,24 @@ impl<'a> RowEmitter<'a> {
             writeln!(
                 self.out,
                 " ; // {}",
-                format_index_comment(self.var_name, self.count - 1, self.dims, fortran)
+                format_index_comment(
+                    self.var_name,
+                    (self.count - 1) * self.index_stride,
+                    self.dims,
+                    fortran
+                )
             )?;
         } else if self.brief != IndexStyle::None && self.count > 0 {
             let fortran = self.brief == IndexStyle::Fortran;
             writeln!(
                 self.out,
                 " ; // {}",
-                format_index_comment(self.var_name, self.line_first_index, self.dims, fortran)
+                format_index_comment(
+                    self.var_name,
+                    self.line_first_index * self.index_stride,
+                    self.dims,
+                    fortran
+                )
             )?;
         } else {
             writeln!(self.out, " ;")?;
