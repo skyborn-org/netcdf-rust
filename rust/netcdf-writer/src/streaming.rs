@@ -122,6 +122,10 @@ impl StreamingNcSchema {
         self.inner.add_group(group_path)
     }
 
+    pub fn builder_mut(&mut self) -> &mut NcFileBuilder {
+        &mut self.inner
+    }
+
     pub fn add_group_attribute(
         &mut self,
         group_path: impl Into<String>,

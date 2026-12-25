@@ -1047,7 +1047,6 @@ impl NcFileBuilder {
         profile: DeflateProfile,
     ) -> Result<()> {
         let variable = self.variable_mut(variable)?;
-        reject_scalar_filtered_variable(variable)?;
         variable.storage.deflate_profile = Some(profile);
         Ok(())
     }

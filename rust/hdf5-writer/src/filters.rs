@@ -92,13 +92,13 @@ impl DeflateProfile {
     }
 
     /// Resolve the effective `zlib-rs` compression level for a requested `0..=9` level.
-    pub const fn effective_level(self, requested: u32) -> u32 {
-        let idx = if requested <= 9 {
-            requested as usize
-        } else {
-            9
-        };
-        self.level_map()[idx] as u32
+    pub fn effective_level(self, requested: u32) -> Result<u32> {
+        if requested > 9 {
+            return Err(Error::InvalidDefinition(
+                "deflate filter requires compression level in 0..=9".into(),
+            ));
+        }
+        Ok(u32::from(self.level_map()[requested as usize]))
     }
 }
 
@@ -647,18 +647,8 @@ fn deflate_into(
     deflate_profile: DeflateProfile,
     encoders: &mut [Option<ZlibEncoder<Vec<u8>>>; 10],
 ) -> Result<()> {
-    if level > 9 {
-        return Err(Error::InvalidDefinition(
-            "deflate filter requires compression level in 0..=9".into(),
-        ));
-    }
-    let effective = deflate_profile.effective_level(level);
-    let level_idx = usize::try_from(effective)
-        .ok()
-        .filter(|&v| v <= 9)
-        .ok_or_else(|| {
-            Error::InvalidDefinition("deflate filter requires compression level in 0..=9".into())
-        })?;
+    let effective = deflate_profile.effective_level(level)?;
+    let level_idx = usize::try_from(effective).unwrap_or(0);
     let slot = &mut encoders[level_idx];
     let mut buf = std::mem::take(dst);
     buf.clear();
@@ -966,13 +956,13 @@ mod tests {
     #[test]
     fn deflate_profile_mapping_and_metadata_preservation() {
         assert_eq!(DeflateProfile::default(), DeflateProfile::Balanced);
-        assert_eq!(DeflateProfile::Fast.effective_level(1), 1);
-        assert_eq!(DeflateProfile::Balanced.effective_level(1), 4);
-        assert_eq!(DeflateProfile::Compact.effective_level(1), 6);
-        assert_eq!(DeflateProfile::Balanced.effective_level(7), 7);
-        assert_eq!(DeflateProfile::Compact.effective_level(5), 7);
-        assert_eq!(DeflateProfile::Balanced.effective_level(0), 0);
-        assert_eq!(DeflateProfile::Balanced.effective_level(99), 9);
+        assert_eq!(DeflateProfile::Fast.effective_level(1).unwrap(), 1);
+        assert_eq!(DeflateProfile::Balanced.effective_level(1).unwrap(), 4);
+        assert_eq!(DeflateProfile::Compact.effective_level(1).unwrap(), 6);
+        assert_eq!(DeflateProfile::Balanced.effective_level(7).unwrap(), 7);
+        assert_eq!(DeflateProfile::Compact.effective_level(5).unwrap(), 7);
+        assert_eq!(DeflateProfile::Balanced.effective_level(0).unwrap(), 0);
+        assert!(DeflateProfile::Balanced.effective_level(10).is_err());
         assert_eq!(
             DeflateProfile::parse("BALANCED").unwrap(),
             DeflateProfile::Balanced

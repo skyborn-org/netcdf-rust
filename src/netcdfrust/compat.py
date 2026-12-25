@@ -2492,7 +2492,6 @@ class Group(_AttrObject):
             comp_norm = None
         blosc_shuffle = kwargs.get("blosc_shuffle")
         blocksize = kwargs.get("blocksize")
-        eff_deflate_profile = _normalize_deflate_profile_value(varname, deflate_profile)
         root = self._require_writable_root()
         if "/" in varname.strip("/"):
             gpath, leaf = varname.strip("/").rsplit("/", 1)
@@ -2516,6 +2515,7 @@ class Group(_AttrObject):
                 deflate_profile=deflate_profile,
                 **kwargs,
             )
+        eff_deflate_profile = _normalize_deflate_profile_value(varname, deflate_profile)
         if varname in self.variables:
             raise RuntimeError(f"NetCDF: String match to name in use: {varname!r}")
         dim_tuple = (dimensions,) if isinstance(dimensions, str) else tuple(dimensions)

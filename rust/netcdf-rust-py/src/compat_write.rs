@@ -528,6 +528,82 @@ fn extract_attr_tuple<'py>(
     Ok((name, dtype_tag, value))
 }
 
+pub(crate) fn apply_var_filters_dict(
+    builder: &mut NcFileBuilder,
+    vid: VariableId,
+    dtype: &NcType,
+    chunks: Option<&[u64]>,
+    vd: &Bound<'_, PyDict>,
+) -> PyResult<()> {
+    let get_opt = |k: &str| -> PyResult<Option<Bound<'_, PyAny>>> {
+        Ok(vd.get_item(k)?.filter(|o| !o.is_none()))
+    };
+    let raw_shuffle = get_opt("shuffle")?
+        .map(|o| o.extract::<bool>())
+        .transpose()?
+        .unwrap_or(false);
+    let raw_deflate = get_opt("deflate_level")?
+        .map(|o| o.extract::<u8>())
+        .transpose()?;
+    let raw_fletcher32 = get_opt("fletcher32")?
+        .map(|o| o.extract::<bool>())
+        .transpose()?
+        .unwrap_or(false);
+    let compression = get_opt("compression")?
+        .map(|o| o.extract::<String>())
+        .transpose()?;
+    let complevel = get_opt("complevel")?
+        .map(|o| o.extract::<u32>())
+        .transpose()?;
+    let blosc_shuffle = get_opt("blosc_shuffle")?
+        .map(|o| o.extract::<i64>())
+        .transpose()?;
+    let blocksize = get_opt("blocksize")?
+        .map(|o| o.extract::<u32>())
+        .transpose()?;
+    let raw_extra_filters = get_opt("extra_filters")?
+        .map(|o| o.extract::<Vec<(u16, Vec<u32>)>>())
+        .transpose()?;
+    let deflate_profile = parse_deflate_profile_opt(vd.get_item("deflate_profile")?.as_ref())?;
+    let (eff_shuffle, eff_deflate, eff_fletcher32, extra_filters) = resolve_variable_filters(
+        compression.as_deref(),
+        complevel,
+        blosc_shuffle,
+        blocksize,
+        raw_deflate,
+        raw_shuffle,
+        raw_fletcher32,
+        chunks,
+        raw_extra_filters,
+        nc_type_filter_elem_size(dtype),
+    )?;
+    if let Some(dp) = deflate_profile {
+        builder
+            .set_variable_deflate_profile(vid, dp)
+            .map_err(writer_err_to_py)?;
+    }
+    if let Some(level) = eff_deflate {
+        builder
+            .set_variable_deflate(vid, Some(level), eff_shuffle)
+            .map_err(writer_err_to_py)?;
+    } else if eff_shuffle {
+        builder
+            .set_variable_shuffle(vid, true)
+            .map_err(writer_err_to_py)?;
+    }
+    if eff_fletcher32 {
+        builder
+            .set_variable_fletcher32(vid, true)
+            .map_err(writer_err_to_py)?;
+    }
+    for flt in extra_filters {
+        builder
+            .add_variable_filter(vid, flt)
+            .map_err(writer_err_to_py)?;
+    }
+    Ok(())
+}
+
 fn add_variable_from_dict(
     builder: &mut NcFileBuilder,
     dim_map: &BTreeMap<String, DimensionId>,
@@ -662,80 +738,7 @@ fn add_variable_from_dict(
             .set_variable_endianness(vid, order)
             .map_err(writer_err_to_py)?;
     }
-    let raw_shuffle = vd
-        .get_item("shuffle")?
-        .filter(|o| !o.is_none())
-        .map(|o| o.extract::<bool>())
-        .transpose()?
-        .unwrap_or(false);
-    let raw_deflate = vd
-        .get_item("deflate_level")?
-        .filter(|o| !o.is_none())
-        .map(|o| o.extract::<u8>())
-        .transpose()?;
-    let raw_fletcher32 = vd
-        .get_item("fletcher32")?
-        .filter(|o| !o.is_none())
-        .map(|o| o.extract::<bool>())
-        .transpose()?
-        .unwrap_or(false);
-    let compression = vd
-        .get_item("compression")?
-        .filter(|o| !o.is_none())
-        .map(|o| o.extract::<String>())
-        .transpose()?;
-    let complevel = vd
-        .get_item("complevel")?
-        .filter(|o| !o.is_none())
-        .map(|o| o.extract::<u32>())
-        .transpose()?;
-    let blosc_shuffle = vd
-        .get_item("blosc_shuffle")?
-        .filter(|o| !o.is_none())
-        .map(|o| o.extract::<i64>())
-        .transpose()?;
-    let blocksize = vd
-        .get_item("blocksize")?
-        .filter(|o| !o.is_none())
-        .map(|o| o.extract::<u32>())
-        .transpose()?;
-    let raw_extra_filters = vd
-        .get_item("extra_filters")?
-        .filter(|o| !o.is_none())
-        .map(|o| o.extract::<Vec<(u16, Vec<u32>)>>())
-        .transpose()?;
-    let deflate_profile = parse_deflate_profile_opt(vd.get_item("deflate_profile")?.as_ref())?;
-    let (eff_shuffle, eff_deflate, eff_fletcher32, extra_filters) = resolve_variable_filters(
-        compression.as_deref(),
-        complevel,
-        blosc_shuffle,
-        blocksize,
-        raw_deflate,
-        raw_shuffle,
-        raw_fletcher32,
-        chunks.as_deref(),
-        raw_extra_filters,
-        nc_type_filter_elem_size(&dtype),
-    )?;
-    if let Some(dp) = deflate_profile {
-        builder
-            .set_variable_deflate_profile(vid, dp)
-            .map_err(writer_err_to_py)?;
-    }
-    if let Some(level) = eff_deflate {
-        builder
-            .set_variable_deflate(vid, Some(level), eff_shuffle)
-            .map_err(writer_err_to_py)?;
-    } else if eff_shuffle {
-        builder
-            .set_variable_shuffle(vid, true)
-            .map_err(writer_err_to_py)?;
-    }
-    if eff_fletcher32 {
-        builder
-            .set_variable_fletcher32(vid, true)
-            .map_err(writer_err_to_py)?;
-    }
+    apply_var_filters_dict(builder, vid, &dtype, chunks.as_deref(), vd)?;
     if let Some(true) = vd
         .get_item("no_fill")?
         .filter(|o| !o.is_none())
@@ -771,11 +774,6 @@ fn add_variable_from_dict(
                 vid,
                 QuantizeConfig::new(parse_quantize_mode(&mode_str)?, digits),
             )
-            .map_err(writer_err_to_py)?;
-    }
-    for flt in extra_filters {
-        builder
-            .add_variable_filter(vid, flt)
             .map_err(writer_err_to_py)?;
     }
     if let Some(attrs_obj) = vd.get_item("attrs")?.filter(|o| !o.is_none()) {
@@ -1727,6 +1725,20 @@ impl Nc4Editor {
                 })
                 .collect();
             app.append_along_dim(dim_name, count, &slices)
+                .map_err(writer_err_to_py)
+        })
+    }
+
+    #[pyo3(signature = (name, profile=None))]
+    fn set_variable_deflate_profile(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        profile: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let dp = parse_deflate_profile_opt(profile)?.unwrap_or_default();
+        self.with_appender_detached(py, |app| {
+            app.set_variable_deflate_profile(name, dp)
                 .map_err(writer_err_to_py)
         })
     }

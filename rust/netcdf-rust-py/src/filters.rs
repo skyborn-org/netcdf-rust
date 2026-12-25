@@ -1,6 +1,5 @@
 //! PyO3 bridge for `netcdf_reader::FilterRegistry` supporting custom Python decoders.
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use netcdf_ops::writer::DeflateProfile;
@@ -190,8 +189,10 @@ impl PyDeflateProfile {
         self.0.level_map().map(u32::from)
     }
 
-    fn effective_level(&self, requested: u32) -> u32 {
-        self.0.effective_level(requested)
+    fn effective_level(&self, requested: u32) -> PyResult<u32> {
+        self.0
+            .effective_level(requested)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
     fn __repr__(&self) -> String {
@@ -225,33 +226,8 @@ pub(crate) fn parse_deflate_profile_opt(
     ))
 }
 
-#[pyfunction]
-fn deflate_profile_levels() -> BTreeMap<&'static str, Vec<u32>> {
-    DeflateProfile::ALL
-        .iter()
-        .map(|p| {
-            (
-                p.as_str(),
-                p.level_map().iter().map(|&v| u32::from(v)).collect(),
-            )
-        })
-        .collect()
-}
-
-#[pyfunction]
-#[pyo3(signature = (complevel, deflate_profile=None))]
-fn resolve_deflate_level(
-    complevel: u32,
-    deflate_profile: Option<&Bound<'_, PyAny>>,
-) -> PyResult<u32> {
-    let profile = parse_deflate_profile_opt(deflate_profile)?.unwrap_or_default();
-    Ok(profile.effective_level(complevel))
-}
-
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<FilterRegistry>()?;
     m.add_class::<PyDeflateProfile>()?;
-    m.add_function(wrap_pyfunction!(deflate_profile_levels, m)?)?;
-    m.add_function(wrap_pyfunction!(resolve_deflate_level, m)?)?;
     Ok(())
 }

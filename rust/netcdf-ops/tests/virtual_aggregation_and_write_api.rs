@@ -511,3 +511,110 @@ fn write_dataset_append_handles_packing_and_szip_validation() {
     let h5 = hdf5_reader::Hdf5File::open(&sz_path).unwrap();
     assert_eq!(h5.dataset("/s").unwrap().filters()[0].client_data[3], 64);
 }
+
+#[test]
+fn region_update_extended_big_endian_honors_deflate_profile() {
+    use netcdf_ops::write_api::{write_dataset_ext, ByteOrder, ExtendedVarOptions};
+    use netcdf_ops::VarEncodingOptions;
+    use netcdf_writer::DeflateProfile;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dims = vec![("y".to_string(), 8u64), ("x".to_string(), 48u64)];
+    let init_vals: Vec<f32> = (0..(8 * 48)).map(|i| 280.0 + (i as f32) * 0.01).collect();
+    let patch_vals: Vec<f32> = (0..(4 * 48))
+        .map(|i| 285.0 + ((i % 24) as f32) * 0.25 + ((i / 24) as f32) * 0.05)
+        .collect();
+
+    let mut ext = BTreeMap::new();
+    ext.insert(
+        "t_be".to_string(),
+        ExtendedVarOptions {
+            byte_order: ByteOrder::BigEndian,
+            ..Default::default()
+        },
+    );
+
+    let mut sizes = Vec::new();
+    for (tag, profile) in [
+        ("fast", DeflateProfile::Fast),
+        ("compact", DeflateProfile::Compact),
+    ] {
+        let p = dir.path().join(format!("region_be_{tag}.nc"));
+        let mut init_opts = WriteDatasetOptions::default();
+        init_opts.var_encodings.insert(
+            "t_be".into(),
+            VarEncodingOptions {
+                deflate_profile: Some(profile),
+                ..Default::default()
+            },
+        );
+        let init_var = WriteVarInput {
+            name: "t_be".into(),
+            dim_names: vec!["y".into(), "x".into()],
+            dtype: NcType::Float,
+            shape: vec![8, 48],
+            data_le: f32_bytes(&init_vals),
+            chunk_shape: Some(vec![4, 48]),
+            deflate_level: Some(1),
+            shuffle: true,
+            fletcher32: false,
+            fill_value_le: None,
+            attributes: Vec::new(),
+            packing: None,
+        };
+        let _ = write_dataset_ext(&p, &dims, &[init_var], &ext, &init_opts).unwrap();
+
+        let mut region = BTreeMap::new();
+        region.insert("y".to_string(), RegionSliceSpec { start: 4, stop: 8 });
+        let mut reg_opts = WriteDatasetOptions::default();
+        reg_opts.mode = WriteDatasetMode::Append;
+        reg_opts.region = Some(region);
+        reg_opts.var_encodings.insert(
+            "t_be".into(),
+            VarEncodingOptions {
+                deflate_profile: Some(profile),
+                ..Default::default()
+            },
+        );
+        let patch_var = WriteVarInput {
+            name: "t_be".into(),
+            dim_names: vec!["y".into(), "x".into()],
+            dtype: NcType::Float,
+            shape: vec![4, 48],
+            data_le: f32_bytes(&patch_vals),
+            chunk_shape: None,
+            deflate_level: Some(1),
+            shuffle: true,
+            fletcher32: false,
+            fill_value_le: None,
+            attributes: Vec::new(),
+            packing: None,
+        };
+        let _ = write_dataset_ext(&p, &dims, &[patch_var], &ext, &reg_opts).unwrap();
+
+        let h5 = hdf5_reader::Hdf5File::open(&p).unwrap();
+        let ds = h5.dataset("/t_be").unwrap();
+        let deflate_flt = ds
+            .filters()
+            .iter()
+            .find(|f| f.id == netcdf_writer::H5_FILTER_DEFLATE)
+            .unwrap();
+        assert_eq!(deflate_flt.client_data, vec![1]);
+        let got: Vec<f32> = ds
+            .read_raw_bytes()
+            .unwrap()
+            .chunks_exact(4)
+            .map(|c| f32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(&got[..4 * 48], &init_vals[..4 * 48]);
+        assert_eq!(&got[4 * 48..], &patch_vals[..]);
+        drop(h5);
+        sizes.push(std::fs::metadata(&p).unwrap().len());
+    }
+    assert!(
+        sizes[1] <= sizes[0],
+        "expected compact ({}) <= fast ({})",
+        sizes[1],
+        sizes[0]
+    );
+}

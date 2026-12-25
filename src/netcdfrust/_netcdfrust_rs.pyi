@@ -32,12 +32,6 @@ class DeflateProfile:
     def level_map(self) -> list[int]: ...
     def effective_level(self, requested: int) -> int: ...
 
-def deflate_profile_levels() -> dict[str, list[int]]: ...
-def resolve_deflate_level(
-    complevel: int,
-    deflate_profile: DeflateProfile | str | None = None,
-) -> int: ...
-
 class Nc4Editor:
     @staticmethod
     def open(path: str, *, swmr: bool = False) -> Nc4Editor: ...
@@ -65,6 +59,11 @@ class Nc4Editor:
         blocksize: int | None = None,
         endian: str | None = None,
         deflate_profile: DeflateProfile | str | None = None,
+    ) -> None: ...
+    def set_variable_deflate_profile(
+        self,
+        name: str,
+        profile: DeflateProfile | str | None = None,
     ) -> None: ...
     def write_region(
         self,

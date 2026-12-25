@@ -19,11 +19,10 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
 use crate::compat_write::{
-    extract_typed_attr, parse_endianness, resolve_variable_filters, writer_err_to_py,
+    apply_var_filters_dict, extract_typed_attr, parse_endianness, writer_err_to_py,
 };
 use crate::exceptions::io_err_to_py;
 use crate::ffi_detach::detach_serial;
-use crate::filters::parse_deflate_profile_opt;
 use crate::ops::{extract_byte_payload, extract_untagged_attr_value, parse_nc_type_name};
 
 fn ops_err_to_py(err: OpsError) -> PyErr {
@@ -154,70 +153,6 @@ fn set_schema_packing_fill(
         }
     };
     res.map_err(writer_err_to_py)
-}
-
-fn apply_var_filters(
-    schema: &mut StreamingNcSchema,
-    vid: VariableId,
-    dtype: &NcType,
-    chunks: Option<&[u64]>,
-    vd: &Bound<'_, PyDict>,
-) -> PyResult<()> {
-    let get_opt = |k: &str| -> PyResult<Option<Bound<'_, PyAny>>> {
-        Ok(vd.get_item(k)?.filter(|o| !o.is_none()))
-    };
-    let deflate_level: Option<u8> = get_opt("deflate_level")?.map(|o| o.extract()).transpose()?;
-    let shuffle: bool = get_opt("shuffle")?
-        .map(|o| o.extract())
-        .transpose()?
-        .unwrap_or(false);
-    let fletcher32: bool = get_opt("fletcher32")?
-        .map(|o| o.extract())
-        .transpose()?
-        .unwrap_or(false);
-    let compression: Option<String> = get_opt("compression")?.map(|o| o.extract()).transpose()?;
-    let complevel: Option<u32> = get_opt("complevel")?.map(|o| o.extract()).transpose()?;
-    let blosc_shuffle: Option<i64> = get_opt("blosc_shuffle")?.map(|o| o.extract()).transpose()?;
-    let blocksize: Option<u32> = get_opt("blocksize")?.map(|o| o.extract()).transpose()?;
-    let deflate_profile = parse_deflate_profile_opt(vd.get_item("deflate_profile")?.as_ref())?;
-
-    let (eff_shuffle, eff_deflate, eff_fletcher32, extra) = resolve_variable_filters(
-        compression.as_deref(),
-        complevel,
-        blosc_shuffle,
-        blocksize,
-        deflate_level,
-        shuffle,
-        fletcher32,
-        chunks,
-        None,
-        dtype.size().unwrap_or(1).max(1),
-    )?;
-    if let Some(dp) = deflate_profile {
-        schema
-            .set_variable_deflate_profile(vid, dp)
-            .map_err(writer_err_to_py)?;
-    }
-    if let Some(level) = eff_deflate {
-        schema
-            .set_variable_deflate(vid, Some(level), eff_shuffle)
-            .map_err(writer_err_to_py)?;
-    } else if eff_shuffle {
-        schema
-            .set_variable_shuffle(vid, true)
-            .map_err(writer_err_to_py)?;
-    }
-    if eff_fletcher32 {
-        schema
-            .set_variable_fletcher32(vid, true)
-            .map_err(writer_err_to_py)?;
-    }
-    for flt in extra {
-        schema
-            .add_variable_filter(vid, flt)
-            .map_err(writer_err_to_py)?;
-    }
-    Ok(())
 }
 
 fn parse_packing_dict(pd: &Bound<'_, PyDict>, input_dtype: &NcType) -> PyResult<CfPackingConfig> {
@@ -514,7 +449,13 @@ impl StreamingNcWriter {
                     .map_err(writer_err_to_py)?;
             }
 
-            apply_var_filters(&mut schema, vid, &schema_dtype, chunks.as_deref(), &vd)?;
+            apply_var_filters_dict(
+                schema.builder_mut(),
+                vid,
+                &schema_dtype,
+                chunks.as_deref(),
+                &vd,
+            )?;
 
             let endian_str: Option<String> = vd
                 .get_item("byte_order")?

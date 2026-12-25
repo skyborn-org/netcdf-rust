@@ -1095,7 +1095,7 @@ fn write_region_update(
             })
         })
     {
-        return write_region_update_h5_ext(path, vars, region, ext_dtypes);
+        return write_region_update_h5_ext(path, vars, region, ext_dtypes, options);
     }
     let mut staged: Vec<(String, NcType, Vec<u64>, Vec<u64>, Cow<'_, [u8]>)> =
         Vec::with_capacity(vars.len());
@@ -1173,15 +1173,7 @@ fn write_region_update(
     }
     drop(existing_nc);
     let mut appender = Nc4Appender::open_path(path)?;
-    for var in vars {
-        if let Some(dp) = options
-            .var_encodings
-            .get(var.name)
-            .and_then(|e| e.deflate_profile)
-        {
-            let _ = appender.set_variable_deflate_profile(var.name, dp);
-        }
-    }
+    apply_appender_deflate_profiles(&mut appender, vars, options);
     for (name, dtype, origin, shape, payload) in &staged {
         appender.write_region_bytes(name, dtype.clone(), origin, shape, payload)?;
     }
@@ -1196,11 +1188,28 @@ fn write_region_update(
     })
 }
 
+fn apply_appender_deflate_profiles(
+    appender: &mut Nc4Appender<std::fs::File>,
+    vars: &[WriteVarRef<'_>],
+    options: &WriteDatasetOptions,
+) {
+    for var in vars {
+        if let Some(dp) = options
+            .var_encodings
+            .get(var.name)
+            .and_then(|e| e.deflate_profile)
+        {
+            let _ = appender.set_variable_deflate_profile(var.name, dp);
+        }
+    }
+}
+
 fn write_region_update_h5_ext(
     path: &Path,
     vars: &[WriteVarRef<'_>],
     region: &BTreeMap<String, RegionSliceSpec>,
     ext_dtypes: &BTreeMap<String, ExtendedVarOptions>,
+    options: &WriteDatasetOptions,
 ) -> Result<WriteDatasetReport> {
     let mut appender = Hdf5Appender::open_path(path)?;
     for var in vars {
@@ -1232,6 +1241,13 @@ fn write_region_update_h5_ext(
                 "variable '{logical_key}' on-disk datatype {:?} does not match expected {exp:?}",
                 info.datatype
             )));
+        }
+        if let Some(dp) = options
+            .var_encodings
+            .get(var.name)
+            .and_then(|e| e.deflate_profile)
+        {
+            appender.set_dataset_deflate_profile(&key, dp);
         }
         let origin = resolve_region_origin(var, region)?;
         let mut payload: Cow<'_, [u8]> = Cow::Borrowed(var.data_le);
@@ -1340,15 +1356,7 @@ fn write_append_dim_update(
         .map(|(name, dtype, bytes)| AppendVarSlice::from_le_bytes(name, dtype.clone(), bytes))
         .collect();
     let mut appender = Nc4Appender::open_path(path)?;
-    for var in vars {
-        if let Some(dp) = options
-            .var_encodings
-            .get(var.name)
-            .and_then(|e| e.deflate_profile)
-        {
-            let _ = appender.set_variable_deflate_profile(var.name, dp);
-        }
-    }
+    apply_appender_deflate_profiles(&mut appender, vars, options);
     appender.append_along_dim(dim_key, count, &slices)?;
     appender.finish()?;
     Ok(WriteDatasetReport {
@@ -2718,7 +2726,8 @@ mod extended_dtype_tests {
                 &be_path,
                 &[WriteVarRef::from(&f4_patch)],
                 &y_reg,
-                &BTreeMap::new()
+                &BTreeMap::new(),
+                &WriteDatasetOptions::default(),
             ),
             Err(OpsError::SchemaMismatch(_))
         ));

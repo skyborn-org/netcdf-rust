@@ -214,9 +214,8 @@ def _normalize_deflate_profile_value(var_name: str, raw_val: Any) -> str | None:
     elif isinstance(raw_val, str):
         norm = raw_val.strip().lower()
     else:
-        raise ValueError(
-            f"variable {var_name!r} invalid deflate_profile {raw_val!r}; "
-            "expected 'balanced', 'fast', or 'compact'"
+        raise TypeError(
+            f"variable {var_name!r} deflate_profile must be 'balanced', 'fast', 'compact', or DeflateProfile"
         )
     if norm not in {"balanced", "fast", "compact"}:
         raise ValueError(
@@ -2978,6 +2977,11 @@ def _execute_streaming_append(
                     else:
                         base_origin.append(0)
 
+                if item["enc"].get("deflate_profile") is not None:
+                    editor.set_variable_deflate_profile(
+                        item["name"], item["enc"]["deflate_profile"]
+                    )
+
                 def _emit_reg(vn: str, orig: list[int], sh: list[int], dtag: str, pl: Any) -> None:
                     nonlocal windows
                     full_orig = [bo + o for bo, o in zip(base_origin, orig, strict=True)]
@@ -3020,6 +3024,10 @@ def _execute_streaming_append(
                 if string_items
                 else 0
             )
+            for item in non_str_items:
+                dp = item["enc"].get("deflate_profile")
+                if dp is not None:
+                    editor.set_variable_deflate_profile(item["name"], dp)
             pos = 0
             while pos < total_len:
                 cnt = min(step, total_len - pos)
