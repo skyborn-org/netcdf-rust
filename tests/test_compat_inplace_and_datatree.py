@@ -652,3 +652,174 @@ def test_nc4_classic_emits_ncproperties(tmp_path: pathlib.Path) -> None:
         v = ds.createVariable("a", "f4", ("x",))
         v[:] = np.array([1.0, 2.0, 3.0], dtype=np.float32)
     _assert_nc_properties_valid(path)
+
+
+def test_inplace_quantize_reopen_sync_and_ncattrs(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "quantize_reopen.nc"
+    raw0 = np.array([1.2345679, 2.3456789, 3.4567891], dtype=np.float32)
+    raw1 = np.array([4.5678912, 5.6789123, 6.7891234], dtype=np.float32)
+    raw2 = np.array([7.8912345, 8.9123456], dtype=np.float64)
+
+    with compat.Dataset(path, "w", format="NETCDF4") as ds:
+        ds.createDimension("t", None)
+        ds.createDimension("x", 3)
+        q_bg = ds.createVariable(
+            "q_bg", "f4", ("t", "x"), chunksizes=(2, 3), significant_digits=2, quantize_mode="bitgroom"
+        )
+        assert "_QuantizeBitGroomNumberOfSignificantDigits" in q_bg.ncattrs()
+        assert int(q_bg.getncattr("_QuantizeBitGroomNumberOfSignificantDigits")) == 2
+        q_bg[0, :] = raw0
+        q_br = ds.createVariable(
+            "q_br", "f4", ("x",), chunksizes=(3,), significant_digits=8, quantize_mode="bitround"
+        )
+        assert "_QuantizeBitRoundNumberOfSignificantBits" in q_br.ncattrs()
+        q_br[:] = raw0
+        grp = ds.createGroup("nested")
+        ds.createDimension("m", 2)
+        q_gbr = grp.createVariable(
+            "q_gbr",
+            "f8",
+            ("m",),
+            chunksizes=(2,),
+            significant_digits=3,
+            quantize_mode="granular_bitround",
+        )
+        assert "_QuantizeGranularBitRoundNumberOfSignificantDigits" in q_gbr.ncattrs()
+        q_gbr[:] = raw2
+
+    # Reference quantized output for raw1 from a fresh write.
+    ref_path = tmp_path / "quantize_ref.nc"
+    with compat.Dataset(ref_path, "w", format="NETCDF4") as rds:
+        rds.createDimension("x", 3)
+        rq = rds.createVariable(
+            "q_bg", "f4", ("x",), chunksizes=(3,), significant_digits=2, quantize_mode="bitgroom"
+        )
+        rq[:] = raw1
+    with compat.Dataset(ref_path, "r") as rds:
+        expected_bg_1 = np.asarray(rds.variables["q_bg"][:])
+
+    with compat.Dataset(path, "r+") as ds:
+        ds.variables["q_bg"][1, :] = raw1
+        ds.sync()
+        ds.variables["q_bg"][2, :] = raw1
+        ds.variables["q_br"][:] = raw1
+        ds.groups["nested"].variables["q_gbr"][:] = np.array([1.234567890123, 9.876543210987], dtype=np.float64)
+
+        v_new = ds.createVariable("v_lsd", "f4", ("x",), chunksizes=(3,), least_significant_digit=2)
+        assert "_QuantizeBitGroomNumberOfSignificantDigits" in v_new.ncattrs()
+        assert int(v_new.getncattr("_QuantizeBitGroomNumberOfSignificantDigits")) == 2
+        v_new[:] = raw1
+
+        v_gbr = ds.createVariable(
+            "v_gbr_new", "f4", ("x",), chunksizes=(3,), significant_digits=2, quantize_mode="granular_bitround"
+        )
+        assert "_QuantizeGranularBitRoundNumberOfSignificantDigits" in v_gbr.ncattrs()
+        v_gbr[:] = raw1
+
+    with compat.Dataset(path, "a") as ds:
+        ds.variables["q_bg"][3, :] = raw1
+
+    with compat.Dataset(path, "r") as ds:
+        got_bg = np.asarray(ds.variables["q_bg"][:])
+        np.testing.assert_allclose(got_bg[1], expected_bg_1, rtol=0.0, atol=0.0)
+        np.testing.assert_allclose(got_bg[2], expected_bg_1, rtol=0.0, atol=0.0)
+        np.testing.assert_allclose(got_bg[3], expected_bg_1, rtol=0.0, atol=0.0)
+        assert not np.array_equal(got_bg[1], raw1)
+        assert not np.array_equal(np.asarray(ds.variables["q_br"][:]), raw1)
+        assert not np.array_equal(
+            np.asarray(ds.groups["nested"].variables["q_gbr"][:]),
+            np.array([1.234567890123, 9.876543210987], dtype=np.float64),
+        )
+        np.testing.assert_allclose(np.asarray(ds.variables["v_lsd"][:]), expected_bg_1, rtol=0.0, atol=0.0)
+        assert "_QuantizeBitGroomNumberOfSignificantDigits" in ds.variables["v_lsd"].ncattrs()
+        assert not np.array_equal(np.asarray(ds.variables["v_gbr_new"][:]), raw1)
+
+
+def test_compat_closed_metadata_unwritten_reads_and_0d_bounds(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "closed_and_0d.nc"
+    with compat.Dataset(path, "w", format="NETCDF4") as ds:
+        ds.createDimension("n", 4)
+        v = ds.createVariable("v", "f4", ("n",), chunksizes=(2,), zlib=True, fill_value=-999.0)
+        # Unwritten newly-created variable in staged "w" mode returns fill-initialized data.
+        init_read = v[:]
+        assert np.ma.isMaskedArray(init_read)
+        assert init_read.shape == (4,)
+        assert bool(np.all(np.ma.getmaskarray(init_read)))
+
+        s = ds.createVariable("s", str, ("n",))
+        assert list(s[:]) == ["", "", "", ""]
+        s[:] = np.array(["a", "b", "c", "d"], dtype=object)
+
+        # 0-D integer np.ndarray out-of-bounds writes raise IndexError (not OverflowError/ValueError).
+        with pytest.raises(IndexError):
+            v[np.array(-99)] = 1.0
+        with pytest.raises(IndexError):
+            v[np.array(99)] = 1.0
+        v[:] = np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float32)
+        v[np.array(-1)] = 77.0
+        assert float(v[3]) == 77.0
+
+        # Unlimited-dim growth when 0-D integer np.ndarray appears alongside an unlimited slice.
+        ds.createDimension("u", None)
+        ds.createDimension("c", 2)
+        vu = ds.createVariable("vu", "f4", ("u", "c"))
+        vu[:, np.array(0)] = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+        assert vu.shape == (3, 2)
+        np.testing.assert_array_equal(np.asarray(vu[:, 0]), np.array([1.0, 2.0, 3.0], dtype=np.float32))
+        ds.createGroup("grp").setncattr("note", "ok")
+
+    # Staged "x" and classic "a" unwritten reads also return fill-initialized data.
+    xpath = tmp_path / "x_unwritten.nc"
+    with compat.Dataset(xpath, "x", format="NETCDF4") as ds:
+        ds.createDimension("n", 3)
+        vx = ds.createVariable("vx", "i4", ("n",), fill_value=-7)
+        arr_x = vx[:]
+        assert arr_x.shape == (3,)
+        assert bool(np.all(np.ma.getmaskarray(arr_x)))
+        vx.set_auto_mask(False)
+        np.testing.assert_array_equal(vx[:], np.array([-7, -7, -7], dtype=np.int32))
+
+    apath = tmp_path / "a_unwritten.nc"
+    with compat.Dataset(apath, "a", format="NETCDF4") as ds:
+        ds.createDimension("n", 2)
+        va = ds.createVariable("va", "f4", ("n",))
+        assert va[:].shape == (2,)
+        assert bool(np.all(np.ma.getmaskarray(va[:])))
+        va[:] = np.array([1.0, 2.0], dtype=np.float32)
+
+    # Reopen in "r+" and check 0-D integer ndarray bounds validation on inplace writes.
+    with compat.Dataset(path, "r+") as ds:
+        v = ds.variables["v"]
+        with pytest.raises(IndexError):
+            v[np.array(-99)] = 1.0
+        with pytest.raises(IndexError):
+            v[np.array(99)] = 1.0
+        v[np.array(-1)] = 88.0
+
+    # Accessing lazy or materialized metadata after Dataset.close() raises RuntimeError.
+    ds_r = compat.Dataset(path, "r")
+    v_lazy = ds_r.variables["v"]
+    ds_r.close()
+    for fn in (v_lazy.ncattrs, v_lazy.chunking, v_lazy.filters, v_lazy.endian):
+        with pytest.raises(RuntimeError, match="closed"):
+            fn()
+    with pytest.raises(RuntimeError, match="closed"):
+        v_lazy.getncattr("_FillValue")
+
+    ds_r2 = compat.Dataset(path, "r")
+    v_mat = ds_r2.variables["v"]
+    grp_r = ds_r2.groups["grp"]
+    assert "_FillValue" in v_mat.ncattrs()
+    assert v_mat.chunking() == [2]
+    ds_r2.close()
+    for fn in (v_mat.ncattrs, v_mat.chunking, v_mat.filters, v_mat.endian, ds_r2.ncattrs, grp_r.ncattrs):
+        with pytest.raises(RuntimeError, match="closed"):
+            fn()
+    with pytest.raises(RuntimeError, match="closed"):
+        ds_r2.createDimension("z", 2)
+    with pytest.raises(RuntimeError, match="closed"):
+        ds_r2.createGroup("g2")
+    with pytest.raises(RuntimeError, match="closed"):
+        ds_r2.createVariable("vz", "f4", ("n",))
+    with pytest.raises(RuntimeError, match="closed"):
+        grp_r.setncattr("x", 1)
