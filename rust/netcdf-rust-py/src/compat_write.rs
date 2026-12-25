@@ -14,9 +14,10 @@ use netcdf_ops::parse_compression_spec;
 use netcdf_ops::unique_temp_path;
 use netcdf_ops::writer::{
     quantize_slab_le_in_place, replace_file_with_retry, AppendVarSlice, AppendVariableSpec,
-    AtomicReplacePolicy, DimensionId, H5FilterDescription, Nc4Appender, NcArchivalProfile,
-    NcEndianness, NcFileBuilder, NcFillMode, NcWriteFormat, NcWriteOptions, QuantizeConfig,
-    QuantizeFloatType, QuantizeMode, VariableId, H5_FILTER_DEFLATE, H5_FILTER_SZIP,
+    AtomicReplacePolicy, DimensionId, H5FilterDescription, LinkBuilder, Nc4Appender,
+    Nc4SwmrWriter, NcArchivalProfile, NcEndianness, NcFileBuilder, NcFillMode, NcWriteFormat,
+    NcWriteOptions, QuantizeConfig, QuantizeFloatType, QuantizeMode, VariableId, H5_FILTER_DEFLATE,
+    H5_FILTER_SZIP,
 };
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -915,6 +916,27 @@ fn write_nc_dataset_spec<'py>(
         .filter(|o| !o.is_none())
         .map(|o| o.extract())
         .transpose()?;
+    let userblock_size: Option<u64> = spec
+        .get_item("userblock_size")?
+        .filter(|o| !o.is_none())
+        .map(|o| o.extract())
+        .transpose()?;
+
+    if let Some(ub) = userblock_size {
+        builder.set_userblock_size(ub).map_err(writer_err_to_py)?;
+    }
+    if let Some(links_obj) = spec.get_item("links")?.filter(|o| !o.is_none()) {
+        for item in links_obj.cast::<PyList>()?.iter() {
+            let tup = item.cast::<pyo3::types::PyTuple>()?;
+            let kind: String = tup.get_item(0)?.extract()?;
+            let link_path: String = tup.get_item(1)?.extract()?;
+            let target_path: String = tup.get_item(2)?.extract()?;
+            let external_file: Option<String> = tup.get_item(3)?.extract()?;
+            let link =
+                parse_link_builder(&kind, &link_path, &target_path, external_file.as_deref())?;
+            builder.add_link(link).map_err(writer_err_to_py)?;
+        }
+    }
 
     if cloud_optimized {
         builder.set_cloud_optimized(true);
@@ -1174,13 +1196,57 @@ impl QuantizeState {
     }
 }
 
+fn parse_link_builder(
+    kind: &str,
+    link_path: &str,
+    target_path: &str,
+    external_file: Option<&str>,
+) -> PyResult<LinkBuilder> {
+    let lp = link_path.trim_start_matches('/');
+    match kind {
+        "hard" => Ok(LinkBuilder::hard(lp, target_path.trim_start_matches('/'))),
+        "soft" => Ok(LinkBuilder::soft(lp, target_path)),
+        "external" => {
+            let fname = external_file.ok_or_else(|| {
+                PyValueError::new_err("external link requires non-empty external_file")
+            })?;
+            Ok(LinkBuilder::external(lp, fname, target_path))
+        }
+        other => Err(PyValueError::new_err(format!(
+            "unsupported HDF5 link kind '{other}'"
+        ))),
+    }
+}
+
+enum EditorBackend {
+    Standard(Nc4Appender<File>),
+    Swmr(Nc4SwmrWriter),
+}
+
+impl EditorBackend {
+    fn as_appender(&self) -> &Nc4Appender<File> {
+        match self {
+            Self::Standard(app) => app,
+            Self::Swmr(swmr) => swmr.appender(),
+        }
+    }
+
+    fn as_appender_mut(&mut self) -> &mut Nc4Appender<File> {
+        match self {
+            Self::Standard(app) => app,
+            Self::Swmr(swmr) => swmr.appender_mut(),
+        }
+    }
+}
+
 struct EditorInner {
-    appender: Option<Nc4Appender<File>>,
+    path: String,
+    backend: Option<EditorBackend>,
     quantized: BTreeMap<String, QuantizeState>,
 }
 
-/// In-place NetCDF-4 editor wrapping `Nc4Appender` for `mode="r+"` / `mode="a"`
-/// updates without rewriting untouched variable chunks.
+/// In-place NetCDF-4 editor wrapping `Nc4Appender` or `Nc4SwmrWriter` for
+/// `mode="r+"` / `mode="a"` / SWMR updates without rewriting untouched chunks.
 #[pyclass(frozen, module = "netcdfrust._netcdfrust_rs")]
 pub(crate) struct Nc4Editor {
     inner: Mutex<EditorInner>,
@@ -1199,12 +1265,12 @@ impl Nc4Editor {
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("Nc4Editor lock poisoned"))?;
             let EditorInner {
-                appender,
-                quantized,
+                backend, quantized, ..
             } = &mut *guard;
-            let app = appender
+            let app = backend
                 .as_mut()
-                .ok_or_else(|| PyRuntimeError::new_err("Nc4Editor is closed"))?;
+                .ok_or_else(|| PyRuntimeError::new_err("Nc4Editor is closed"))?
+                .as_appender_mut();
             f(app, quantized)
         })
     }
@@ -1297,18 +1363,37 @@ fn reconstruct_quantized_states(
     Ok(quantized)
 }
 
+fn open_swmr_writer(path: &str) -> PyResult<Nc4SwmrWriter> {
+    let mut swmr_writer = Nc4SwmrWriter::open(path).map_err(writer_err_to_py)?;
+    if swmr_writer.appender().superblock_version() == 2 {
+        swmr_writer
+            .appender_mut()
+            .promote_superblock_v2_to_v3()
+            .map_err(writer_err_to_py)?;
+    }
+    swmr_writer.enter_swmr_write().map_err(writer_err_to_py)?;
+    Ok(swmr_writer)
+}
+
 #[pymethods]
 impl Nc4Editor {
     #[staticmethod]
-    fn open(py: Python<'_>, path: &str) -> PyResult<Self> {
-        let (app, quantized) = crate::ffi_detach::detach_serial(py, || {
-            let mut app = Nc4Appender::open_path(path).map_err(writer_err_to_py)?;
-            let quantized = reconstruct_quantized_states(&mut app)?;
-            Ok::<_, PyErr>((app, quantized))
+    #[pyo3(signature = (path, *, swmr=false))]
+    fn open(py: Python<'_>, path: &str, swmr: bool) -> PyResult<Self> {
+        let path_owned = path.to_string();
+        let (backend, quantized) = crate::ffi_detach::detach_serial(py, || {
+            let mut backend = if swmr {
+                EditorBackend::Swmr(open_swmr_writer(path)?)
+            } else {
+                EditorBackend::Standard(Nc4Appender::open_path(path).map_err(writer_err_to_py)?)
+            };
+            let quantized = reconstruct_quantized_states(backend.as_appender_mut())?;
+            Ok::<_, PyErr>((backend, quantized))
         })?;
         Ok(Self {
             inner: Mutex::new(EditorInner {
-                appender: Some(app),
+                path: path_owned,
+                backend: Some(backend),
                 quantized,
             }),
         })
@@ -1646,6 +1731,79 @@ impl Nc4Editor {
         self.with_appender_detached(py, |app| app.variable_shape(name).map_err(writer_err_to_py))
     }
 
+    #[pyo3(signature = (kind, link_path, target_path, external_file=None))]
+    fn add_link(
+        &self,
+        py: Python<'_>,
+        kind: &str,
+        link_path: &str,
+        target_path: &str,
+        external_file: Option<&str>,
+    ) -> PyResult<()> {
+        let link = parse_link_builder(kind, link_path, target_path, external_file)?;
+        self.with_appender_detached(py, move |app| app.add_link(&link).map_err(writer_err_to_py))
+    }
+
+    fn resize_dataset(&self, py: Python<'_>, name: &str, new_shape: Vec<u64>) -> PyResult<()> {
+        self.with_appender_detached(py, move |app| {
+            app.resize_dataset_shape(name, &new_shape)
+                .map_err(writer_err_to_py)
+        })
+    }
+
+    fn enter_swmr_write(&self, py: Python<'_>) -> PyResult<()> {
+        crate::ffi_detach::detach_serial(py, || {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("Nc4Editor lock poisoned"))?;
+            let already_swmr = match guard.backend.as_ref() {
+                Some(EditorBackend::Swmr(w)) => w.is_swmr_active(),
+                Some(EditorBackend::Standard(_)) => false,
+                None => return Err(PyRuntimeError::new_err("Nc4Editor is closed")),
+            };
+            if already_swmr {
+                return Ok(());
+            }
+            if let Some(EditorBackend::Standard(app)) = guard.backend.take() {
+                let _ = app.finish().map_err(writer_err_to_py)?;
+            }
+            let swmr_writer = open_swmr_writer(&guard.path)?;
+            guard.backend = Some(EditorBackend::Swmr(swmr_writer));
+            Ok(())
+        })
+    }
+
+    fn swmr_flush(&self, py: Python<'_>) -> PyResult<()> {
+        crate::ffi_detach::detach_serial(py, || {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("Nc4Editor lock poisoned"))?;
+            match guard
+                .backend
+                .as_mut()
+                .ok_or_else(|| PyRuntimeError::new_err("Nc4Editor is closed"))?
+            {
+                EditorBackend::Swmr(w) => w.flush().map_err(writer_err_to_py),
+                EditorBackend::Standard(app) => app.flush().map_err(writer_err_to_py),
+            }
+        })
+    }
+
+    fn is_swmr_active(&self, py: Python<'_>) -> PyResult<bool> {
+        crate::ffi_detach::detach_serial(py, || {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("Nc4Editor lock poisoned"))?;
+            Ok(guard
+                .backend
+                .as_ref()
+                .is_some_and(|b| b.as_appender().is_swmr_active()))
+        })
+    }
+
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         crate::ffi_detach::detach_serial(py, || {
             let mut guard = self
@@ -1653,8 +1811,15 @@ impl Nc4Editor {
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("Nc4Editor lock poisoned"))?;
             guard.quantized.clear();
-            if let Some(app) = guard.appender.take() {
-                let _ = app.finish().map_err(writer_err_to_py)?;
+            if let Some(backend) = guard.backend.take() {
+                match backend {
+                    EditorBackend::Standard(app) => {
+                        let _ = app.finish().map_err(writer_err_to_py)?;
+                    }
+                    EditorBackend::Swmr(w) => {
+                        let _ = w.close().map_err(writer_err_to_py)?;
+                    }
+                }
             }
             Ok(())
         })

@@ -554,8 +554,12 @@ fn extract_variable_with_cached_flags(
     } else if is_dim_scale {
         resolve_coordinate_variable_dimensions(ds, dim_addr_map, metadata_mode)?
     } else {
+        let is_external = !std::ptr::eq(
+            (ds.storage() as *const dyn hdf5_reader::Storage).cast::<()>(),
+            (group.storage() as *const dyn hdf5_reader::Storage).cast::<()>(),
+        );
         let resolved = match cached_dim_addrs {
-            Some(addrs) => map_dim_addrs_to_dimensions(ds, addrs, dim_addr_map),
+            Some(addrs) => map_dim_addrs_to_dimensions(ds, addrs, dim_addr_map, is_external),
             None => resolve_variable_dimensions_from_dimlist(ds, group, dim_addr_map),
         };
         match resolved {
@@ -752,18 +756,31 @@ fn resolve_variable_dimensions_from_dimlist(
     dim_addr_map: &HashMap<u64, NcDimension>,
 ) -> Result<Vec<NcDimension>> {
     let dim_addrs = resolve_dimension_scale_addresses(ds, group)?;
-    map_dim_addrs_to_dimensions(ds, &dim_addrs, dim_addr_map)
+    let is_external = !std::ptr::eq(
+        (ds.storage() as *const dyn hdf5_reader::Storage).cast::<()>(),
+        (group.storage() as *const dyn hdf5_reader::Storage).cast::<()>(),
+    );
+    map_dim_addrs_to_dimensions(ds, &dim_addrs, dim_addr_map, is_external)
 }
 
 fn map_dim_addrs_to_dimensions(
     ds: &hdf5_reader::Dataset,
     dim_addrs: &[u64],
     dim_addr_map: &HashMap<u64, NcDimension>,
+    is_external: bool,
 ) -> Result<Vec<NcDimension>> {
     let mut var_dims = Vec::with_capacity(dim_addrs.len());
-    for &dim_addr in dim_addrs {
+    let ds_shape = ds.shape();
+    for (idx, &dim_addr) in dim_addrs.iter().enumerate() {
         if let Some(dim) = dim_addr_map.get(&dim_addr) {
             var_dims.push(dim.clone());
+        } else if is_external {
+            let size = ds_shape.get(idx).copied().unwrap_or(0);
+            var_dims.push(NcDimension {
+                name: format!("__ext_dim_{idx}"),
+                size,
+                is_unlimited: false,
+            });
         } else {
             return Err(Error::InvalidData(format!(
                 "dataset '{}' references unknown dimension scale address {dim_addr:#x}",

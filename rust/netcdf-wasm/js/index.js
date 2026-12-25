@@ -4,6 +4,20 @@ const STATUS_NEED_RANGE = 1;
 const DEFAULT_MAX_RANGE_BYTES = 4 * 1024 * 1024;
 const DEFAULT_MAX_TOTAL_FETCH_BYTES = 64 * 1024 * 1024;
 
+const TYPED_ARRAY_CTORS = {
+  f32: Float32Array,
+  f64: Float64Array,
+  i8: Int8Array,
+  u8: Uint8Array,
+  char: Uint8Array,
+  i16: Int16Array,
+  u16: Uint16Array,
+  i32: Int32Array,
+  u32: Uint32Array,
+  i64: BigInt64Array,
+  u64: BigUint64Array,
+};
+
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8");
 
@@ -323,14 +337,25 @@ export class RemoteNetcdfDataset {
     return readResultJson(this.#exports, this.#handle);
   }
 
-  /** Read a variable hyperslab as a Float64Array with shape and HTTP Range telemetry. */
+  /**
+   * Read a variable hyperslab preserving native TypedArrays (`Float32Array`, `Int16Array`,
+   * `BigInt64Array`, `Uint8Array` for `char`, etc.) or `string[]` for `NC_STRING`.
+   * Pass `{ cfDecode: true }` for masked/unpacked `Float64Array` or `{ asFloat64: true }`
+   * to coerce numeric arrays to `Float64Array`.
+   */
   async readSlice(variable, slices = [], options = {}) {
     this.#assertOpen();
+    if (options.raw === true && options.cfDecode === true) {
+      throw new Error("ReadSliceOptions: 'raw' and 'cfDecode' cannot both be true");
+    }
+    const cfDecode = options.raw ? false : Boolean(options.cfDecode);
     const payload = JSON.stringify({
       variable,
       slices,
-      cf_decode: Boolean(options.cfDecode),
+      cf_decode: cfDecode,
       mask_default_fill: options.maskDefaultFill ?? true,
+      as_float64: Boolean(options.asFloat64),
+      raw: Boolean(options.raw),
     });
     return withGuestUtf8Async(this.#exports, payload, async (reqPtr, reqLen) => {
       await driveReplayLoop(
@@ -342,14 +367,99 @@ export class RemoteNetcdfDataset {
         this.#budgets,
         () => this.#exports.netcdf_wasm_step_read_slice(this.#handle, reqPtr, reqLen),
       );
-      const meta = readResultJson(this.#exports, this.#handle);
-      const binPtr = this.#exports.netcdf_wasm_binary_ptr(this.#handle);
-      const binLen = this.#exports.netcdf_wasm_binary_len(this.#handle);
-      const data =
-        binLen === 0 || !binPtr
-          ? new Float64Array(0)
-          : new Float64Array(this.#exports.memory.buffer, binPtr, binLen / 8).slice();
+      const { strings, ...meta } = readResultJson(this.#exports, this.#handle);
+      const outputDtype = meta.output_dtype ?? meta.dtype;
+      let data;
+      if (outputDtype === "string") {
+        data = Array.isArray(strings) ? strings : [];
+      } else {
+        const Ctor = TYPED_ARRAY_CTORS[outputDtype] ?? Float64Array;
+        const binPtr = this.#exports.netcdf_wasm_binary_ptr(this.#handle);
+        const binLen = this.#exports.netcdf_wasm_binary_len(this.#handle);
+        const elemCount = binLen / Ctor.BYTES_PER_ELEMENT;
+        data =
+          binLen === 0 || !binPtr
+            ? new Ctor(0)
+            : new Ctor(this.#exports.memory.buffer, binPtr, elemCount).slice();
+      }
       return { ...meta, data };
+    });
+  }
+
+  /**
+   * Export dataset metadata (or data when `headerOnly: false` / `includeData: true`) as CDL text.
+   */
+  async toCdl(options = {}) {
+    this.#assertOpen();
+    const headerOnly =
+      options.includeData !== undefined
+        ? !options.includeData
+        : (options.headerOnly ?? true);
+    const payload = JSON.stringify({
+      header_only: headerOnly,
+      special_attrs: Boolean(options.specialAttrs),
+      variables: options.variables ?? null,
+      precision: options.precision ?? null,
+      dataset_name: options.datasetName ?? null,
+    });
+    return withGuestUtf8Async(this.#exports, payload, async (optsPtr, optsLen) => {
+      await driveReplayLoop(
+        this.#exports,
+        this.#handle,
+        this.#url,
+        this.#fetchImpl,
+        this.#fetchInit,
+        this.#budgets,
+        () => this.#exports.netcdf_wasm_step_to_cdl(this.#handle, optsPtr, optsLen),
+      );
+      return readGuestUtf8(
+        this.#exports.memory,
+        this.#exports.netcdf_wasm_result_ptr(this.#handle),
+        this.#exports.netcdf_wasm_result_len(this.#handle),
+      );
+    });
+  }
+
+  /** Alias for `toCdl(options)`. */
+  async cdl(options = {}) {
+    return this.toCdl(options);
+  }
+
+  /**
+   * Export metadata-only chunk / byte-range manifest(s) without reading data payloads.
+   * When `variable` is provided, returns that variable's manifest (with `stats`);
+   * otherwise returns the full dataset manifest report across all variables.
+   */
+  async chunkManifest(variable = undefined, options = {}) {
+    this.#assertOpen();
+    let varName = variable;
+    let opts = options;
+    if (variable !== null && typeof variable === "object") {
+      opts = variable;
+      varName = opts.variable ?? undefined;
+    }
+    const payload = JSON.stringify({
+      variable: varName ?? null,
+      virtual_chunk_bytes: opts.virtualChunkBytes ?? null,
+    });
+    return withGuestUtf8Async(this.#exports, payload, async (reqPtr, reqLen) => {
+      await driveReplayLoop(
+        this.#exports,
+        this.#handle,
+        this.#url,
+        this.#fetchImpl,
+        this.#fetchInit,
+        this.#budgets,
+        () => this.#exports.netcdf_wasm_step_chunk_manifest(this.#handle, reqPtr, reqLen),
+      );
+      const report = readResultJson(this.#exports, this.#handle);
+      if (varName !== undefined && varName !== null) {
+        if (!Array.isArray(report.manifests) || report.manifests.length === 0) {
+          throw new Error(`Chunk manifest missing for variable '${varName}'`);
+        }
+        return { ...report.manifests[0], stats: report.stats };
+      }
+      return report;
     });
   }
 

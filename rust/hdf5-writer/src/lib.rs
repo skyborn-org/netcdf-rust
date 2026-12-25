@@ -276,6 +276,8 @@ pub struct WriteOptions {
     pub archival_profile: Option<ArchivalProfile>,
     /// Verify superblock, object-header, and Fletcher-32 checksums before finishing.
     pub verify_on_close: bool,
+    /// Optional HDF5 userblock byte size (`0`, or power of 2 `>= 512`).
+    pub userblock_size: u64,
 }
 
 impl Default for WriteOptions {
@@ -292,6 +294,7 @@ impl Default for WriteOptions {
             ext_array_params: ExtArrayParams::default(),
             archival_profile: None,
             verify_on_close: false,
+            userblock_size: 0,
         }
     }
 }
@@ -344,6 +347,11 @@ impl WriteOptions {
 
     pub fn with_verify_on_close(mut self, enabled: bool) -> Self {
         self.verify_on_close = enabled;
+        self
+    }
+
+    pub fn with_userblock_size(mut self, userblock_size: u64) -> Self {
+        self.userblock_size = userblock_size;
         self
     }
 
@@ -2355,7 +2363,65 @@ fn encode_vlen_heap_references(refs: &[VLenHeapReference], heap: HeapLayout<'_>)
     raw_data
 }
 
+pub(crate) fn validate_userblock_size(userblock_size: u64) -> Result<()> {
+    if userblock_size == 0 || (userblock_size >= 512 && userblock_size.is_power_of_two()) {
+        return Ok(());
+    }
+    Err(Error::InvalidDefinition(format!(
+        "HDF5 userblock_size must be 0 or a power of 2 >= 512, got {userblock_size}"
+    )))
+}
+
+struct BaseOffsetSink<'a, W> {
+    inner: &'a mut W,
+    base: u64,
+}
+
+impl<W: Write> Write for BaseOffsetSink<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<W: Seek> Seek for BaseOffsetSink<'_, W> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let translated = match pos {
+            SeekFrom::Start(offset) => {
+                let target = self.base.checked_add(offset).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "userblock seek overflow")
+                })?;
+                SeekFrom::Start(target)
+            }
+            other => other,
+        };
+        let abs = self.inner.seek(translated)?;
+        Ok(abs.saturating_sub(self.base))
+    }
+}
+
 fn write_hdf5_plan<W: Write + Seek>(
+    plan: &Hdf5WritePlan,
+    options: WriteOptions,
+    sink: &mut W,
+) -> Result<()> {
+    validate_userblock_size(options.userblock_size)?;
+    if options.userblock_size == 0 {
+        return write_hdf5_plan_body(plan, options, sink);
+    }
+    sink.seek(SeekFrom::Start(0))?;
+    let _ = pad_sink_to(sink, 0, options.userblock_size)?;
+    let mut offset_sink = BaseOffsetSink {
+        inner: sink,
+        base: options.userblock_size,
+    };
+    write_hdf5_plan_body(plan, options, &mut offset_sink)
+}
+
+fn write_hdf5_plan_body<W: Write + Seek>(
     plan: &Hdf5WritePlan,
     options: WriteOptions,
     sink: &mut W,
@@ -4891,7 +4957,7 @@ fn encode_global_heap_collection_with_patches(
     Ok((bytes, patches))
 }
 
-fn encode_superblock_v2(root_address: u64, eof_address: u64) -> Vec<u8> {
+pub(crate) fn encode_superblock_v2(root_address: u64, eof_address: u64) -> Vec<u8> {
     encode_superblock_with_version(2, 0, UNDEFINED_ADDRESS, root_address, eof_address)
 }
 

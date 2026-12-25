@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import pathlib
+import shutil
 import subprocess
 import sys
 import threading
@@ -340,9 +341,9 @@ def test_h5py_rplus_resize_validation_and_unlimited_append(tmp_path: pathlib.Pat
 
     with h5py.File(path, "r+") as f:
         dset = f["series"]
-        # Mixed grow+shrink must reject before mutating either axis or disk state.
-        with pytest.raises((ValueError, NotImplementedError)):
-            dset.resize((5, 2))
+        # Exceeding maxshape on any axis must reject before mutating disk state.
+        with pytest.raises(ValueError, match="exceeds maxshape"):
+            dset.resize((5, 4))
         assert dset.shape == (2, 3)
 
         dset.resize((4, 3))
@@ -579,5 +580,207 @@ def test_h5py_compound_coercion_0d_bounds_unwritten_reads_and_compression_opts(
         got = f["d"][:]
         np.testing.assert_array_equal(got["a"], np.array([101, 222, 111, 444, 505], dtype=np.int32))
         np.testing.assert_allclose(got["b"], np.array([99.0, 22.5, 99.0, 44.5, 99.0], dtype=np.float32))
+
+
+def test_h5py_links_soft_hard_and_external(tmp_path: pathlib.Path) -> None:
+    ext_path = tmp_path / "external_target.h5"
+    ext_vals = np.array([10.0, 20.0, 30.0], dtype=np.float64)
+    with h5py.File(ext_path, "w") as ef:
+        ef.create_dataset("ext_arr", data=ext_vals)
+
+    main_path = tmp_path / "links_main.h5"
+    base_vals = np.arange(6, dtype=np.int32).reshape(2, 3)
+    with h5py.File(main_path, "w") as f:
+        grp = f.create_group("grp")
+        ds = grp.create_dataset("values", data=base_vals)
+        f["soft_abs"] = h5py.SoftLink("/grp/values")
+        grp["soft_rel"] = h5py.SoftLink("values")
+        f["hard_obj"] = ds
+        f["hard_path"] = h5py.HardLink("/grp/values")
+        f["ext_link"] = h5py.ExternalLink("external_target.h5", "/ext_arr")
+        f["dangling"] = h5py.SoftLink("/missing_target")
+
+        assert isinstance(f.get("soft_abs", getlink=True), h5py.SoftLink)
+        assert isinstance(f.get("ext_link", getlink=True), h5py.ExternalLink)
+        assert isinstance(f.get("hard_obj", getlink=True), h5py.HardLink)
+        assert f.get("grp", getclass=True) is h5py.Group
+        assert f.get("hard_obj", getclass=True) is h5py.Dataset
+        assert "dangling" in f
+        with pytest.raises(KeyError):
+            _ = f["dangling"]
+
+        np.testing.assert_array_equal(f["soft_abs"][:], base_vals)
+        np.testing.assert_array_equal(f["/grp/soft_rel"][:], base_vals)
+        np.testing.assert_array_equal(f["hard_obj"][:], base_vals)
+        np.testing.assert_array_equal(f["hard_path"][:], base_vals)
+
+    # Also test in-place link creation via Nc4Editor in r+ mode.
+    with h5py.File(main_path, "r+") as f:
+        f["rplus_soft"] = h5py.SoftLink("/grp/values")
+        f["rplus_hard"] = h5py.HardLink("/grp/values")
+        f["rplus_ext"] = h5py.ExternalLink("external_target.h5", "/ext_arr")
+
+    with h5py.File(main_path, "r", allow_external_links=True) as r:
+        np.testing.assert_array_equal(r["soft_abs"][:], base_vals)
+        np.testing.assert_array_equal(r["/grp/soft_rel"][:], base_vals)
+        np.testing.assert_array_equal(r["hard_obj"][:], base_vals)
+        np.testing.assert_array_equal(r["hard_path"][:], base_vals)
+        np.testing.assert_array_equal(r["ext_link"][:], ext_vals)
+        np.testing.assert_array_equal(r["rplus_soft"][:], base_vals)
+        np.testing.assert_array_equal(r["rplus_hard"][:], base_vals)
+        np.testing.assert_array_equal(r["rplus_ext"][:], ext_vals)
+
+    if ref_h5py is not None:
+        with ref_h5py.File(main_path, "r") as rf:
+            assert isinstance(rf.get("soft_abs", getlink=True), ref_h5py.SoftLink)
+            assert isinstance(rf.get("ext_link", getlink=True), ref_h5py.ExternalLink)
+            assert isinstance(rf.get("hard_obj", getlink=True), ref_h5py.HardLink)
+            np.testing.assert_array_equal(rf["soft_abs"][:], base_vals)
+            np.testing.assert_array_equal(rf["rplus_ext"][:], ext_vals)
+
+    h5dump = shutil.which("h5dump")
+    if h5dump is not None:
+        out = subprocess.run([h5dump, "-H", str(main_path)], capture_output=True, text=True, check=False)
+        assert out.returncode == 0, out.stderr
+        assert "SOFTLINK" in out.stdout
+        assert "EXTERNAL_LINK" in out.stdout
+
+
+def test_h5py_userblock_create_reopen_and_mutation(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "with_userblock.h5"
+    with pytest.raises(ValueError, match="power of 2"):
+        h5py.File(path, "w", userblock_size=100)
+    with pytest.raises(ValueError, match="power of 2"):
+        h5py.File(path, "w", userblock_size=768)
+    with pytest.raises(TypeError):
+        h5py.File(path, "w", userblock_size=True)
+
+    arr = np.array([1.0, 2.5, 4.0], dtype=np.float32)
+    with h5py.File(path, "w", userblock_size=512) as f:
+        assert f.userblock_size == 512
+        f.create_dataset("vec", data=arr, maxshape=(None,), chunks=(2,))
+        f.flush()
+        f["vec"].resize((4,))
+        f["vec"][3] = np.float32(8.5)
+
+    raw = bytearray(path.read_bytes())
+    assert raw[:8] != b"\x89HDF\r\n\x1a\n"
+    assert raw[512:520] == b"\x89HDF\r\n\x1a\n"
+    assert h5py.is_hdf5(path) is True
+
+    # Write custom userblock payload and verify r+ preserves it verbatim.
+    custom_banner = b"CUSTOM_USERBLOCK_HEADER_V1"
+    raw[: len(custom_banner)] = custom_banner
+    path.write_bytes(bytes(raw))
+
+    with pytest.raises(ValueError, match="does not match"):
+        h5py.File(path, "r", userblock_size=1024)
+
+    with h5py.File(path, "r+", userblock_size=512) as f:
+        assert f.userblock_size == 512
+        f.create_dataset("extra", data=np.array([7, 8], dtype=np.int32))
+
+    after = path.read_bytes()
+    assert after[: len(custom_banner)] == custom_banner
+    assert after[512:520] == b"\x89HDF\r\n\x1a\n"
+
+    with h5py.File(path, "r") as r:
+        assert r.userblock_size == 512
+        np.testing.assert_array_equal(r["vec"][:], np.array([1.0, 2.5, 4.0, 8.5], dtype=np.float32))
+        np.testing.assert_array_equal(r["extra"][:], np.array([7, 8], dtype=np.int32))
+
+    h5dump = shutil.which("h5dump")
+    if h5dump is not None:
+        out = subprocess.run([h5dump, "-B", "-H", str(path)], capture_output=True, text=True, check=False)
+        assert out.returncode == 0, out.stderr
+        assert "USERBLOCK" in out.stdout or "512" in out.stdout
+
+
+def test_h5py_swmr_writer_and_concurrent_reader(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "swmr_live.h5"
+    with h5py.File(path, "w", libver="latest") as wf:
+        d = wf.create_dataset("stream", shape=(2,), maxshape=(None,), chunks=(2,), dtype="i4")
+        d[:] = np.array([10, 20], dtype=np.int32)
+        wf.swmr_mode = True
+        assert wf.swmr_mode is True
+
+        # Superblock v3 consistency flags must signal active SWMR writer on disk.
+        header = path.read_bytes()[:48]
+        assert header[8] == 3
+        assert (header[11] & 0x05) == 0x05
+
+        with h5py.File(path, "r", swmr=True) as rf:
+            rd = rf["stream"]
+            np.testing.assert_array_equal(rd[:], np.array([10, 20], dtype=np.int32))
+
+            d.resize((4,))
+            d[2:4] = np.array([30, 40], dtype=np.int32)
+            wf.flush()
+            assert wf.swmr_mode is True
+
+            rd.refresh()
+            assert rd.shape == (4,)
+            np.testing.assert_array_equal(rd[:], np.array([10, 20, 30, 40], dtype=np.int32))
+
+    # Closing exits SWMR write mode cleanly (consistency_flags == 0).
+    closed_header = path.read_bytes()[:48]
+    assert closed_header[11] == 0
+
+    # Also validate File(path, "w", swmr=True) creation path.
+    path2 = tmp_path / "swmr_init_flag.h5"
+    with h5py.File(path2, "w", swmr=True) as wf2:
+        d2 = wf2.create_dataset("vals", shape=(2,), maxshape=(None,), chunks=(2,), dtype="f4")
+        d2[:] = np.array([1.0, 2.0], dtype=np.float32)
+        wf2.flush()
+        assert wf2.swmr_mode is True
+        d2.resize((3,))
+        d2[2] = np.float32(3.0)
+        wf2.flush()
+
+    with h5py.File(path2, "r") as r2:
+        np.testing.assert_array_equal(r2["vals"][:], np.array([1.0, 2.0, 3.0], dtype=np.float32))
+
+
+def test_h5py_shrink_resize_and_reextend(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "shrink_resize.h5"
+    init = np.arange(1, 13, dtype=np.int32).reshape(4, 3)
+    with h5py.File(path, "w") as f:
+        f.create_dataset(
+            "mat",
+            data=init,
+            maxshape=(None, 3),
+            chunks=(2, 3),
+            fillvalue=np.int32(-77),
+        )
+
+    with h5py.File(path, "r+") as f:
+        d = f["mat"]
+        # Shrink across both full trailing chunk and partial leading chunk.
+        d.resize((1, 2))
+        assert d.shape == (1, 2)
+        np.testing.assert_array_equal(d[:], np.array([[1, 2]], dtype=np.int32))
+
+        # Re-extend: shrunk-off regions must read fillvalue (-77), never stale values.
+        d.resize((3, 3))
+        assert d.shape == (3, 3)
+        expected = np.array(
+            [[1, 2, -77], [-77, -77, -77], [-77, -77, -77]],
+            dtype=np.int32,
+        )
+        np.testing.assert_array_equal(d[:], expected)
+
+    with h5py.File(path, "r") as r:
+        assert r["mat"].shape == (3, 3)
+        np.testing.assert_array_equal(r["mat"][:], expected)
+
+    # Shrinking to zero elements along an axis and regrowing works cleanly.
+    with h5py.File(path, "r+") as f:
+        d = f["mat"]
+        d.resize((0, 3))
+        assert d.shape == (0, 3)
+        assert d[:].shape == (0, 3)
+        d.resize((2, 3))
+        np.testing.assert_array_equal(d[:], np.full((2, 3), -77, dtype=np.int32))
+
 
 

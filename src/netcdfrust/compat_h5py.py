@@ -227,8 +227,81 @@ def is_hdf5(
     return False
 
 
+def _validate_userblock_size(userblock_size: int | None) -> int:
+    if userblock_size is None:
+        return 0
+    if isinstance(userblock_size, bool) or not isinstance(userblock_size, int):
+        raise TypeError(f"userblock_size must be an integer or None, got {type(userblock_size).__name__}")
+    if userblock_size < 0 or (
+        userblock_size != 0 and (userblock_size < 512 or (userblock_size & (userblock_size - 1)) != 0)
+    ):
+        raise ValueError(
+            f"User block size must be 0 or a power of 2 >= 512, got {userblock_size!r}"
+        )
+    return int(userblock_size)
+
+
+def _scan_userblock_bytes(read_at: Any, total_size: int, max_bytes: int) -> int:
+    sig = b"\x89HDF\r\n\x1a\n"
+    off = 0
+    while off == 0 or (off <= total_size - 8 and off <= max_bytes):
+        if off + 8 > total_size:
+            break
+        if read_at(off, 8) == sig:
+            return off
+        off = 512 if off == 0 else off * 2
+    return 0
+
+
+def _detect_hdf5_userblock_size(
+    target: Any,
+    *,
+    max_userblock_bytes: int = DEFAULT_MAX_USERBLOCK_BYTES,
+) -> int:
+    if isinstance(target, (bytes, bytearray, memoryview)):
+        mv = memoryview(target)
+        return _scan_userblock_bytes(
+            lambda off, n: bytes(mv[off : off + n]), len(mv), max_userblock_bytes
+        )
+    if isinstance(target, io.IOBase):
+        saved = target.tell() if target.seekable() else 0
+        try:
+            target.seek(0, io.SEEK_END)
+            total = target.tell()
+
+            def _read_stream(off: int, n: int) -> bytes:
+                target.seek(off)
+                return bytes(target.read(n) or b"")
+
+            return _scan_userblock_bytes(_read_stream, total, max_userblock_bytes)
+        finally:
+            if target.seekable():
+                target.seek(saved)
+    if isinstance(target, (str, os.PathLike)):
+        path = os.fspath(target)
+        if not os.path.isfile(path):
+            return 0
+        size = os.path.getsize(path)
+        with builtins.open(path, "rb") as fh:
+
+            def _read_file(off: int, n: int) -> bytes:
+                fh.seek(off)
+                return fh.read(n)
+
+            return _scan_userblock_bytes(_read_file, size, max_userblock_bytes)
+    return 0
+
+
 class HardLink:
     """Descriptor representing an HDF5 hard link."""
+
+    def __init__(self, path: str | None = None) -> None:
+        self.path = None if path is None else str(path)
+
+    def __repr__(self) -> str:
+        if self.path is None:
+            return "<HardLink>"
+        return f"<HardLink to {self.path!r}>"
 
 
 class SoftLink:
@@ -1318,17 +1391,18 @@ class Dataset:
                 return
 
             # Validate all axes BEFORE mutating disk state so partial extensions cannot leak.
-            if any(new_d < old_d for old_d, new_d in zip(old_shape, new_shape, strict=True)):
-                raise NotImplementedError("shrinking an existing on-disk HDF5 dataset is not supported")
             self._ensure_write_spec(root._editor)
-            for ax_i, (old_d, new_d) in enumerate(zip(old_shape, new_shape, strict=True)):
-                if new_d > old_d:
+            root._editor.resize_dataset(self._name.lstrip("/"), list(new_shape))
+            intermediate = tuple(min(o, n) for o, n in zip(old_shape, new_shape, strict=True))
+            for ax_i, (cur_d, new_d) in enumerate(zip(intermediate, new_shape, strict=True)):
+                if new_d > cur_d:
                     origin = [0] * self.ndim
-                    origin[ax_i] = old_d
+                    origin[ax_i] = cur_d
                     slab_shape = [
-                        new_shape[j] if j <= ax_i else old_shape[j] for j in range(self.ndim)
+                        new_shape[j] if j <= ax_i else intermediate[j]
+                        for j in range(self.ndim)
                     ]
-                    slab_shape[ax_i] = new_d - old_d
+                    slab_shape[ax_i] = new_d - cur_d
                     fill_buf = self._init_staged(tuple(slab_shape))
                     self._emit_editor_region(root._editor, origin, slab_shape, fill_buf)
             self._shape = new_shape
@@ -1357,6 +1431,24 @@ class Dataset:
         payload = source if source_sel is None else source[source_sel]
         self[slice(None) if dest_sel is None else dest_sel] = payload
 
+    def refresh(self) -> None:
+        """Refresh dataset shape, attributes, and storage metadata from disk (SWMR mode)."""
+        root = self.file
+        with root._io_lock:
+            if root._closed:
+                raise ValueError("I/O operation on closed file")
+            if root._mode == "r" and root._filename:
+                handle, _ = root._open_read_handle(root._filename)
+                root._handle = handle
+                root._populate_from_handle(handle)
+                refreshed = root[self._name]
+                if isinstance(refreshed, Dataset):
+                    self._shape = refreshed._shape
+                    self._storage = refreshed._storage
+                    self._maxshape = refreshed._maxshape
+                    self._attrs_dict.clear()
+                    self._attrs_dict.update(refreshed._attrs_dict)
+
     def __repr__(self) -> str:
         if self.file._closed:
             return "<Closed HDF5 dataset>"
@@ -1373,6 +1465,7 @@ class Group(Mapping[str, Any]):
         self._leaf_name = name
         self._name = path
         self._children: dict[str, Group | Dataset] = {}
+        self._links: dict[str, SoftLink | ExternalLink | HardLink] = {}
         self._attrs_dict: dict[str, Any] = {}
         self._attrs = AttributeManager(self, self._attrs_dict)
 
@@ -1406,7 +1499,33 @@ class Group(Mapping[str, Any]):
             raise ValueError("I/O operation on closed file")
         return root
 
-    def _resolve_path(self, key: str) -> tuple[Group, str]:
+    def _resolve_link(
+        self,
+        parent_grp: Group,
+        link: SoftLink | ExternalLink | HardLink,
+        seen: set[tuple[str, str]] | None = None,
+    ) -> Group | Dataset:
+        if isinstance(link, ExternalLink):
+            raise KeyError(
+                f"Unable to open external link to {link.filename!r}:{link.path!r} before flush"
+            )
+        target_raw = link.path
+        if target_raw is None:
+            raise KeyError("HardLink target path is not specified")
+        base = "/" if isinstance(link, HardLink) or target_raw.startswith("/") else parent_grp._name
+        target_norm = _normalize_hdf5_path(base, target_raw)
+        if target_norm == "/":
+            return self.file
+        visited = set() if seen is None else seen
+        marker = (parent_grp._name, target_norm)
+        if marker in visited:
+            raise KeyError(f"Symbolic link cycle detected at {target_norm!r}")
+        visited.add(marker)
+        return self.file._get_with_links(target_norm, visited)
+
+    def _resolve_path(
+        self, key: str, seen: set[tuple[str, str]] | None = None
+    ) -> tuple[Group, str]:
         self._require_open()
         norm = _normalize_hdf5_path(self._name, key)
         if norm == "/":
@@ -1415,48 +1534,163 @@ class Group(Mapping[str, Any]):
         cur: Group = self.file
         for part in parts[:-1]:
             child = cur._children.get(part)
+            if child is None and part in cur._links:
+                child = self._resolve_link(cur, cur._links[part], seen)
             if not isinstance(child, Group):
                 raise KeyError(f"Unable to open object (component not found: {part!r})")
             cur = child
         return cur, parts[-1]
 
-    def __getitem__(self, key: str) -> Group | Dataset:
+    def _get_with_links(
+        self, key: str, seen: set[tuple[str, str]] | None = None
+    ) -> Group | Dataset:
         self._require_open()
         if key in ("", "/"):
             return self.file if key == "/" else self
-        if "/" not in key and key in self._children:
-            return self._children[key]
-        parent_grp, leaf = self._resolve_path(key)
+        if "/" not in key:
+            if key in self._children:
+                return self._children[key]
+            if key in self._links:
+                return self._resolve_link(self, self._links[key], seen)
+        parent_grp, leaf = self._resolve_path(key, seen)
         if not leaf:
             return parent_grp
-        if leaf not in parent_grp._children:
-            raise KeyError(f"Unable to open object (object {key!r} doesn't exist)")
-        return parent_grp._children[leaf]
+        if leaf in parent_grp._children:
+            return parent_grp._children[leaf]
+        if leaf in parent_grp._links:
+            return self._resolve_link(parent_grp, parent_grp._links[leaf], seen)
+        raise KeyError(f"Unable to open object (object {key!r} doesn't exist)")
+
+    def __getitem__(self, key: str) -> Group | Dataset:
+        return self._get_with_links(key)
+
+    def get(
+        self,
+        key: str,
+        default: Any = None,
+        getclass: bool = False,
+        getlink: bool = False,
+    ) -> Any:
+        """Retrieve member, its class (``getclass=True``), or its link (``getlink=True``)."""
+        self._require_open()
+        if getlink:
+            try:
+                parent_grp, leaf = self._resolve_path(key)
+            except KeyError:
+                return default
+            if not leaf:
+                return HardLink()
+            if leaf in parent_grp._links:
+                return parent_grp._links[leaf]
+            if leaf in parent_grp._children:
+                return HardLink()
+            return default
+        try:
+            obj = self[key]
+        except KeyError:
+            return default
+        return type(obj) if getclass else obj
+
+    def _assign_link(
+        self, key: str, value: SoftLink | ExternalLink | HardLink | Dataset | Group
+    ) -> None:
+        root = self._require_open()
+        with root._io_lock:
+            if root._closed:
+                raise ValueError("I/O operation on closed file")
+            if root._mode == "r":
+                raise OSError("Unable to create link (no write intent on file)")
+            if root._editor is not None and root._editor.is_swmr_active():
+                raise OSError("Unable to create link while SWMR write mode is active")
+            norm = _normalize_hdf5_path(self._name, key)
+            if norm == "/":
+                raise ValueError("Link name cannot be '/'")
+            parts = [p for p in norm.strip("/").split("/") if p]
+            target_group: Group = self.file
+            if len(parts) > 1:
+                target_group = self.file.require_group("/" + "/".join(parts[:-1]))
+            leaf = parts[-1]
+            if leaf in target_group._children or leaf in target_group._links:
+                raise ValueError(f"Unable to create link (name already exists: {norm!r})")
+
+            if isinstance(value, (Dataset, Group)):
+                if value.file is not root:
+                    raise ValueError("Cannot create hard link across different HDF5 files")
+                link_obj: SoftLink | ExternalLink | HardLink = HardLink(value.name)
+            else:
+                link_obj = value
+
+            if isinstance(link_obj, SoftLink):
+                if not link_obj.path or "\x00" in link_obj.path:
+                    raise ValueError("SoftLink target path must be non-empty without NUL bytes")
+                kind, target_arg, ext_file = "soft", link_obj.path, None
+            elif isinstance(link_obj, ExternalLink):
+                if (
+                    not link_obj.filename
+                    or "\x00" in link_obj.filename
+                    or not link_obj.path
+                    or "\x00" in link_obj.path
+                ):
+                    raise ValueError("ExternalLink filename and path must be non-empty without NUL")
+                kind, target_arg, ext_file = "external", link_obj.path, link_obj.filename
+            else:
+                if not link_obj.path:
+                    raise ValueError("HardLink requires a non-empty target path")
+                target_norm = _normalize_hdf5_path(target_group._name, link_obj.path)
+                if target_norm == "/":
+                    raise ValueError("Cannot create hard link to root '/'")
+                # Validate target exists in this file before recording the hard link.
+                target_obj = self.file[target_norm]
+                if isinstance(target_obj, Group) and (
+                    norm == target_norm or norm.startswith(f"{target_norm}/")
+                ):
+                    raise ValueError(
+                        f"HardLink {norm!r} cannot create a cycle into ancestor group {target_norm!r}"
+                    )
+                link_obj = HardLink(target_norm)
+                kind, target_arg, ext_file = "hard", target_norm.lstrip("/"), None
+
+            if root._editor is not None:
+                root._editor.add_link(kind, norm.lstrip("/"), target_arg, ext_file)
+                if kind == "hard":
+                    target_group._children[leaf] = self.file[target_arg]
+            target_group._links[leaf] = link_obj
+            root._dirty = True
 
     def __setitem__(self, key: str, value: Any) -> None:
         root = self._require_open()
         if root._mode == "r":
             raise OSError("Unable to create dataset (no write intent on file)")
-        if isinstance(value, (SoftLink, ExternalLink, HardLink)):
-            raise NotImplementedError(f"{type(value).__name__} assignment is not supported")
+        if isinstance(value, (SoftLink, ExternalLink, HardLink, Dataset, Group)):
+            self._assign_link(key, value)
+            return
         self.create_dataset(key, data=value)
 
     def __contains__(self, key: object) -> bool:
         if not isinstance(key, str):
             return False
         try:
-            _ = self[key]
-            return True
+            parent_grp, leaf = self._resolve_path(key)
         except KeyError:
             return False
+        if not leaf:
+            return True
+        if leaf in parent_grp._children or leaf in parent_grp._links:
+            return True
+        return False
 
     def __iter__(self) -> Iterator[str]:
         self._require_open()
-        return iter(list(self._children.keys()))
+        seen = set(self._children.keys())
+        names = list(self._children.keys())
+        for lname in self._links:
+            if lname not in seen:
+                names.append(lname)
+        return iter(names)
 
     def __len__(self) -> int:
         self._require_open()
-        return len(self._children)
+        return len(set(self._children.keys()) | set(self._links.keys()))
 
     def create_group(self, name: str, track_order: bool | None = None) -> Group:
         _ = track_order
@@ -1466,6 +1700,8 @@ class Group(Mapping[str, Any]):
                 raise ValueError("I/O operation on closed file")
             if root._mode == "r":
                 raise OSError("Unable to create group (no write intent on file)")
+            if root._editor is not None and root._editor.is_swmr_active():
+                raise OSError("Unable to create group while SWMR write mode is active")
             norm = _normalize_hdf5_path(self._name, name)
             if norm == "/":
                 raise ValueError("Unable to create group (name already exists)")
@@ -1758,6 +1994,8 @@ class Group(Mapping[str, Any]):
                 raise ValueError("I/O operation on closed file")
             if root._mode == "r":
                 raise OSError("Unable to create dataset (no write intent on file)")
+            if root._editor is not None and root._editor.is_swmr_active():
+                raise OSError("Unable to create dataset while SWMR write mode is active")
 
             norm = _normalize_hdf5_path(self._name, name)
             if norm == "/":
@@ -1947,12 +2185,22 @@ class Group(Mapping[str, Any]):
         attrs_out: list[tuple[str, str | None, str | None, Any]],
         vars_out: list[dict[str, Any]],
         groups_out: list[str],
+        links_out: list[tuple[str, str, str, str | None]],
     ) -> None:
         if self._name != "/":
             groups_out.append(self._name)
         for ak, av in self._attrs_dict.items():
             at, aval = _attr_value_and_tag(av)
             attrs_out.append((self._name, ak, at, aval))
+        for lname, link in self._links.items():
+            lpath = f"{self._name.rstrip('/')}/{lname}" if self._name != "/" else lname
+            lpath = lpath.lstrip("/")
+            if isinstance(link, SoftLink):
+                links_out.append(("soft", lpath, link.path, None))
+            elif isinstance(link, ExternalLink):
+                links_out.append(("external", lpath, link.path, link.filename))
+            elif isinstance(link, HardLink) and link.path:
+                links_out.append(("hard", lpath, link.path.lstrip("/"), None))
         for child in self._children.values():
             if isinstance(child, Dataset):
                 spec = child._write_spec or {}
@@ -1990,7 +2238,7 @@ class Group(Mapping[str, Any]):
                     }
                 )
             else:
-                child._collect_write_spec(dims_out, attrs_out, vars_out, groups_out)
+                child._collect_write_spec(dims_out, attrs_out, vars_out, groups_out, links_out)
 
     def __repr__(self) -> str:
         if self.file._closed:
@@ -2030,11 +2278,14 @@ class File(Group):
         filter_registry: Any = None,
         **kwargs: Any,
     ) -> None:
-        _ = (userblock_size, kwargs)
+        _ = kwargs
         if mode not in _VALID_FILE_MODES:
             raise ValueError(f"Invalid mode {mode!r}; must be one of {sorted(_VALID_FILE_MODES)}")
         if driver not in _VALID_DRIVERS:
             raise ValueError(f"Unsupported HDF5 driver {driver!r}")
+        req_userblock = (
+            _validate_userblock_size(userblock_size) if userblock_size is not None else None
+        )
         super().__init__(None, "/", "/")
 
         if isinstance(name, (str, os.PathLike)):
@@ -2050,6 +2301,7 @@ class File(Group):
         self._driver = driver or "sec2"
         self._libver = libver if libver is not None else ("earliest", "latest")
         self._swmr = bool(swmr)
+        self._userblock_size = 0
         self._file_locking = _resolve_locking_mode(locking)
         self._phony_dims = normalize_phony_dims(phony_dims)
         self._security = security
@@ -2078,6 +2330,12 @@ class File(Group):
         self._memory_bytes: bytes | None = None
 
         if mode == "r":
+            detected_ub = _detect_hdf5_userblock_size(name)
+            if req_userblock is not None and req_userblock != detected_ub:
+                raise ValueError(
+                    f"userblock_size {req_userblock} does not match existing file userblock_size {detected_ub}"
+                )
+            self._userblock_size = detected_ub
             handle, resolved = self._open_read_handle(name)
             if resolved is not None:
                 self._filename = resolved
@@ -2091,24 +2349,36 @@ class File(Group):
             raise FileNotFoundError(f"Unable to open file (file does not exist: {path_str!r})")
 
         if mode in {"r+", "a"} and path_str and os.path.exists(path_str):
+            detected_ub = _detect_hdf5_userblock_size(path_str)
+            if req_userblock is not None and req_userblock != detected_ub:
+                raise ValueError(
+                    f"userblock_size {req_userblock} does not match existing file userblock_size {detected_ub}"
+                )
+            self._userblock_size = detected_ub
             handle, _ = self._open_read_handle(path_str)
             self._handle = handle
             self._populate_from_handle(handle)
             self._handle = None
             del handle
-            self._editor = Nc4Editor.open(path_str)
+            self._editor = Nc4Editor.open(path_str, swmr=self._swmr)
             self._used_dims = set(self._editor.dimension_names())
             self._dim_seq = len(self._used_dims)
+        else:
+            self._userblock_size = req_userblock or 0
 
     def _open_read_handle(self, target: Any) -> tuple[NcFileHandle, str | None]:
+        eff_storage = "file" if self._swmr else self._storage_mode
+        eff_locking = "none" if self._swmr else self._file_locking
+        eff_consistency = "ignore" if self._swmr else None
         return open_handle(
             target,
             chunk_cache_bytes=self._chunk_cache_bytes,
             chunk_cache_slots=self._chunk_cache_slots,
             lossy_metadata=self._lossy_metadata,
             num_threads=self._num_threads,
-            storage_mode=self._storage_mode,
-            file_locking=self._file_locking,
+            storage_mode=eff_storage,
+            file_locking=eff_locking,
+            consistency_policy=eff_consistency,
             max_chunk_bytes=self._max_chunk_bytes,
             max_object_header_bytes=self._max_object_header_bytes,
             max_metadata_cache_bytes=self._max_metadata_cache_bytes,
@@ -2143,6 +2413,13 @@ class File(Group):
         with self._io_lock:
             if self._editor is None:
                 raise ValueError("I/O operation on closed file")
+            if self._swmr and self._editor.is_swmr_active():
+                self._editor.swmr_flush()
+                swmr_handle, _ = self._open_read_handle(self._filename)
+                try:
+                    return reader(swmr_handle)
+                finally:
+                    del swmr_handle
             self._editor.close()
             self._editor = None
             handle: NcFileHandle | None = None
@@ -2156,7 +2433,7 @@ class File(Group):
             finally:
                 del handle
                 try:
-                    self._editor = Nc4Editor.open(self._filename)
+                    self._editor = Nc4Editor.open(self._filename, swmr=self._swmr)
                 except Exception:
                     self._closed = True
                     if orig_exc is None:
@@ -2179,8 +2456,33 @@ class File(Group):
         return self._libver
 
     @property
+    def userblock_size(self) -> int:
+        return self._userblock_size
+
+    @property
     def swmr_mode(self) -> bool:
+        if self._editor is not None:
+            return self._editor.is_swmr_active()
         return self._swmr
+
+    @swmr_mode.setter
+    def swmr_mode(self, value: bool) -> None:
+        with self._io_lock:
+            if self._closed:
+                raise ValueError("I/O operation on closed file")
+            if not value:
+                if self.swmr_mode:
+                    raise ValueError("Cannot exit SWMR mode once activated; close the file instead")
+                return
+            if self._mode == "r":
+                raise ValueError("Cannot enable SWMR write mode on a read-only file")
+            if self._editor is not None and self._editor.is_swmr_active():
+                return
+            self._swmr = True
+            if self._editor is None:
+                self._write_staged_spec(reopen_editor=True)
+            else:
+                self._editor.enter_swmr_write()
 
     def __bool__(self) -> bool:
         return not self._closed
@@ -2190,8 +2492,9 @@ class File(Group):
         attrs_out: list[tuple[str, str | None, str | None, Any]] = []
         vars_out: list[dict[str, Any]] = []
         groups_out: list[str] = []
-        self._collect_write_spec(dims_out, attrs_out, vars_out, groups_out)
-        return {
+        links_out: list[tuple[str, str, str, str | None]] = []
+        self._collect_write_spec(dims_out, attrs_out, vars_out, groups_out, links_out)
+        spec: dict[str, Any] = {
             "format": "NETCDF4",
             "fill_mode": "fill",
             "dims": dims_out,
@@ -2199,6 +2502,11 @@ class File(Group):
             "vars": vars_out,
             "groups": groups_out,
         }
+        if links_out:
+            spec["links"] = links_out
+        if self._userblock_size > 0:
+            spec["userblock_size"] = self._userblock_size
+        return spec
 
     def _clear_staged_buffers(self, grp: Group) -> None:
         for child in grp._children.values():
@@ -2213,6 +2521,8 @@ class File(Group):
             self._stream is not None and not self._filename
         )
         if is_in_memory:
+            if reopen_editor and self._swmr:
+                raise ValueError("SWMR write mode requires a filesystem-backed file")
             raw = write_nc_dataset_spec(None, spec, diskless_bytes=True)
             self._memory_bytes = raw
             if callable(getattr(self._stream, "write", None)):
@@ -2232,7 +2542,7 @@ class File(Group):
         write_nc_dataset_spec(self._filename, spec, diskless_bytes=False)
         if reopen_editor:
             self._clear_staged_buffers(self)
-            self._editor = Nc4Editor.open(self._filename)
+            self._editor = Nc4Editor.open(self._filename, swmr=self._swmr)
 
     def flush(self) -> None:
         """Flush pending buffered creates and writes to storage."""
@@ -2242,8 +2552,11 @@ class File(Group):
             if self._mode == "r":
                 return
             if self._editor is not None:
-                self._editor.close()
-                self._editor = Nc4Editor.open(self._filename)
+                if self._swmr:
+                    self._editor.swmr_flush()
+                else:
+                    self._editor.close()
+                    self._editor = Nc4Editor.open(self._filename, swmr=False)
                 self._dirty = False
                 return
             self._write_staged_spec(reopen_editor=True)
