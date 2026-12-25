@@ -1717,7 +1717,7 @@ impl NczarrDatasetHandle {
         Self::finish_bytes(py, raw, &meta.dtype, &out_shape)
     }
 
-    #[pyo3(signature = (name, group_path=None, decode_complex=true, compound_mode="dict"))]
+    #[pyo3(signature = (name, group_path=None, decode_complex=true, compound_mode="dict", enum_mode="object"))]
     fn read_variable<'py>(
         &self,
         py: Python<'py>,
@@ -1725,8 +1725,10 @@ impl NczarrDatasetHandle {
         group_path: Option<&str>,
         decode_complex: bool,
         compound_mode: &str,
+        enum_mode: &str,
     ) -> PyResult<Py<PyAny>> {
-        let _ = (decode_complex, compound_mode);
+        crate::validate_udt_modes(compound_mode, enum_mode)?;
+        let _ = decode_complex;
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
         let meta = self
             .dataset
@@ -1752,7 +1754,7 @@ impl NczarrDatasetHandle {
         Self::finish_bytes(py, raw, &meta.dtype, &out_shape)
     }
 
-    #[pyo3(signature = (name, selections, group_path=None, decode_complex=true, compound_mode="dict"))]
+    #[pyo3(signature = (name, selections, group_path=None, decode_complex=true, compound_mode="dict", enum_mode="object"))]
     fn read_slice<'py>(
         &self,
         py: Python<'py>,
@@ -1761,8 +1763,9 @@ impl NczarrDatasetHandle {
         group_path: Option<&str>,
         decode_complex: bool,
         compound_mode: &str,
+        enum_mode: &str,
     ) -> PyResult<Py<PyAny>> {
-        let _ = (decode_complex, compound_mode);
+        crate::validate_udt_modes(compound_mode, enum_mode)?;
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
         let meta = self
             .dataset
@@ -1779,7 +1782,14 @@ impl NczarrDatasetHandle {
                     full_path
                 )));
             }
-            return self.read_variable(py, name, group_path, decode_complex, compound_mode);
+            return self.read_variable(
+                py,
+                name,
+                group_path,
+                decode_complex,
+                compound_mode,
+                enum_mode,
+            );
         }
         let (slice_info, out_shape) = parse_selections(selections, &meta.shape, &full_path)?;
         let ds_cloned = Arc::clone(&self.dataset);
@@ -1790,14 +1800,18 @@ impl NczarrDatasetHandle {
         Self::finish_bytes(py, raw, &meta.dtype, &out_shape)
     }
 
-    #[pyo3(signature = (name, axes, group_path=None))]
+    #[pyo3(signature = (name, axes, group_path=None, decode_complex=true, compound_mode="dict", enum_mode="object"))]
     fn read_outer<'py>(
         &self,
         py: Python<'py>,
         name: &str,
         axes: Vec<Bound<'py, PyAny>>,
         group_path: Option<&str>,
+        decode_complex: bool,
+        compound_mode: &str,
+        enum_mode: &str,
     ) -> PyResult<Py<PyAny>> {
+        crate::validate_udt_modes(compound_mode, enum_mode)?;
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
         let meta = self
             .dataset
@@ -1814,7 +1828,14 @@ impl NczarrDatasetHandle {
                     full_path
                 )));
             }
-            return self.read_variable(py, name, group_path, true, "dict");
+            return self.read_variable(
+                py,
+                name,
+                group_path,
+                decode_complex,
+                compound_mode,
+                enum_mode,
+            );
         }
         let plan = parse_outer_axes_to_plan(axes, &meta.shape, &full_path)?;
         if plan.is_empty {
@@ -2521,7 +2542,7 @@ impl DapDatasetHandle {
         Ok(PyList::empty(py).unbind())
     }
 
-    #[pyo3(signature = (name, group_path=None, decode_complex=true, compound_mode="dict"))]
+    #[pyo3(signature = (name, group_path=None, decode_complex=true, compound_mode="dict", enum_mode="object"))]
     fn read_variable<'py>(
         &self,
         py: Python<'py>,
@@ -2529,8 +2550,10 @@ impl DapDatasetHandle {
         group_path: Option<&str>,
         decode_complex: bool,
         compound_mode: &str,
+        enum_mode: &str,
     ) -> PyResult<Py<PyAny>> {
-        let _ = (decode_complex, compound_mode);
+        crate::validate_udt_modes(compound_mode, enum_mode)?;
+        let _ = decode_complex;
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
         let (shape, kind) = self.require_var_meta(&full_path)?;
         let out_shape: Vec<usize> = shape
@@ -2545,7 +2568,7 @@ impl DapDatasetHandle {
         dap_array_to_py(py, arr, &kind, &ops, &out_shape)
     }
 
-    #[pyo3(signature = (name, selections, group_path=None, decode_complex=true, compound_mode="dict"))]
+    #[pyo3(signature = (name, selections, group_path=None, decode_complex=true, compound_mode="dict", enum_mode="object"))]
     fn read_slice<'py>(
         &self,
         py: Python<'py>,
@@ -2554,8 +2577,10 @@ impl DapDatasetHandle {
         group_path: Option<&str>,
         decode_complex: bool,
         compound_mode: &str,
+        enum_mode: &str,
     ) -> PyResult<Py<PyAny>> {
-        let _ = (decode_complex, compound_mode);
+        crate::validate_udt_modes(compound_mode, enum_mode)?;
+        let _ = decode_complex;
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
         let (shape, kind) = self.require_var_meta(&full_path)?;
         let (slice_info, out_shape) = parse_selections(selections, &shape, &full_path)?;
@@ -2571,16 +2596,37 @@ impl DapDatasetHandle {
         dap_array_to_py(py, arr, &kind, &ops, &out_shape)
     }
 
-    #[pyo3(signature = (name, axes, group_path=None))]
+    #[pyo3(signature = (name, axes, group_path=None, decode_complex=true, compound_mode="dict", enum_mode="object"))]
     fn read_outer<'py>(
         &self,
         py: Python<'py>,
         name: &str,
         axes: Vec<Bound<'py, PyAny>>,
         group_path: Option<&str>,
+        decode_complex: bool,
+        compound_mode: &str,
+        enum_mode: &str,
     ) -> PyResult<Py<PyAny>> {
+        crate::validate_udt_modes(compound_mode, enum_mode)?;
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
         let (shape, kind) = self.require_var_meta(&full_path)?;
+        if shape.is_empty() {
+            if !axes.is_empty() {
+                return Err(PyValueError::new_err(format!(
+                    "selection rank {} does not match variable '{}' rank 0",
+                    axes.len(),
+                    full_path
+                )));
+            }
+            return self.read_variable(
+                py,
+                name,
+                group_path,
+                decode_complex,
+                compound_mode,
+                enum_mode,
+            );
+        }
         let plan = parse_outer_axes_to_plan(axes, &shape, &full_path)?;
         if plan.is_empty {
             return dap_var_empty_array(py, &kind, &plan.out_shape);

@@ -707,6 +707,20 @@ def _qualify_path(group_path: str, name: str) -> str:
     return f"{gp}/{nm}"
 
 
+def _normalize_scalar_index(
+    raw: int,
+    dim_len: int,
+    axis: int,
+    *,
+    unlimited_axes: set[int] | None,
+) -> int:
+    idx = raw + dim_len if raw < 0 else raw
+    is_unlim = unlimited_axes is not None and axis in unlimited_axes
+    if idx < 0 or (idx >= dim_len and not is_unlim):
+        raise IndexError(f"index {raw} out of bounds for axis {axis} with size {dim_len}")
+    return idx
+
+
 def _parse_indexing_key(
     key: Any,
     shape: tuple[int, ...],
@@ -749,12 +763,9 @@ def _parse_indexing_key(
         if isinstance(elem, (bool, np.bool_)):
             raise IndexError("scalar boolean indexing is not supported")
         if isinstance(elem, (int, np.integer)):
-            idx = int(elem)
-            if idx < 0:
-                idx += dim_len
-            is_unlim = unlimited_axes is not None and axis in unlimited_axes
-            if idx < 0 or (idx >= dim_len and not is_unlim):
-                raise IndexError(f"index {elem} out of bounds for axis {axis} with size {dim_len}")
+            idx = _normalize_scalar_index(
+                int(elem), dim_len, axis, unlimited_axes=unlimited_axes
+            )
             normalized.append(idx)
             scalar_axes.append(axis)
         elif isinstance(elem, slice):
@@ -771,8 +782,10 @@ def _parse_indexing_key(
                 normalized.append(np.flatnonzero(arr).astype(np.int64))
             elif arr.dtype.kind in {"i", "u"}:
                 if arr.ndim == 0:
-                    idx = int(arr.item())
-                    normalized.append(idx + dim_len if idx < 0 else idx)
+                    idx = _normalize_scalar_index(
+                        int(arr.item()), dim_len, axis, unlimited_axes=unlimited_axes
+                    )
+                    normalized.append(idx)
                     scalar_axes.append(axis)
                 elif arr.ndim == 1:
                     idxs = arr.astype(np.int64, copy=True)
@@ -1031,6 +1044,15 @@ def _apply_mask_and_scale(
     return working
 
 
+_QUANTIZE_MODE_ATTRS: dict[str, str] = {
+    "bitgroom": "_QuantizeBitGroomNumberOfSignificantDigits",
+    "granularbitround": "_QuantizeGranularBitRoundNumberOfSignificantDigits",
+    "granular_bit_round": "_QuantizeGranularBitRoundNumberOfSignificantDigits",
+    "bitround": "_QuantizeBitRoundNumberOfSignificantBits",
+    "bit_round": "_QuantizeBitRoundNumberOfSignificantBits",
+}
+
+
 _COMPAT_UDT_READ_KWARGS: dict[str, Any] = {
     "decode_complex": False,
     "compound_mode": "structured",
@@ -1182,9 +1204,11 @@ class Variable(_AttrObject):
         return None
 
     def _attr_store(self) -> dict[str, Any]:
+        root = self._group._root()
+        if root._closed:
+            raise RuntimeError("Dataset is closed")
         attrs = self.__dict__["_attrs"]
         if attrs is None:
-            root = self._group._root()
             handle = root._handle
             if handle is not None and hasattr(handle, "variable_attrs"):
                 attrs = dict(
@@ -1196,9 +1220,11 @@ class Variable(_AttrObject):
         return attrs
 
     def _ensure_storage(self) -> dict[str, Any] | None:
+        root = self._group._root()
+        if root._closed:
+            raise RuntimeError("Dataset is closed")
         storage = self.__dict__["_storage"]
         if storage is None and self._write_spec is None:
-            root = self._group._root()
             handle = root._handle
             if handle is not None and hasattr(handle, "variable_storage_meta"):
                 storage = dict(
@@ -1420,6 +1446,8 @@ class Variable(_AttrObject):
 
     def _read_raw(self, key: Any) -> np.ndarray:
         root = self._group._root()
+        if root._closed:
+            raise RuntimeError("Dataset is closed")
         cur_shape = self.shape
         if self._staged_data is not None:
             staged_key, _ = self._staged_index(key, self._staged_data.shape)
@@ -1427,9 +1455,11 @@ class Variable(_AttrObject):
         if root._handle is None and root._editor is not None:
             return root._with_read_handle(lambda h: self._read_raw_from_handle(h, key, cur_shape))
         handle = root._handle
-        if handle is None:
-            raise RuntimeError("Dataset is closed")
-        return self._read_raw_from_handle(handle, key, cur_shape)
+        if handle is not None:
+            return self._read_raw_from_handle(handle, key, cur_shape)
+        staged_buf = self._init_staged_buffer(cur_shape)
+        staged_key, _ = self._staged_index(key, staged_buf.shape)
+        return np.asarray(staged_buf[staged_key])
 
     def _read_raw_from_handle(
         self,
@@ -1534,8 +1564,12 @@ class Variable(_AttrObject):
             fill = self._attr_store().get("_FillValue", 0)
             return np.full(shape, fill, dtype=self.dtype)
         if self._dtype_tag in {"object", "string"}:
-            return np.empty(shape, dtype=object)
+            arr = np.empty(shape, dtype=object)
+            arr.fill("" if (self._udt_kind() == "string" or self._dtype_tag == "string") else None)
+            return arr
         fill = self._attr_store().get("_FillValue", default_fillvals.get(self._dtype_tag, 0))
+        if self._dtype_tag == "S1" and isinstance(fill, str):
+            fill = fill.encode("latin-1")
         return np.full(shape, fill, dtype=self.dtype)
 
     def _sync_sibling_staged_for_dim(self, dim: Dimension, new_size: int) -> None:
@@ -1769,6 +1803,13 @@ class Variable(_AttrObject):
                                     new_shape[ax] = req
                     elif isinstance(elem, (int, np.integer)) and int(elem) >= new_shape[ax]:
                         new_shape[ax] = int(elem) + 1
+                    elif (
+                        isinstance(elem, np.ndarray)
+                        and elem.ndim == 0
+                        and elem.dtype.kind in {"i", "u"}
+                        and int(elem.item()) >= new_shape[ax]
+                    ):
+                        new_shape[ax] = int(elem.item()) + 1
                 if tuple(new_shape) != self._staged_data.shape:
                     resized = self._init_staged_buffer(tuple(new_shape))
                     old_slices = tuple(slice(0, s) for s in self._staged_data.shape)
@@ -2554,6 +2595,11 @@ class Group(_AttrObject):
                 blocksize=write_spec["blocksize"],
                 endian=endian,
             )
+            if write_spec["quantize_digits"] is not None:
+                q_mode_key = (quantize_mode or "bitgroom").strip().lower()
+                q_attr_name = _QUANTIZE_MODE_ATTRS.get(q_mode_key)
+                if q_attr_name is not None and q_attr_name not in attrs:
+                    attrs[q_attr_name] = np.int32(write_spec["quantize_digits"])
 
         if isinstance(datatype, (CompoundType, EnumType, VLType)):
             var_dtype: Any = datatype.dtype

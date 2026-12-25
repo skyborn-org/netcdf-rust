@@ -498,3 +498,69 @@ def test_h5py_vlen_sequences_rmw_strings_enum_and_bytesio(tmp_path: pathlib.Path
         assert int(got["code"][2]) == 42
 
 
+def test_h5py_compound_coercion_0d_bounds_unwritten_reads_and_compression_opts(
+    tmp_path: pathlib.Path,
+) -> None:
+    # 1. Pre-flush compression_opts returns int (not tuple) for zstd and bzip2.
+    comp_path = tmp_path / "comp_opts.h5"
+    with h5py.File(comp_path, "w") as f:
+        dz = f.create_dataset("z", shape=(4,), dtype="f4", chunks=(2,), compression="zstd", compression_opts=3)
+        db = f.create_dataset("b", shape=(4,), dtype="f4", chunks=(2,), compression="bzip2", compression_opts=5)
+        assert dz.compression_opts == 3 and isinstance(dz.compression_opts, int)
+        assert db.compression_opts == 5 and isinstance(db.compression_opts, int)
+        f.flush()
+    with h5py.File(comp_path, "r") as f:
+        assert f["z"].compression_opts == 3 and isinstance(f["z"].compression_opts, int)
+        assert f["b"].compression_opts == 5 and isinstance(f["b"].compression_opts, int)
+
+    # 2. Reading unwritten newly-created datasets in w/x/a modes returns fill/zero data.
+    for mode, fname in (("w", "unwritten_w.h5"), ("x", "unwritten_x.h5"), ("a", "unwritten_a.h5")):
+        upath = tmp_path / fname
+        with h5py.File(upath, mode) as f:
+            df = f.create_dataset("f", shape=(4,), dtype="f4", fillvalue=-3.5)
+            dz = f.create_dataset("z", shape=(3,), dtype="i4")
+            ds_str = f.create_dataset("s", shape=(2,), dtype=h5py.string_dtype("utf-8"))
+            np.testing.assert_array_equal(df[:], np.full((4,), -3.5, dtype=np.float32))
+            np.testing.assert_array_equal(dz[0:2], np.zeros((2,), dtype=np.int32))
+            assert list(ds_str[:]) == ["", ""]
+
+            # 0-D integer np.ndarray bounds validation on writes.
+            with pytest.raises(IndexError):
+                df[np.array(-99)] = 1.0
+            with pytest.raises(IndexError):
+                df[np.array(99)] = 1.0
+            df[np.array(-1)] = 9.5
+            assert float(df[3]) == 9.5
+
+    # 3. Boolean mask, strided RMW, and fancy writes coerce compound Mapping/dicts in staged & r+ modes.
+    cmp_dt = np.dtype([("a", "<i4"), ("b", "<f4")])
+    cmp_path = tmp_path / "cmp_coerce.h5"
+    with h5py.File(cmp_path, "w") as f:
+        d = f.create_dataset("d", shape=(5,), dtype=cmp_dt, chunks=(2,))
+        d[[0, 2]] = [{"a": 10, "b": 1.5}, {"a": 30, "b": 3.5}]
+        mask = np.array([False, True, False, True, False])
+        d[mask] = [{"a": 20, "b": 2.5}, {"a": 40, "b": 4.5}]
+        d[4] = {"a": 50, "b": 5.5}
+        d[[0, 2]] = {"a": 111}
+        got = d[:]
+        np.testing.assert_array_equal(got["a"], np.array([111, 20, 111, 40, 50], dtype=np.int32))
+        np.testing.assert_allclose(got["b"], np.array([1.5, 2.5, 3.5, 4.5, 5.5], dtype=np.float32))
+
+    with h5py.File(cmp_path, "r+") as f:
+        d = f["d"]
+        with pytest.raises(IndexError):
+            d[np.array(-99)] = {"a": 1, "b": 1.0}
+        with pytest.raises(IndexError):
+            d[np.array(99)] = {"a": 1, "b": 1.0}
+
+        d[[1, 3]] = [{"a": 222, "b": 22.5}, {"a": 444, "b": 44.5}]
+        rmw_mask = np.array([True, False, False, False, True])
+        d[rmw_mask] = [{"a": 101, "b": 10.5}, {"a": 505, "b": 50.5}]
+        d[::2] = {"b": 99.0}
+
+    with h5py.File(cmp_path, "r") as f:
+        got = f["d"][:]
+        np.testing.assert_array_equal(got["a"], np.array([101, 222, 111, 444, 505], dtype=np.int32))
+        np.testing.assert_allclose(got["b"], np.array([99.0, 22.5, 99.0, 44.5, 99.0], dtype=np.float32))
+
+

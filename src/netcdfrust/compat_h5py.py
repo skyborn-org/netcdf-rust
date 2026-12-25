@@ -29,6 +29,7 @@ from .compat import (
     VLType,
     _attr_value_and_tag,
     _build_outer_index_tuple,
+    _coerce_compound_value,
     _encode_udt_payload,
     _normalize_compound_field_dtype,
     _normalize_write_dtype,
@@ -66,6 +67,7 @@ _FILTER_ID_TO_NAME: dict[int, str] = {
     32015: "zstd",
     32026: "blosc2",
 }
+_FILTER_NAME_TO_ID: dict[str, int] = {name: fid for fid, name in _FILTER_ID_TO_NAME.items()}
 
 _COMPRESSION_NAME_MAP: dict[str, str] = {
     "gzip": "deflate",
@@ -926,6 +928,22 @@ class Dataset:
         )
         return self._post_decode(res_arr)
 
+    def _read_staged_array(self, buf: np.ndarray, key: Any) -> Any:
+        if len(self._shape) == 0:
+            if key not in ((), Ellipsis, slice(None)):
+                _parse_indexing_key(key, self._shape)
+            if key == ():
+                return buf.item()
+            return np.asarray(buf).reshape(())
+        normalized, bool_full, scalar_axes = _parse_indexing_key(key, self._shape)
+        if bool_full is not None:
+            return np.asarray(buf[bool_full]).copy()
+        has_fancy = any(isinstance(e, np.ndarray) for e in normalized)
+        if has_fancy:
+            outer_key = _build_outer_index_tuple(normalized, self._shape, scalar_axes)
+            return np.asarray(buf[outer_key]).copy()
+        return np.asarray(buf[tuple(normalized)]).copy()
+
     def __getitem__(self, key: Any) -> Any:
         root = self.file
         if root._closed:
@@ -938,26 +956,12 @@ class Dataset:
             if root._closed:
                 raise ValueError("I/O operation on closed file")
             if self._staged_data is not None:
-                if len(self._shape) == 0:
-                    if key not in ((), Ellipsis, slice(None)):
-                        _parse_indexing_key(key, self._shape)
-                    if key == ():
-                        return self._staged_data.item()
-                    return np.asarray(self._staged_data).reshape(())
-                normalized, bool_full, scalar_axes = _parse_indexing_key(key, self._shape)
-                if bool_full is not None:
-                    return np.asarray(self._staged_data[bool_full]).copy()
-                has_fancy = any(isinstance(e, np.ndarray) for e in normalized)
-                if has_fancy:
-                    outer_key = _build_outer_index_tuple(normalized, self._shape, scalar_axes)
-                    return np.asarray(self._staged_data[outer_key]).copy()
-                return np.asarray(self._staged_data[tuple(normalized)]).copy()
-
+                return self._read_staged_array(self._staged_data, key)
             if root._handle is not None:
                 return self._read_from_handle(root._handle, key)
             if root._editor is not None:
                 return root._with_read_handle(lambda h: self._read_from_handle(h, key))
-            raise ValueError("I/O operation on closed file")
+            return self._read_staged_array(self._init_staged(self._shape), key)
 
     def _init_staged(self, shape: tuple[int, ...]) -> np.ndarray:
         if self._h5_kind in {"string", "vlen", "object"}:
@@ -988,13 +992,40 @@ class Dataset:
                     return seq_arr
             arr = np.asarray(value, dtype=object)
             return np.broadcast_to(arr, target_shape).copy()
-        if self._h5_kind == "compound" and isinstance(value, Mapping):
-            out = np.zeros(target_shape, dtype=self._dtype)
-            for fname, fval in value.items():
-                out[fname] = fval
-            return out
+        if self._h5_kind == "compound":
+            if isinstance(value, Mapping):
+                out = np.zeros(target_shape, dtype=self._dtype)
+                for fname, fval in value.items():
+                    out[fname] = fval
+                return out
+            coerced = _coerce_compound_value(value, self._dtype)
+            arr = np.asarray(coerced, dtype=self._dtype)
+            return np.broadcast_to(arr, target_shape).copy()
         arr = np.asarray(value, dtype=self._dtype)
         return np.broadcast_to(arr, target_shape).copy()
+
+    def _assign_selected(self, target_buf: np.ndarray, sel: Any, value: Any) -> None:
+        if self._h5_kind == "compound" and isinstance(value, Mapping):
+            for fname, fval in value.items():
+                target_buf[fname][sel] = fval
+            return
+        if isinstance(sel, np.ndarray) and sel.dtype == np.bool_:
+            target_shape: tuple[int, ...] = (int(np.count_nonzero(sel)),)
+        elif (
+            isinstance(sel, tuple)
+            and len(sel) == target_buf.ndim
+            and all(isinstance(s, (int, np.integer)) for s in sel)
+        ):
+            target_shape = ()
+        else:
+            target_shape = target_buf[sel].shape
+        if target_shape == () and self._h5_kind in {"string", "vlen", "object", "udt"}:
+            target_buf[sel] = value
+            return
+        rhs = self._coerce_rhs(value, target_shape)
+        target_buf[sel] = (
+            rhs.item() if target_shape == () and rhs.dtype == np.dtype(object) else rhs
+        )
 
     def _ensure_write_spec(self, editor: Nc4Editor) -> dict[str, Any]:
         if self._write_spec is None:
@@ -1159,7 +1190,7 @@ class Dataset:
             buf = self._read_rmw_buffer(origin, slab_shape, cur_shape)
             assert self.file._editor is not None
             bbox = tuple(slice(o, o + s) for o, s in zip(origin, slab_shape, strict=True))
-            buf[bool_full[bbox]] = value
+            self._assign_selected(buf, bool_full[bbox], value)
             self._emit_editor_region(self.file._editor, origin, slab_shape, buf)
             return
 
@@ -1179,7 +1210,7 @@ class Dataset:
                 if has_fancy
                 else tuple(local_elems)
             )
-            buf[local_key] = value
+            self._assign_selected(buf, local_key, value)
             self._emit_editor_region(self.file._editor, origin, slab_shape, buf)
             return
 
@@ -1215,26 +1246,15 @@ class Dataset:
             normalized, bool_full, scalar_axes = _parse_indexing_key(key, self._shape)
             if bool_full is not None:
                 if bool(np.any(bool_full)):
-                    self._staged_data[bool_full] = value
+                    self._assign_selected(self._staged_data, bool_full, value)
                 root._dirty = True
                 return
             has_fancy = any(isinstance(e, np.ndarray) for e in normalized)
             if has_fancy:
                 outer_key = _build_outer_index_tuple(normalized, self._shape, scalar_axes)
-                self._staged_data[outer_key] = value
+                self._assign_selected(self._staged_data, outer_key, value)
             else:
-                scalar_set = set(scalar_axes)
-                target_shape = tuple(
-                    len(range(*elem.indices(self._shape[ax])))
-                    if isinstance(elem, slice)
-                    else 1
-                    for ax, elem in enumerate(normalized)
-                    if ax not in scalar_set
-                )
-                if target_shape == () and self._h5_kind in {"string", "vlen", "object", "udt"}:
-                    self._staged_data[tuple(normalized)] = value
-                else:
-                    self._staged_data[tuple(normalized)] = self._coerce_rhs(value, target_shape)
+                self._assign_selected(self._staged_data, tuple(normalized), value)
             root._dirty = True
 
     def resize(self, size: int | Sequence[int], axis: int | None = None) -> None:
@@ -1590,7 +1610,7 @@ class Group(Mapping[str, Any]):
         if extra_comp is not None:
             storage_filters.append(
                 {
-                    "id": 0,
+                    "id": _FILTER_NAME_TO_ID.get(extra_comp, 0),
                     "name": extra_comp,
                     "client_data": [extra_lvl] if extra_lvl is not None else [],
                 }

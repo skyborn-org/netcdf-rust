@@ -957,19 +957,16 @@ class NetcdfVariable:
             )
             if is_full:
                 return self.read()
-            sels, flip_axes, _ = normalize_basic_key(key, self.shape)
-            out = np.asarray(
-                self._handle.read_slice(
+            axes = encode_outer_axes(key, self.shape)
+            return np.asarray(
+                self._handle.read_outer(
                     self.name,
-                    sels,
+                    axes,
                     group_path=self._group_path,
                     decode_complex=self._decode_complex,
                     compound_mode=self._compound_mode,
                 )
             )
-            for ax in flip_axes:
-                out = np.flip(out, axis=ax)
-            return out
         return read_var_slice(
             self._handle,
             self.name,

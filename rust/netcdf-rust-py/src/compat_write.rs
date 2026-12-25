@@ -1204,16 +1204,98 @@ impl Nc4Editor {
     }
 }
 
+fn extract_quantize_precision(val: &NcAttrValue) -> Option<u8> {
+    match val {
+        NcAttrValue::Bytes(v) => v.first().and_then(|&x| u8::try_from(x).ok()),
+        NcAttrValue::UBytes(v) => v.first().copied(),
+        NcAttrValue::Shorts(v) => v.first().and_then(|&x| u8::try_from(x).ok()),
+        NcAttrValue::UShorts(v) => v.first().and_then(|&x| u8::try_from(x).ok()),
+        NcAttrValue::Ints(v) => v.first().and_then(|&x| u8::try_from(x).ok()),
+        NcAttrValue::UInts(v) => v.first().and_then(|&x| u8::try_from(x).ok()),
+        NcAttrValue::Int64s(v) => v.first().and_then(|&x| u8::try_from(x).ok()),
+        NcAttrValue::UInt64s(v) => v.first().and_then(|&x| u8::try_from(x).ok()),
+        NcAttrValue::Chars(_)
+        | NcAttrValue::Floats(_)
+        | NcAttrValue::Doubles(_)
+        | NcAttrValue::Strings(_)
+        | NcAttrValue::UserDefined { .. } => None,
+    }
+}
+
+fn extract_var_quantize_spec(attrs: &[NcAttribute]) -> Option<(QuantizeMode, u8)> {
+    for mode in [
+        QuantizeMode::BitGroom,
+        QuantizeMode::GranularBitRound,
+        QuantizeMode::BitRound,
+    ] {
+        let attr_name = mode.netcdf_attr_name();
+        if let Some(attr) = attrs.iter().find(|a| a.name == attr_name) {
+            if let Some(precision) = extract_quantize_precision(&attr.value) {
+                return Some((mode, precision));
+            }
+        }
+    }
+    None
+}
+
+fn collect_quantized_from_group(
+    group: &netcdf_core::NcGroup,
+    prefix: &str,
+    out: &mut BTreeMap<String, QuantizeState>,
+) {
+    for var in &group.variables {
+        if !matches!(var.dtype, NcType::Float | NcType::Double) {
+            continue;
+        }
+        let Some((mode, precision)) = extract_var_quantize_spec(&var.attributes) else {
+            continue;
+        };
+        let cfg = QuantizeConfig::new(mode, precision);
+        if let Ok(state) = QuantizeState::new(&var.dtype, cfg, false, None, &var.attributes) {
+            let leaf = var.name.trim_matches('/');
+            let key = if prefix.is_empty() {
+                leaf.to_string()
+            } else {
+                format!("{prefix}/{leaf}")
+            };
+            out.insert(key, state);
+        }
+    }
+    for child in &group.groups {
+        let child_name = child.name.trim_matches('/');
+        let child_prefix = if prefix.is_empty() {
+            child_name.to_string()
+        } else {
+            format!("{prefix}/{child_name}")
+        };
+        collect_quantized_from_group(child, &child_prefix, out);
+    }
+}
+
+fn reconstruct_quantized_states(
+    app: &mut Nc4Appender<File>,
+) -> PyResult<BTreeMap<String, QuantizeState>> {
+    let storage = app.open_reader_storage().map_err(writer_err_to_py)?;
+    let nc = netcdf_reader::NcFile::from_storage(storage).map_err(crate::nc_err_to_py)?;
+    let root = nc.root_group().map_err(crate::nc_err_to_py)?;
+    let mut quantized = BTreeMap::new();
+    collect_quantized_from_group(root, "", &mut quantized);
+    Ok(quantized)
+}
+
 #[pymethods]
 impl Nc4Editor {
     #[staticmethod]
     fn open(py: Python<'_>, path: &str) -> PyResult<Self> {
-        let app = crate::ffi_detach::detach_serial(py, || Nc4Appender::open_path(path))
-            .map_err(writer_err_to_py)?;
+        let (app, quantized) = crate::ffi_detach::detach_serial(py, || {
+            let mut app = Nc4Appender::open_path(path).map_err(writer_err_to_py)?;
+            let quantized = reconstruct_quantized_states(&mut app)?;
+            Ok::<_, PyErr>((app, quantized))
+        })?;
         Ok(Self {
             inner: Mutex::new(EditorInner {
                 appender: Some(app),
-                quantized: BTreeMap::new(),
+                quantized,
             }),
         })
     }
