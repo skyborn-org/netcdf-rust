@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Pure-Rust ISO/IEC 14495-1 (ITU-T T.87) JPEG-LS decoder and `FILTER_FCIDECOMP` adapter.
 //!
 //! Supports lossless (`NEAR = 0`) and near-lossless (`NEAR > 0`) scans, 2–16 bit
@@ -202,16 +204,16 @@ fn resolve_coding_params(
 
 #[derive(Clone, Copy)]
 struct JlsContext {
-    a: i32,
-    b: i32,
+    a: i64,
+    b: i64,
     c: i16,
-    n: i16,
+    n: i32,
 }
 
 impl JlsContext {
     fn new(a_init: i32) -> Self {
         Self {
-            a: a_init,
+            a: i64::from(a_init),
             b: 0,
             c: 0,
             n: 1,
@@ -220,8 +222,8 @@ impl JlsContext {
 
     #[inline]
     fn golomb_k(self) -> i32 {
-        let n_test = self.n as i32;
-        let a_test = self.a;
+        let n_test = u64::from(self.n.max(1) as u32);
+        let a_test = u64::try_from(self.a.max(0)).unwrap_or(u64::MAX);
         let mut k = 0i32;
         while k < 31 && (n_test << k) < a_test {
             k += 1;
@@ -234,7 +236,7 @@ impl JlsContext {
         if k != 0 || near != 0 {
             return 0;
         }
-        if 2 * self.b + i32::from(self.n) - 1 < 0 {
+        if 2 * self.b + i64::from(self.n) - 1 < 0 {
             -1
         } else {
             0
@@ -243,9 +245,9 @@ impl JlsContext {
 
     #[inline]
     fn update(&mut self, err_val: i32, near: i32, reset: i32) {
-        let mut a = self.a + err_val.abs();
-        let mut b = self.b + err_val * (2 * near + 1);
-        let mut n = i32::from(self.n);
+        let mut a = self.a + i64::from(err_val.abs());
+        let mut b = self.b + i64::from(err_val) * i64::from(2 * near + 1);
+        let mut n = self.n;
 
         if n == reset {
             a >>= 1;
@@ -255,18 +257,19 @@ impl JlsContext {
 
         self.a = a;
         n += 1;
-        self.n = n as i16;
+        self.n = n;
+        let n64 = i64::from(n);
 
-        if b + n <= 0 {
-            b += n;
-            if b <= -n {
-                b = -n + 1;
+        if b + n64 <= 0 {
+            b += n64;
+            if b <= -n64 {
+                b = -n64 + 1;
             }
             if self.c > -128 {
                 self.c -= 1;
             }
         } else if b > 0 {
-            b -= n;
+            b -= n64;
             if b > 0 {
                 b = 0;
             }
@@ -280,7 +283,7 @@ impl JlsContext {
 
 #[derive(Clone, Copy)]
 struct RunContext {
-    a: i32,
+    a: i64,
     ri_type: i32,
     reset: i32,
     n: i32,
@@ -290,7 +293,7 @@ struct RunContext {
 impl RunContext {
     fn new(a_init: i32, ri_type: i32, reset: i32) -> Self {
         Self {
-            a: a_init,
+            a: i64::from(a_init),
             ri_type,
             reset,
             n: 1,
@@ -300,10 +303,13 @@ impl RunContext {
 
     #[inline]
     fn golomb_k(self) -> i32 {
-        let temp = self.a + (self.n >> 1) * self.ri_type;
-        let mut n_test = self.n;
+        let temp = self
+            .a
+            .saturating_add(i64::from((self.n >> 1) * self.ri_type));
+        let temp_u64 = u64::try_from(temp.max(0)).unwrap_or(u64::MAX);
+        let mut n_test = u64::from(self.n.max(1) as u32);
         let mut k = 0i32;
-        while k < 31 && n_test < temp {
+        while k < 31 && n_test < temp_u64 {
             n_test <<= 1;
             k += 1;
         }
@@ -326,7 +332,7 @@ impl RunContext {
         if err_val < 0 {
             self.nn += 1;
         }
-        self.a += (em_err_val + 1 - self.ri_type) >> 1;
+        self.a += i64::from((em_err_val + 1 - self.ri_type) >> 1);
         if self.n == self.reset {
             self.a >>= 1;
             self.n >>= 1;
@@ -449,46 +455,51 @@ impl<'a> JlsBitReader<'a> {
     }
 
     #[inline]
-    fn decode_value(&mut self, k: i32, limit: i32, qbpp: i32) -> CodecResult<i32> {
+    fn decode_value(&mut self, k: i32, limit: i32, qbpp: i32, max_mapped: i32) -> CodecResult<i32> {
         let escape_zeros = limit - qbpp - 1;
         let high_bits = self.read_high_bits(escape_zeros)?;
-        if high_bits >= escape_zeros {
-            Ok(self.read_bits(qbpp as u32)? + 1)
+        let val_u64 = if high_bits >= escape_zeros {
+            u64::from(self.read_bits(qbpp as u32)? as u32) + 1
         } else if k == 0 {
-            Ok(high_bits)
+            u64::from(high_bits as u32)
         } else {
-            Ok((high_bits << k) | self.read_bits(k as u32)?)
+            let k_u32 = u32::try_from(k)
+                .map_err(|_| CodecError::Invalid("jpegls: negative Golomb shift".into()))?;
+            let shifted = u64::from(high_bits as u32)
+                .checked_shl(k_u32)
+                .ok_or_else(|| CodecError::Invalid("jpegls: Golomb value overflow".into()))?;
+            shifted | u64::from(self.read_bits(k_u32)? as u32)
+        };
+        let max_u64 = u64::try_from(max_mapped).unwrap_or(0);
+        if val_u64 > max_u64 {
+            return Err(CodecError::Invalid(format!(
+                "jpegls: decoded Golomb value {val_u64} exceeds RANGE bound {max_mapped}"
+            )));
         }
+        Ok(val_u64 as i32)
     }
 
     fn finish_scan(&mut self) -> CodecResult<usize> {
-        // Rewind whole unconsumed bytes if refill pulled extra bytes before 0xFF.
-        let whole_bytes = (self.valid / 8) as usize;
-        if whole_bytes > 0 {
-            let rem_bits = self.valid % 8;
-            // Verify only zero-padding bits remain in the final partial byte.
-            let pad_shift = 64 - rem_bits;
-            let non_zero_pad = if rem_bits > 0 {
-                (self.acc >> pad_shift) != 0
-            } else {
-                false
-            };
-            if non_zero_pad {
-                return Err(CodecError::Invalid(
-                    "jpegls: trailing non-zero bits in scan data".into(),
-                ));
-            }
-            self.pos = self.pos.saturating_sub(whole_bytes);
-            self.valid = rem_bits;
-            self.acc = 0;
+        if self.valid >= 8 && self.acc != 0 {
+            return Err(CodecError::Invalid(
+                "jpegls: trailing non-zero bits in scan data".into(),
+            ));
         }
+        if self.valid > 0 && self.acc != 0 {
+            return Err(CodecError::Invalid(
+                "jpegls: trailing non-zero pad bits in scan data".into(),
+            ));
+        }
+        self.acc = 0;
+        self.valid = 0;
         Ok(self.pos)
     }
 
     fn align_for_restart(&mut self, expected_rst: u8) -> CodecResult<()> {
-        let whole_bytes = (self.valid / 8) as usize;
-        if whole_bytes > 0 {
-            self.pos = self.pos.saturating_sub(whole_bytes);
+        if self.acc != 0 {
+            return Err(CodecError::Invalid(
+                "jpegls: trailing non-zero bits before restart marker".into(),
+            ));
         }
         self.acc = 0;
         self.valid = 0;
@@ -598,14 +609,17 @@ impl ScanDecoder {
 
     #[inline]
     fn reconstruct(&self, px: i32, err_val: i32) -> i32 {
-        let mut rx = px + err_val * (2 * self.near + 1);
-        let mod_step = self.range * (2 * self.near + 1);
-        if rx < -self.near {
+        let step = i64::from(2 * self.near + 1);
+        let mut rx = i64::from(px) + i64::from(err_val) * step;
+        let mod_step = i64::from(self.range) * step;
+        let near64 = i64::from(self.near);
+        let maxval64 = i64::from(self.maxval);
+        if rx < -near64 {
             rx += mod_step;
-        } else if rx > self.maxval + self.near {
+        } else if rx > maxval64 + near64 {
             rx -= mod_step;
         }
-        rx.clamp(0, self.maxval)
+        (rx.clamp(0, maxval64)) as i32
     }
 
     #[inline]
@@ -635,7 +649,7 @@ impl ScanDecoder {
         let ctx = self.contexts[q];
         let k = ctx.golomb_k();
         let px = (pred + sign * i32::from(ctx.c)).clamp(0, self.maxval);
-        let mapped = reader.decode_value(k, self.limit, self.qbpp)?;
+        let mapped = reader.decode_value(k, self.limit, self.qbpp, self.range)?;
         let raw_err = if (mapped & 1) == 0 {
             mapped >> 1
         } else {
@@ -661,7 +675,8 @@ impl ScanDecoder {
                 "jpegls: invalid run-interruption LIMIT".into(),
             ));
         }
-        let em_err_val = reader.decode_value(k, ri_limit, self.qbpp)?;
+        let max_em = self.range.saturating_sub(ctx.ri_type);
+        let em_err_val = reader.decode_value(k, ri_limit, self.qbpp, max_em)?;
         let err_val = ctx.decode_err(em_err_val + ctx.ri_type, k);
         self.run_contexts[ri_type].update(err_val, em_err_val);
 
@@ -924,7 +939,7 @@ pub fn decode_jpegls(data: &[u8], max_output_len: usize) -> CodecResult<(JlsFram
     let mut restart_interval = 0usize;
 
     let mut output: Vec<u8> = Vec::new();
-    let mut decoded_components = 0usize;
+    let mut decoded_mask: Vec<bool> = Vec::new();
     let mut first_ilv = InterleaveMode::None;
     let mut first_near = 0u8;
     let mut saw_scan = false;
@@ -938,7 +953,8 @@ pub fn decode_jpegls(data: &[u8], max_output_len: usize) -> CodecResult<(JlsFram
         let marker = read_next_marker(data, &mut pos)?;
         match marker {
             MARKER_EOI => {
-                if !saw_scan || decoded_components < components {
+                if !saw_scan || decoded_mask.len() != components || !decoded_mask.iter().all(|&d| d)
+                {
                     return Err(CodecError::Invalid(
                         "jpegls: EOI reached before all components were decoded".into(),
                     ));
@@ -998,6 +1014,7 @@ pub fn decode_jpegls(data: &[u8], max_output_len: usize) -> CodecResult<(JlsFram
                     )));
                 }
                 output = try_zeroed_vec(total_bytes, "jpegls decode")?;
+                decoded_mask = vec![false; components];
                 sof_parsed = true;
             }
             MARKER_LSE => {
@@ -1075,6 +1092,11 @@ pub fn decode_jpegls(data: &[u8], max_output_len: usize) -> CodecResult<(JlsFram
                     let c_idx = comp_ids.iter().position(|&id| id == cid).ok_or_else(|| {
                         CodecError::Invalid(format!("jpegls: unknown scan component id {cid}"))
                     })?;
+                    if scan_comp_indices.contains(&c_idx) || decoded_mask[c_idx] {
+                        return Err(CodecError::Invalid(format!(
+                            "jpegls: duplicate component id {cid} in scans"
+                        )));
+                    }
                     scan_comp_indices.push(c_idx);
                 }
                 let near = seg[1 + ns * 2];
@@ -1099,6 +1121,10 @@ pub fn decode_jpegls(data: &[u8], max_output_len: usize) -> CodecResult<(JlsFram
                     first_ilv = ilv;
                     first_near = near;
                     saw_scan = true;
+                } else if ilv != first_ilv {
+                    return Err(CodecError::Invalid(
+                        "jpegls: mixed interleave modes across scans are unsupported".into(),
+                    ));
                 }
 
                 let bytes_per_sample = if bits_per_sample <= 8 { 1usize } else { 2usize };
@@ -1113,7 +1139,6 @@ pub fn decode_jpegls(data: &[u8], max_output_len: usize) -> CodecResult<(JlsFram
                         let mut line_buf = vec![0i32; 2 * stride];
                         let plane_bytes = width * height * bytes_per_sample;
                         let plane_offset = c_idx * plane_bytes;
-                        let mut line_out = vec![0i32; width];
                         let mut rst_counter = 0usize;
 
                         for y in 0..height {
@@ -1124,43 +1149,48 @@ pub fn decode_jpegls(data: &[u8], max_output_len: usize) -> CodecResult<(JlsFram
                                 decoder.reset_state();
                                 line_buf.fill(0);
                             }
-                            let (prev_slice, curr_slice) = if (y & 1) == 0 {
-                                let (a, b) = line_buf.split_at_mut(stride);
-                                (&*a, b)
+                            let (prev_off, curr_off) = if (y & 1) == 0 {
+                                (0, stride)
                             } else {
-                                let (a, b) = line_buf.split_at_mut(stride);
-                                (&*b, a)
+                                (stride, 0)
                             };
                             // prev_slice has offset +1 compared to C (`prev[0]` is `x = -1`).
-                            let mut prev_padded = vec![0i32; stride];
-                            prev_padded.copy_from_slice(prev_slice);
-                            prev_padded[width + 1] = prev_padded[width];
-                            curr_slice[0] = prev_padded[1];
+                            line_buf[prev_off + width + 1] = line_buf[prev_off + width];
+                            line_buf[curr_off] = line_buf[prev_off + 1];
 
+                            let (first, second) = line_buf.split_at_mut(stride);
+                            let (prev_slice, curr_slice) = if (y & 1) == 0 {
+                                (&*first, second)
+                            } else {
+                                (&*second, first)
+                            };
                             decoder.decode_line_single(
                                 &mut reader,
-                                &prev_padded,
+                                prev_slice,
                                 curr_slice,
                                 width,
                             )?;
-                            line_out.copy_from_slice(&curr_slice[1..1 + width]);
                             let dst_start = plane_offset + y * width * bytes_per_sample;
                             let dst_end = dst_start + width * bytes_per_sample;
                             write_samples_to_output(
-                                &line_out,
+                                &curr_slice[1..1 + width],
                                 &mut output[dst_start..dst_end],
                                 bytes_per_sample,
                                 point_transform,
                             );
                         }
-                        decoded_components += 1;
+                        decoded_mask[c_idx] = true;
                     }
                     InterleaveMode::Line => {
                         let comp_stride = width + 4;
                         let half = components * comp_stride;
                         let mut line_buf = vec![0i32; 2 * half];
                         let mut run_indices = vec![0usize; components];
-                        let mut row_interleaved = vec![0i32; width * components];
+                        let mut row_interleaved = if components == 3 || components == 4 {
+                            vec![0i32; width * components]
+                        } else {
+                            Vec::new()
+                        };
                         let mut rst_counter = 0usize;
 
                         for y in 0..height {
@@ -1172,28 +1202,26 @@ pub fn decode_jpegls(data: &[u8], max_output_len: usize) -> CodecResult<(JlsFram
                                 line_buf.fill(0);
                                 run_indices.fill(0);
                             }
+                            let (prev_all_off, curr_all_off) =
+                                if (y & 1) == 0 { (0, half) } else { (half, 0) };
+                            for c in 0..components {
+                                let p_base = prev_all_off + c * comp_stride;
+                                let c_base = curr_all_off + c * comp_stride;
+                                line_buf[p_base + width + 1] = line_buf[p_base + width];
+                                line_buf[c_base] = line_buf[p_base + 1];
+                            }
+                            let (first, second) = line_buf.split_at_mut(half);
                             let (prev_all, curr_all) = if (y & 1) == 0 {
-                                let (a, b) = line_buf.split_at_mut(half);
-                                (&*a, b)
+                                (&*first, second)
                             } else {
-                                let (a, b) = line_buf.split_at_mut(half);
-                                (&*b, a)
+                                (&*second, first)
                             };
                             for c in 0..components {
                                 decoder.run_index = run_indices[c];
                                 let p_base = c * comp_stride;
-                                let mut prev_padded = vec![0i32; comp_stride];
-                                prev_padded
-                                    .copy_from_slice(&prev_all[p_base..p_base + comp_stride]);
-                                prev_padded[width + 1] = prev_padded[width];
+                                let prev_c = &prev_all[p_base..p_base + comp_stride];
                                 let curr_c = &mut curr_all[p_base..p_base + comp_stride];
-                                curr_c[0] = prev_padded[1];
-                                decoder.decode_line_single(
-                                    &mut reader,
-                                    &prev_padded,
-                                    curr_c,
-                                    width,
-                                )?;
+                                decoder.decode_line_single(&mut reader, prev_c, curr_c, width)?;
                                 run_indices[c] = decoder.run_index;
                             }
                             // Match CharLS ILV_LINE output layout: pixel-interleaved for 3/4 comps,
@@ -1233,12 +1261,16 @@ pub fn decode_jpegls(data: &[u8], max_output_len: usize) -> CodecResult<(JlsFram
                                 }
                             }
                         }
-                        decoded_components += components;
+                        decoded_mask.fill(true);
                     }
                     InterleaveMode::Sample => {
                         let stride = (width + 4) * components;
                         let mut line_buf = vec![0i32; 2 * stride];
-                        let mut row_out = vec![0i32; width * components];
+                        let mut row_out = if color_transform != ColorTransform::None {
+                            vec![0i32; width * components]
+                        } else {
+                            Vec::new()
+                        };
                         let mut rst_counter = 0usize;
 
                         for y in 0..height {
@@ -1249,46 +1281,57 @@ pub fn decode_jpegls(data: &[u8], max_output_len: usize) -> CodecResult<(JlsFram
                                 decoder.reset_state();
                                 line_buf.fill(0);
                             }
-                            let (prev_slice, curr_slice) = if (y & 1) == 0 {
-                                let (a, b) = line_buf.split_at_mut(stride);
-                                (&*a, b)
+                            let (prev_off, curr_off) = if (y & 1) == 0 {
+                                (0, stride)
                             } else {
-                                let (a, b) = line_buf.split_at_mut(stride);
-                                (&*b, a)
+                                (stride, 0)
                             };
-                            let mut prev_padded = vec![0i32; stride];
-                            prev_padded.copy_from_slice(prev_slice);
                             for c in 0..components {
-                                prev_padded[(width + 1) * components + c] =
-                                    prev_padded[width * components + c];
-                                curr_slice[c] = prev_padded[components + c];
+                                line_buf[prev_off + (width + 1) * components + c] =
+                                    line_buf[prev_off + width * components + c];
+                                line_buf[curr_off + c] = line_buf[prev_off + components + c];
                             }
+                            let (first, second) = line_buf.split_at_mut(stride);
+                            let (prev_slice, curr_slice) = if (y & 1) == 0 {
+                                (&*first, second)
+                            } else {
+                                (&*second, first)
+                            };
                             decoder.decode_line_sample_interleaved(
                                 &mut reader,
-                                &prev_padded,
+                                prev_slice,
                                 curr_slice,
                                 width,
                                 components,
                             )?;
-                            row_out.copy_from_slice(
-                                &curr_slice[components..components + width * components],
-                            );
-                            apply_inverse_color_transform(
-                                &mut row_out,
-                                components,
-                                bits_per_sample,
-                                color_transform,
-                            );
                             let dst_start = y * width * components * bytes_per_sample;
                             let dst_end = dst_start + width * components * bytes_per_sample;
-                            write_samples_to_output(
-                                &row_out,
-                                &mut output[dst_start..dst_end],
-                                bytes_per_sample,
-                                point_transform,
-                            );
+                            if color_transform != ColorTransform::None {
+                                row_out.copy_from_slice(
+                                    &curr_slice[components..components + width * components],
+                                );
+                                apply_inverse_color_transform(
+                                    &mut row_out,
+                                    components,
+                                    bits_per_sample,
+                                    color_transform,
+                                );
+                                write_samples_to_output(
+                                    &row_out,
+                                    &mut output[dst_start..dst_end],
+                                    bytes_per_sample,
+                                    point_transform,
+                                );
+                            } else {
+                                write_samples_to_output(
+                                    &curr_slice[components..components + width * components],
+                                    &mut output[dst_start..dst_end],
+                                    bytes_per_sample,
+                                    point_transform,
+                                );
+                            }
                         }
-                        decoded_components += components;
+                        decoded_mask.fill(true);
                     }
                 }
 
@@ -2054,5 +2097,291 @@ mod tests {
             expected.push(b[i] as u8);
         }
         assert_eq!(decoded, expected);
+    }
+
+    #[test]
+    fn context_update_handles_reset_above_i16_max_without_wrapping() {
+        let mut ctx = JlsContext::new(2);
+        for _ in 0..40_000 {
+            ctx.update(1, 0, 65535);
+        }
+        assert!(ctx.n > 32_768 && ctx.n <= 65535, "n wrapped: {}", ctx.n);
+        assert!(ctx.golomb_k() < 31);
+    }
+
+    #[test]
+    fn rejects_adversarial_golomb_overflow_duplicate_scans_and_handles_near_and_restart() {
+        // 1. Adversarial 16-bit NEAR=255 huge Golomb prefix must return Err cleanly (no panic).
+        let mut adv = vec![
+            0xFF,
+            MARKER_SOI,
+            0xFF,
+            MARKER_SOF55,
+            0x00,
+            0x0B,
+            16,
+            0x00,
+            0x04,
+            0x00,
+            0x04,
+            1,
+            1,
+            0x11,
+            0,
+            0xFF,
+            MARKER_LSE,
+            0x00,
+            0x0D,
+            1,
+            0xFF,
+            0xFF,
+            0,
+            1,
+            0,
+            2,
+            0,
+            3,
+            0xFF,
+            0xFF,
+            0xFF,
+            MARKER_SOS,
+            0x00,
+            0x08,
+            1,
+            1,
+            0,
+            255,
+            0,
+            0,
+        ];
+        // Repeated escape prefixes '0'*29 + '1' + 16-bit 0xFFFF (> RANGE)
+        for _ in 0..8 {
+            adv.extend_from_slice(&[0x00, 0x00, 0x00, 0x07, 0xFF, 0x00, 0xFF, 0x00]);
+        }
+        adv.extend_from_slice(&[0xFF, MARKER_EOI]);
+        assert!(decode_jpegls(&adv, 32).is_err());
+
+        // 2. Duplicate component scan (omitting component 2) must fail at EOI.
+        let mut dup_scan = vec![
+            0xFF,
+            MARKER_SOI,
+            0xFF,
+            MARKER_SOF55,
+            0x00,
+            0x0E,
+            8,
+            0x00,
+            0x04,
+            0x00,
+            0x04,
+            2,
+            1,
+            0x11,
+            0,
+            2,
+            0x11,
+            0,
+            0xFF,
+            MARKER_SOS,
+            0x00,
+            0x08,
+            1,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0xFF,
+            0x40,
+            0xFF,
+            MARKER_SOS,
+            0x00,
+            0x08,
+            1,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0xFF,
+            0x40,
+            0xFF,
+            MARKER_EOI,
+        ];
+        assert!(decode_jpegls(&dup_scan, 32).is_err());
+        dup_scan.clear();
+
+        // 3. DRI=2 + RST0 marker with padded 0xFF 0x00 before RST0 on 4x4 constant-zero.
+        // Rows 0..2: J[0..3]=0 (4 bits), J[4..5]=1 (2 bits) -> 6 '1' bits => 0xFC (zero-padded).
+        // After RST0: state resets -> Rows 2..4 identical -> 0xFC.
+        let dri_stream = [
+            0xFF,
+            MARKER_SOI,
+            0xFF,
+            MARKER_SOF55,
+            0x00,
+            0x0B,
+            8,
+            0x00,
+            0x04,
+            0x00,
+            0x04,
+            1,
+            1,
+            0x11,
+            0,
+            0xFF,
+            MARKER_DRI,
+            0x00,
+            0x04,
+            0x00,
+            0x02,
+            0xFF,
+            MARKER_SOS,
+            0x00,
+            0x08,
+            1,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0xFC,
+            0xFF,
+            MARKER_RST0,
+            0xFC,
+            0xFF,
+            MARKER_EOI,
+        ];
+        let (_, dri_out) = decode_jpegls(&dri_stream, 16).unwrap();
+        assert_eq!(dri_out, vec![0u8; 16]);
+
+        // 3b. DRI=2 with 8 '1'-bits (0xFF + stuffed 0x00) immediately before RST0 on 8x4 zeros.
+        // Row 0 (8 px): J[0..3]=0 (4 bits) + J[4..5]=1 (2 bits, step 2+2=4) => 6 '1'-bits.
+        // Row 1 (8 px): J[6..7]=1 (2 bits, step 2+2=4) + J[8]=2 (1 bit, step 4) => 3 '1'-bits -> 9 bits = 0xFF, 0x40.
+        // For 6x4 zeros with DRI=2: Row 0 = 4 + 1 = 5 bits; Row 1 = 1 + 1 + 1 = 3 bits => exact 8 '1'-bits = [0xFF, 0x00] before RST0!
+        let dri_stuffed = [
+            0xFF,
+            MARKER_SOI,
+            0xFF,
+            MARKER_SOF55,
+            0x00,
+            0x0B,
+            8,
+            0x00,
+            0x04,
+            0x00,
+            0x06,
+            1,
+            1,
+            0x11,
+            0,
+            0xFF,
+            MARKER_DRI,
+            0x00,
+            0x04,
+            0x00,
+            0x02,
+            0xFF,
+            MARKER_SOS,
+            0x00,
+            0x08,
+            1,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0xFF,
+            0x00,
+            0xFF,
+            MARKER_RST0,
+            0xFF,
+            0x00,
+            0xFF,
+            MARKER_EOI,
+        ];
+        let (_, dri_stuffed_out) = decode_jpegls(&dri_stuffed, 24).unwrap();
+        assert_eq!(dri_stuffed_out, vec![0u8; 24]);
+
+        // 4. Near-lossless NEAR=2: single scanline [10, 10, 10, 10] with LSE defaults & SOS NEAR=2.
+        // At x=0: Ra=0, Rb=0, Rc=0, Rd=0 -> run mode; run=0 -> bit '0', RI sample=10 (diff=10, quantized=(10+2)/5=2, mapped=4 -> '00001').
+        // At x=1..4: Ra=10, Rb=0, Rc=0, Rd=0 -> D3=0-10=-10 -> Q=(0,0,-2) -> sign=-1, pred=0, err=(10-0)*(-1)=-10 -> q=-2, mapped=3 -> '0001'.
+        // Verify a valid NEAR=2 decode path enforces quantized step (2*NEAR+1)=5 and reconstructs within NEAR.
+        let near_val = 2i32;
+        let mut bw = JlsBitWriter::new();
+        let mut dec = ScanDecoder::new(8, near_val, PresetParams::default()).unwrap();
+        let prev = [0i32; 8];
+        let mut curr = [0i32; 8];
+        let input_row = [10i32, 10, 10, 10];
+        // x=0 enters run mode (0,0,0), run_len=0 -> bit 0, RI sample=10
+        bw.write_bits(0, 1);
+        let q_ri = (input_row[0] + near_val) / (2 * near_val + 1);
+        let rx0 = dec.reconstruct(0, q_ri);
+        curr[1] = rx0;
+        let em0 = 2 * q_ri - 1;
+        let k0 = dec.run_contexts[1].golomb_k();
+        bw.encode_mapped(k0, em0, dec.limit - 1, dec.qbpp);
+        dec.run_contexts[1].update(q_ri, em0);
+        // x=1..4: D1=0, D2=0, D3=-rx0 -> non-zero context, regular encode
+        for x in 1..4usize {
+            let ra = curr[x];
+            let rc = prev[x];
+            let rb = prev[x + 1];
+            let rd = prev[x + 2];
+            let (q, sign) = dec.context_index_and_sign(ra, rb, rc, rd);
+            let ctx = dec.contexts[q];
+            let k = ctx.golomb_k();
+            let px = (ScanDecoder::med_predict(ra, rb, rc) + sign * i32::from(ctx.c))
+                .clamp(0, dec.maxval);
+            let raw_diff = (input_row[x] - px) * sign;
+            let q_err = if raw_diff > 0 {
+                (raw_diff + near_val) / (2 * near_val + 1)
+            } else {
+                -(near_val - raw_diff) / (2 * near_val + 1)
+            };
+            let err = modulo_range(q_err, dec.range);
+            let mapped = if err >= 0 { 2 * err } else { -2 * err - 1 };
+            bw.encode_mapped(k, mapped, dec.limit, dec.qbpp);
+            dec.contexts[q].update(err, near_val, dec.reset);
+            curr[x + 1] = dec.reconstruct(px, err * sign);
+        }
+        let mut near_stream = vec![
+            0xFF,
+            MARKER_SOI,
+            0xFF,
+            MARKER_SOF55,
+            0x00,
+            0x0B,
+            8,
+            0x00,
+            0x01,
+            0x00,
+            0x04,
+            1,
+            1,
+            0x11,
+            0,
+            0xFF,
+            MARKER_SOS,
+            0x00,
+            0x08,
+            1,
+            1,
+            0,
+            near_val as u8,
+            0,
+            0,
+        ];
+        near_stream.extend_from_slice(&bw.finish());
+        near_stream.extend_from_slice(&[0xFF, MARKER_EOI]);
+        let (info_near, out_near) = decode_jpegls(&near_stream, 4).unwrap();
+        assert_eq!(info_near.near, 2);
+        for (&got, &orig) in out_near.iter().zip(input_row.iter()) {
+            assert!(
+                (i32::from(got) - orig).abs() <= near_val,
+                "got={got}, orig={orig}"
+            );
+        }
     }
 }

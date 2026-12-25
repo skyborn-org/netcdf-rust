@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Pure-Rust HDF5 LZF filter (`FILTER_LZF`, ID 32000) decoder and encoder.
 //!
 //! Compatible with `h5py`'s `H5Z-lzf` filter (`liblzf` stream format without
