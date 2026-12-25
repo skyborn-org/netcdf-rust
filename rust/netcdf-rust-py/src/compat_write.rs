@@ -506,7 +506,9 @@ fn add_and_write_primitive(
 fn parse_quantize_mode(raw: &str) -> PyResult<QuantizeMode> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "bitgroom" => Ok(QuantizeMode::BitGroom),
-        "granularbitround" | "granular_bit_round" => Ok(QuantizeMode::GranularBitRound),
+        "granularbitround" | "granular_bit_round" | "granular_bitround" => {
+            Ok(QuantizeMode::GranularBitRound)
+        }
         "bitround" | "bit_round" => Ok(QuantizeMode::BitRound),
         other => Err(PyValueError::new_err(format!(
             "unsupported quantize_mode '{other}'"

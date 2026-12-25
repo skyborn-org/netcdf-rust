@@ -28,6 +28,7 @@ from .compat import (
     EnumType,
     VLType,
     _attr_value_and_tag,
+    _build_extra_filter_entry,
     _build_outer_index_tuple,
     _coerce_compound_value,
     _encode_udt_payload,
@@ -67,7 +68,6 @@ _FILTER_ID_TO_NAME: dict[int, str] = {
     32015: "zstd",
     32026: "blosc2",
 }
-_FILTER_NAME_TO_ID: dict[str, int] = {name: fid for fid, name in _FILTER_ID_TO_NAME.items()}
 
 _COMPRESSION_NAME_MAP: dict[str, str] = {
     "gzip": "deflate",
@@ -1559,6 +1559,7 @@ class Group(Mapping[str, Any]):
         compression_opts: Any,
         shuffle: bool,
         fletcher32: bool,
+        elem_size: int = 1,
     ) -> tuple[tuple[int | None, ...], tuple[int, ...] | None, dict[str, Any], dict[str, Any]]:
         if maxshape is not None:
             if len(maxshape) != len(eff_shape):
@@ -1608,13 +1609,22 @@ class Group(Mapping[str, Any]):
                 {"id": 1, "name": "deflate", "client_data": [deflate_lvl], "level": deflate_lvl}
             )
         if extra_comp is not None:
-            storage_filters.append(
-                {
-                    "id": _FILTER_NAME_TO_ID.get(extra_comp, 0),
-                    "name": extra_comp,
-                    "client_data": [extra_lvl] if extra_lvl is not None else [],
-                }
+            flt_entry = _build_extra_filter_entry(
+                extra_comp,
+                elem_size,
+                extra_lvl,
+                last_chunk=eff_chunks[-1] if eff_chunks else None,
             )
+            if flt_entry is not None:
+                storage_filters.append(flt_entry)
+            else:
+                storage_filters.append(
+                    {
+                        "id": 0,
+                        "name": extra_comp,
+                        "client_data": [extra_lvl] if extra_lvl is not None else [],
+                    }
+                )
         if fletcher32:
             storage_filters.append({"id": 3, "name": "fletcher32", "client_data": []})
         storage_meta: dict[str, Any] = {
@@ -1759,6 +1769,7 @@ class Group(Mapping[str, Any]):
                 self._normalize_create_dataset_data(shape, dtype, data)
             )
             dtype_tag = dtype_spec if isinstance(dtype_spec, str) else "object"
+            elem_sz = 16 if dtype_tag in {"string", "object"} else max(1, int(np_dtype.itemsize))
             eff_maxshape, eff_chunks, write_spec, storage_meta = (
                 self._resolve_create_chunks_and_filters(
                     eff_shape,
@@ -1768,6 +1779,7 @@ class Group(Mapping[str, Any]):
                     compression_opts,
                     shuffle,
                     fletcher32,
+                    elem_size=elem_sz,
                 )
             )
             write_spec["dtype_spec"] = dtype_spec

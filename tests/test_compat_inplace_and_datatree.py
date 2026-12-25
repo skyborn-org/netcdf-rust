@@ -666,10 +666,13 @@ def test_inplace_quantize_reopen_sync_and_ncattrs(tmp_path: pathlib.Path) -> Non
         q_bg = ds.createVariable(
             "q_bg", "f4", ("t", "x"), chunksizes=(2, 3), significant_digits=2, quantize_mode="bitgroom"
         )
+        assert "_QuantizeBitGroomNumberOfSignificantDigits" in q_bg.ncattrs()
+        assert int(q_bg.getncattr("_QuantizeBitGroomNumberOfSignificantDigits")) == 2
         q_bg[0, :] = raw0
         q_br = ds.createVariable(
             "q_br", "f4", ("x",), chunksizes=(3,), significant_digits=8, quantize_mode="bitround"
         )
+        assert "_QuantizeBitRoundNumberOfSignificantBits" in q_br.ncattrs()
         q_br[:] = raw0
         grp = ds.createGroup("nested")
         ds.createDimension("m", 2)
@@ -679,8 +682,9 @@ def test_inplace_quantize_reopen_sync_and_ncattrs(tmp_path: pathlib.Path) -> Non
             ("m",),
             chunksizes=(2,),
             significant_digits=3,
-            quantize_mode="granular_bit_round",
+            quantize_mode="granular_bitround",
         )
+        assert "_QuantizeGranularBitRoundNumberOfSignificantDigits" in q_gbr.ncattrs()
         q_gbr[:] = raw2
 
     # Reference quantized output for raw1 from a fresh write.
@@ -707,7 +711,7 @@ def test_inplace_quantize_reopen_sync_and_ncattrs(tmp_path: pathlib.Path) -> Non
         v_new[:] = raw1
 
         v_gbr = ds.createVariable(
-            "v_gbr_new", "f4", ("x",), chunksizes=(3,), significant_digits=2, quantize_mode="granular_bit_round"
+            "v_gbr_new", "f4", ("x",), chunksizes=(3,), significant_digits=2, quantize_mode="granular_bitround"
         )
         assert "_QuantizeGranularBitRoundNumberOfSignificantDigits" in v_gbr.ncattrs()
         v_gbr[:] = raw1
@@ -755,6 +759,15 @@ def test_compat_closed_metadata_unwritten_reads_and_0d_bounds(tmp_path: pathlib.
         v[np.array(-1)] = 77.0
         assert float(v[3]) == 77.0
 
+        # Unlimited-dim growth when 0-D integer np.ndarray appears alongside an unlimited slice.
+        ds.createDimension("u", None)
+        ds.createDimension("c", 2)
+        vu = ds.createVariable("vu", "f4", ("u", "c"))
+        vu[:, np.array(0)] = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+        assert vu.shape == (3, 2)
+        np.testing.assert_array_equal(np.asarray(vu[:, 0]), np.array([1.0, 2.0, 3.0], dtype=np.float32))
+        ds.createGroup("grp").setncattr("note", "ok")
+
     # Staged "x" and classic "a" unwritten reads also return fill-initialized data.
     xpath = tmp_path / "x_unwritten.nc"
     with compat.Dataset(xpath, "x", format="NETCDF4") as ds:
@@ -795,9 +808,18 @@ def test_compat_closed_metadata_unwritten_reads_and_0d_bounds(tmp_path: pathlib.
 
     ds_r2 = compat.Dataset(path, "r")
     v_mat = ds_r2.variables["v"]
+    grp_r = ds_r2.groups["grp"]
     assert "_FillValue" in v_mat.ncattrs()
     assert v_mat.chunking() == [2]
     ds_r2.close()
-    for fn in (v_mat.ncattrs, v_mat.chunking, v_mat.filters, v_mat.endian):
+    for fn in (v_mat.ncattrs, v_mat.chunking, v_mat.filters, v_mat.endian, ds_r2.ncattrs, grp_r.ncattrs):
         with pytest.raises(RuntimeError, match="closed"):
             fn()
+    with pytest.raises(RuntimeError, match="closed"):
+        ds_r2.createDimension("z", 2)
+    with pytest.raises(RuntimeError, match="closed"):
+        ds_r2.createGroup("g2")
+    with pytest.raises(RuntimeError, match="closed"):
+        ds_r2.createVariable("vz", "f4", ("n",))
+    with pytest.raises(RuntimeError, match="closed"):
+        grp_r.setncattr("x", 1)

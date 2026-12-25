@@ -501,17 +501,34 @@ def test_h5py_vlen_sequences_rmw_strings_enum_and_bytesio(tmp_path: pathlib.Path
 def test_h5py_compound_coercion_0d_bounds_unwritten_reads_and_compression_opts(
     tmp_path: pathlib.Path,
 ) -> None:
-    # 1. Pre-flush compression_opts returns int (not tuple) for zstd and bzip2.
+    # 1. Pre-flush compression / compression_opts parity with post-flush across codecs.
     comp_path = tmp_path / "comp_opts.h5"
     with h5py.File(comp_path, "w") as f:
         dz = f.create_dataset("z", shape=(4,), dtype="f4", chunks=(2,), compression="zstd", compression_opts=3)
         db = f.create_dataset("b", shape=(4,), dtype="f4", chunks=(2,), compression="bzip2", compression_opts=5)
-        assert dz.compression_opts == 3 and isinstance(dz.compression_opts, int)
-        assert db.compression_opts == 5 and isinstance(db.compression_opts, int)
+        dz_def = f.create_dataset("z_def", shape=(4,), dtype="f4", chunks=(2,), compression="zstd")
+        db_def = f.create_dataset("b_def", shape=(4,), dtype="f4", chunks=(2,), compression="bzip2")
+        dsz = f.create_dataset("sz", shape=(16,), dtype="f4", chunks=(16,), compression="szip", shuffle=False)
+        dbl = f.create_dataset("bl", shape=(4,), dtype="f4", chunks=(2,), compression="blosc_zstd", compression_opts=4)
+        dbl2 = f.create_dataset("bl2", shape=(4,), dtype="f4", chunks=(2,), compression="blosc2_zstd", compression_opts=2)
+        pre_meta = {
+            name: (ds.compression, ds.compression_opts)
+            for name, ds in (("z", dz), ("b", db), ("z_def", dz_def), ("b_def", db_def), ("sz", dsz), ("bl", dbl), ("bl2", dbl2))
+        }
+        assert pre_meta["z"] == ("zstd", 3) and isinstance(pre_meta["z"][1], int)
+        assert pre_meta["b"] == ("bzip2", 5) and isinstance(pre_meta["b"][1], int)
+        assert pre_meta["z_def"] == ("zstd", 5) and isinstance(pre_meta["z_def"][1], int)
+        assert pre_meta["b_def"] == ("bzip2", 5) and isinstance(pre_meta["b_def"][1], int)
+        assert pre_meta["sz"] == ("szip", (40, 16, 32, 16))
+        assert pre_meta["bl"][0] == "blosc"
+        assert pre_meta["bl2"][0] == "blosc2"
         f.flush()
     with h5py.File(comp_path, "r") as f:
-        assert f["z"].compression_opts == 3 and isinstance(f["z"].compression_opts, int)
-        assert f["b"].compression_opts == 5 and isinstance(f["b"].compression_opts, int)
+        for name, pre_val in pre_meta.items():
+            assert (f[name].compression, f[name].compression_opts) == pre_val
+        assert isinstance(f["z"].compression_opts, int)
+        assert isinstance(f["z_def"].compression_opts, int)
+        assert isinstance(f["b_def"].compression_opts, int)
 
     # 2. Reading unwritten newly-created datasets in w/x/a modes returns fill/zero data.
     for mode, fname in (("w", "unwritten_w.h5"), ("x", "unwritten_x.h5"), ("a", "unwritten_a.h5")):
