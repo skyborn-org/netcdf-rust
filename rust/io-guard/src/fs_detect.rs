@@ -471,6 +471,63 @@ pub fn parse_windows_seek_penalty(incurs_seek_penalty: u8) -> StorageMedium {
     }
 }
 
+/// Parse a Windows `VOLUME_DISK_EXTENTS` output buffer into its backing
+/// `DISK_EXTENT.DiskNumber` entries.
+///
+/// Validates the 8-byte `VOLUME_DISK_EXTENTS` header (`NumberOfDiskExtents` at
+/// byte offset 0 plus 4 bytes of `LARGE_INTEGER` alignment padding) and each
+/// 24-byte `DISK_EXTENT` record without relying on target-specific C struct
+/// alignment, returning `None` if `buf` is truncated or `NumberOfDiskExtents`
+/// overflows the buffer bounds.
+pub fn parse_windows_volume_disk_extents(buf: &[u8]) -> Option<Vec<u32>> {
+    const HEADER_SIZE: usize = 8;
+    const DISK_EXTENT_SIZE: usize = 24;
+
+    if buf.len() < HEADER_SIZE {
+        return None;
+    }
+    let count_bytes: [u8; 4] = buf.get(..4)?.try_into().ok()?;
+    let count = usize::try_from(u32::from_le_bytes(count_bytes)).ok()?;
+    let extents_bytes = count.checked_mul(DISK_EXTENT_SIZE)?;
+    let required_len = HEADER_SIZE.checked_add(extents_bytes)?;
+    let extent_slice = buf.get(HEADER_SIZE..required_len)?;
+
+    let mut disk_numbers = Vec::with_capacity(count);
+    for chunk in extent_slice.as_chunks::<DISK_EXTENT_SIZE>().0 {
+        let disk_bytes: [u8; 4] = chunk.get(..4)?.try_into().ok()?;
+        disk_numbers.push(u32::from_le_bytes(disk_bytes));
+    }
+    Some(disk_numbers)
+}
+
+/// Conservatively aggregate per-extent [`StorageMedium`] results for a
+/// multi-extent Windows volume.
+///
+/// Returns [`StorageMedium::Rotational`] if any extent incurs seek penalty,
+/// [`StorageMedium::SolidState`] when `media` is non-empty and all extents are
+/// solid-state, and [`StorageMedium::Unknown`] when `media` is empty or any
+/// extent failed or reported unknown/offline without a rotational extent.
+pub fn aggregate_windows_extent_media(media: &[StorageMedium]) -> StorageMedium {
+    if media.is_empty() {
+        return StorageMedium::Unknown;
+    }
+    let mut all_solid_state = true;
+    for &medium in media {
+        match medium {
+            StorageMedium::Rotational => return StorageMedium::Rotational,
+            StorageMedium::SolidState => {}
+            StorageMedium::TapeOrOffline | StorageMedium::Unknown => {
+                all_solid_state = false;
+            }
+        }
+    }
+    if all_solid_state {
+        StorageMedium::SolidState
+    } else {
+        StorageMedium::Unknown
+    }
+}
+
 fn read_sysfs_direct_medium(dev_dir: &Path) -> StorageMedium {
     for candidate in sysfs_rotational_candidates(dev_dir).into_iter().flatten() {
         if let Ok(raw) = std::fs::read_to_string(candidate) {
@@ -1227,18 +1284,29 @@ fn detect_windows_storage_medium(
 }
 
 #[cfg(target_os = "windows")]
-fn probe_windows_volume_seek_penalty(device_path: &str) -> StorageMedium {
+mod win_storage {
     use core::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
+
+    use super::{
+        aggregate_windows_extent_media, parse_windows_seek_penalty,
+        parse_windows_volume_disk_extents, StorageMedium,
+    };
 
     const FILE_SHARE_READ: u32 = 0x0000_0001;
     const FILE_SHARE_WRITE: u32 = 0x0000_0002;
     const OPEN_EXISTING: u32 = 3;
     const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+    const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
     const STORAGE_DEVICE_SEEK_PENALTY_PROPERTY: u32 = 7;
     const PROPERTY_STANDARD_QUERY: u32 = 0;
     const MIN_SEEK_PENALTY_BYTES: usize = 9;
-    let invalid_handle = std::ptr::without_provenance_mut::<c_void>(usize::MAX);
+    const WIN_ERROR_MORE_DATA: i32 = 234;
+    const INITIAL_DISK_EXTENTS_BUF_BYTES: usize = 256;
+    const MAX_DISK_EXTENTS_BUF_BYTES: usize = 64 * 1024;
+    const MAX_DISK_EXTENTS_ATTEMPTS: usize = 10;
+    const VOLUME_DISK_EXTENTS_HEADER_BYTES: usize = 8;
+    const DISK_EXTENT_BYTES: usize = 24;
 
     #[repr(C)]
     struct StoragePropertyQuery {
@@ -1280,6 +1348,7 @@ fn probe_windows_volume_seek_penalty(device_path: &str) -> StorageMedium {
     }
 
     struct OwnedHandle(*mut c_void);
+
     impl Drop for OwnedHandle {
         fn drop(&mut self) {
             if !self.0.is_null() && self.0 != std::ptr::without_provenance_mut::<c_void>(usize::MAX)
@@ -1292,59 +1361,162 @@ fn probe_windows_volume_seek_penalty(device_path: &str) -> StorageMedium {
         }
     }
 
-    let mut wide: Vec<u16> = std::ffi::OsStr::new(device_path).encode_wide().collect();
-    wide.push(0);
-    // SAFETY: `wide` is NUL-terminated UTF-16 and `dw_desired_access = 0` performs metadata-only open.
-    let raw_handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            std::ptr::null_mut(),
-            OPEN_EXISTING,
-            0,
-            std::ptr::null_mut(),
-        )
-    };
-    if raw_handle.is_null() || raw_handle == invalid_handle {
-        return StorageMedium::Unknown;
+    fn open_device_zero_access(device_path: &str) -> Option<OwnedHandle> {
+        let invalid_handle = std::ptr::without_provenance_mut::<c_void>(usize::MAX);
+        let mut wide: Vec<u16> = std::ffi::OsStr::new(device_path).encode_wide().collect();
+        wide.push(0);
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `dw_desired_access = 0` performs
+        // a zero-privilege metadata-only device open.
+        let raw_handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if raw_handle.is_null() || raw_handle == invalid_handle {
+            return None;
+        }
+        Some(OwnedHandle(raw_handle))
     }
-    let handle = OwnedHandle(raw_handle);
 
-    let query = StoragePropertyQuery {
-        property_id: STORAGE_DEVICE_SEEK_PENALTY_PROPERTY,
-        query_type: PROPERTY_STANDARD_QUERY,
-        additional_parameters: [0],
-    };
-    let mut desc = DeviceSeekPenaltyDescriptor::default();
-    let mut bytes_returned: u32 = 0;
-    let Ok(in_len) = u32::try_from(std::mem::size_of::<StoragePropertyQuery>()) else {
-        return StorageMedium::Unknown;
-    };
-    let Ok(out_len) = u32::try_from(std::mem::size_of::<DeviceSeekPenaltyDescriptor>()) else {
-        return StorageMedium::Unknown;
-    };
-    // SAFETY: `handle.0` is an open volume handle; `query` and `desc` match the declared byte sizes.
-    let ok = unsafe {
-        DeviceIoControl(
-            handle.0,
-            IOCTL_STORAGE_QUERY_PROPERTY,
-            std::ptr::from_ref(&query).cast::<c_void>(),
-            in_len,
-            std::ptr::from_mut(&mut desc).cast::<c_void>(),
-            out_len,
-            &mut bytes_returned,
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0
-        || usize::try_from(bytes_returned)
-            .ok()
-            .is_none_or(|n| n < MIN_SEEK_PENALTY_BYTES)
-    {
-        return StorageMedium::Unknown;
+    fn query_handle_seek_penalty(handle: &OwnedHandle) -> Option<StorageMedium> {
+        let query = StoragePropertyQuery {
+            property_id: STORAGE_DEVICE_SEEK_PENALTY_PROPERTY,
+            query_type: PROPERTY_STANDARD_QUERY,
+            additional_parameters: [0],
+        };
+        let mut desc = DeviceSeekPenaltyDescriptor::default();
+        let mut bytes_returned: u32 = 0;
+        let in_len = u32::try_from(std::mem::size_of::<StoragePropertyQuery>()).ok()?;
+        let out_len = u32::try_from(std::mem::size_of::<DeviceSeekPenaltyDescriptor>()).ok()?;
+        // SAFETY: `handle.0` is an open Win32 device handle; `query` and `desc` are
+        // `#[repr(C)]` buffers matching their declared byte sizes, and `bytes_returned`
+        // is a valid writable `u32`.
+        let ok = unsafe {
+            DeviceIoControl(
+                handle.0,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                std::ptr::from_ref(&query).cast::<c_void>(),
+                in_len,
+                std::ptr::from_mut(&mut desc).cast::<c_void>(),
+                out_len,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0
+            || usize::try_from(bytes_returned)
+                .ok()
+                .is_none_or(|n| n < MIN_SEEK_PENALTY_BYTES)
+        {
+            return None;
+        }
+        Some(parse_windows_seek_penalty(desc.incurs_seek_penalty))
     }
-    parse_windows_seek_penalty(desc.incurs_seek_penalty)
+
+    fn query_volume_disk_extents(handle: &OwnedHandle) -> Option<Vec<u32>> {
+        let mut buf_bytes = INITIAL_DISK_EXTENTS_BUF_BYTES;
+        for _ in 0..MAX_DISK_EXTENTS_ATTEMPTS {
+            let word_count = buf_bytes.div_ceil(std::mem::size_of::<u64>());
+            // Use `Vec<u64>` so the output buffer is guaranteed 8-byte aligned for
+            // `VOLUME_DISK_EXTENTS` (`LARGE_INTEGER` members) without packed/UB reads.
+            let mut words = vec![0u64; word_count];
+            let byte_cap = words.len().checked_mul(std::mem::size_of::<u64>())?;
+            let out_len = u32::try_from(byte_cap).ok()?;
+            let mut bytes_returned: u32 = 0;
+            // SAFETY: `handle.0` is an open Win32 volume handle; `words` provides an
+            // 8-byte-aligned writable buffer of `out_len` bytes, and `bytes_returned`
+            // is a valid writable `u32`.
+            let ok = unsafe {
+                DeviceIoControl(
+                    handle.0,
+                    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                    std::ptr::null(),
+                    0,
+                    words.as_mut_ptr().cast::<c_void>(),
+                    out_len,
+                    &mut bytes_returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok != 0 {
+                let returned = usize::try_from(bytes_returned).ok()?;
+                if returned > byte_cap {
+                    return None;
+                }
+                let word_len = returned.div_ceil(std::mem::size_of::<u64>());
+                let mut raw = Vec::with_capacity(returned);
+                for word in words.iter().take(word_len) {
+                    raw.extend_from_slice(&word.to_ne_bytes());
+                }
+                raw.truncate(returned);
+                return parse_windows_volume_disk_extents(&raw);
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(WIN_ERROR_MORE_DATA) {
+                return None;
+            }
+            if buf_bytes >= MAX_DISK_EXTENTS_BUF_BYTES {
+                return None;
+            }
+            let header_bytes = words.first()?.to_ne_bytes();
+            let count_bytes: [u8; 4] = header_bytes.get(..4)?.try_into().ok()?;
+            let hinted_count = usize::try_from(u32::from_le_bytes(count_bytes)).ok()?;
+            let hinted_bytes = hinted_count
+                .checked_mul(DISK_EXTENT_BYTES)
+                .and_then(|n| n.checked_add(VOLUME_DISK_EXTENTS_HEADER_BYTES));
+            let doubled = buf_bytes.saturating_mul(2);
+            let next_bytes = hinted_bytes
+                .map_or(doubled, |hint| hint.max(doubled))
+                .min(MAX_DISK_EXTENTS_BUF_BYTES);
+            if next_bytes <= buf_bytes {
+                return None;
+            }
+            buf_bytes = next_bytes;
+        }
+        None
+    }
+
+    pub(super) fn probe_volume_seek_penalty(device_path: &str) -> StorageMedium {
+        let Some(volume_handle) = open_device_zero_access(device_path) else {
+            return StorageMedium::Unknown;
+        };
+        if let Some(medium) = query_handle_seek_penalty(&volume_handle) {
+            return medium;
+        }
+        let Some(disk_numbers) = query_volume_disk_extents(&volume_handle) else {
+            return StorageMedium::Unknown;
+        };
+        if disk_numbers.is_empty() {
+            return StorageMedium::Unknown;
+        }
+        let mut seen_disks = Vec::with_capacity(disk_numbers.len());
+        let mut extent_media = Vec::with_capacity(disk_numbers.len());
+        for disk_number in disk_numbers {
+            if seen_disks.contains(&disk_number) {
+                continue;
+            }
+            seen_disks.push(disk_number);
+            let drive_path = format!(r"\\.\PhysicalDrive{disk_number}");
+            let medium = open_device_zero_access(&drive_path)
+                .and_then(|drive_handle| query_handle_seek_penalty(&drive_handle))
+                .unwrap_or(StorageMedium::Unknown);
+            if medium == StorageMedium::Rotational {
+                return StorageMedium::Rotational;
+            }
+            extent_media.push(medium);
+        }
+        aggregate_windows_extent_media(&extent_media)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn probe_windows_volume_seek_penalty(device_path: &str) -> StorageMedium {
+    win_storage::probe_volume_seek_penalty(device_path)
 }
 
 #[cfg(target_os = "windows")]
@@ -1735,6 +1907,103 @@ mod tests {
         assert_eq!(windows_volume_device_path(r"\\server\share"), None);
         assert_eq!(parse_windows_seek_penalty(0), StorageMedium::SolidState);
         assert_eq!(parse_windows_seek_penalty(1), StorageMedium::Rotational);
+    }
+
+    fn encode_volume_disk_extents(count_header: u32, disk_numbers: &[u32]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(8 + disk_numbers.len() * 24);
+        buf.extend_from_slice(&count_header.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        for (idx, &disk_num) in disk_numbers.iter().enumerate() {
+            buf.extend_from_slice(&disk_num.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            let offset = i64::try_from(idx).unwrap_or(0) * 1_048_576;
+            buf.extend_from_slice(&offset.to_le_bytes());
+            buf.extend_from_slice(&1_048_576_i64.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn windows_volume_disk_extents_parsing_handles_valid_truncated_and_overflow_buffers() {
+        // Single extent (typical USB external disk or single-disk volume).
+        let single = encode_volume_disk_extents(1, &[4]);
+        assert_eq!(single.len(), 32);
+        assert_eq!(parse_windows_volume_disk_extents(&single), Some(vec![4]));
+
+        // Multi-extent spanned/striped volume with oversized trailing buffer bytes.
+        let mut multi = encode_volume_disk_extents(3, &[0, 2, 7]);
+        multi.extend_from_slice(&[0xAA; 16]);
+        assert_eq!(
+            parse_windows_volume_disk_extents(&multi),
+            Some(vec![0, 2, 7])
+        );
+
+        // Zero extents with valid 8-byte header yields empty vector.
+        let empty = encode_volume_disk_extents(0, &[]);
+        assert_eq!(parse_windows_volume_disk_extents(&empty), Some(Vec::new()));
+
+        // Truncated header (< 8 bytes) returns None.
+        for len in 0..8 {
+            assert_eq!(parse_windows_volume_disk_extents(&empty[..len]), None);
+        }
+
+        // Truncated extent record returns None rather than partially parsing.
+        let two_claim_one_present = encode_volume_disk_extents(2, &[1]);
+        assert_eq!(
+            parse_windows_volume_disk_extents(&two_claim_one_present),
+            None
+        );
+        assert_eq!(parse_windows_volume_disk_extents(&single[..31]), None);
+
+        // Overflowing / malformed extent counts return None without allocating.
+        let overflow_max = encode_volume_disk_extents(u32::MAX, &[0]);
+        assert_eq!(parse_windows_volume_disk_extents(&overflow_max), None);
+        let overflow_large = encode_volume_disk_extents(0x1000_0000, &[0]);
+        assert_eq!(parse_windows_volume_disk_extents(&overflow_large), None);
+    }
+
+    #[test]
+    fn windows_extent_medium_aggregation_is_conservative() {
+        assert_eq!(aggregate_windows_extent_media(&[]), StorageMedium::Unknown);
+        assert_eq!(
+            aggregate_windows_extent_media(&[StorageMedium::SolidState]),
+            StorageMedium::SolidState
+        );
+        assert_eq!(
+            aggregate_windows_extent_media(&[StorageMedium::SolidState, StorageMedium::SolidState]),
+            StorageMedium::SolidState
+        );
+        assert_eq!(
+            aggregate_windows_extent_media(&[StorageMedium::Rotational]),
+            StorageMedium::Rotational
+        );
+        assert_eq!(
+            aggregate_windows_extent_media(&[StorageMedium::SolidState, StorageMedium::Rotational]),
+            StorageMedium::Rotational
+        );
+        assert_eq!(
+            aggregate_windows_extent_media(&[StorageMedium::Rotational, StorageMedium::SolidState]),
+            StorageMedium::Rotational
+        );
+        assert_eq!(
+            aggregate_windows_extent_media(&[StorageMedium::Unknown, StorageMedium::Rotational]),
+            StorageMedium::Rotational
+        );
+        assert_eq!(
+            aggregate_windows_extent_media(&[StorageMedium::SolidState, StorageMedium::Unknown]),
+            StorageMedium::Unknown
+        );
+        assert_eq!(
+            aggregate_windows_extent_media(&[StorageMedium::Unknown]),
+            StorageMedium::Unknown
+        );
+        assert_eq!(
+            aggregate_windows_extent_media(&[
+                StorageMedium::SolidState,
+                StorageMedium::TapeOrOffline
+            ]),
+            StorageMedium::Unknown
+        );
     }
 
     #[cfg(unix)]
