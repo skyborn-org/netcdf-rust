@@ -65,7 +65,9 @@ _FILTER_ID_TO_NAME: dict[int, str] = {
     32001: "blosc",
     32004: "lz4",
     32008: "bitshuffle",
+    32011: "fcidecomp",
     32015: "zstd",
+    32018: "fcidecomp",
     32026: "blosc2",
 }
 
@@ -73,6 +75,7 @@ _COMPRESSION_NAME_MAP: dict[str, str] = {
     "gzip": "deflate",
     "zlib": "deflate",
     "deflate": "deflate",
+    "lzf": "lzf",
     "szip": "szip",
     "bzip2": "bzip2",
     "zstd": "zstd",
@@ -418,6 +421,8 @@ def _normalize_h5_compression(
             return None, "bzip2", lvl, True
         if compression == 32004:
             return None, "lz4", None, False
+        if compression == 32000:
+            return None, "lzf", None, True
         raise ValueError(f"unsupported numeric HDF5 compression filter id {compression}")
     key = str(compression).strip().lower()
     if key in {"", "none"}:
