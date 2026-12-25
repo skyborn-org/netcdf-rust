@@ -2677,6 +2677,24 @@ impl NcFileHandle {
         batch_manifest::manifest_to_py_dict(py, &manifest, None)
     }
 
+    #[pyo3(signature = (name, *, group_path=None, chunk_coords=None, include_bytes=true))]
+    fn read_raw_chunks<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        group_path: Option<&str>,
+        chunk_coords: Option<Vec<Vec<u64>>>,
+        include_bytes: bool,
+    ) -> PyResult<Py<PyDict>> {
+        let full_path = qualify_var_path(group_path.unwrap_or(""), name);
+        let file_cloned = Arc::clone(&self.file);
+        let batch = detach_serial(py, move || {
+            file_cloned.read_raw_chunks(&full_path, chunk_coords.as_deref(), include_bytes)
+        })
+        .map_err(nc_err_to_py)?;
+        batch_manifest::raw_chunk_batch_to_py_dict(py, &batch, include_bytes)
+    }
+
     fn all_variable_manifests<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
         let file_cloned = Arc::clone(&self.file);
         let entries = detach_serial(py, move || file_cloned.all_variable_manifests())

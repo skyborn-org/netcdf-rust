@@ -341,6 +341,42 @@ impl ChunkManifest {
     pub fn zarr_codecs(&self) -> Result<ZarrFilterMapping> {
         map_filters_to_zarr(&self.filters, self.element_size)
     }
+
+    /// Validate requested grid coordinates against `chunk_grid_shape` and filter
+    /// `self.chunks` to matching allocated entries in request order.
+    #[inline(never)]
+    pub fn filter_chunks_by_coords(&mut self, requested: &[Vec<u64>]) -> Result<()> {
+        let ndim = self.chunk_grid_shape.len();
+        for coord in requested {
+            if coord.len() != ndim {
+                return Err(Error::InvalidData(format!(
+                    "dataset '{}' expected {ndim} chunk coordinate(s), got {}",
+                    self.dataset_name,
+                    coord.len()
+                )));
+            }
+            for (dim, (&c, &extent)) in coord.iter().zip(&self.chunk_grid_shape).enumerate() {
+                if c >= extent {
+                    return Err(Error::SliceOutOfBounds {
+                        dim,
+                        index: c,
+                        size: extent,
+                    });
+                }
+            }
+        }
+        let filtered: Vec<ManifestChunk> = requested
+            .iter()
+            .filter_map(|coord| {
+                self.chunks
+                    .binary_search_by(|mc| mc.chunk_coords.as_slice().cmp(coord.as_slice()))
+                    .ok()
+                    .map(|idx| self.chunks[idx].clone())
+            })
+            .collect();
+        self.chunks = filtered;
+        Ok(())
+    }
 }
 
 /// Extract the primary numeric byte order of `datatype`, if applicable.

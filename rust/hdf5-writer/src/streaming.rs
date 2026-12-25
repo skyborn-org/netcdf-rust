@@ -229,6 +229,25 @@ struct PartialChunkBuffer {
     has_overlap: bool,
 }
 
+trait WriteSeek: Write + Seek {}
+impl<W: Write + Seek> WriteSeek for W {}
+
+struct StreamingHdf5Init {
+    root_address: u64,
+    cursor: u64,
+    heap_address: u64,
+    heap_collection_offsets: Vec<u64>,
+    datasets: Vec<StreamingDatasetState>,
+    name_to_id: BTreeMap<String, StreamingDatasetId>,
+    alignment: Option<AlignmentHint>,
+    file_space: FileSpaceStrategy,
+    sb_extension: Option<(u64, Vec<u8>)>,
+    track_creation_order: bool,
+    archival_profile: Option<crate::ArchivalProfile>,
+    dense_storage: Option<DenseStorageConfig>,
+    chunk_index_format: ChunkIndexFormat,
+}
+
 /// Out-of-core HDF5 writer that streams chunks straight to `W` without holding
 /// complete datasets in memory.
 pub struct StreamingHdf5Writer<W: Write + Seek> {
@@ -341,680 +360,710 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         options: WriteOptions,
         guards: Option<WriterGuards>,
     ) -> Result<Self> {
-        if options.variant != Hdf5Variant::Modern {
-            return Err(Error::UnsupportedFeature(format!(
-                "unsupported HDF5 variant {:?}",
-                options.variant
+        let init = create_streaming_hdf5_init(
+            &mut sink,
+            datasets,
+            root_attributes,
+            group_attributes,
+            explicit_groups,
+            options,
+        )?;
+        Ok(Self {
+            sink,
+            root_address: init.root_address,
+            cursor: init.cursor,
+            heap_address: init.heap_address,
+            heap_collection_offsets: init.heap_collection_offsets,
+            datasets: init.datasets,
+            name_to_id: init.name_to_id,
+            alignment: init.alignment,
+            file_space: init.file_space,
+            sb_extension: init.sb_extension,
+            track_creation_order: init.track_creation_order,
+            archival_profile: init.archival_profile,
+            dense_storage: init.dense_storage,
+            chunk_index_format: init.chunk_index_format,
+            guards,
+            batch_config: CompressionBatchConfig::default(),
+        })
+    }
+}
+
+#[inline(never)]
+fn create_streaming_hdf5_init(
+    sink: &mut dyn WriteSeek,
+    datasets: Vec<StreamingDatasetDef>,
+    root_attributes: Vec<AttributeBuilder>,
+    group_attributes: Vec<GroupAttributeBuilder>,
+    explicit_groups: Vec<String>,
+    options: WriteOptions,
+) -> Result<StreamingHdf5Init> {
+    if options.variant != Hdf5Variant::Modern {
+        return Err(Error::UnsupportedFeature(format!(
+            "unsupported HDF5 variant {:?}",
+            options.variant
+        )));
+    }
+    if let Some(hint) = options.alignment {
+        hint.validate()?;
+    }
+    options.file_space.validate()?;
+    if let Some(profile) = options.archival_profile.as_ref() {
+        profile.validate_streaming(&datasets, &options)?;
+    }
+    let active_alignment = options.alignment.filter(AlignmentHint::is_active);
+    let sb_extension = match options.file_space.page_size() {
+        Some(page_size) => {
+            let ext_addr = align_u64(SUPERBLOCK_V2_SIZE as u64, 8);
+            let ext_bytes = file_space::encode_superblock_extension(page_size)?;
+            Some((ext_addr, ext_bytes))
+        }
+        None => None,
+    };
+    let track_order = options.track_creation_order;
+    let dense_storage = options.dense_storage;
+    let chunk_index_format = options.chunk_index_format;
+    let base_ext_params = options.ext_array_params;
+
+    let mut names = BTreeSet::new();
+    let mut group_paths = BTreeSet::new();
+    for dataset in &datasets {
+        dataset.validate()?;
+        if let PlannedLayout::Chunked { ref chunk_shape } = dataset.layout {
+            let has_unlimited = dataset
+                .max_shape
+                .as_ref()
+                .is_some_and(|m| m.contains(&UNLIMITED));
+            match chunk_index_format {
+                ChunkIndexFormat::V4Implicit | ChunkIndexFormat::V5Implicit => {
+                    return Err(Error::UnsupportedFeature(format!(
+                        "streaming writer does not support {:?} chunk index for dataset '{}'",
+                        chunk_index_format, dataset.name
+                    )));
+                }
+                ChunkIndexFormat::V4FixedArray | ChunkIndexFormat::V5FixedArray
+                    if has_unlimited =>
+                {
+                    return Err(Error::UnsupportedFeature(format!(
+                        "{:?} chunk index does not support unlimited dataset '{}'",
+                        chunk_index_format, dataset.name
+                    )));
+                }
+                ChunkIndexFormat::V4SingleChunk | ChunkIndexFormat::V5SingleChunk => {
+                    let grid_count = crate::chunk_count(&dataset.shape, chunk_shape)?;
+                    if has_unlimited || grid_count > 1 {
+                        return Err(Error::UnsupportedFeature(format!(
+                            "{:?} chunk index requires a fixed single-chunk dataset for '{}'",
+                            chunk_index_format, dataset.name
+                        )));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !names.insert(dataset.name.as_str()) {
+            return Err(Error::InvalidDefinition(format!(
+                "duplicate dataset '{}'",
+                dataset.name
             )));
         }
-        if let Some(hint) = options.alignment {
-            hint.validate()?;
+        let mut parent = crate::parent_path(&dataset.name);
+        while let Some(path) = parent {
+            group_paths.insert(path.to_string());
+            parent = crate::parent_path(path);
         }
-        options.file_space.validate()?;
-        if let Some(profile) = options.archival_profile.as_ref() {
-            profile.validate_streaming(&datasets, &options)?;
+    }
+    validate_attributes(&root_attributes)?;
+    validate_group_attributes(&group_attributes)?;
+    for gp in &explicit_groups {
+        validate_name(gp)?;
+        insert_group_ancestors(&mut group_paths, gp);
+    }
+    for ga in &group_attributes {
+        insert_group_ancestors(&mut group_paths, &ga.path);
+    }
+    for dataset in &datasets {
+        if group_paths.contains(dataset.name.as_str()) {
+            return Err(Error::InvalidDefinition(format!(
+                "dataset '{}' conflicts with an implicit HDF5 group at the same path",
+                dataset.name
+            )));
         }
-        let active_alignment = options.alignment.filter(AlignmentHint::is_active);
-        let sb_extension = match options.file_space.page_size() {
-            Some(page_size) => {
-                let ext_addr = align_u64(SUPERBLOCK_V2_SIZE as u64, 8);
-                let ext_bytes = file_space::encode_superblock_extension(page_size)?;
-                Some((ext_addr, ext_bytes))
-            }
-            None => None,
-        };
-        let track_order = options.track_creation_order;
-        let dense_storage = options.dense_storage;
-        let chunk_index_format = options.chunk_index_format;
-        let base_ext_params = options.ext_array_params;
+    }
 
-        let mut names = BTreeSet::new();
-        let mut group_paths = BTreeSet::new();
-        for dataset in &datasets {
-            dataset.validate()?;
-            if let PlannedLayout::Chunked { ref chunk_shape } = dataset.layout {
-                let has_unlimited = dataset
-                    .max_shape
-                    .as_ref()
-                    .is_some_and(|m| m.contains(&UNLIMITED));
-                match chunk_index_format {
-                    ChunkIndexFormat::V4Implicit | ChunkIndexFormat::V5Implicit => {
-                        return Err(Error::UnsupportedFeature(format!(
-                            "streaming writer does not support {:?} chunk index for dataset '{}'",
-                            chunk_index_format, dataset.name
-                        )));
-                    }
-                    ChunkIndexFormat::V4FixedArray | ChunkIndexFormat::V5FixedArray
-                        if has_unlimited =>
-                    {
-                        return Err(Error::UnsupportedFeature(format!(
-                            "{:?} chunk index does not support unlimited dataset '{}'",
-                            chunk_index_format, dataset.name
-                        )));
-                    }
-                    ChunkIndexFormat::V4SingleChunk | ChunkIndexFormat::V5SingleChunk => {
-                        let grid_count = crate::chunk_count(&dataset.shape, chunk_shape)?;
-                        if has_unlimited || grid_count > 1 {
-                            return Err(Error::UnsupportedFeature(format!(
-                                "{:?} chunk index requires a fixed single-chunk dataset for '{}'",
-                                chunk_index_format, dataset.name
-                            )));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if !names.insert(dataset.name.as_str()) {
-                return Err(Error::InvalidDefinition(format!(
-                    "duplicate dataset '{}'",
-                    dataset.name
-                )));
-            }
-            let mut parent = crate::parent_path(&dataset.name);
-            while let Some(path) = parent {
-                group_paths.insert(path.to_string());
-                parent = crate::parent_path(path);
-            }
-        }
-        validate_attributes(&root_attributes)?;
-        validate_group_attributes(&group_attributes)?;
-        for gp in &explicit_groups {
-            validate_name(gp)?;
-            insert_group_ancestors(&mut group_paths, gp);
-        }
-        for ga in &group_attributes {
-            insert_group_ancestors(&mut group_paths, &ga.path);
-        }
-        for dataset in &datasets {
-            if group_paths.contains(dataset.name.as_str()) {
-                return Err(Error::InvalidDefinition(format!(
-                    "dataset '{}' conflicts with an implicit HDF5 group at the same path",
-                    dataset.name
-                )));
-            }
-        }
+    let dataset_names: Vec<&str> = datasets.iter().map(|d| d.name.as_str()).collect();
+    let groups =
+        plan_group_hierarchy_from_meta(&dataset_names, &group_attributes, &explicit_groups)?;
+    let placeholder_group_addrs = vec![0u64; groups.paths.len()];
+    let placeholder_dataset_addrs = vec![0u64; datasets.len()];
+    let placeholder_targets = object_target_addresses_from_names(
+        &dataset_names,
+        &placeholder_dataset_addrs,
+        &groups,
+        &placeholder_group_addrs,
+    );
 
-        let dataset_names: Vec<&str> = datasets.iter().map(|d| d.name.as_str()).collect();
-        let groups =
-            plan_group_hierarchy_from_meta(&dataset_names, &group_attributes, &explicit_groups)?;
-        let placeholder_group_addrs = vec![0u64; groups.paths.len()];
-        let placeholder_dataset_addrs = vec![0u64; datasets.len()];
-        let placeholder_targets = object_target_addresses_from_names(
-            &dataset_names,
-            &placeholder_dataset_addrs,
-            &groups,
-            &placeholder_group_addrs,
-        );
+    let mut placeholder_heap_objects = Vec::new();
+    let placeholder_root_attrs = plan_attribute_list(
+        root_attributes.iter(),
+        &placeholder_targets,
+        &mut placeholder_heap_objects,
+    )?;
+    let placeholder_group_attrs: Vec<_> = groups
+        .paths
+        .iter()
+        .map(|path| {
+            plan_attribute_list(
+                group_attributes
+                    .iter()
+                    .filter_map(|ga| (ga.path == *path).then_some(&ga.attribute)),
+                &placeholder_targets,
+                &mut placeholder_heap_objects,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let placeholder_ds_attrs: Vec<_> = datasets
+        .iter()
+        .map(|ds| {
+            plan_attribute_list(
+                ds.attributes.iter(),
+                &placeholder_targets,
+                &mut placeholder_heap_objects,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
 
-        let mut placeholder_heap_objects = Vec::new();
-        let placeholder_root_attrs = plan_attribute_list(
-            root_attributes.iter(),
-            &placeholder_targets,
-            &mut placeholder_heap_objects,
-        )?;
-        let placeholder_group_attrs: Vec<_> = groups
-            .paths
-            .iter()
-            .map(|path| {
-                plan_attribute_list(
-                    group_attributes
-                        .iter()
-                        .filter_map(|ga| (ga.path == *path).then_some(&ga.attribute)),
-                    &placeholder_targets,
-                    &mut placeholder_heap_objects,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let placeholder_ds_attrs: Vec<_> = datasets
-            .iter()
-            .map(|ds| {
-                plan_attribute_list(
-                    ds.attributes.iter(),
-                    &placeholder_targets,
-                    &mut placeholder_heap_objects,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
+    let (root_placeholder_hdr, root_placeholder_dense) = encode_group_header_maybe_dense(
+        &groups.root_links,
+        &placeholder_group_addrs,
+        &placeholder_dataset_addrs,
+        &[],
+        &[],
+        &placeholder_root_attrs,
+        HeapLayout::PLACEHOLDER,
+        track_order,
+        1,
+        dense_storage,
+        0,
+    )?;
+    let root_header_size = root_placeholder_hdr.len();
 
-        let (root_placeholder_hdr, root_placeholder_dense) = encode_group_header_maybe_dense(
-            &groups.root_links,
+    let mut next_addr = match &sb_extension {
+        Some((ext_addr, ext_bytes)) => align_u64(
+            checked_add_u64(
+                *ext_addr,
+                u64::try_from(ext_bytes.len()).map_err(|_| {
+                    Error::InvalidDefinition("superblock extension size overflow".into())
+                })?,
+                "superblock extension end",
+            )?,
+            8,
+        ),
+        None => align_u64(
+            u64::try_from(SUPERBLOCK_V2_SIZE)
+                .map_err(|_| Error::InvalidDefinition("superblock size overflow".into()))?,
+            8,
+        ),
+    };
+    let root_address = next_addr;
+    next_addr = align_u64(
+        checked_add_u64(
+            next_addr,
+            u64::try_from(root_header_size)
+                .map_err(|_| Error::InvalidDefinition("root header size overflow".into()))?,
+            "root header end",
+        )?,
+        8,
+    );
+
+    let mut group_addresses = Vec::with_capacity(groups.paths.len());
+    let mut group_placeholder_dense_lens = Vec::with_capacity(groups.paths.len());
+    for (links, attrs) in groups.group_links.iter().zip(&placeholder_group_attrs) {
+        group_addresses.push(next_addr);
+        let (hdr, dbytes) = encode_group_header_maybe_dense(
+            links,
             &placeholder_group_addrs,
             &placeholder_dataset_addrs,
             &[],
             &[],
-            &placeholder_root_attrs,
+            attrs,
             HeapLayout::PLACEHOLDER,
             track_order,
             1,
             dense_storage,
             0,
         )?;
-        let root_header_size = root_placeholder_hdr.len();
-
-        let mut next_addr = match &sb_extension {
-            Some((ext_addr, ext_bytes)) => align_u64(
-                checked_add_u64(
-                    *ext_addr,
-                    u64::try_from(ext_bytes.len()).map_err(|_| {
-                        Error::InvalidDefinition("superblock extension size overflow".into())
-                    })?,
-                    "superblock extension end",
-                )?,
-                8,
-            ),
-            None => align_u64(
-                u64::try_from(SUPERBLOCK_V2_SIZE)
-                    .map_err(|_| Error::InvalidDefinition("superblock size overflow".into()))?,
-                8,
-            ),
-        };
-        let root_address = next_addr;
+        group_placeholder_dense_lens.push(dbytes.len());
         next_addr = align_u64(
             checked_add_u64(
                 next_addr,
-                u64::try_from(root_header_size)
-                    .map_err(|_| Error::InvalidDefinition("root header size overflow".into()))?,
-                "root header end",
+                u64::try_from(hdr.len())
+                    .map_err(|_| Error::InvalidDefinition("group header size overflow".into()))?,
+                "group header end",
             )?,
             8,
         );
+    }
 
-        let mut group_addresses = Vec::with_capacity(groups.paths.len());
-        let mut group_placeholder_dense_lens = Vec::with_capacity(groups.paths.len());
-        for (links, attrs) in groups.group_links.iter().zip(&placeholder_group_attrs) {
-            group_addresses.push(next_addr);
-            let (hdr, dbytes) = encode_group_header_maybe_dense(
-                links,
-                &placeholder_group_addrs,
-                &placeholder_dataset_addrs,
-                &[],
-                &[],
-                attrs,
-                HeapLayout::PLACEHOLDER,
-                track_order,
-                1,
-                dense_storage,
-                0,
-            )?;
-            group_placeholder_dense_lens.push(dbytes.len());
-            next_addr = align_u64(
-                checked_add_u64(
-                    next_addr,
-                    u64::try_from(hdr.len()).map_err(|_| {
-                        Error::InvalidDefinition("group header size overflow".into())
-                    })?,
-                    "group header end",
-                )?,
-                8,
-            );
-        }
-
-        let mut ds_meta = Vec::with_capacity(datasets.len());
-        let mut header_addresses = Vec::with_capacity(datasets.len());
-        for (ds, attrs) in datasets.iter().zip(&placeholder_ds_attrs) {
-            let element_size = datatype_element_size(&ds.datatype)?;
-            let filters =
-                validate_writer_filters_raw(&ds.layout, &ds.shape, &ds.filters, element_size)?;
-            let fill_time = ds.fill_time.unwrap_or(FillTime::IfSet);
-            let alloc_time = ds.alloc_time.unwrap_or(match ds.layout {
-                PlannedLayout::Compact | PlannedLayout::Virtual(_) => AllocTime::Early,
-                PlannedLayout::Contiguous => AllocTime::Late,
-                PlannedLayout::Chunked { .. } => AllocTime::Incremental,
-            });
-            let (chunk_shape, chunk_bytes, contiguous_bytes) = match &ds.layout {
-                PlannedLayout::Chunked { chunk_shape } => {
-                    let chunk_elems = chunk_shape.iter().try_fold(1u64, |acc, &d| {
-                        checked_mul_u64(acc, d, "chunk element count")
-                    })?;
-                    let elem_u64 = u64::try_from(element_size)
-                        .map_err(|_| Error::InvalidDefinition("element size overflow".into()))?;
-                    let cbytes_u64 = checked_mul_u64(chunk_elems, elem_u64, "chunk byte length")?;
-                    if options.chunk_index_format == ChunkIndexFormat::V3BTree
-                        && u32::try_from(cbytes_u64).is_err()
-                    {
-                        return Err(Error::UnsupportedFeature(
+    let mut ds_meta = Vec::with_capacity(datasets.len());
+    let mut header_addresses = Vec::with_capacity(datasets.len());
+    for (ds, attrs) in datasets.iter().zip(&placeholder_ds_attrs) {
+        let element_size = datatype_element_size(&ds.datatype)?;
+        let filters =
+            validate_writer_filters_raw(&ds.layout, &ds.shape, &ds.filters, element_size)?;
+        let fill_time = ds.fill_time.unwrap_or(FillTime::IfSet);
+        let alloc_time = ds.alloc_time.unwrap_or(match ds.layout {
+            PlannedLayout::Compact | PlannedLayout::Virtual(_) => AllocTime::Early,
+            PlannedLayout::Contiguous => AllocTime::Late,
+            PlannedLayout::Chunked { .. } => AllocTime::Incremental,
+        });
+        let (chunk_shape, chunk_bytes, contiguous_bytes) = match &ds.layout {
+            PlannedLayout::Chunked { chunk_shape } => {
+                let chunk_elems = chunk_shape.iter().try_fold(1u64, |acc, &d| {
+                    checked_mul_u64(acc, d, "chunk element count")
+                })?;
+                let elem_u64 = u64::try_from(element_size)
+                    .map_err(|_| Error::InvalidDefinition("element size overflow".into()))?;
+                let cbytes_u64 = checked_mul_u64(chunk_elems, elem_u64, "chunk byte length")?;
+                if options.chunk_index_format == ChunkIndexFormat::V3BTree
+                    && u32::try_from(cbytes_u64).is_err()
+                {
+                    return Err(Error::UnsupportedFeature(
                             "chunk byte length exceeds the 4-byte v1 B-tree chunk index size field; use v4/v5 chunk indexing".into(),
                         ));
-                    }
-                    (
-                        Some(chunk_shape.clone()),
-                        checked_usize(cbytes_u64, "chunk byte length")?,
-                        0u64,
-                    )
                 }
-                PlannedLayout::Contiguous => {
-                    let total_bytes = expected_data_len(&ds.shape, element_size)?;
-                    let total_u64 = u64::try_from(total_bytes).map_err(|_| {
-                        Error::InvalidDefinition("contiguous byte length overflow".into())
-                    })?;
-                    (None, 0usize, total_u64)
-                }
-                PlannedLayout::Compact | PlannedLayout::Virtual(_) => {
-                    return Err(Error::UnsupportedFeature(
-                        "streaming writer does not support compact or virtual datasets".into(),
-                    ));
-                }
-            };
-            let eff_ext = match chunk_shape.as_deref() {
-                Some(cs) => layout_v4::effective_ext_params(
-                    chunk_index_format,
-                    cs,
-                    &ds.shape,
-                    &base_ext_params,
-                ),
-                None => base_ext_params,
-            };
-            let (placeholder_header, _) = encode_dataset_header_core(
-                &ds.datatype,
-                None,
-                &ds.shape,
-                ds.max_shape.as_deref(),
-                &ds.layout,
-                &filters,
-                ds.fill_value.as_deref(),
-                fill_time,
-                alloc_time,
-                contiguous_bytes,
-                &[],
-                UNDEFINED_ADDRESS,
-                None,
-                attrs,
-                HeapLayout::PLACEHOLDER,
-                track_order,
-                1,
-                chunk_index_format,
-                if !filters.is_empty()
-                    && matches!(
-                        chunk_index_format,
-                        ChunkIndexFormat::V4SingleChunk | ChunkIndexFormat::V5SingleChunk
-                    )
-                {
-                    Some(0)
-                } else {
-                    None
-                },
-                0,
-                &eff_ext,
-                dense_storage,
-                0,
-            )?;
-            let header_len = placeholder_header.len();
-            header_addresses.push(next_addr);
-            next_addr = align_u64(
-                checked_add_u64(
-                    next_addr,
-                    u64::try_from(header_len).map_err(|_| {
-                        Error::InvalidDefinition("dataset header size overflow".into())
-                    })?,
-                    "dataset header end",
-                )?,
-                8,
-            );
-            ds_meta.push((
-                element_size,
-                chunk_shape,
-                chunk_bytes,
-                filters,
-                fill_time,
-                alloc_time,
-                header_len,
-                contiguous_bytes,
-                eff_ext,
-            ));
-        }
-
-        // Resolve final targets and build the attribute global heap before data streaming.
-        let targets = object_target_addresses_from_names(
-            &dataset_names,
-            &header_addresses,
-            &groups,
-            &group_addresses,
-        );
-        let mut heap_objects = Vec::new();
-        let planned_root_attrs =
-            plan_attribute_list(root_attributes.iter(), &targets, &mut heap_objects)?;
-        let planned_group_attrs: Vec<_> = groups
-            .paths
-            .iter()
-            .map(|path| {
-                plan_attribute_list(
-                    group_attributes
-                        .iter()
-                        .filter_map(|ga| (ga.path == *path).then_some(&ga.attribute)),
-                    &targets,
-                    &mut heap_objects,
+                (
+                    Some(chunk_shape.clone()),
+                    checked_usize(cbytes_u64, "chunk byte length")?,
+                    0u64,
                 )
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let planned_ds_attrs: Vec<_> = datasets
-            .iter()
-            .map(|ds| plan_attribute_list(ds.attributes.iter(), &targets, &mut heap_objects))
-            .collect::<Result<Vec<_>>>()?;
-
-        let global_heap = encode_global_heap(&heap_objects)?;
-        let heap_address = if global_heap.bytes.is_empty() {
-            0
-        } else {
-            next_addr
-        };
-        if !global_heap.bytes.is_empty() {
-            next_addr = align_u64(
-                checked_add_u64(
-                    next_addr,
-                    u64::try_from(global_heap.bytes.len()).map_err(|_| {
-                        Error::InvalidDefinition("global heap size overflow".into())
-                    })?,
-                    "global heap end",
-                )?,
-                8,
-            );
-        }
-        let heap = global_heap.layout(heap_address);
-        let root_dense_base = next_addr;
-        if !root_placeholder_dense.is_empty() {
-            next_addr = align_u64(
-                checked_add_u64(
-                    next_addr,
-                    u64::try_from(root_placeholder_dense.len()).unwrap_or(0),
-                    "root dense end",
-                )?,
-                8,
-            );
-        }
-        let mut group_dense_bases = Vec::with_capacity(groups.paths.len());
-        for dlen in group_placeholder_dense_lens {
-            group_dense_bases.push(next_addr);
-            if dlen > 0 {
-                next_addr = align_u64(
-                    checked_add_u64(
-                        next_addr,
-                        u64::try_from(dlen).unwrap_or(0),
-                        "group dense end",
-                    )?,
-                    8,
-                );
             }
+            PlannedLayout::Contiguous => {
+                let total_bytes = expected_data_len(&ds.shape, element_size)?;
+                let total_u64 = u64::try_from(total_bytes).map_err(|_| {
+                    Error::InvalidDefinition("contiguous byte length overflow".into())
+                })?;
+                (None, 0usize, total_u64)
+            }
+            PlannedLayout::Compact | PlannedLayout::Virtual(_) => {
+                return Err(Error::UnsupportedFeature(
+                    "streaming writer does not support compact or virtual datasets".into(),
+                ));
+            }
+        };
+        let eff_ext = match chunk_shape.as_deref() {
+            Some(cs) => {
+                layout_v4::effective_ext_params(chunk_index_format, cs, &ds.shape, &base_ext_params)
+            }
+            None => base_ext_params,
+        };
+        let (placeholder_header, _) = encode_dataset_header_core(
+            &ds.datatype,
+            None,
+            &ds.shape,
+            ds.max_shape.as_deref(),
+            &ds.layout,
+            &filters,
+            ds.fill_value.as_deref(),
+            fill_time,
+            alloc_time,
+            contiguous_bytes,
+            &[],
+            UNDEFINED_ADDRESS,
+            None,
+            attrs,
+            HeapLayout::PLACEHOLDER,
+            track_order,
+            1,
+            chunk_index_format,
+            if !filters.is_empty()
+                && matches!(
+                    chunk_index_format,
+                    ChunkIndexFormat::V4SingleChunk | ChunkIndexFormat::V5SingleChunk
+                )
+            {
+                Some(0)
+            } else {
+                None
+            },
+            0,
+            &eff_ext,
+            dense_storage,
+            0,
+        )?;
+        let header_len = placeholder_header.len();
+        header_addresses.push(next_addr);
+        next_addr = align_u64(
+            checked_add_u64(
+                next_addr,
+                u64::try_from(header_len)
+                    .map_err(|_| Error::InvalidDefinition("dataset header size overflow".into()))?,
+                "dataset header end",
+            )?,
+            8,
+        );
+        ds_meta.push((
+            element_size,
+            chunk_shape,
+            chunk_bytes,
+            filters,
+            fill_time,
+            alloc_time,
+            header_len,
+            contiguous_bytes,
+            eff_ext,
+        ));
+    }
+
+    // Resolve final targets and build the attribute global heap before data streaming.
+    let targets = object_target_addresses_from_names(
+        &dataset_names,
+        &header_addresses,
+        &groups,
+        &group_addresses,
+    );
+    let mut heap_objects = Vec::new();
+    let planned_root_attrs =
+        plan_attribute_list(root_attributes.iter(), &targets, &mut heap_objects)?;
+    let planned_group_attrs: Vec<_> = groups
+        .paths
+        .iter()
+        .map(|path| {
+            plan_attribute_list(
+                group_attributes
+                    .iter()
+                    .filter_map(|ga| (ga.path == *path).then_some(&ga.attribute)),
+                &targets,
+                &mut heap_objects,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let planned_ds_attrs: Vec<_> = datasets
+        .iter()
+        .map(|ds| plan_attribute_list(ds.attributes.iter(), &targets, &mut heap_objects))
+        .collect::<Result<Vec<_>>>()?;
+
+    let global_heap = encode_global_heap(&heap_objects)?;
+    let heap_address = if global_heap.bytes.is_empty() {
+        0
+    } else {
+        next_addr
+    };
+    if !global_heap.bytes.is_empty() {
+        next_addr = align_u64(
+            checked_add_u64(
+                next_addr,
+                u64::try_from(global_heap.bytes.len())
+                    .map_err(|_| Error::InvalidDefinition("global heap size overflow".into()))?,
+                "global heap end",
+            )?,
+            8,
+        );
+    }
+    let heap = global_heap.layout(heap_address);
+    let root_dense_base = next_addr;
+    if !root_placeholder_dense.is_empty() {
+        next_addr = align_u64(
+            checked_add_u64(
+                next_addr,
+                u64::try_from(root_placeholder_dense.len()).unwrap_or(0),
+                "root dense end",
+            )?,
+            8,
+        );
+    }
+    let mut group_dense_bases = Vec::with_capacity(groups.paths.len());
+    for dlen in group_placeholder_dense_lens {
+        group_dense_bases.push(next_addr);
+        if dlen > 0 {
+            next_addr = align_u64(
+                checked_add_u64(
+                    next_addr,
+                    u64::try_from(dlen).unwrap_or(0),
+                    "group dense end",
+                )?,
+                8,
+            );
         }
-        let mut ds_dense_bases = Vec::with_capacity(datasets.len());
-        for attrs in &planned_ds_attrs {
-            let base = next_addr;
-            ds_dense_bases.push(base);
-            if let Some(cfg) = dense_storage {
-                if attrs.len() > cfg.max_compact_attrs {
-                    let (_, dbytes) = build_dense_attrs_for_object(
-                        attrs,
-                        HeapLayout::PLACEHOLDER,
-                        track_order,
-                        cfg,
-                        base,
-                    )?;
-                    if !dbytes.is_empty() {
-                        next_addr = align_u64(
-                            checked_add_u64(
-                                next_addr,
-                                u64::try_from(dbytes.len()).unwrap_or(0),
-                                "dataset dense end",
-                            )?,
-                            8,
-                        );
-                    }
+    }
+    let mut ds_dense_bases = Vec::with_capacity(datasets.len());
+    for attrs in &planned_ds_attrs {
+        let base = next_addr;
+        ds_dense_bases.push(base);
+        if let Some(cfg) = dense_storage {
+            if attrs.len() > cfg.max_compact_attrs {
+                let (_, dbytes) = build_dense_attrs_for_object(
+                    attrs,
+                    HeapLayout::PLACEHOLDER,
+                    track_order,
+                    cfg,
+                    base,
+                )?;
+                if !dbytes.is_empty() {
+                    next_addr = align_u64(
+                        checked_add_u64(
+                            next_addr,
+                            u64::try_from(dbytes.len()).unwrap_or(0),
+                            "dataset dense end",
+                        )?,
+                        8,
+                    );
                 }
             }
         }
-        let mut dense_blobs: Vec<(u64, Vec<u8>)> = Vec::new();
+    }
+    let mut dense_blobs: Vec<(u64, Vec<u8>)> = Vec::new();
 
-        // Emit superblock placeholder, root header, group headers, dataset headers, and heap.
-        sink.seek(SeekFrom::Start(0))?;
-        let mut written = 0u64;
-        let sb_placeholder = [0u8; SUPERBLOCK_V2_SIZE];
-        sink.write_all(&sb_placeholder)?;
-        written += u64::try_from(sb_placeholder.len())
-            .map_err(|_| Error::InvalidDefinition("superblock size overflow".into()))?;
+    // Emit superblock placeholder, root header, group headers, dataset headers, and heap.
+    sink.seek(SeekFrom::Start(0))?;
+    let mut written = 0u64;
+    let sb_placeholder = [0u8; SUPERBLOCK_V2_SIZE];
+    sink.write_all(&sb_placeholder)?;
+    written += u64::try_from(sb_placeholder.len())
+        .map_err(|_| Error::InvalidDefinition("superblock size overflow".into()))?;
 
-        if let Some((ext_addr, ext_bytes)) = &sb_extension {
-            written = pad_sink_to(&mut sink, written, *ext_addr)?;
-            sink.write_all(ext_bytes)?;
-            written = checked_add_u64(
-                written,
-                u64::try_from(ext_bytes.len()).map_err(|_| {
-                    Error::InvalidDefinition("superblock extension size overflow".into())
-                })?,
-                "superblock extension end",
-            )?;
-        }
+    if let Some((ext_addr, ext_bytes)) = &sb_extension {
+        written = pad_sink_to(sink, written, *ext_addr)?;
+        sink.write_all(ext_bytes)?;
+        written = checked_add_u64(
+            written,
+            u64::try_from(ext_bytes.len()).map_err(|_| {
+                Error::InvalidDefinition("superblock extension size overflow".into())
+            })?,
+            "superblock extension end",
+        )?;
+    }
 
-        written = pad_sink_to(&mut sink, written, root_address)?;
-        let (root_header, root_dense) = encode_group_header_maybe_dense(
-            &groups.root_links,
+    written = pad_sink_to(sink, written, root_address)?;
+    let (root_header, root_dense) = encode_group_header_maybe_dense(
+        &groups.root_links,
+        &group_addresses,
+        &header_addresses,
+        &[],
+        &[],
+        &planned_root_attrs,
+        heap,
+        track_order,
+        1,
+        dense_storage,
+        root_dense_base,
+    )?;
+    if root_header.len() != root_header_size {
+        return Err(Error::InvalidDefinition(
+            "root header size changed between planning and emission".into(),
+        ));
+    }
+    sink.write_all(&root_header)?;
+    written += u64::try_from(root_header.len())
+        .map_err(|_| Error::InvalidDefinition("root header size overflow".into()))?;
+    if !root_dense.is_empty() {
+        dense_blobs.push((root_dense_base, root_dense));
+    }
+
+    for (((links, attrs), &gaddr), &gdbase) in groups
+        .group_links
+        .iter()
+        .zip(&planned_group_attrs)
+        .zip(&group_addresses)
+        .zip(&group_dense_bases)
+    {
+        written = pad_sink_to(sink, written, gaddr)?;
+        let (header, gdense) = encode_group_header_maybe_dense(
+            links,
             &group_addresses,
             &header_addresses,
             &[],
             &[],
-            &planned_root_attrs,
+            attrs,
             heap,
             track_order,
             1,
             dense_storage,
-            root_dense_base,
+            gdbase,
         )?;
-        if root_header.len() != root_header_size {
-            return Err(Error::InvalidDefinition(
-                "root header size changed between planning and emission".into(),
-            ));
+        sink.write_all(&header)?;
+        written += u64::try_from(header.len())
+            .map_err(|_| Error::InvalidDefinition("group header size overflow".into()))?;
+        if !gdense.is_empty() {
+            dense_blobs.push((gdbase, gdense));
         }
-        sink.write_all(&root_header)?;
-        written += u64::try_from(root_header.len())
-            .map_err(|_| Error::InvalidDefinition("root header size overflow".into()))?;
-        if !root_dense.is_empty() {
-            dense_blobs.push((root_dense_base, root_dense));
-        }
-
-        for (((links, attrs), &gaddr), &gdbase) in groups
-            .group_links
-            .iter()
-            .zip(&planned_group_attrs)
-            .zip(&group_addresses)
-            .zip(&group_dense_bases)
-        {
-            written = pad_sink_to(&mut sink, written, gaddr)?;
-            let (header, gdense) = encode_group_header_maybe_dense(
-                links,
-                &group_addresses,
-                &header_addresses,
-                &[],
-                &[],
-                attrs,
-                heap,
-                track_order,
-                1,
-                dense_storage,
-                gdbase,
-            )?;
-            sink.write_all(&header)?;
-            written += u64::try_from(header.len())
-                .map_err(|_| Error::InvalidDefinition("group header size overflow".into()))?;
-            if !gdense.is_empty() {
-                dense_blobs.push((gdbase, gdense));
-            }
-        }
-
-        let mut states = Vec::with_capacity(datasets.len());
-        let mut name_to_id = BTreeMap::new();
-        // Pre-allocate contiguous storage slots right after headers (data cursor moves past them).
-        let mut data_cursor = align_metadata_end_for_strategy(
-            AlignmentHint::align_metadata_end(next_addr, options.meta_block_size)?,
-            options.file_space,
-        );
-        let mut contiguous_addrs = vec![UNDEFINED_ADDRESS; datasets.len()];
-        for (idx, meta) in ds_meta.iter().enumerate() {
-            let contiguous_bytes = meta.7;
-            if meta.1.is_none() && contiguous_bytes > 0 && !datasets[idx].unallocated {
-                data_cursor = file_space::align_and_place_allocation(
-                    data_cursor,
-                    contiguous_bytes,
-                    active_alignment,
-                    options.file_space.page_size(),
-                )?;
-                contiguous_addrs[idx] = data_cursor;
-                data_cursor = align_u64(
-                    checked_add_u64(data_cursor, contiguous_bytes, "contiguous dataset end")?,
-                    8,
-                );
-            }
-        }
-
-        for (idx, (((ds, meta), attrs), &haddr)) in datasets
-            .into_iter()
-            .zip(ds_meta)
-            .zip(planned_ds_attrs)
-            .zip(&header_addresses)
-            .enumerate()
-        {
-            let (
-                element_size,
-                chunk_shape,
-                chunk_bytes,
-                filters,
-                fill_time,
-                alloc_time,
-                header_len,
-                contiguous_bytes,
-                ext_params,
-            ) = meta;
-            let dense_base_address = ds_dense_bases[idx];
-            let contiguous_address = contiguous_addrs[idx];
-            let layout_addr = if chunk_shape.is_some() {
-                UNDEFINED_ADDRESS
-            } else {
-                contiguous_address
-            };
-            let (header, ddense) = encode_dataset_header_core(
-                &ds.datatype,
-                None,
-                &ds.shape,
-                ds.max_shape.as_deref(),
-                &ds.layout,
-                &filters,
-                ds.fill_value.as_deref(),
-                fill_time,
-                alloc_time,
-                contiguous_bytes,
-                &[],
-                layout_addr,
-                None,
-                &attrs,
-                heap,
-                track_order,
-                1,
-                chunk_index_format,
-                if !filters.is_empty()
-                    && matches!(
-                        chunk_index_format,
-                        ChunkIndexFormat::V4SingleChunk | ChunkIndexFormat::V5SingleChunk
-                    )
-                {
-                    Some(0)
-                } else {
-                    None
-                },
-                0,
-                &ext_params,
-                dense_storage,
-                dense_base_address,
-            )?;
-            if header.len() != header_len {
-                return Err(Error::InvalidDefinition(
-                    "dataset header size changed between planning and emission".into(),
-                ));
-            }
-            if !ddense.is_empty() {
-                dense_blobs.push((dense_base_address, ddense));
-            }
-            written = pad_sink_to(&mut sink, written, haddr)?;
-            sink.write_all(&header)?;
-            written += u64::try_from(header.len())
-                .map_err(|_| Error::InvalidDefinition("dataset header size overflow".into()))?;
-            name_to_id.insert(ds.name.clone(), StreamingDatasetId(idx));
-            let current_shape = ds.shape.clone();
-            states.push(StreamingDatasetState {
-                def: ds,
-                element_size,
-                chunk_shape,
-                chunk_bytes,
-                filters,
-                fill_time,
-                alloc_time,
-                current_shape,
-                header_address: haddr,
-                header_len,
-                contiguous_address,
-                contiguous_bytes,
-                planned_attributes: attrs,
-                dense_base_address,
-                ext_params,
-                chunks: BTreeMap::new(),
-                partial_chunks: BTreeMap::new(),
-            });
-        }
-
-        if !global_heap.bytes.is_empty() {
-            written = pad_sink_to(&mut sink, written, heap_address)?;
-            sink.write_all(&global_heap.bytes)?;
-            written += u64::try_from(global_heap.bytes.len())
-                .map_err(|_| Error::InvalidDefinition("global heap size overflow".into()))?;
-        }
-        for (dbase, dbytes) in dense_blobs {
-            written = pad_sink_to(&mut sink, written, dbase)?;
-            sink.write_all(&dbytes)?;
-            written += u64::try_from(dbytes.len())
-                .map_err(|_| Error::InvalidDefinition("dense metadata size overflow".into()))?;
-        }
-
-        // Prefill contiguous datasets only when FillTime::Always (or IfSet with explicit fill).
-        // Under FillTime::Never, skip the prefill write pass completely.
-        for state in &states {
-            if state.chunk_shape.is_some() || state.def.unallocated || state.contiguous_bytes == 0 {
-                continue;
-            }
-            let should_prefill = match state.fill_time {
-                FillTime::Never => false,
-                FillTime::IfSet => state.def.fill_value.is_some(),
-                FillTime::Always => true,
-            };
-            if should_prefill {
-                write_fill_region(
-                    &mut sink,
-                    state.contiguous_address,
-                    state.contiguous_bytes,
-                    state.def.fill_value.as_deref(),
-                    state.element_size,
-                )?;
-            }
-        }
-
-        let cursor = align_u64(data_cursor.max(written), 8);
-        sink.seek(SeekFrom::Start(cursor))?;
-
-        Ok(Self {
-            sink,
-            root_address,
-            cursor,
-            heap_address,
-            heap_collection_offsets: global_heap.collection_offsets,
-            datasets: states,
-            name_to_id,
-            alignment: active_alignment,
-            file_space: options.file_space,
-            sb_extension,
-            track_creation_order: track_order,
-            archival_profile: options.archival_profile,
-            dense_storage,
-            chunk_index_format,
-            guards,
-            batch_config: CompressionBatchConfig::default(),
-        })
     }
 
+    let mut states = Vec::with_capacity(datasets.len());
+    let mut name_to_id = BTreeMap::new();
+    // Pre-allocate contiguous storage slots right after headers (data cursor moves past them).
+    let mut data_cursor = align_metadata_end_for_strategy(
+        AlignmentHint::align_metadata_end(next_addr, options.meta_block_size)?,
+        options.file_space,
+    );
+    let mut contiguous_addrs = vec![UNDEFINED_ADDRESS; datasets.len()];
+    for (idx, meta) in ds_meta.iter().enumerate() {
+        let contiguous_bytes = meta.7;
+        if meta.1.is_none() && contiguous_bytes > 0 && !datasets[idx].unallocated {
+            data_cursor = file_space::align_and_place_allocation(
+                data_cursor,
+                contiguous_bytes,
+                active_alignment,
+                options.file_space.page_size(),
+            )?;
+            contiguous_addrs[idx] = data_cursor;
+            data_cursor = align_u64(
+                checked_add_u64(data_cursor, contiguous_bytes, "contiguous dataset end")?,
+                8,
+            );
+        }
+    }
+
+    for (idx, (((ds, meta), attrs), &haddr)) in datasets
+        .into_iter()
+        .zip(ds_meta)
+        .zip(planned_ds_attrs)
+        .zip(&header_addresses)
+        .enumerate()
+    {
+        let (
+            element_size,
+            chunk_shape,
+            chunk_bytes,
+            filters,
+            fill_time,
+            alloc_time,
+            header_len,
+            contiguous_bytes,
+            ext_params,
+        ) = meta;
+        let dense_base_address = ds_dense_bases[idx];
+        let contiguous_address = contiguous_addrs[idx];
+        let layout_addr = if chunk_shape.is_some() {
+            UNDEFINED_ADDRESS
+        } else {
+            contiguous_address
+        };
+        let (header, ddense) = encode_dataset_header_core(
+            &ds.datatype,
+            None,
+            &ds.shape,
+            ds.max_shape.as_deref(),
+            &ds.layout,
+            &filters,
+            ds.fill_value.as_deref(),
+            fill_time,
+            alloc_time,
+            contiguous_bytes,
+            &[],
+            layout_addr,
+            None,
+            &attrs,
+            heap,
+            track_order,
+            1,
+            chunk_index_format,
+            if !filters.is_empty()
+                && matches!(
+                    chunk_index_format,
+                    ChunkIndexFormat::V4SingleChunk | ChunkIndexFormat::V5SingleChunk
+                )
+            {
+                Some(0)
+            } else {
+                None
+            },
+            0,
+            &ext_params,
+            dense_storage,
+            dense_base_address,
+        )?;
+        if header.len() != header_len {
+            return Err(Error::InvalidDefinition(
+                "dataset header size changed between planning and emission".into(),
+            ));
+        }
+        if !ddense.is_empty() {
+            dense_blobs.push((dense_base_address, ddense));
+        }
+        written = pad_sink_to(sink, written, haddr)?;
+        sink.write_all(&header)?;
+        written += u64::try_from(header.len())
+            .map_err(|_| Error::InvalidDefinition("dataset header size overflow".into()))?;
+        name_to_id.insert(ds.name.clone(), StreamingDatasetId(idx));
+        let current_shape = ds.shape.clone();
+        states.push(StreamingDatasetState {
+            def: ds,
+            element_size,
+            chunk_shape,
+            chunk_bytes,
+            filters,
+            fill_time,
+            alloc_time,
+            current_shape,
+            header_address: haddr,
+            header_len,
+            contiguous_address,
+            contiguous_bytes,
+            planned_attributes: attrs,
+            dense_base_address,
+            ext_params,
+            chunks: BTreeMap::new(),
+            partial_chunks: BTreeMap::new(),
+        });
+    }
+
+    if !global_heap.bytes.is_empty() {
+        written = pad_sink_to(sink, written, heap_address)?;
+        sink.write_all(&global_heap.bytes)?;
+        written += u64::try_from(global_heap.bytes.len())
+            .map_err(|_| Error::InvalidDefinition("global heap size overflow".into()))?;
+    }
+    for (dbase, dbytes) in dense_blobs {
+        written = pad_sink_to(sink, written, dbase)?;
+        sink.write_all(&dbytes)?;
+        written += u64::try_from(dbytes.len())
+            .map_err(|_| Error::InvalidDefinition("dense metadata size overflow".into()))?;
+    }
+
+    // Prefill contiguous datasets only when FillTime::Always (or IfSet with explicit fill).
+    // Under FillTime::Never, skip the prefill write pass completely.
+    for state in &states {
+        if state.chunk_shape.is_some() || state.def.unallocated || state.contiguous_bytes == 0 {
+            continue;
+        }
+        let should_prefill = match state.fill_time {
+            FillTime::Never => false,
+            FillTime::IfSet => state.def.fill_value.is_some(),
+            FillTime::Always => true,
+        };
+        if should_prefill {
+            write_fill_region(
+                sink,
+                state.contiguous_address,
+                state.contiguous_bytes,
+                state.def.fill_value.as_deref(),
+                state.element_size,
+            )?;
+        }
+    }
+
+    let cursor = align_u64(data_cursor.max(written), 8);
+    sink.seek(SeekFrom::Start(cursor))?;
+
+    Ok(StreamingHdf5Init {
+        root_address,
+        cursor,
+        heap_address,
+        heap_collection_offsets: global_heap.collection_offsets,
+        datasets: states,
+        name_to_id,
+        alignment: active_alignment,
+        file_space: options.file_space,
+        sb_extension,
+        track_creation_order: track_order,
+        archival_profile: options.archival_profile,
+        dense_storage,
+        chunk_index_format,
+    })
+}
+
+impl<W: Write + Seek> StreamingHdf5Writer<W> {
     /// Active advisory write-locking mode, if opened via [`Self::create_path`].
     pub fn file_locking_mode(&self) -> FileLockingMode {
         self.guards
@@ -2138,199 +2187,21 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             self.write_chunk_refs(id, &refs)?;
         }
 
-        // Write v1 B-tree chunk indexes at EOF and patch each dataset header in place.
-        let heap = HeapLayout {
-            address: self.heap_address,
-            collection_offsets: &self.heap_collection_offsets,
-        };
-        let mut cursor = align_u64(self.cursor, 8);
-        let mut patches: Vec<(u64, usize, Vec<u8>)> = Vec::with_capacity(self.datasets.len());
-
-        for state in &self.datasets {
-            let mut single_filtered_size = None;
-            let mut single_filter_mask = 0u32;
-            let layout_address = if let Some(chunk_shape) = &state.chunk_shape {
-                if state.chunks.is_empty() {
-                    if !state.filters.is_empty()
-                        && matches!(
-                            self.chunk_index_format,
-                            ChunkIndexFormat::V4SingleChunk | ChunkIndexFormat::V5SingleChunk
-                        )
-                    {
-                        single_filtered_size = Some(0);
-                    }
-                    UNDEFINED_ADDRESS
-                } else {
-                    let is_filtered = !state.filters.is_empty();
-                    let chunk_size_len = self.chunk_index_format.chunk_size_len();
-                    let indexed = || -> Vec<IndexedChunk> {
-                        state
-                            .chunks
-                            .iter()
-                            .map(|(coords, loc)| IndexedChunk {
-                                address: loc.address,
-                                size: loc.size,
-                                filter_mask: loc.filter_mask,
-                                scaled_offsets: coords.clone(),
-                            })
-                            .collect()
-                    };
-                    let nodes = match self.chunk_index_format {
-                        ChunkIndexFormat::V3BTree => {
-                            let entries: Vec<(Vec<u64>, ChunkLocation)> =
-                                state.chunks.iter().map(|(k, &v)| (k.clone(), v)).collect();
-                            Some(encode_btree_v1_chunk_index_abs(
-                                chunk_shape,
-                                &entries,
-                                cursor,
-                            )?)
-                        }
-                        ChunkIndexFormat::V4SingleChunk | ChunkIndexFormat::V5SingleChunk => {
-                            if state.chunks.len() > 1 {
-                                return Err(Error::UnsupportedFeature(format!(
-                                    "{:?} chunk index received {} chunks for dataset '{}'",
-                                    self.chunk_index_format,
-                                    state.chunks.len(),
-                                    state.def.name
-                                )));
-                            }
-                            let Some(&loc) = state.chunks.values().next() else {
-                                return Err(Error::InvalidDefinition(
-                                    "missing single-chunk location".into(),
-                                ));
-                            };
-                            if is_filtered {
-                                single_filtered_size = Some(loc.size);
-                                single_filter_mask = loc.filter_mask;
-                            }
-                            None
-                        }
-                        ChunkIndexFormat::V4FixedArray | ChunkIndexFormat::V5FixedArray => {
-                            Some(layout_v4::encode_fixed_array_index(
-                                &indexed(),
-                                &state.current_shape,
-                                chunk_shape,
-                                is_filtered,
-                                chunk_size_len,
-                                cursor,
-                            )?)
-                        }
-                        ChunkIndexFormat::V4ExtensibleArray
-                        | ChunkIndexFormat::V5ExtensibleArray => {
-                            let (eff, bytes) = layout_v4::encode_extensible_array_index(
-                                &indexed(),
-                                &state.current_shape,
-                                chunk_shape,
-                                is_filtered,
-                                chunk_size_len,
-                                &state.ext_params,
-                                cursor,
-                            )?;
-                            if eff != state.ext_params {
-                                return Err(Error::UnsupportedFeature(format!(
-                                    "{:?} chunk count grew past initial inline block capacity ({}) for dataset '{}'; use V4BTreeV2 for streaming unlimited growth",
-                                    self.chunk_index_format,
-                                    state.ext_params.idx_blk_elmts,
-                                    state.def.name
-                                )));
-                            }
-                            Some(bytes)
-                        }
-                        ChunkIndexFormat::V4BTreeV2 | ChunkIndexFormat::V5BTreeV2 => {
-                            Some(layout_v4::encode_btree_v2_chunk_index(
-                                &indexed(),
-                                is_filtered,
-                                chunk_size_len,
-                                cursor,
-                            )?)
-                        }
-                        ChunkIndexFormat::V4Implicit | ChunkIndexFormat::V5Implicit => {
-                            return Err(Error::UnsupportedFeature(format!(
-                                "streaming writer does not support {:?} chunk index",
-                                self.chunk_index_format
-                            )));
-                        }
-                    };
-                    if let Some(nodes) = nodes {
-                        let index_addr = cursor;
-                        self.sink.seek(SeekFrom::Start(index_addr))?;
-                        self.sink.write_all(&nodes)?;
-                        cursor = align_u64(
-                            checked_add_u64(
-                                index_addr,
-                                u64::try_from(nodes.len()).map_err(|_| {
-                                    Error::InvalidDefinition("chunk index size overflow".into())
-                                })?,
-                                "chunk index end",
-                            )?,
-                            8,
-                        );
-                        index_addr
-                    } else {
-                        state
-                            .chunks
-                            .values()
-                            .next()
-                            .map_or(UNDEFINED_ADDRESS, |c| c.address)
-                    }
-                }
-            } else {
-                state.contiguous_address
-            };
-
-            let (updated_header, _) = encode_dataset_header_core(
-                &state.def.datatype,
-                None,
-                &state.current_shape,
-                state.def.max_shape.as_deref(),
-                &state.def.layout,
-                &state.filters,
-                state.def.fill_value.as_deref(),
-                state.fill_time,
-                state.alloc_time,
-                state.contiguous_bytes,
-                &[],
-                layout_address,
-                None,
-                &state.planned_attributes,
-                heap,
-                self.track_creation_order,
-                1,
-                self.chunk_index_format,
-                single_filtered_size,
-                single_filter_mask,
-                &state.ext_params,
-                self.dense_storage,
-                state.dense_base_address,
-            )?;
-            patches.push((state.header_address, state.header_len, updated_header));
-        }
-
-        for (header_address, expected_len, header) in patches {
-            if header.len() != expected_len {
-                return Err(Error::InvalidDefinition(
-                    "dataset header size changed during finalization".into(),
-                ));
-            }
-            self.sink.seek(SeekFrom::Start(header_address))?;
-            self.sink.write_all(&header)?;
-        }
-
-        let physical_len = self.sink.seek(SeekFrom::End(0))?;
-        let eof_address = align_eof_for_strategy(cursor.max(physical_len), self.file_space);
-        if physical_len < eof_address {
-            self.sink.seek(SeekFrom::Start(physical_len))?;
-            let _ = pad_sink_to(&mut self.sink, physical_len, eof_address)?;
-        }
-        let superblock = match &self.sb_extension {
-            Some((ext_addr, _)) => {
-                encode_superblock_with_version(3, 0, *ext_addr, self.root_address, eof_address)
-            }
-            None => encode_superblock_v2(self.root_address, eof_address),
-        };
-        self.sink.seek(SeekFrom::Start(0))?;
-        self.sink.write_all(&superblock)?;
-        self.sink.flush()?;
+        finalize_streaming_hdf5_metadata(
+            &mut self.sink,
+            StreamingHdf5FinalizeCtx {
+                root_address: self.root_address,
+                cursor: self.cursor,
+                heap_address: self.heap_address,
+                heap_collection_offsets: &self.heap_collection_offsets,
+                datasets: &self.datasets,
+                file_space: self.file_space,
+                sb_extension: self.sb_extension.as_ref(),
+                track_creation_order: self.track_creation_order,
+                dense_storage: self.dense_storage,
+                chunk_index_format: self.chunk_index_format,
+            },
+        )?;
         Ok(self.sink)
     }
 
@@ -2515,8 +2386,220 @@ pub(crate) fn fill_slice_in_place(buf: &mut [u8], fill_value: Option<&[u8]>, ele
     }
 }
 
-fn write_fill_region<W: Write + Seek>(
-    sink: &mut W,
+struct StreamingHdf5FinalizeCtx<'a> {
+    root_address: u64,
+    cursor: u64,
+    heap_address: u64,
+    heap_collection_offsets: &'a [u64],
+    datasets: &'a [StreamingDatasetState],
+    file_space: FileSpaceStrategy,
+    sb_extension: Option<&'a (u64, Vec<u8>)>,
+    track_creation_order: bool,
+    dense_storage: Option<DenseStorageConfig>,
+    chunk_index_format: ChunkIndexFormat,
+}
+
+#[inline(never)]
+fn finalize_streaming_hdf5_metadata(
+    sink: &mut dyn WriteSeek,
+    ctx: StreamingHdf5FinalizeCtx<'_>,
+) -> Result<()> {
+    let heap = HeapLayout {
+        address: ctx.heap_address,
+        collection_offsets: ctx.heap_collection_offsets,
+    };
+    let mut cursor = align_u64(ctx.cursor, 8);
+    let mut patches: Vec<(u64, usize, Vec<u8>)> = Vec::with_capacity(ctx.datasets.len());
+
+    for state in ctx.datasets {
+        let mut single_filtered_size = None;
+        let mut single_filter_mask = 0u32;
+        let layout_address = if let Some(chunk_shape) = &state.chunk_shape {
+            if state.chunks.is_empty() {
+                if !state.filters.is_empty()
+                    && matches!(
+                        ctx.chunk_index_format,
+                        ChunkIndexFormat::V4SingleChunk | ChunkIndexFormat::V5SingleChunk
+                    )
+                {
+                    single_filtered_size = Some(0);
+                }
+                UNDEFINED_ADDRESS
+            } else {
+                let is_filtered = !state.filters.is_empty();
+                let chunk_size_len = ctx.chunk_index_format.chunk_size_len();
+                let indexed = || -> Vec<IndexedChunk> {
+                    state
+                        .chunks
+                        .iter()
+                        .map(|(coords, loc)| IndexedChunk {
+                            address: loc.address,
+                            size: loc.size,
+                            filter_mask: loc.filter_mask,
+                            scaled_offsets: coords.clone(),
+                        })
+                        .collect()
+                };
+                let nodes = match ctx.chunk_index_format {
+                    ChunkIndexFormat::V3BTree => {
+                        let entries: Vec<(Vec<u64>, ChunkLocation)> =
+                            state.chunks.iter().map(|(k, &v)| (k.clone(), v)).collect();
+                        Some(encode_btree_v1_chunk_index_abs(
+                            chunk_shape,
+                            &entries,
+                            cursor,
+                        )?)
+                    }
+                    ChunkIndexFormat::V4SingleChunk | ChunkIndexFormat::V5SingleChunk => {
+                        if state.chunks.len() > 1 {
+                            return Err(Error::UnsupportedFeature(format!(
+                                "{:?} chunk index received {} chunks for dataset '{}'",
+                                ctx.chunk_index_format,
+                                state.chunks.len(),
+                                state.def.name
+                            )));
+                        }
+                        let Some(&loc) = state.chunks.values().next() else {
+                            return Err(Error::InvalidDefinition(
+                                "missing single-chunk location".into(),
+                            ));
+                        };
+                        if is_filtered {
+                            single_filtered_size = Some(loc.size);
+                            single_filter_mask = loc.filter_mask;
+                        }
+                        None
+                    }
+                    ChunkIndexFormat::V4FixedArray | ChunkIndexFormat::V5FixedArray => {
+                        Some(layout_v4::encode_fixed_array_index(
+                            &indexed(),
+                            &state.current_shape,
+                            chunk_shape,
+                            is_filtered,
+                            chunk_size_len,
+                            cursor,
+                        )?)
+                    }
+                    ChunkIndexFormat::V4ExtensibleArray | ChunkIndexFormat::V5ExtensibleArray => {
+                        let (eff, bytes) = layout_v4::encode_extensible_array_index(
+                            &indexed(),
+                            &state.current_shape,
+                            chunk_shape,
+                            is_filtered,
+                            chunk_size_len,
+                            &state.ext_params,
+                            cursor,
+                        )?;
+                        if eff != state.ext_params {
+                            return Err(Error::UnsupportedFeature(format!(
+                                "{:?} chunk count grew past initial inline block capacity ({}) for dataset '{}'; use V4BTreeV2 for streaming unlimited growth",
+                                ctx.chunk_index_format,
+                                state.ext_params.idx_blk_elmts,
+                                state.def.name
+                            )));
+                        }
+                        Some(bytes)
+                    }
+                    ChunkIndexFormat::V4BTreeV2 | ChunkIndexFormat::V5BTreeV2 => {
+                        Some(layout_v4::encode_btree_v2_chunk_index(
+                            &indexed(),
+                            is_filtered,
+                            chunk_size_len,
+                            cursor,
+                        )?)
+                    }
+                    ChunkIndexFormat::V4Implicit | ChunkIndexFormat::V5Implicit => {
+                        return Err(Error::UnsupportedFeature(format!(
+                            "streaming writer does not support {:?} chunk index",
+                            ctx.chunk_index_format
+                        )));
+                    }
+                };
+                if let Some(nodes) = nodes {
+                    let index_addr = cursor;
+                    sink.seek(SeekFrom::Start(index_addr))?;
+                    sink.write_all(&nodes)?;
+                    cursor = align_u64(
+                        checked_add_u64(
+                            index_addr,
+                            u64::try_from(nodes.len()).map_err(|_| {
+                                Error::InvalidDefinition("chunk index size overflow".into())
+                            })?,
+                            "chunk index end",
+                        )?,
+                        8,
+                    );
+                    index_addr
+                } else {
+                    state
+                        .chunks
+                        .values()
+                        .next()
+                        .map_or(UNDEFINED_ADDRESS, |c| c.address)
+                }
+            }
+        } else {
+            state.contiguous_address
+        };
+
+        let (updated_header, _) = encode_dataset_header_core(
+            &state.def.datatype,
+            None,
+            &state.current_shape,
+            state.def.max_shape.as_deref(),
+            &state.def.layout,
+            &state.filters,
+            state.def.fill_value.as_deref(),
+            state.fill_time,
+            state.alloc_time,
+            state.contiguous_bytes,
+            &[],
+            layout_address,
+            None,
+            &state.planned_attributes,
+            heap,
+            ctx.track_creation_order,
+            1,
+            ctx.chunk_index_format,
+            single_filtered_size,
+            single_filter_mask,
+            &state.ext_params,
+            ctx.dense_storage,
+            state.dense_base_address,
+        )?;
+        patches.push((state.header_address, state.header_len, updated_header));
+    }
+
+    for (header_address, expected_len, header) in patches {
+        if header.len() != expected_len {
+            return Err(Error::InvalidDefinition(
+                "dataset header size changed during finalization".into(),
+            ));
+        }
+        sink.seek(SeekFrom::Start(header_address))?;
+        sink.write_all(&header)?;
+    }
+
+    let physical_len = sink.seek(SeekFrom::End(0))?;
+    let eof_address = align_eof_for_strategy(cursor.max(physical_len), ctx.file_space);
+    if physical_len < eof_address {
+        sink.seek(SeekFrom::Start(physical_len))?;
+        let _ = pad_sink_to(sink, physical_len, eof_address)?;
+    }
+    let superblock = match ctx.sb_extension {
+        Some((ext_addr, _)) => {
+            encode_superblock_with_version(3, 0, *ext_addr, ctx.root_address, eof_address)
+        }
+        None => encode_superblock_v2(ctx.root_address, eof_address),
+    };
+    sink.seek(SeekFrom::Start(0))?;
+    sink.write_all(&superblock)?;
+    sink.flush()?;
+    Ok(())
+}
+
+fn write_fill_region(
+    sink: &mut dyn WriteSeek,
     address: u64,
     total_bytes: u64,
     fill_value: Option<&[u8]>,

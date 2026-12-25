@@ -435,6 +435,14 @@ class NcFileHandle:
         name: str,
         group_path: str | None = None,
     ) -> dict[str, Any]: ...
+    def read_raw_chunks(
+        self,
+        name: str,
+        *,
+        group_path: str | None = None,
+        chunk_coords: list[list[int]] | None = None,
+        include_bytes: bool = True,
+    ) -> dict[str, Any]: ...
     def all_variable_manifests(self) -> dict[str, dict[str, Any]]: ...
     def attribute_metadata(
         self,
@@ -1578,6 +1586,20 @@ def write_netcdf_bytes(
 ) -> tuple[str, bytes]: ...
 def supported_filters() -> list[dict[str, Any]]: ...
 def filter_name(id: int) -> str | None: ...
+def shared_chunk_cache_stats() -> dict[str, Any]: ...
+def configure_shared_chunk_cache(
+    *,
+    max_bytes: int | None = None,
+    max_slots: int | None = None,
+    preemption: float | None = None,
+) -> dict[str, Any]: ...
+def shared_chunk_cache_control(
+    *,
+    clear: bool = False,
+    invalidate_path: str | None = None,
+    push_budget_bytes: int | None = None,
+    pop_budget_token: int | None = None,
+) -> int: ...
 def write_netcdf_with_encoding(
     path: str,
     dims: list[tuple[str, int, bool]],
