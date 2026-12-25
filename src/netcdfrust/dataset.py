@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import os
 import sys
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -1336,6 +1336,26 @@ class NetcdfDataset:
 
         raw = self._require_open_handle().variable_manifest(name, group_path=self._group_path)
         return _to_structured_chunks(raw)
+
+    def read_raw_chunks(
+        self,
+        name: str,
+        *,
+        chunk_coords: Sequence[Sequence[int]] | None = None,
+        selections: list[tuple[bool, int, int, int]] | None = None,
+        include_bytes: bool = True,
+    ) -> Any:
+        """Read batched raw on-disk chunk metadata and optional compressed payloads."""
+        from .dlpack import read_raw_chunks as _read_raw_chunks
+
+        return _read_raw_chunks(
+            self,
+            name,
+            group=self._group_path,
+            chunk_coords=chunk_coords,
+            selections=selections,
+            include_bytes=include_bytes,
+        )
 
     def chunk_manifests(self) -> dict[str, dict[str, Any]]:
         """Return zero-data-read chunk manifests for every variable in this file."""

@@ -92,6 +92,13 @@ impl FilterRegistry {
         self.legacy_fletcher32_fallback
     }
 
+    /// Returns whether any custom (non-builtin) filter callback is registered.
+    pub fn has_custom_filters(&self) -> bool {
+        self.filters
+            .values()
+            .any(|v| matches!(v, FilterImplementation::Custom(_)))
+    }
+
     /// Sorted list of all filter IDs currently registered in this registry.
     pub fn supported_filter_ids(&self) -> Vec<u16> {
         let mut ids: Vec<u16> = self.filters.keys().copied().collect();

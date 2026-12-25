@@ -703,6 +703,19 @@ impl Nc4File {
         Ok(self.resolve_hdf5_dataset(normalized)?.chunk_manifest()?)
     }
 
+    /// Read batched raw on-disk chunk metadata and optional compressed payloads for `path`.
+    pub fn read_raw_chunks(
+        &self,
+        path: &str,
+        chunk_coords: Option<&[Vec<u64>]>,
+        include_bytes: bool,
+    ) -> Result<hdf5_reader::RawChunkBatch> {
+        let normalized = normalize_dataset_path(path)?;
+        Ok(self
+            .resolve_hdf5_dataset(normalized)?
+            .read_raw_chunks(chunk_coords, include_bytes)?)
+    }
+
     /// Extract metadata-only [`hdf5_reader::ChunkManifest`] entries for every logical variable in the file.
     pub fn chunk_manifests(&self) -> Result<Vec<(String, hdf5_reader::ChunkManifest)>> {
         if self.is_plain_hdf5 {

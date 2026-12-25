@@ -1956,11 +1956,27 @@ pub(crate) fn hidden_dimension_scale_def(
 }
 
 #[cfg(feature = "netcdf4")]
-fn init_nc4_stream<W: Write + Seek>(
-    sink: W,
-    builder: &NcFileBuilder,
-    format: NcFormat,
-) -> Result<Nc4StreamingState<W>> {
+struct PreparedNc4Stream {
+    h5_defs: Vec<StreamingDatasetDef>,
+    root_attrs: Vec<H5AttributeBuilder>,
+    group_attrs: Vec<H5GroupAttributeBuilder>,
+    groups: Vec<String>,
+    write_options: hdf5_writer::WriteOptions,
+    ds_names: Vec<String>,
+    hidden_scale_indices: Vec<(DimensionId, usize)>,
+    var_ds_indices: Vec<usize>,
+    var_dtypes: Vec<NcType>,
+    var_byte_orders: Vec<H5ByteOrder>,
+    var_dims: Vec<Vec<DimensionId>>,
+    var_chunked: Vec<bool>,
+    var_quantize: Vec<Option<QuantizedStreamVar>>,
+    dim_is_unlimited: Vec<bool>,
+    dim_extents: Vec<u64>,
+}
+
+#[cfg(feature = "netcdf4")]
+#[inline(never)]
+fn prepare_nc4_stream_plan(builder: &NcFileBuilder, format: NcFormat) -> Result<PreparedNc4Stream> {
     if let Some(profile) = builder.archival_profile() {
         profile.validate_builder(builder, format)?;
     } else if format == NcFormat::Nc4Classic {
@@ -2211,40 +2227,21 @@ fn init_nc4_stream<W: Write + Seek>(
     h5_defs.extend(cf_container_defs);
 
     let ds_names: Vec<String> = h5_defs.iter().map(|d| d.name().to_string()).collect();
-    let writer = StreamingHdf5Writer::create_with_groups(
-        sink,
-        h5_defs,
-        root_attrs,
-        group_attrs,
-        builder.groups.clone(),
-        builder.hdf5_write_options(),
-    )
-    .map_err(hdf5_error_to_unsupported)?;
-
-    // Resolve handles by dataset name so order cannot drift.
-    let mut all_ids = Vec::with_capacity(ds_names.len());
-    for name in &ds_names {
-        let id = writer.dataset_id(name).ok_or_else(|| {
-            Error::InvalidDefinition(format!("missing streaming dataset handle for '{name}'"))
-        })?;
-        all_ids.push(id);
-    }
-
-    let hidden_unlimited_scales = hidden_scale_indices
-        .into_iter()
-        .map(|(did, idx)| (did, all_ids[idx]))
-        .collect();
-    let var_ids = var_ds_indices.into_iter().map(|idx| all_ids[idx]).collect();
     let dim_is_unlimited = builder.dimensions.iter().map(|d| d.is_unlimited).collect();
     let dim_extents = builder
         .dimensions
         .iter()
         .map(|d| if d.is_unlimited { 0 } else { d.size })
         .collect();
-
-    Ok(Nc4StreamingState {
-        writer,
-        var_ids,
+    Ok(PreparedNc4Stream {
+        h5_defs,
+        root_attrs,
+        group_attrs,
+        groups: builder.groups.clone(),
+        write_options: builder.hdf5_write_options(),
+        ds_names,
+        hidden_scale_indices,
+        var_ds_indices,
         var_dtypes,
         var_byte_orders,
         var_dims,
@@ -2252,6 +2249,56 @@ fn init_nc4_stream<W: Write + Seek>(
         var_quantize,
         dim_is_unlimited,
         dim_extents,
+    })
+}
+
+#[cfg(feature = "netcdf4")]
+fn init_nc4_stream<W: Write + Seek>(
+    sink: W,
+    builder: &NcFileBuilder,
+    format: NcFormat,
+) -> Result<Nc4StreamingState<W>> {
+    let plan = prepare_nc4_stream_plan(builder, format)?;
+    let writer = StreamingHdf5Writer::create_with_groups(
+        sink,
+        plan.h5_defs,
+        plan.root_attrs,
+        plan.group_attrs,
+        plan.groups,
+        plan.write_options,
+    )
+    .map_err(hdf5_error_to_unsupported)?;
+
+    // Resolve handles by dataset name so order cannot drift.
+    let mut all_ids = Vec::with_capacity(plan.ds_names.len());
+    for name in &plan.ds_names {
+        let id = writer.dataset_id(name).ok_or_else(|| {
+            Error::InvalidDefinition(format!("missing streaming dataset handle for '{name}'"))
+        })?;
+        all_ids.push(id);
+    }
+
+    let hidden_unlimited_scales = plan
+        .hidden_scale_indices
+        .into_iter()
+        .map(|(did, idx)| (did, all_ids[idx]))
+        .collect();
+    let var_ids = plan
+        .var_ds_indices
+        .into_iter()
+        .map(|idx| all_ids[idx])
+        .collect();
+
+    Ok(Nc4StreamingState {
+        writer,
+        var_ids,
+        var_dtypes: plan.var_dtypes,
+        var_byte_orders: plan.var_byte_orders,
+        var_dims: plan.var_dims,
+        var_chunked: plan.var_chunked,
+        var_quantize: plan.var_quantize,
+        dim_is_unlimited: plan.dim_is_unlimited,
+        dim_extents: plan.dim_extents,
         hidden_unlimited_scales,
         encode_scratch: Vec::new(),
     })

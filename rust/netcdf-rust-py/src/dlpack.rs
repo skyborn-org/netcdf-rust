@@ -125,67 +125,123 @@ impl MemoryOrder {
     }
 }
 
-/// Allocation hook allowing downstream host-staging extensions to provide custom
-/// host buffers (for example, page-locked pinned memory for async device transfers).
-pub(crate) trait HostBufferAllocator {
-    fn alloc_copy<T: Copy>(&self, src: &[T]) -> Box<[T]>;
-    fn alloc_from_iter<T>(&self, iter: impl ExactSizeIterator<Item = T>) -> Box<[T]>;
+/// Scalar numeric dtype tag stored in [`TensorStorage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScalarKind {
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    I64,
+    U64,
+    F32,
+    F64,
 }
 
-/// Default pure-CPU allocator backed by the standard Rust heap allocator.
-struct StdHostAllocator;
-
-impl HostBufferAllocator for StdHostAllocator {
-    fn alloc_copy<T: Copy>(&self, src: &[T]) -> Box<[T]> {
-        src.to_vec().into_boxed_slice()
-    }
-
-    fn alloc_from_iter<T>(&self, iter: impl ExactSizeIterator<Item = T>) -> Box<[T]> {
-        iter.collect::<Vec<T>>().into_boxed_slice()
-    }
-}
-
-/// Typed contiguous backing storage for numeric tensors.
-enum TensorStorage {
-    I8(Box<[i8]>),
-    U8(Box<[u8]>),
-    I16(Box<[i16]>),
-    U16(Box<[u16]>),
-    I32(Box<[i32]>),
-    U32(Box<[u32]>),
-    I64(Box<[i64]>),
-    U64(Box<[u64]>),
-    F32(Box<[f32]>),
-    F64(Box<[f64]>),
-}
-
-macro_rules! dispatch_storage {
-    ($self:expr, $slice:ident => $body:expr) => {
-        match $self {
-            TensorStorage::I8($slice) => $body,
-            TensorStorage::U8($slice) => $body,
-            TensorStorage::I16($slice) => $body,
-            TensorStorage::U16($slice) => $body,
-            TensorStorage::I32($slice) => $body,
-            TensorStorage::U32($slice) => $body,
-            TensorStorage::I64($slice) => $body,
-            TensorStorage::U64($slice) => $body,
-            TensorStorage::F32($slice) => $body,
-            TensorStorage::F64($slice) => $body,
+impl ScalarKind {
+    fn from_nc_type(dtype: &NcType) -> PyResult<Self> {
+        match dtype {
+            NcType::Byte => Ok(Self::I8),
+            NcType::UByte | NcType::Char => Ok(Self::U8),
+            NcType::Short => Ok(Self::I16),
+            NcType::UShort => Ok(Self::U16),
+            NcType::Int => Ok(Self::I32),
+            NcType::UInt => Ok(Self::U32),
+            NcType::Int64 => Ok(Self::I64),
+            NcType::UInt64 => Ok(Self::U64),
+            NcType::Float => Ok(Self::F32),
+            NcType::Double => Ok(Self::F64),
+            other => Err(PyTypeError::new_err(format!(
+                "DLPack export does not support NetCDF dtype {other:?}"
+            ))),
         }
-    };
+    }
+
+    fn itemsize(self) -> usize {
+        match self {
+            Self::I8 | Self::U8 => 1,
+            Self::I16 | Self::U16 => 2,
+            Self::I32 | Self::U32 | Self::F32 => 4,
+            Self::I64 | Self::U64 | Self::F64 => 8,
+        }
+    }
+
+    fn dl_dtype(self) -> DLDataType {
+        let (code, bits) = match self {
+            Self::I8 => (K_DL_INT, 8),
+            Self::U8 => (K_DL_UINT, 8),
+            Self::I16 => (K_DL_INT, 16),
+            Self::U16 => (K_DL_UINT, 16),
+            Self::I32 => (K_DL_INT, 32),
+            Self::U32 => (K_DL_UINT, 32),
+            Self::I64 => (K_DL_INT, 64),
+            Self::U64 => (K_DL_UINT, 64),
+            Self::F32 => (K_DL_FLOAT, 32),
+            Self::F64 => (K_DL_FLOAT, 64),
+        };
+        DLDataType {
+            code,
+            bits,
+            lanes: 1,
+        }
+    }
+
+    fn dtype_name(self) -> &'static str {
+        match self {
+            Self::I8 => "int8",
+            Self::U8 => "uint8",
+            Self::I16 => "int16",
+            Self::U16 => "uint16",
+            Self::I32 => "int32",
+            Self::U32 => "uint32",
+            Self::I64 => "int64",
+            Self::U64 => "uint64",
+            Self::F32 => "float32",
+            Self::F64 => "float64",
+        }
+    }
+
+    fn pep3118_format(self) -> &'static CStr {
+        match self {
+            Self::I8 => c"b",
+            Self::U8 => c"B",
+            Self::I16 => c"h",
+            Self::U16 => c"H",
+            Self::I32 => c"i",
+            Self::U32 => c"I",
+            Self::I64 => c"q",
+            Self::U64 => c"Q",
+            Self::F32 => c"f",
+            Self::F64 => c"d",
+        }
+    }
 }
 
-trait StorageElement: Copy + Default + NcReadable + 'static {
-    fn wrap_storage(buf: Box<[Self]>) -> TensorStorage;
+/// Type-erased, properly aligned contiguous backing storage for numeric tensors.
+struct TensorStorage {
+    kind: ScalarKind,
+    byte_len: usize,
+    ptr: *const u8,
+    _owner: Box<dyn std::any::Any + Send + Sync>,
+}
+
+// SAFETY: `_owner` is `Send + Sync`, owns the immutable backing allocation behind
+// `ptr`, and is never mutated after construction.
+unsafe impl Send for TensorStorage {}
+// SAFETY: `_owner` is `Send + Sync`, owns the immutable backing allocation behind
+// `ptr`, and is never mutated after construction.
+unsafe impl Sync for TensorStorage {}
+
+trait StorageElement: Copy + Default + NcReadable + Send + Sync + 'static {
+    const KIND: ScalarKind;
 }
 
 macro_rules! impl_storage_element {
-    ($ty:ty, $variant:ident) => {
+    ($ty:ty, $kind:ident) => {
         impl StorageElement for $ty {
-            fn wrap_storage(buf: Box<[Self]>) -> TensorStorage {
-                TensorStorage::$variant(buf)
-            }
+            const KIND: ScalarKind = ScalarKind::$kind;
         }
     };
 }
@@ -297,32 +353,32 @@ fn prepare_strided_copy(
 }
 
 #[inline(never)]
+fn finish_c_storage(
+    c_storage: TensorStorage,
+    raw_shape: &[usize],
+    order: MemoryOrder,
+) -> PyResult<(TensorStorage, Vec<i64>, Vec<i64>)> {
+    let (shape, eff_order, elem_strides) = dlpack_shape_and_strides(raw_shape, order)?;
+    if eff_order == MemoryOrder::F && shape.len() > 1 && c_storage.byte_len > 0 {
+        let c_strides = contiguous_strides(&shape, MemoryOrder::C);
+        return c_storage.copy_with_order(&shape, &c_strides, 0, MemoryOrder::F);
+    }
+    Ok((c_storage, shape, elem_strides))
+}
+
+#[inline(never)]
 fn ndarray_to_storage<T: StorageElement>(
     arr: ArrayD<T>,
     order: MemoryOrder,
 ) -> PyResult<(TensorStorage, Vec<i64>, Vec<i64>)> {
-    let (shape, eff_order, elem_strides) = dlpack_shape_and_strides(arr.shape(), order)?;
+    let raw_shape = arr.shape().to_vec();
     let total_elems: usize = arr.len();
-    let ordered = match eff_order {
-        MemoryOrder::C => {
-            if arr.is_standard_layout() {
-                arr
-            } else {
-                arr.as_standard_layout().into_owned()
-            }
-        }
-        MemoryOrder::F => {
-            if arr.t().is_standard_layout() {
-                arr
-            } else {
-                arr.reversed_axes()
-                    .as_standard_layout()
-                    .into_owned()
-                    .reversed_axes()
-            }
-        }
+    let std_arr = if arr.is_standard_layout() {
+        arr
+    } else {
+        arr.as_standard_layout().into_owned()
     };
-    let (raw_vec, offset) = ordered.into_raw_vec_and_offset();
+    let (raw_vec, offset) = std_arr.into_raw_vec_and_offset();
     let boxed = if offset == Some(0) && raw_vec.len() == total_elems {
         raw_vec.into_boxed_slice()
     } else {
@@ -331,46 +387,60 @@ fn ndarray_to_storage<T: StorageElement>(
             .to_vec()
             .into_boxed_slice()
     };
-    Ok((T::wrap_storage(boxed), shape, elem_strides))
+    finish_c_storage(
+        TensorStorage::from_typed_boxed(T::KIND, boxed),
+        &raw_shape,
+        order,
+    )
 }
 
 #[inline(never)]
-fn copy_strided_slice<T: StorageElement>(
-    src: &[T],
+fn copy_strided_bytes(
+    src: &[u8],
+    kind: ScalarKind,
     shape: &[i64],
     src_strides: &[i64],
     elem_offset: usize,
     order: MemoryOrder,
-    alloc: &impl HostBufferAllocator,
 ) -> PyResult<(TensorStorage, Vec<i64>, Vec<i64>)> {
     let (eff_order, dst_strides, total) = prepare_strided_copy(shape, order)?;
     if total == 0 {
+        return Ok((TensorStorage::empty(kind), shape.to_vec(), dst_strides));
+    }
+    let itemsize = kind.itemsize();
+    let total_bytes = total
+        .checked_mul(itemsize)
+        .ok_or_else(|| PyValueError::new_err("tensor byte length overflows usize"))?;
+    let mut words = vec![0u64; total_bytes.div_ceil(8)].into_boxed_slice();
+    // SAFETY: `words` is uniquely owned, initialized, and has at least `total_bytes` bytes.
+    let dst =
+        unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), total_bytes) };
+    if elem_offset == 0
+        && src.len() == total_bytes
+        && check_contiguous(shape, src_strides, eff_order)
+    {
+        dst.copy_from_slice(src);
         return Ok((
-            T::wrap_storage(alloc.alloc_copy::<T>(&[])),
+            TensorStorage::from_aligned_words(kind, words, total_bytes),
             shape.to_vec(),
             dst_strides,
         ));
     }
-    if elem_offset == 0 && src.len() == total && check_contiguous(shape, src_strides, eff_order) {
-        return Ok((
-            T::wrap_storage(alloc.alloc_copy(src)),
-            shape.to_vec(),
-            dst_strides,
-        ));
-    }
-    let mut out = Vec::with_capacity(total);
+    let total_src_elems = src.len() / itemsize;
     let mut coords = vec![0i64; shape.len()];
     let rank = shape.len();
-    for _ in 0..total {
+    for out_idx in 0..total {
         let mut idx = elem_offset as i128;
         for ax in 0..rank {
             idx += i128::from(coords[ax]) * i128::from(src_strides[ax]);
         }
         let u_idx = usize::try_from(idx)
             .ok()
-            .filter(|&i| i < src.len())
+            .filter(|&i| i < total_src_elems)
             .ok_or_else(|| PyValueError::new_err("strided tensor index out of bounds"))?;
-        out.push(src[u_idx]);
+        let s_off = u_idx * itemsize;
+        let d_off = out_idx * itemsize;
+        dst[d_off..d_off + itemsize].copy_from_slice(&src[s_off..s_off + itemsize]);
         match eff_order {
             MemoryOrder::C => {
                 for ax in (0..rank).rev() {
@@ -393,74 +463,71 @@ fn copy_strided_slice<T: StorageElement>(
         }
     }
     Ok((
-        T::wrap_storage(alloc.alloc_from_iter(out.into_iter())),
+        TensorStorage::from_aligned_words(kind, words, total_bytes),
         shape.to_vec(),
         dst_strides,
     ))
 }
 
 impl TensorStorage {
-    fn dl_dtype(&self) -> DLDataType {
-        let (code, bits) = match self {
-            Self::I8(_) => (K_DL_INT, 8),
-            Self::U8(_) => (K_DL_UINT, 8),
-            Self::I16(_) => (K_DL_INT, 16),
-            Self::U16(_) => (K_DL_UINT, 16),
-            Self::I32(_) => (K_DL_INT, 32),
-            Self::U32(_) => (K_DL_UINT, 32),
-            Self::I64(_) => (K_DL_INT, 64),
-            Self::U64(_) => (K_DL_UINT, 64),
-            Self::F32(_) => (K_DL_FLOAT, 32),
-            Self::F64(_) => (K_DL_FLOAT, 64),
-        };
-        DLDataType {
-            code,
-            bits,
-            lanes: 1,
+    fn empty(kind: ScalarKind) -> Self {
+        let words: Box<[u64]> = Box::new([]);
+        let ptr = words.as_ptr().cast::<u8>();
+        Self {
+            kind,
+            byte_len: 0,
+            ptr,
+            _owner: Box::new(words),
         }
+    }
+
+    fn from_aligned_words(kind: ScalarKind, words: Box<[u64]>, byte_len: usize) -> Self {
+        let ptr = words.as_ptr().cast::<u8>();
+        Self {
+            kind,
+            byte_len,
+            ptr,
+            _owner: Box::new(words),
+        }
+    }
+
+    fn from_typed_boxed<T: Send + Sync + 'static>(kind: ScalarKind, boxed: Box<[T]>) -> Self {
+        let ptr = boxed.as_ptr().cast::<u8>();
+        let byte_len = std::mem::size_of_val(&*boxed);
+        Self {
+            kind,
+            byte_len,
+            ptr,
+            _owner: Box::new(boxed),
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        if self.byte_len == 0 {
+            return &[];
+        }
+        // SAFETY: `self.ptr` points to `self.byte_len` immutable initialized bytes owned by `self._owner`.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.byte_len) }
+    }
+
+    fn dl_dtype(&self) -> DLDataType {
+        self.kind.dl_dtype()
     }
 
     fn dtype_name(&self) -> &'static str {
-        match self {
-            Self::I8(_) => "int8",
-            Self::U8(_) => "uint8",
-            Self::I16(_) => "int16",
-            Self::U16(_) => "uint16",
-            Self::I32(_) => "int32",
-            Self::U32(_) => "uint32",
-            Self::I64(_) => "int64",
-            Self::U64(_) => "uint64",
-            Self::F32(_) => "float32",
-            Self::F64(_) => "float64",
-        }
+        self.kind.dtype_name()
     }
 
     fn pep3118_format(&self) -> &'static CStr {
-        match self {
-            Self::I8(_) => c"b",
-            Self::U8(_) => c"B",
-            Self::I16(_) => c"h",
-            Self::U16(_) => c"H",
-            Self::I32(_) => c"i",
-            Self::U32(_) => c"I",
-            Self::I64(_) => c"q",
-            Self::U64(_) => c"Q",
-            Self::F32(_) => c"f",
-            Self::F64(_) => c"d",
-        }
+        self.kind.pep3118_format()
     }
 
     fn itemsize(&self) -> usize {
-        match self {
-            Self::I8(_) | Self::U8(_) => 1,
-            Self::I16(_) | Self::U16(_) => 2,
-            Self::I32(_) | Self::U32(_) | Self::F32(_) => 4,
-            Self::I64(_) | Self::U64(_) | Self::F64(_) => 8,
-        }
+        self.kind.itemsize()
     }
 
     fn base_ptr(&self) -> *const c_void {
-        dispatch_storage!(self, s => s.as_ptr().cast::<c_void>())
+        self.ptr.cast::<c_void>()
     }
 
     fn copy_with_order(
@@ -469,7 +536,6 @@ impl TensorStorage {
         strides: &[i64],
         byte_offset: usize,
         order: MemoryOrder,
-        alloc: &impl HostBufferAllocator,
     ) -> PyResult<(Self, Vec<i64>, Vec<i64>)> {
         let itemsize = self.itemsize();
         if byte_offset % itemsize != 0 {
@@ -478,9 +544,13 @@ impl TensorStorage {
             ));
         }
         let elem_offset = byte_offset / itemsize;
-        dispatch_storage!(
-            self,
-            s => copy_strided_slice(s, shape, strides, elem_offset, order, alloc)
+        copy_strided_bytes(
+            self.as_bytes(),
+            self.kind,
+            shape,
+            strides,
+            elem_offset,
+            order,
         )
     }
 }
@@ -863,13 +933,11 @@ impl DlpackTensor {
                 read_only: self.read_only,
             });
         }
-        let alloc = StdHostAllocator;
         let (copied, shape, strides) = self.storage.copy_with_order(
             &self.shape,
             &self.elem_strides,
             self.byte_offset,
             target,
-            &alloc,
         )?;
         Self::from_storage(copied, shape, strides, 0, self.read_only)
     }
@@ -944,13 +1012,11 @@ impl DlpackTensor {
             } else {
                 MemoryOrder::C
             };
-            let alloc = StdHostAllocator;
             let (copied, shape, strides) = self.storage.copy_with_order(
                 &self.shape,
                 &self.elem_strides,
                 self.byte_offset,
                 target_order,
-                &alloc,
             )?;
             let mut flags = DLPACK_FLAG_BITMASK_IS_COPIED;
             if self.read_only {
@@ -1130,23 +1196,7 @@ fn read_var_storage(
                 order
             };
             let strides = contiguous_strides(&empty_i64, eff_order);
-            let storage = match dtype {
-                NcType::Byte => TensorStorage::I8(Box::new([])),
-                NcType::UByte | NcType::Char => TensorStorage::U8(Box::new([])),
-                NcType::Short => TensorStorage::I16(Box::new([])),
-                NcType::UShort => TensorStorage::U16(Box::new([])),
-                NcType::Int => TensorStorage::I32(Box::new([])),
-                NcType::UInt => TensorStorage::U32(Box::new([])),
-                NcType::Int64 => TensorStorage::I64(Box::new([])),
-                NcType::UInt64 => TensorStorage::U64(Box::new([])),
-                NcType::Float => TensorStorage::F32(Box::new([])),
-                NcType::Double => TensorStorage::F64(Box::new([])),
-                other => {
-                    return Err(PyTypeError::new_err(format!(
-                        "DLPack export does not support NetCDF dtype {other:?}"
-                    )));
-                }
-            };
+            let storage = TensorStorage::empty(ScalarKind::from_nc_type(&dtype)?);
             return Ok((storage, empty_i64, strides));
         }
     }
@@ -1275,11 +1325,12 @@ mod tests {
         let (storage, shape, strides) = ndarray_to_storage(arr, MemoryOrder::F).unwrap();
         assert_eq!(shape, vec![2, 3]);
         assert_eq!(strides, vec![1, 2]);
-        match storage {
-            TensorStorage::F32(data) => {
-                assert_eq!(&*data, &[1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
-            }
-            _ => panic!("expected f32 storage"),
-        }
+        assert_eq!(storage.kind, ScalarKind::F32);
+        let vals: Vec<f32> = storage
+            .as_bytes()
+            .chunks_exact(4)
+            .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(vals, vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
     }
 }

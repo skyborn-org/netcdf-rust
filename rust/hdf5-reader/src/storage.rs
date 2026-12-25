@@ -294,6 +294,12 @@ pub trait Storage: Send + Sync {
     fn file_locking_mode(&self) -> FileLockingMode {
         FileLockingMode::None
     }
+
+    /// Open-time file identity and modification snapshot, if backed by an
+    /// immutable local file. Used to key cross-handle chunk caches safely.
+    fn file_snapshot(&self) -> Option<io_guard::FileSnapshot> {
+        None
+    }
 }
 
 pub type DynStorage = Arc<dyn Storage>;
@@ -390,6 +396,10 @@ impl Storage for OffsetStorage {
 
     fn file_locking_mode(&self) -> FileLockingMode {
         self.inner.file_locking_mode()
+    }
+
+    fn file_snapshot(&self) -> Option<io_guard::FileSnapshot> {
+        self.inner.file_snapshot()
     }
 }
 
@@ -619,6 +629,10 @@ impl Storage for MmapStorage {
             .as_ref()
             .map_or(FileLockingMode::None, |g| g.locking_mode)
     }
+
+    fn file_snapshot(&self) -> Option<io_guard::FileSnapshot> {
+        self.guards.as_ref().map(|g| g.snapshot)
+    }
 }
 
 /// File-backed storage that serves explicit byte ranges via positional reads.
@@ -779,6 +793,10 @@ impl Storage for FileStorage {
 
     fn file_locking_mode(&self) -> FileLockingMode {
         self.reader.file_locking_mode()
+    }
+
+    fn file_snapshot(&self) -> Option<io_guard::FileSnapshot> {
+        Some(self.reader.snapshot())
     }
 }
 
@@ -1508,6 +1526,14 @@ impl Storage for DirectFileStorage {
             DirectBackend::Buffered(file) => file.file_locking_mode(),
         }
     }
+
+    fn file_snapshot(&self) -> Option<io_guard::FileSnapshot> {
+        match &self.backend {
+            #[cfg(target_os = "linux")]
+            DirectBackend::Direct(inner) => Some(inner.snapshot),
+            DirectBackend::Buffered(file) => file.file_snapshot(),
+        }
+    }
 }
 
 /// Storage backed by a caller-provided byte-range reader.
@@ -2036,6 +2062,10 @@ impl Storage for BlockCacheStorage {
             written += copy_len;
         }
         Self::verify_complete_read(offset, written, dst.len())
+    }
+
+    fn file_snapshot(&self) -> Option<io_guard::FileSnapshot> {
+        self.inner.file_snapshot()
     }
 }
 

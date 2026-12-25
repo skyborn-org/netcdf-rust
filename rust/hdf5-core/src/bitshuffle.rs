@@ -82,7 +82,232 @@ fn transpose_8x8_bits(mut x: u64) -> u64 {
 
 const BITSHUFFLE_TILE_GROUPS: usize = 256;
 
-#[inline]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn bit_shuffle_tile_avx2(
+    col_tile: &[u8],
+    planes: &mut [[u8; BITSHUFFLE_TILE_GROUPS]; 8],
+    tile_len: usize,
+) -> usize {
+    use std::arch::x86_64::{__m256i, _mm256_add_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
+
+    let quads = tile_len / 4;
+    let done = quads * 4;
+    if col_tile.len() < done * BITSHUFFLE_GROUP_ELEMS || done > BITSHUFFLE_TILE_GROUPS {
+        return 0;
+    }
+    for q in 0..quads {
+        let k = q * 4;
+        // SAFETY: `done <= tile_len` and `col_tile.len() >= done * 8`, so `k * 8 + 32 <= col_tile.len()`.
+        let mut v = unsafe { _mm256_loadu_si256(col_tile.as_ptr().add(k * 8).cast::<__m256i>()) };
+        for step in 0..8usize {
+            let mask = _mm256_movemask_epi8(v) as u32;
+            let bytes = mask.to_le_bytes();
+            planes[7 - step][k..k + 4].copy_from_slice(&bytes);
+            v = _mm256_add_epi8(v, v);
+        }
+    }
+    done
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn bit_unshuffle_tile_avx2(
+    planes: &[[u8; BITSHUFFLE_TILE_GROUPS]; 8],
+    col_tile: &mut [u8],
+    tile_len: usize,
+) -> usize {
+    use std::arch::x86_64::{
+        _mm256_add_epi8, _mm256_movemask_epi8, _mm256_set_m128i, _mm_cvtsi32_si128,
+        _mm_unpackhi_epi32, _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm_unpacklo_epi8,
+    };
+
+    let quads = tile_len / 4;
+    let done = quads * 4;
+    if col_tile.len() < done * BITSHUFFLE_GROUP_ELEMS || done > BITSHUFFLE_TILE_GROUPS {
+        return 0;
+    }
+    for q in 0..quads {
+        let k = q * 4;
+        let w = [
+            i32::from_le_bytes([
+                planes[0][k],
+                planes[0][k + 1],
+                planes[0][k + 2],
+                planes[0][k + 3],
+            ]),
+            i32::from_le_bytes([
+                planes[1][k],
+                planes[1][k + 1],
+                planes[1][k + 2],
+                planes[1][k + 3],
+            ]),
+            i32::from_le_bytes([
+                planes[2][k],
+                planes[2][k + 1],
+                planes[2][k + 2],
+                planes[2][k + 3],
+            ]),
+            i32::from_le_bytes([
+                planes[3][k],
+                planes[3][k + 1],
+                planes[3][k + 2],
+                planes[3][k + 3],
+            ]),
+            i32::from_le_bytes([
+                planes[4][k],
+                planes[4][k + 1],
+                planes[4][k + 2],
+                planes[4][k + 3],
+            ]),
+            i32::from_le_bytes([
+                planes[5][k],
+                planes[5][k + 1],
+                planes[5][k + 2],
+                planes[5][k + 3],
+            ]),
+            i32::from_le_bytes([
+                planes[6][k],
+                planes[6][k + 1],
+                planes[6][k + 2],
+                planes[6][k + 3],
+            ]),
+            i32::from_le_bytes([
+                planes[7][k],
+                planes[7][k + 1],
+                planes[7][k + 2],
+                planes[7][k + 3],
+            ]),
+        ];
+        let a0 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(w[0]), _mm_cvtsi32_si128(w[1]));
+        let a1 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(w[2]), _mm_cvtsi32_si128(w[3]));
+        let a2 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(w[4]), _mm_cvtsi32_si128(w[5]));
+        let a3 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(w[6]), _mm_cvtsi32_si128(w[7]));
+        let b0 = _mm_unpacklo_epi16(a0, a1);
+        let b1 = _mm_unpacklo_epi16(a2, a3);
+        let lo = _mm_unpacklo_epi32(b0, b1);
+        let hi = _mm_unpackhi_epi32(b0, b1);
+        let mut v = _mm256_set_m128i(hi, lo);
+        let o0 = k * BITSHUFFLE_GROUP_ELEMS;
+        let o1 = (k + 1) * BITSHUFFLE_GROUP_ELEMS;
+        let o2 = (k + 2) * BITSHUFFLE_GROUP_ELEMS;
+        let o3 = (k + 3) * BITSHUFFLE_GROUP_ELEMS;
+        for step in 0..8usize {
+            let mask = _mm256_movemask_epi8(v) as u32;
+            let idx = 7 - step;
+            col_tile[o0 + idx] = mask as u8;
+            col_tile[o1 + idx] = (mask >> 8) as u8;
+            col_tile[o2 + idx] = (mask >> 16) as u8;
+            col_tile[o3 + idx] = (mask >> 24) as u8;
+            v = _mm256_add_epi8(v, v);
+        }
+    }
+    done
+}
+
+#[cfg(target_arch = "aarch64")]
+fn bit_shuffle_tile_neon(
+    col_tile: &[u8],
+    planes: &mut [[u8; BITSHUFFLE_TILE_GROUPS]; 8],
+    tile_len: usize,
+) -> usize {
+    use std::arch::aarch64::{
+        vaddq_u8, vaddv_u8, vandq_u8, vget_high_u8, vget_low_u8, vld1q_u8, vreinterpretq_s8_u8,
+        vreinterpretq_u8_s8, vshrq_n_s8,
+    };
+
+    const BIT_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    let pairs = tile_len / 2;
+    let done = pairs * 2;
+    if col_tile.len() < done * BITSHUFFLE_GROUP_ELEMS || done > BITSHUFFLE_TILE_GROUPS {
+        return 0;
+    }
+    // SAFETY: NEON is mandatory on aarch64 and `BIT_WEIGHTS` has 16 initialized bytes.
+    let weights = unsafe { vld1q_u8(BIT_WEIGHTS.as_ptr()) };
+    for p in 0..pairs {
+        let k = p * 2;
+        // SAFETY: NEON is mandatory on aarch64; `done <= tile_len` and `col_tile.len() >= done * 8`,
+        // so `k * 8 + 16 <= col_tile.len()`. Grouping load and register ops supports both MSRV 1.95
+        // and newer toolchains without `E0133` or `unused_unsafe`.
+        unsafe {
+            let mut v = vld1q_u8(col_tile.as_ptr().add(k * 8));
+            for step in 0..8usize {
+                let msb = vreinterpretq_u8_s8(vshrq_n_s8::<7>(vreinterpretq_s8_u8(v)));
+                let weighted = vandq_u8(msb, weights);
+                let lo = vaddv_u8(vget_low_u8(weighted));
+                let hi = vaddv_u8(vget_high_u8(weighted));
+                let plane = &mut planes[7 - step];
+                plane[k] = lo;
+                plane[k + 1] = hi;
+                v = vaddq_u8(v, v);
+            }
+        }
+    }
+    done
+}
+
+#[cfg(target_arch = "aarch64")]
+fn bit_unshuffle_tile_neon(
+    planes: &[[u8; BITSHUFFLE_TILE_GROUPS]; 8],
+    col_tile: &mut [u8],
+    tile_len: usize,
+) -> usize {
+    use std::arch::aarch64::{
+        vaddq_u8, vaddv_u8, vandq_u8, vget_high_u8, vget_low_u8, vld1q_u8, vreinterpretq_s8_u8,
+        vreinterpretq_u8_s8, vshrq_n_s8,
+    };
+
+    const BIT_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    let pairs = tile_len / 2;
+    let done = pairs * 2;
+    if col_tile.len() < done * BITSHUFFLE_GROUP_ELEMS || done > BITSHUFFLE_TILE_GROUPS {
+        return 0;
+    }
+    // SAFETY: NEON is mandatory on aarch64 and `BIT_WEIGHTS` has 16 initialized bytes.
+    let weights = unsafe { vld1q_u8(BIT_WEIGHTS.as_ptr()) };
+    for p in 0..pairs {
+        let k = p * 2;
+        let k1 = k + 1;
+        let packed = [
+            planes[0][k],
+            planes[1][k],
+            planes[2][k],
+            planes[3][k],
+            planes[4][k],
+            planes[5][k],
+            planes[6][k],
+            planes[7][k],
+            planes[0][k1],
+            planes[1][k1],
+            planes[2][k1],
+            planes[3][k1],
+            planes[4][k1],
+            planes[5][k1],
+            planes[6][k1],
+            planes[7][k1],
+        ];
+        let o0 = k * BITSHUFFLE_GROUP_ELEMS;
+        let o1 = k1 * BITSHUFFLE_GROUP_ELEMS;
+        // SAFETY: NEON is mandatory on aarch64 and `packed` has 16 initialized bytes.
+        // Grouping load and register ops supports both MSRV 1.95 and newer toolchains.
+        unsafe {
+            let mut v = vld1q_u8(packed.as_ptr());
+            for step in 0..8usize {
+                let msb = vreinterpretq_u8_s8(vshrq_n_s8::<7>(vreinterpretq_s8_u8(v)));
+                let weighted = vandq_u8(msb, weights);
+                let lo = vaddv_u8(vget_low_u8(weighted));
+                let hi = vaddv_u8(vget_high_u8(weighted));
+                let idx = 7 - step;
+                col_tile[o0 + idx] = lo;
+                col_tile[o1 + idx] = hi;
+                v = vaddq_u8(v, v);
+            }
+        }
+    }
+    done
+}
+
+#[inline(never)]
 fn bit_shuffle_tile(
     col_tile: &[u8],
     out: &mut [u8],
@@ -95,9 +320,14 @@ fn bit_shuffle_tile(
     #[cfg(target_arch = "x86_64")]
     let done = {
         use std::arch::x86_64::{_mm_add_epi8, _mm_loadu_si128, _mm_movemask_epi8};
-        let pairs = tile_len / 2;
-        for p in 0..pairs {
-            let k = p * 2;
+        let mut d = 0usize;
+        if tile_len >= 4 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability verified at runtime.
+            d = unsafe { bit_shuffle_tile_avx2(col_tile, &mut planes, tile_len) };
+        }
+        let rem_pairs = (tile_len - d) / 2;
+        for p in 0..rem_pairs {
+            let k = d + p * 2;
             // SAFETY: x86_64 guarantees SSE2 support; `col_tile` holds at least
             // `(k + 2) * 8 == k * 8 + 16` bytes because `k + 2 <= tile_len`.
             let mut v = unsafe { _mm_loadu_si128(col_tile.as_ptr().add(k * 8).cast()) };
@@ -112,9 +342,11 @@ fn bit_shuffle_tile(
                 v = unsafe { _mm_add_epi8(v, v) };
             }
         }
-        pairs * 2
+        d + rem_pairs * 2
     };
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    let done = bit_shuffle_tile_neon(col_tile, &mut planes, tile_len);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let done = 0usize;
     for (k, chunk) in col_tile
         .chunks_exact(BITSHUFFLE_GROUP_ELEMS)
@@ -136,7 +368,7 @@ fn bit_shuffle_tile(
     }
 }
 
-#[inline]
+#[inline(never)]
 fn bit_unshuffle_tile(
     inp: &[u8],
     col_tile: &mut [u8],
@@ -153,9 +385,14 @@ fn bit_unshuffle_tile(
     #[cfg(target_arch = "x86_64")]
     let done = {
         use std::arch::x86_64::{_mm_add_epi8, _mm_movemask_epi8, _mm_set_epi8};
-        let pairs = tile_len / 2;
-        for p in 0..pairs {
-            let k = p * 2;
+        let mut d = 0usize;
+        if tile_len >= 4 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability verified at runtime.
+            d = unsafe { bit_unshuffle_tile_avx2(&planes, col_tile, tile_len) };
+        }
+        let rem_pairs = (tile_len - d) / 2;
+        for p in 0..rem_pairs {
+            let k = d + p * 2;
             let k1 = k + 1;
             // SAFETY: SSE2 is guaranteed on x86_64; all indices `k`, `k1` are `< tile_len <= 256`.
             let mut v = unsafe {
@@ -190,9 +427,11 @@ fn bit_unshuffle_tile(
                 v = unsafe { _mm_add_epi8(v, v) };
             }
         }
-        pairs * 2
+        d + rem_pairs * 2
     };
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    let done = bit_unshuffle_tile_neon(&planes, col_tile, tile_len);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let done = 0usize;
     for k in done..tile_len {
         let off = k * BITSHUFFLE_GROUP_ELEMS;
@@ -558,5 +797,68 @@ mod tests {
         let encoded = compress_filter(&data, &cd, 4, None).unwrap();
         let decoded = decompress_filter(&encoded, &cd, 4, data.len(), None).unwrap();
         assert_eq!(decoded, data);
+    }
+
+    fn bit_shuffle_scalar_ref(input: &[u8], elem_size: usize, byte_shuffle_tail: bool) -> Vec<u8> {
+        let Some(group_bytes) = elem_size.checked_mul(BITSHUFFLE_GROUP_ELEMS) else {
+            return input.to_vec();
+        };
+        if elem_size == 0 || input.len() < group_bytes {
+            return input.to_vec();
+        }
+        let groups = input.len() / group_bytes;
+        let aligned = groups * group_bytes;
+        let mut out = vec![0u8; input.len()];
+        for g in 0..groups {
+            for b in 0..elem_size {
+                let mut block = [0u8; 8];
+                for (e, slot) in block.iter_mut().enumerate() {
+                    *slot = input[(g * 8 + e) * elem_size + b];
+                }
+                let t = transpose_8x8_bits(u64::from_le_bytes(block)).to_le_bytes();
+                for (bit, &byte) in t.iter().enumerate() {
+                    out[(b * 8 + bit) * groups + g] = byte;
+                }
+            }
+        }
+        if aligned < input.len() {
+            if byte_shuffle_tail {
+                let mut tail = Vec::new();
+                crate::shuffle::shuffle_into(&input[aligned..], elem_size, &mut tail);
+                out[aligned..].copy_from_slice(&tail);
+            } else {
+                out[aligned..].copy_from_slice(&input[aligned..]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn bitshuffle_simd_matches_scalar_across_edge_lengths_and_widths() {
+        let edge_elems = [
+            0usize, 1, 7, 8, 15, 16, 24, 31, 32, 33, 63, 64, 65, 255, 256, 257, 1025,
+        ];
+        for elem_size in [1usize, 2, 3, 4, 5, 7, 8, 12] {
+            for &n_elems in &edge_elems {
+                let len = n_elems * elem_size;
+                let backing: Vec<u8> = (0..len + 5)
+                    .map(|i| (i.wrapping_mul(73).wrapping_add(19)) as u8)
+                    .collect();
+                let src = &backing[3..3 + len];
+                for tail_mode in [false, true] {
+                    let expected = bit_shuffle_scalar_ref(src, elem_size, tail_mode);
+                    let got = bit_shuffle(src, elem_size, tail_mode);
+                    assert_eq!(
+                        got, expected,
+                        "bit_shuffle mismatch elem_size={elem_size} n_elems={n_elems} tail={tail_mode}"
+                    );
+                    let restored = bit_unshuffle(&got, elem_size, tail_mode);
+                    assert_eq!(
+                        restored, src,
+                        "bit_unshuffle mismatch elem_size={elem_size} n_elems={n_elems} tail={tail_mode}"
+                    );
+                }
+            }
+        }
     }
 }
