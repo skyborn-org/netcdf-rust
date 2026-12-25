@@ -18,6 +18,13 @@ use crate::io::Cursor;
 /// Maximum dataspace rank permitted by the HDF5 specification (`H5S_MAX_RANK`).
 const MAX_SELECTION_RANK: usize = 32;
 
+/// One `[starts, blocks]` hyper-rectangle in a multi-block `H5S_SEL_HYPERSLABS` v1 selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HyperslabBlock {
+    pub starts: Vec<u64>,
+    pub blocks: Vec<u64>,
+}
+
 /// Decoded HDF5 dataspace selection embedded in region references and VDS mappings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegionSelection {
@@ -29,6 +36,11 @@ pub enum RegionSelection {
         strides: Vec<u64>,
         counts: Vec<u64>,
         blocks: Vec<u64>,
+    },
+    /// Multi-block (`num_blocks > 1`) `H5S_SEL_HYPERSLABS` v1 selection.
+    HyperslabBlocks {
+        rank: usize,
+        blocks: Vec<HyperslabBlock>,
     },
     Points {
         rank: usize,
@@ -231,31 +243,89 @@ pub fn parse_selection_bytes_with_limits(
                 let _total_len = cursor.read_u32_le()?;
                 let rank = validate_selection_rank(cursor.read_u32_le()?)?;
                 let num_blocks = cursor.read_u32_le()? as usize;
-                let mut starts = vec![0u64; rank];
-                let mut blocks = vec![0u64; rank];
-                if num_blocks > 0 {
-                    check_selection_bytes_available(
-                        cursor,
-                        (rank as u64).checked_mul(8),
-                        "hyperslab v1 bounds",
-                    )?;
-                    for slot in &mut starts {
-                        *slot = u64::from(cursor.read_u32_le()?);
+                if rank == 0 && num_blocks > 0 {
+                    return Err(Error::InvalidData(
+                        "hyperslab selection with rank 0 cannot contain blocks".into(),
+                    ));
+                }
+                if num_blocks == 0 {
+                    return Ok(RegionSelection::Hyperslab {
+                        rank,
+                        starts: vec![0u64; rank],
+                        strides: vec![1u64; rank],
+                        counts: vec![0u64; rank],
+                        blocks: vec![0u64; rank],
+                    });
+                }
+                let needed = (num_blocks as u64)
+                    .checked_mul(rank as u64)
+                    .and_then(|n| n.checked_mul(8));
+                check_selection_bytes_available(cursor, needed, "hyperslab v1 bounds")?;
+                if let Some(limits) = security {
+                    if num_blocks > limits.max_vlen_elements {
+                        return Err(Error::ResourceLimit(format!(
+                            "hyperslab v1 block count {num_blocks} exceeds max_vlen_elements ({})",
+                            limits.max_vlen_elements
+                        )));
                     }
-                    let mut ends = vec![0u64; rank];
-                    for slot in &mut ends {
-                        *slot = u64::from(cursor.read_u32_le()?);
-                    }
-                    for r in 0..rank {
-                        blocks[r] = ends[r].saturating_sub(starts[r]).saturating_add(1);
+                    let est_bytes = num_blocks
+                        .checked_mul(
+                            std::mem::size_of::<HyperslabBlock>().saturating_add(
+                                rank.saturating_mul(2 * std::mem::size_of::<u64>()),
+                            ),
+                        )
+                        .ok_or_else(|| {
+                            Error::ResourceLimit("hyperslab v1 allocation overflows usize".into())
+                        })?;
+                    if est_bytes > limits.max_total_alloc_bytes {
+                        return Err(Error::ResourceLimit(format!(
+                            "hyperslab v1 allocation {est_bytes} exceeds max_total_alloc_bytes ({})",
+                            limits.max_total_alloc_bytes
+                        )));
                     }
                 }
-                return Ok(RegionSelection::Hyperslab {
+                let read_block =
+                    |cursor: &mut Cursor<'_>| -> Result<HyperslabBlock> {
+                        let mut starts = Vec::new();
+                        starts.try_reserve_exact(rank).map_err(|_| {
+                            Error::ResourceLimit("failed to allocate hyperslab v1 starts".into())
+                        })?;
+                        for _ in 0..rank {
+                            starts.push(u64::from(cursor.read_u32_le()?));
+                        }
+                        let mut blocks = Vec::new();
+                        blocks.try_reserve_exact(rank).map_err(|_| {
+                            Error::ResourceLimit("failed to allocate hyperslab v1 blocks".into())
+                        })?;
+                        for &s in &starts {
+                            let e = u64::from(cursor.read_u32_le()?);
+                            let len = e.checked_sub(s).and_then(|v| v.checked_add(1)).ok_or_else(
+                                || Error::InvalidData("invalid v1 hyperslab bounds".into()),
+                            )?;
+                            blocks.push(len);
+                        }
+                        Ok(HyperslabBlock { starts, blocks })
+                    };
+                if num_blocks == 1 {
+                    let block = read_block(cursor)?;
+                    return Ok(RegionSelection::Hyperslab {
+                        rank,
+                        starts: block.starts,
+                        strides: vec![1u64; rank],
+                        counts: vec![1u64; rank],
+                        blocks: block.blocks,
+                    });
+                }
+                let mut parsed_blocks = Vec::new();
+                parsed_blocks.try_reserve_exact(num_blocks).map_err(|_| {
+                    Error::ResourceLimit("failed to allocate hyperslab v1 blocks list".into())
+                })?;
+                for _ in 0..num_blocks {
+                    parsed_blocks.push(read_block(cursor)?);
+                }
+                return Ok(RegionSelection::HyperslabBlocks {
                     rank,
-                    starts,
-                    strides: vec![1u64; rank],
-                    counts: vec![1u64; rank],
-                    blocks,
+                    blocks: parsed_blocks,
                 });
             }
             // Regular hyperslab encoding (v3+): flags (u8), coord_width (u8), rank (u32).
@@ -503,6 +573,82 @@ mod tests {
         assert!(matches!(
             parse_selection_bytes_with_limits(&mut Cursor::new(&valid_pts), Some(&limits)),
             Err(Error::ResourceLimit(_))
+        ));
+    }
+
+    #[test]
+    fn decodes_multiblock_v1_hyperslab_selection_and_enforces_limits() {
+        let mut raw = Vec::new();
+        let rank = 2u32;
+        let num_blocks = 2u32;
+        let total_len = 8u32 + num_blocks * rank * 8;
+        for w in [
+            2u32, // H5S_SEL_HYPERSLABS
+            1,    // SEL_VERSION_1
+            0,    // reserved
+            total_len, rank, num_blocks, 1, 1, 2, 2, // block 0: starts=[1,1], ends=[2,2]
+            4, 2, 5, 6, // block 1: starts=[4,2], ends=[5,6]
+        ] {
+            raw.extend_from_slice(&w.to_le_bytes());
+        }
+
+        let mut cursor = Cursor::new(&raw);
+        let sel = parse_selection_bytes(&mut cursor).unwrap();
+        assert_eq!(cursor.remaining(), 0);
+        assert_eq!(
+            sel,
+            RegionSelection::HyperslabBlocks {
+                rank: 2,
+                blocks: vec![
+                    HyperslabBlock {
+                        starts: vec![1, 1],
+                        blocks: vec![2, 2],
+                    },
+                    HyperslabBlock {
+                        starts: vec![4, 2],
+                        blocks: vec![2, 5],
+                    },
+                ],
+            }
+        );
+
+        // Also works inside a legacy H5R_DATASET_REGION heap payload.
+        let mut heap_payload = 0x0320u64.to_le_bytes().to_vec();
+        heap_payload.extend_from_slice(&raw);
+        let decoded = decode_region_heap_payload(&heap_payload, 8).unwrap();
+        assert_eq!(
+            decoded,
+            DecodedReference::DatasetRegion {
+                address: 0x0320,
+                selection: sel,
+            }
+        );
+
+        // SecurityLimits caps num_blocks.
+        let limits = SecurityLimits::untrusted().with_max_vlen_elements(1);
+        assert!(matches!(
+            parse_selection_bytes_with_limits(&mut Cursor::new(&raw), Some(&limits)),
+            Err(Error::ResourceLimit(_))
+        ));
+
+        // Truncated num_blocks = u32::MAX fails before allocation.
+        let mut bad_count = Vec::new();
+        for w in [2u32, 1, 0, 16, 2, u32::MAX] {
+            bad_count.extend_from_slice(&w.to_le_bytes());
+        }
+        assert!(matches!(
+            parse_selection_bytes(&mut Cursor::new(&bad_count)),
+            Err(Error::UnexpectedEof { .. })
+        ));
+
+        // Inverted bounds (end < start) are rejected.
+        let mut bad_bounds = Vec::new();
+        for w in [2u32, 1, 0, 24, 2, 1, 3, 3, 1, 1] {
+            bad_bounds.extend_from_slice(&w.to_le_bytes());
+        }
+        assert!(matches!(
+            parse_selection_bytes(&mut Cursor::new(&bad_bounds)),
+            Err(Error::InvalidData(_))
         ));
     }
 }

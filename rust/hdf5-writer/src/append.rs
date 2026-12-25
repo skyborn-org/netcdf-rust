@@ -2514,10 +2514,10 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
     pub fn create_group(&mut self, path: &str) -> Result<()> {
         self.ensure_writable()?;
         let key = normalize_path(path);
-        if !key.is_empty() {
-            self.ensure_group_path(&key)?;
+        if key.is_empty() || self.groups.contains_key(&key) {
+            return Ok(());
         }
-        Ok(())
+        self.with_mutation_guard(|this| this.ensure_group_path(&key))
     }
 
     /// Add or replace an attribute on an existing dataset or group (pass `""`
@@ -2751,21 +2751,47 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 let dst_payload =
                     this.encode_group_link_message(&new_parent_key, &new_leaf, target_addr)?;
                 this.insert_group_link_message(&new_parent_key, dst_payload)?;
-                let mut nil_msg = Vec::with_capacity(link_msg.msg_total_len);
+                // Re-fetch old_parent after destination updates: creating an
+                // intermediate group may relocate an ancestor group's OHDR and
+                // free its previous header chunks.
+                let active_old_parent = this
+                    .groups
+                    .get(&old_parent_key)
+                    .ok_or_else(|| {
+                        Error::InvalidDefinition(format!(
+                            "parent group '{old_parent_key}' not found"
+                        ))
+                    })?
+                    .clone();
+                let active_old_parent_hdr = active_old_parent.header.as_ref().ok_or_else(|| {
+                    Error::UnsupportedFeature(format!(
+                        "parent group '{old_parent_key}' uses a read-only object header"
+                    ))
+                })?;
+                let active_link_msg = find_hard_link_message(active_old_parent_hdr, &old_leaf)?;
+                let active_hdr_len = if active_old_parent_hdr.track_order {
+                    6usize
+                } else {
+                    4usize
+                };
+                let mut nil_msg = Vec::with_capacity(active_link_msg.msg_total_len);
                 push_raw_header_message(
                     &mut nil_msg,
                     &RawHeaderMessage {
                         type_id: MSG_NIL,
                         flags: 0,
-                        creation_order: old_parent_hdr.track_order.then_some(0),
-                        payload: vec![0u8; link_msg.msg_total_len - hdr_len],
+                        creation_order: active_old_parent_hdr.track_order.then_some(0),
+                        payload: vec![0u8; active_link_msg.msg_total_len - active_hdr_len],
                     },
-                    old_parent_hdr.track_order,
+                    active_old_parent_hdr.track_order,
                 )?;
-                this.file.seek(SeekFrom::Start(link_msg.msg_offset))?;
+                this.file
+                    .seek(SeekFrom::Start(active_link_msg.msg_offset))?;
                 this.file.write_all(&nil_msg)?;
-                this.recompute_chunk_checksum(&old_parent_hdr.chunks[link_msg.chunk_index])?;
-                this.refresh_group(&old_parent_key, old_parent.address)?;
+                this.recompute_chunk_checksum(
+                    &active_old_parent_hdr.chunks[active_link_msg.chunk_index],
+                )?;
+                this.refresh_group(&old_parent_key, active_old_parent.address)?;
             }
 
             // Re-key cached dataset/group entries without re-reading payload bytes.
