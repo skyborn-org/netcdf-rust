@@ -11,7 +11,7 @@ use hdf5_writer::{
 };
 
 #[cfg(feature = "netcdf4")]
-use crate::{validate_nc4_classic_attr_value, validate_nc4_classic_model, NC_PROPERTIES_ATTR_NAME};
+use crate::NC_PROPERTIES_ATTR_NAME;
 use crate::{Error, NcFileBuilder, NcWriteFormat, Result};
 
 /// Named archival writer preset.
@@ -122,7 +122,7 @@ impl NcArchivalProfile {
         }
         #[cfg(feature = "netcdf4")]
         {
-            validate_nc4_classic_model_strict(builder)?;
+            crate::validate_nc4_classic_strict_model(builder)?;
 
             if let Some(nc_props) = builder
                 .attributes
@@ -205,19 +205,4 @@ pub(crate) fn validate_nc4_classic_strict_type(dtype: &NcType) -> Result<()> {
             ),
         }),
     }
-}
-
-#[cfg(feature = "netcdf4")]
-fn validate_nc4_classic_model_strict(builder: &NcFileBuilder) -> Result<()> {
-    validate_nc4_classic_model(builder)?;
-    for variable in &builder.variables {
-        validate_nc4_classic_strict_type(&variable.dtype)?;
-        for attr in &variable.attributes {
-            validate_nc4_classic_attr_value(&attr.value)?;
-        }
-    }
-    for attr in &builder.attributes {
-        validate_nc4_classic_attr_value(&attr.value)?;
-    }
-    Ok(())
 }

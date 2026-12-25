@@ -39,9 +39,8 @@ use crate::{
     nc_attr_to_hdf5_with_meta, nc_endianness_to_hdf5, nc_fill_time_to_hdf5,
     nc_type_to_hdf5_with_order, path_leaf_name, plan_cf_quant_container, plan_nc4_var_h5_paths,
     quantize_f32_le_in_place, quantize_f64_le_in_place, quantize_float_type,
-    quantize_metadata_attrs, validate_nc4_classic_attr_value, validate_nc4_classic_model,
-    validate_nc4_var_paths, QuantizeConfig, QuantizeMode, StorageClass, NC_PROPERTIES_ATTR_NAME,
-    NC_PROPERTIES_VALUE,
+    quantize_metadata_attrs, validate_nc4_classic_strict_model, validate_nc4_var_paths,
+    QuantizeConfig, QuantizeMode, StorageClass, NC_PROPERTIES_ATTR_NAME, NC_PROPERTIES_VALUE,
 };
 
 /// Default per-variable interval cap for deferred classic fixed-variable
@@ -996,6 +995,38 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
         match self.backend {
             StreamingBackend::Classic(mut c) => {
                 flush_deferred_classic_prefill(&mut c)?;
+                let last_fixed_end =
+                    c.vars
+                        .iter()
+                        .filter(|v| !v.is_record)
+                        .try_fold(0u64, |acc, v| {
+                            Ok::<u64, Error>(acc.max(checked_add(
+                                v.begin,
+                                v.layout_vsize,
+                                "fixed variable end",
+                            )?))
+                        })?;
+                let record_end = if let Some(record_data_start) =
+                    c.vars.iter().filter(|v| v.is_record).map(|v| v.begin).min()
+                {
+                    checked_add(
+                        record_data_start,
+                        checked_mul_u64(
+                            c.num_records,
+                            c.record_stride,
+                            "classic record byte extent",
+                        )?,
+                        "classic record end",
+                    )?
+                } else {
+                    0
+                };
+                let required_end = c.cursor.max(last_fixed_end).max(record_end);
+                let current_len = c.sink.seek(SeekFrom::End(0))?;
+                if current_len < required_end {
+                    write_zero_padding(&mut c.sink, required_end - current_len)?;
+                    c.cursor = required_end;
+                }
                 if matches!(c.format, NcFormat::Classic | NcFormat::Offset64) {
                     require_u32(c.num_records, "record count")?;
                 }
@@ -1933,16 +1964,7 @@ fn init_nc4_stream<W: Write + Seek>(
     if let Some(profile) = builder.archival_profile() {
         profile.validate_builder(builder, format)?;
     } else if format == NcFormat::Nc4Classic {
-        validate_nc4_classic_model(builder)?;
-        for variable in &builder.variables {
-            validate_classic_type(&variable.dtype)?;
-            for attr in &variable.attributes {
-                validate_nc4_classic_attr_value(&attr.value)?;
-            }
-        }
-        for attr in &builder.attributes {
-            validate_nc4_classic_attr_value(&attr.value)?;
-        }
+        validate_nc4_classic_strict_model(builder)?;
     }
 
     let var_h5_paths = plan_nc4_var_h5_paths(builder)?;
