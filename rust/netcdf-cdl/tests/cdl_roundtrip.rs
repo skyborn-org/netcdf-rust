@@ -1448,3 +1448,193 @@ data:
         );
     }
 }
+
+#[test]
+fn cdl_omitted_and_short_unlimited_variables_pad_to_max_records() {
+    let cdl = r#"netcdf unlim_pad {
+dimensions:
+  time = UNLIMITED ;
+  slen = 6 ;
+variables:
+  double time(time) ;
+  float temp(time) ;
+  float short_v(time) ;
+  char label(time, slen) ;
+data:
+  time = 1, 2, 3 ;
+  short_v = 10 ;
+  label = "row0" ;
+}"#;
+    let formats = [
+        NcWriteFormat::Classic,
+        #[cfg(feature = "netcdf4")]
+        NcWriteFormat::Nc4,
+    ];
+    for fmt in formats {
+        let (_, bytes) = compile_cdl_to_bytes(cdl, Some(fmt)).unwrap();
+        let nc = NcFile::from_bytes(&bytes).unwrap();
+        assert_eq!(nc.dimension("time").unwrap().size, 3);
+        assert_eq!(
+            nc.read_variable::<f64>("time")
+                .unwrap()
+                .as_slice_memory_order()
+                .unwrap(),
+            &[1.0, 2.0, 3.0]
+        );
+        let temp = nc
+            .read_variable::<f32>("temp")
+            .unwrap()
+            .as_slice_memory_order()
+            .unwrap()
+            .to_vec();
+        assert_eq!(temp.len(), 3);
+        assert!(temp.iter().all(|&v| v == netcdf_core::NC_FILL_FLOAT));
+        let short_v = nc
+            .read_variable::<f32>("short_v")
+            .unwrap()
+            .as_slice_memory_order()
+            .unwrap()
+            .to_vec();
+        assert_eq!(
+            short_v,
+            vec![10.0, netcdf_core::NC_FILL_FLOAT, netcdf_core::NC_FILL_FLOAT]
+        );
+        assert_eq!(
+            nc.read_variable_string_bytes("label").unwrap(),
+            vec![b"row0\0\0".to_vec(), vec![0; 6], vec![0; 6]]
+        );
+    }
+}
+
+#[test]
+fn cdl_dump_nc_char_index_comments_advance_by_row() {
+    let cdl = r#"netcdf char_idx {
+dimensions:
+  n = 3 ;
+  m = 2 ;
+  slen = 8 ;
+variables:
+  char label(n, slen) ;
+  char text(slen) ;
+  char grid(m, n, slen) ;
+data:
+  label = "alpha", "beta", "gamma" ;
+  text = "hello" ;
+  grid = "a", "b", "c", "d", "e", "f" ;
+}"#;
+    let (_, bytes) = compile_cdl_to_bytes(cdl, Some(NcWriteFormat::Classic)).unwrap();
+    let nc = NcFile::from_bytes(&bytes).unwrap();
+
+    let full_c = dump_to_string(
+        &nc,
+        &DumpOptions {
+            full_annotation: IndexStyle::C,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let full_c_data = full_c.split("data:").nth(1).unwrap();
+    assert!(full_c_data.contains("// label(0,0)"), "got:\n{full_c_data}");
+    assert!(full_c_data.contains("// label(1,0)"), "got:\n{full_c_data}");
+    assert!(full_c_data.contains("// label(2,0)"), "got:\n{full_c_data}");
+    assert!(full_c_data.contains("// text(0)"), "got:\n{full_c_data}");
+    assert!(
+        full_c_data.contains("// grid(0,0,0)") && full_c_data.contains("// grid(1,2,0)"),
+        "got:\n{full_c_data}"
+    );
+
+    let full_f = dump_to_string(
+        &nc,
+        &DumpOptions {
+            full_annotation: IndexStyle::Fortran,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let full_f_data = full_f.split("data:").nth(1).unwrap();
+    assert!(full_f_data.contains("// label(1,1)"), "got:\n{full_f_data}");
+    assert!(full_f_data.contains("// label(1,2)"), "got:\n{full_f_data}");
+    assert!(full_f_data.contains("// label(1,3)"), "got:\n{full_f_data}");
+
+    let brief_c = dump_to_string(
+        &nc,
+        &DumpOptions {
+            variables: Some(vec!["label".into()]),
+            line_length: 20,
+            brief_annotation: IndexStyle::C,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let brief_c_data = brief_c.split("data:").nth(1).unwrap();
+    assert!(
+        brief_c_data.contains("// label(0,0)")
+            && brief_c_data.contains("// label(1,0)")
+            && !brief_c_data.contains("label(0,1)"),
+        "got:\n{brief_c_data}"
+    );
+}
+
+#[test]
+#[cfg(feature = "netcdf4")]
+fn cdl_compiles_braced_compound_with_2d_array_fields() {
+    let cdl = r#"netcdf compound_2d {
+types:
+  compound cell_t {
+    int m(2, 2) ;
+  } ;
+dimensions:
+  n = 2 ;
+  r = 2 ;
+  c = 2 ;
+variables:
+  cell_t grid(n) ;
+  cell_t grid2d(r, c) ;
+  cell_t grid_nested(n) ;
+data:
+  grid = {{{1,2,3,4}}, {{5,6,7,8}}} ;
+  grid2d = {{{{1,2,3,4}}, {{5,6,7,8}}}, {{{9,10,11,12}}, {{13,14,15,16}}}} ;
+  grid_nested = {{{{1,2},{3,4}}}, {{{5,6},{7,8}}}} ;
+}"#;
+    let (_, bytes) = compile_cdl_to_bytes(cdl, Some(NcWriteFormat::Nc4)).unwrap();
+    let nc = NcFile::from_bytes(&bytes).unwrap();
+
+    let extract_cells = |var_name: &str| -> Vec<Vec<i32>> {
+        nc.read_variable_user_defined(var_name)
+            .unwrap()
+            .into_iter()
+            .map(|v| match v {
+                NcValue::Compound(fields) => match &fields[0].value {
+                    NcValue::Array(av) => av
+                        .values
+                        .iter()
+                        .map(|x| match x {
+                            NcValue::Int(i) => *i,
+                            other => panic!("expected int, got {other:?}"),
+                        })
+                        .collect(),
+                    other => panic!("expected array, got {other:?}"),
+                },
+                other => panic!("expected compound, got {other:?}"),
+            })
+            .collect()
+    };
+
+    assert_eq!(
+        extract_cells("grid"),
+        vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8]]
+    );
+    assert_eq!(
+        extract_cells("grid2d"),
+        vec![
+            vec![1, 2, 3, 4],
+            vec![5, 6, 7, 8],
+            vec![9, 10, 11, 12],
+            vec![13, 14, 15, 16]
+        ]
+    );
+    assert_eq!(
+        extract_cells("grid_nested"),
+        vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8]]
+    );
+}

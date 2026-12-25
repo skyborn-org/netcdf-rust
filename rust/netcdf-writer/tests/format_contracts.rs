@@ -766,3 +766,102 @@ fn nc4_user_defined_variables_emit_committed_hdf5_datatypes() {
         );
     }
 }
+
+#[test]
+fn classic_streaming_finish_extends_nofill_and_unwritten_trailing_variables() {
+    use netcdf_writer::NcFillMode;
+
+    for format in [
+        NcWriteFormat::Classic,
+        NcWriteFormat::Offset64,
+        NcWriteFormat::Cdf5,
+    ] {
+        // Case 1: NoFill + unlimited dimension with unwritten trailing record variable `b(time)`.
+        let mut s = StreamingNcSchema::new();
+        s.set_fill_mode(NcFillMode::NoFill);
+        let t = s.add_unlimited_dimension("time").unwrap();
+        let a = s.add_variable::<f32>("a", &[t]).unwrap();
+        let _b = s.add_variable::<f32>("b", &[t]).unwrap();
+        let mut w =
+            StreamingNetcdfWriter::create(Cursor::new(Vec::new()), s, NcWriteOptions { format })
+                .unwrap();
+        w.write_record(a, 0, &[1.5_f32]).unwrap();
+        w.write_record(a, 1, &[2.5_f32]).unwrap();
+        let bytes = w.finish().unwrap().into_inner();
+        let nc = NcFile::from_bytes(&bytes).unwrap();
+        assert_eq!(nc.dimension("time").unwrap().size, 2);
+        assert_eq!(
+            nc.read_variable::<f32>("a").unwrap().as_slice().unwrap(),
+            &[1.5, 2.5]
+        );
+        assert_eq!(
+            nc.read_variable::<f32>("b").unwrap().as_slice().unwrap(),
+            &[0.0, 0.0]
+        );
+
+        // Case 2: NoFill + unwritten fixed-size trailing variable `f(x)`.
+        let mut sf = StreamingNcSchema::new();
+        sf.set_fill_mode(NcFillMode::NoFill);
+        let x = sf.add_dimension("x", 3).unwrap();
+        let fx = sf.add_variable::<i32>("fx", &[x]).unwrap();
+        let _unwritten = sf.add_variable::<i8>("tail", &[x]).unwrap();
+        let mut wf =
+            StreamingNetcdfWriter::create(Cursor::new(Vec::new()), sf, NcWriteOptions { format })
+                .unwrap();
+        wf.write_variable(fx, &[10_i32, 20, 30]).unwrap();
+        let fbytes = wf.finish().unwrap().into_inner();
+        let ncf = NcFile::from_bytes(&fbytes).unwrap();
+        assert_eq!(
+            ncf.read_variable::<i32>("fx").unwrap().as_slice().unwrap(),
+            &[10, 20, 30]
+        );
+        assert_eq!(
+            ncf.read_variable::<i8>("tail").unwrap().as_slice().unwrap(),
+            &[0_i8, 0, 0]
+        );
+    }
+}
+
+#[cfg(feature = "netcdf4")]
+#[test]
+fn nc4_classic_rejects_cdf5_unsigned_and_int64_variables() {
+    let nc4_classic = NcWriteOptions {
+        format: NcWriteFormat::Nc4Classic,
+    };
+
+    macro_rules! check_rejected {
+        ($ty:ty) => {{
+            let mut b = NcFileBuilder::new();
+            let x = b.add_dimension("x", 2).unwrap();
+            let v = b.add_variable::<$ty>("v", &[x]).unwrap();
+            b.write_variable(v, &[1 as $ty, 2 as $ty]).unwrap();
+            let err = b.to_vec(nc4_classic).unwrap_err();
+            assert!(
+                matches!(err, Error::RequiresNetcdf4 { .. }),
+                "expected RequiresNetcdf4 from NcFileBuilder::to_vec, got {err:?}"
+            );
+            let err_into = b.into_vec(nc4_classic).unwrap_err();
+            assert!(
+                matches!(err_into, Error::RequiresNetcdf4 { .. }),
+                "expected RequiresNetcdf4 from NcFileBuilder::into_vec, got {err_into:?}"
+            );
+
+            let mut s = StreamingNcSchema::new();
+            let sx = s.add_dimension("x", 2).unwrap();
+            let _sv = s.add_variable::<$ty>("v", &[sx]).unwrap();
+            let serr = StreamingNetcdfWriter::create(Cursor::new(Vec::new()), s, nc4_classic)
+                .err()
+                .expect("StreamingNetcdfWriter must reject CDF-5 type in Nc4Classic");
+            assert!(
+                matches!(serr, Error::RequiresNetcdf4 { .. }),
+                "expected RequiresNetcdf4 from StreamingNetcdfWriter, got {serr:?}"
+            );
+        }};
+    }
+
+    check_rejected!(u8);
+    check_rejected!(u16);
+    check_rejected!(u32);
+    check_rejected!(i64);
+    check_rejected!(u64);
+}

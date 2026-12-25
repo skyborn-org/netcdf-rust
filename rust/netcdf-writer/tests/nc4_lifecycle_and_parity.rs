@@ -673,11 +673,11 @@ fn vlen_preserves_big_endian_base_byte_order() {
 }
 
 #[test]
-fn rename_coordinate_variable_writes_non_coord_name_sentinel() {
+fn rename_coordinate_variable_preserves_dimension_scale_and_reopens() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("coord_rename.nc");
     let mut b = NcFileBuilder::new();
-    let t = b.add_dimension("time", 3).unwrap();
+    let t = b.add_unlimited_dimension("time").unwrap();
     let tv = b.add_variable::<f64>("time", &[t]).unwrap();
     let dv = b.add_variable::<f32>("temp", &[t]).unwrap();
     b.write_variable_native(tv, &[0.0_f64, 1.0, 2.0]).unwrap();
@@ -690,18 +690,107 @@ fn rename_coordinate_variable_writes_non_coord_name_sentinel() {
     app.finish().unwrap();
 
     let h5 = Hdf5File::open(&path).unwrap();
-    let name_attr = h5
-        .dataset("/time_orig")
-        .unwrap()
-        .attributes()
-        .into_iter()
+    let scale_attrs = h5.dataset("/time").unwrap().attributes();
+    let scale_name = scale_attrs
+        .iter()
         .find(|a| a.name == "NAME")
-        .expect("missing NAME attribute");
-    let text = String::from_utf8_lossy(&name_attr.raw_data);
+        .expect("missing hidden scale NAME attribute");
+    let text = String::from_utf8_lossy(&scale_name.raw_data);
     assert!(
         text.starts_with("This is a netCDF dimension but not a netCDF variable."),
-        "unexpected NAME sentinel: {text:?}"
+        "unexpected NAME sentinel on /time: {text:?}"
     );
+    let renamed_attrs = h5.dataset("/time_orig").unwrap().attributes();
+    assert!(
+        !renamed_attrs.iter().any(|a| a.name == "CLASS"),
+        "demoted /time_orig must not retain CLASS=DIMENSION_SCALE"
+    );
+    drop(h5);
+
+    let nc = NcFile::open(&path).unwrap();
+    let dims = nc.dimensions().unwrap();
+    assert_eq!(dims.len(), 1);
+    assert_eq!(dims[0].name, "time");
+    assert_eq!(dims[0].size, 3);
+    assert!(dims[0].is_unlimited);
+    assert_eq!(
+        nc.read_variable::<f64>("time_orig")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[0.0, 1.0, 2.0]
+    );
+    assert_eq!(
+        nc.read_variable::<f32>("temp").unwrap().as_slice().unwrap(),
+        &[10.0, 20.0, 30.0]
+    );
+    assert_eq!(
+        nc.variable("time_orig").unwrap().dimensions()[0].name,
+        "time"
+    );
+    assert_eq!(nc.variable("temp").unwrap().dimensions()[0].name, "time");
+    assert!(nc.variable("time").is_err());
+    drop(nc);
+
+    // Subsequent dimension rename + append along renamed dimension must succeed.
+    let mut app2 = Nc4Appender::open_path(&path).unwrap();
+    app2.rename_dimension("time", "t").unwrap();
+    app2.append_variable("t", "time_orig", 1, &[3.0_f64])
+        .unwrap();
+    app2.finish().unwrap();
+
+    let nc2 = NcFile::open(&path).unwrap();
+    assert_eq!(nc2.dimension("t").unwrap().size, 4);
+    assert_eq!(
+        nc2.read_variable::<f64>("time_orig")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[0.0, 1.0, 2.0, 3.0]
+    );
+    assert_eq!(nc2.variable("temp").unwrap().dimensions()[0].name, "t");
+}
+
+#[test]
+fn add_and_rename_dimension_relocate_colliding_non_coord_variables() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dim_collide.nc");
+    let mut b = NcFileBuilder::new();
+    let x = b.add_dimension("x", 3).unwrap();
+    let lat = b.add_variable::<f32>("lat", &[x]).unwrap();
+    let y_var = b.add_variable::<i32>("y_var", &[x]).unwrap();
+    b.write_variable_native(lat, &[10.0_f32, 20.0, 30.0])
+        .unwrap();
+    b.write_variable_native(y_var, &[1_i32, 2, 3]).unwrap();
+    std::fs::write(&path, b.to_vec(nc4_opts()).unwrap().1).unwrap();
+
+    let mut app = Nc4Appender::open_path(&path).unwrap();
+    app.rename_dimension("x", "lat").unwrap();
+    app.add_dimension("y_var", 5, false).unwrap();
+    app.finish().unwrap();
+
+    let h5 = Hdf5File::open(&path).unwrap();
+    assert!(h5.dataset("/_nc4_non_coord_lat").is_ok());
+    assert!(h5.dataset("/_nc4_non_coord_y_var").is_ok());
+    assert!(h5.dataset("/lat").is_ok());
+    assert!(h5.dataset("/y_var").is_ok());
+
+    let nc = NcFile::open(&path).unwrap();
+    assert_eq!(nc.dimension("lat").unwrap().size, 3);
+    assert_eq!(nc.dimension("y_var").unwrap().size, 5);
+    assert_eq!(
+        nc.read_variable::<f32>("lat").unwrap().as_slice().unwrap(),
+        &[10.0, 20.0, 30.0]
+    );
+    assert_eq!(
+        nc.read_variable::<i32>("y_var")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[1, 2, 3]
+    );
+    assert_eq!(nc.variable("lat").unwrap().dimensions()[0].name, "lat");
+    assert_eq!(nc.variable("y_var").unwrap().dimensions()[0].name, "lat");
 }
 
 #[test]
