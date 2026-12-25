@@ -9,10 +9,12 @@ use netcdf_ops::telemetry::{
 };
 use netcdf_ops::write_api::write_dataset_bytes;
 use netcdf_ops::{
-    analyze_netcdf, concat_netcdf, convert_netcdf_kind, ensemble_mean, extract_points,
-    rechunk_netcdf, subset_netcdf, write_dataset, ConcatMode, ConcatOptions, ConvertOptions,
-    CopyMode, EnsembleOptions, ExtractConfig, ExtractMethod, OptimizeConfig, RechunkOptions,
-    SlabSpec, SubsetOptions, WriteDatasetMode, WriteDatasetOptions, WriteVarInput,
+    aggregate_netcdf_virtual, analyze_netcdf, concat_netcdf, convert_netcdf_kind,
+    create_virtual_variable_file, ensemble_mean, extract_points, rechunk_netcdf, recover_file,
+    subset_netcdf, write_dataset, ConcatMode, ConcatOptions, ConvertOptions, CopyMode,
+    EnsembleOptions, ExtractConfig, ExtractMethod, OptimizeConfig, RechunkOptions, RecoveryOptions,
+    SlabSpec, SubsetOptions, VirtualAggOptions, VirtualSourceInput, WriteDatasetMode,
+    WriteDatasetOptions, WriteVarInput,
 };
 use netcdf_reader::NcFile;
 use netcdf_writer::{NcFileBuilder, NcWriteFormat, NcWriteOptions};
@@ -583,4 +585,146 @@ fn auto_classic_contract_is_unified_across_ops_rechunk_ensemble_and_write_api() 
         ..Default::default()
     };
     assert!(write_dataset(&w_classic, &[("x".into(), 2)], &f32_var, &bad_append).is_err());
+}
+
+#[test]
+fn recovery_virtual_agg_and_plain_hdf5_telemetry_handle_non_coord_paths() {
+    let dir = TempDir::new().unwrap();
+    let src_a = dir.path().join("vds_a.nc");
+    let src_b = dir.path().join("vds_b.nc");
+
+    let write_time_lat_file = |path: &Path, offset: f32| {
+        let mut b = NcFileBuilder::new();
+        let time = b.add_dimension("time", 2).unwrap();
+        let lat = b.add_dimension("lat", 2).unwrap();
+        let lon = b.add_dimension("lon", 3).unwrap();
+        let tv = b.add_variable::<f64>("time", &[time]).unwrap();
+        let lonv = b.add_variable::<f64>("lon", &[lon]).unwrap();
+        // Root non-coordinate variable `lat(time, lon)` stored at `/_nc4_non_coord_lat`.
+        let latv = b.add_variable::<f32>("lat", &[time, lon]).unwrap();
+        b.set_variable_chunking(latv, vec![1, 3]).unwrap();
+        b.set_variable_deflate(latv, Some(4), true).unwrap();
+        // Grouped non-coordinate variable `g/lat(g/lat, g/lon)` stored at `/g/_nc4_non_coord_lat`.
+        let glat = b.add_dimension_path("g/lat", 2).unwrap();
+        let glon = b.add_dimension_path("g/lon", 3).unwrap();
+        let glatv = b.add_variable_path::<f32>("g/lat", &[glat, glon]).unwrap();
+        b.set_variable_chunking(glatv, vec![1, 3]).unwrap();
+        b.set_variable_deflate(glatv, Some(4), false).unwrap();
+
+        b.write_variable(tv, &[offset as f64, (offset + 1.0) as f64])
+            .unwrap();
+        b.write_variable(lonv, &[10.0, 20.0, 30.0]).unwrap();
+        let lat_vals: Vec<f32> = (0..6).map(|i| offset + i as f32 + 1.0).collect();
+        let glat_vals: Vec<f32> = (0..6).map(|i| offset + i as f32 + 100.0).collect();
+        b.write_variable(latv, &lat_vals).unwrap();
+        b.write_variable(glatv, &glat_vals).unwrap();
+        let _ = lat;
+        let f = std::fs::File::create(path).unwrap();
+        b.write(
+            f,
+            NcWriteOptions {
+                format: NcWriteFormat::Nc4,
+            },
+        )
+        .unwrap();
+    };
+
+    write_time_lat_file(&src_a, 0.0);
+    write_time_lat_file(&src_b, 10.0);
+
+    // 1. recover_file must resolve `_nc4_non_coord_lat` and `g/_nc4_non_coord_lat` cleanly.
+    let rec_out = dir.path().join("recovered.nc");
+    let _ = recover_file(&src_a, &rec_out, &RecoveryOptions::default()).unwrap();
+    let nc_rec = NcFile::open(&rec_out).unwrap();
+    assert_eq!(
+        nc_rec
+            .read_variable::<f32>("lat")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    );
+    assert_eq!(
+        nc_rec
+            .read_variable::<f32>("g/lat")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[100.0, 101.0, 102.0, 103.0, 104.0, 105.0]
+    );
+
+    // 2. virtual_agg must target `/_nc4_non_coord_lat` instead of hidden i32 `/lat`.
+    let vds_single = dir.path().join("vds_single.nc");
+    let _ = create_virtual_variable_file(
+        &vds_single,
+        "lat",
+        &[
+            VirtualSourceInput {
+                path: src_a.to_string_lossy().into_owned(),
+                var_name: "lat".into(),
+                shape: vec![2, 3],
+            },
+            VirtualSourceInput {
+                path: src_b.to_string_lossy().into_owned(),
+                var_name: "lat".into(),
+                shape: vec![2, 3],
+            },
+        ],
+        &VirtualAggOptions::default(),
+    )
+    .unwrap();
+    let nc_vds1 = NcFile::open(&vds_single).unwrap();
+    assert_eq!(
+        nc_vds1
+            .read_variable::<f32>("lat")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0]
+    );
+
+    let vds_agg = dir.path().join("vds_agg.nc");
+    let _ = aggregate_netcdf_virtual(
+        &[src_a.as_path(), src_b.as_path()],
+        &vds_agg,
+        &VirtualAggOptions::default(),
+    )
+    .unwrap();
+    let nc_vds2 = NcFile::open(&vds_agg).unwrap();
+    assert_eq!(
+        nc_vds2
+            .read_variable::<f32>("lat")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0]
+    );
+
+    // 3. profile_netcdf_read(None) on a plain HDF5 file must NOT strip `_nc4_non_coord_` prefix.
+    let plain_h5 = dir.path().join("plain_non_coord.h5");
+    {
+        use hdf5_writer::{DatasetBuilder, Hdf5Builder, WriteOptions};
+        let plan = Hdf5Builder::new()
+            .dataset(
+                DatasetBuilder::typed_data("_nc4_non_coord_foo", vec![2], &[42.0_f32, 84.0])
+                    .unwrap(),
+            )
+            .into_plan()
+            .unwrap();
+        let bytes = plan.encode(WriteOptions::default()).unwrap();
+        std::fs::write(&plain_h5, bytes).unwrap();
+    }
+    let tel_plain = profile_netcdf_read(&plain_h5, None, ProfiledReadOptions::default()).unwrap();
+    assert!(
+        tel_plain
+            .variables
+            .iter()
+            .any(|v| v.name == "_nc4_non_coord_foo"),
+        "expected plain HDF5 dataset name preserved, got {:?}",
+        tel_plain
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect::<Vec<_>>()
+    );
 }

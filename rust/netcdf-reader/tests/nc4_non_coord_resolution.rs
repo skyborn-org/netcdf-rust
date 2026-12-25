@@ -495,4 +495,260 @@ fn nc4_non_coord_metadata_cache_manifests_and_coalesced_reads_resolve_backing_da
         BatchValue::Float(arr) => assert_eq!(arr.as_slice().unwrap(), &[1.0, 2.0, 3.0, 4.0]),
         other => panic!("expected Float batch for y, got {other:?}"),
     }
+
+    // Direct lookup of the stripped backing path `_nc4_non_coord_x` must remain hidden.
+    assert!(nc.variable("_nc4_non_coord_x").is_err());
+    assert!(nc.chunk_manifest("_nc4_non_coord_x").is_err());
+    assert!(nc.variable_filters("_nc4_non_coord_x").is_err());
+}
+
+/// Build an NC4 fixture with a coordinate DIMENSION_SCALE legitimately named `_nc4_non_coord_foo`
+/// (and grouped `g/_nc4_non_coord_bar`) plus a stripped non-coord var `/_nc4_non_coord_z`.
+fn build_named_non_coord_scale_fixture() -> Vec<u8> {
+    let root_addr = 64u64;
+    let g_addr = 320u64;
+    let foo_addr = 576u64;
+    let bar_addr = 1024u64;
+    let z_scale_addr = 1472u64;
+    let z_var_addr = 1792u64;
+
+    let gcol_addr = 2304u64;
+    let foo_btree = 2816u64;
+    let bar_btree = 3328u64;
+    let z_var_btree = 3840u64;
+    let data_start = 4352u64;
+
+    let mut buf = vec![0u8; 16384];
+
+    // GCOL index 1 -> z_scale_addr
+    let mut gcol = Vec::new();
+    gcol.extend_from_slice(b"GCOL");
+    gcol.push(1);
+    gcol.extend_from_slice(&[0, 0, 0]);
+    let mut objs = Vec::new();
+    objs.extend_from_slice(&1u16.to_le_bytes());
+    objs.extend_from_slice(&1u16.to_le_bytes());
+    objs.extend_from_slice(&0u32.to_le_bytes());
+    objs.extend_from_slice(&8u64.to_le_bytes());
+    objs.extend_from_slice(&z_scale_addr.to_le_bytes());
+    let col_size = 16 + objs.len() as u64;
+    gcol.extend_from_slice(&col_size.to_le_bytes());
+    gcol.extend_from_slice(&objs);
+    buf[gcol_addr as usize..gcol_addr as usize + gcol.len()].copy_from_slice(&gcol);
+
+    let mut z_dim_list = dim_list_attr_msg(&[0]);
+    let off = z_dim_list.len() - 16;
+    z_dim_list[off..off + 4].copy_from_slice(&1u32.to_le_bytes());
+    z_dim_list[off + 4..off + 12].copy_from_slice(&gcol_addr.to_le_bytes());
+    z_dim_list[off + 12..off + 14].copy_from_slice(&1u16.to_le_bytes());
+    z_dim_list[off + 14..off + 16].copy_from_slice(&0u16.to_le_bytes());
+
+    let foo_raw: Vec<u8> = [1.5f32, 2.5, 3.5, 4.5]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let mut cursor = write_chunked_1d_btree(
+        &mut buf,
+        foo_btree,
+        data_start,
+        2,
+        &[
+            zlib_stored_block(&foo_raw[..8]),
+            zlib_stored_block(&foo_raw[8..]),
+        ],
+    );
+
+    let bar_raw: Vec<u8> = [10.0f32, 20.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    cursor = write_chunked_1d_btree(
+        &mut buf,
+        bar_btree,
+        cursor,
+        2,
+        &[zlib_stored_block(&bar_raw)],
+    );
+
+    let z_raw: Vec<u8> = [7.0f32, 8.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    cursor = write_chunked_1d_btree(&mut buf, z_var_btree, cursor, 2, &[z_raw]);
+
+    let z_scale_data_addr = cursor;
+    let eof = cursor + 8;
+
+    let mut contig_z = vec![3, 1];
+    contig_z.extend_from_slice(&z_scale_data_addr.to_le_bytes());
+    contig_z.extend_from_slice(&8u64.to_le_bytes());
+
+    let mut chunk_foo = vec![3, 2, 2];
+    chunk_foo.extend_from_slice(&foo_btree.to_le_bytes());
+    chunk_foo.extend_from_slice(&2u32.to_le_bytes());
+    chunk_foo.extend_from_slice(&4u32.to_le_bytes());
+
+    let mut chunk_bar = vec![3, 2, 2];
+    chunk_bar.extend_from_slice(&bar_btree.to_le_bytes());
+    chunk_bar.extend_from_slice(&2u32.to_le_bytes());
+    chunk_bar.extend_from_slice(&4u32.to_le_bytes());
+
+    let mut chunk_z = vec![3, 2, 2];
+    chunk_z.extend_from_slice(&z_var_btree.to_le_bytes());
+    chunk_z.extend_from_slice(&2u32.to_le_bytes());
+    chunk_z.extend_from_slice(&4u32.to_le_bytes());
+
+    let foo_hdr = write_ohdr_v2(&[
+        (0x01, simple_1d_dataspace_msg(4)),
+        (0x03, f32_le_datatype_msg()),
+        (0x08, chunk_foo),
+        (0x0B, deflate_filter_pipeline_msg(4)),
+        (0x0C, fixed_ascii_attr_msg("CLASS", "DIMENSION_SCALE")),
+        (0x0C, fixed_ascii_attr_msg("NAME", "_nc4_non_coord_foo")),
+    ]);
+    let bar_hdr = write_ohdr_v2(&[
+        (0x01, simple_1d_dataspace_msg(2)),
+        (0x03, f32_le_datatype_msg()),
+        (0x08, chunk_bar),
+        (0x0B, deflate_filter_pipeline_msg(6)),
+        (0x0C, fixed_ascii_attr_msg("CLASS", "DIMENSION_SCALE")),
+        (0x0C, fixed_ascii_attr_msg("NAME", "_nc4_non_coord_bar")),
+    ]);
+    let z_scale_hdr = write_ohdr_v2(&[
+        (0x01, simple_1d_dataspace_msg(2)),
+        (0x03, i32_le_datatype_msg()),
+        (0x08, contig_z),
+        (0x0C, fixed_ascii_attr_msg("CLASS", "DIMENSION_SCALE")),
+        (
+            0x0C,
+            fixed_ascii_attr_msg(
+                "NAME",
+                "This is a netCDF dimension but not a netCDF variable.",
+            ),
+        ),
+    ]);
+    let z_var_hdr = write_ohdr_v2(&[
+        (0x01, simple_1d_dataspace_msg(2)),
+        (0x03, f32_le_datatype_msg()),
+        (0x08, chunk_z),
+        (0x0C, z_dim_list),
+    ]);
+
+    let g_hdr = write_ohdr_v2(&[(0x06, link_msg("_nc4_non_coord_bar", bar_addr))]);
+    let root_hdr = write_ohdr_v2(&[
+        (0x06, link_msg("_nc4_non_coord_foo", foo_addr)),
+        (0x06, link_msg("z", z_scale_addr)),
+        (0x06, link_msg("_nc4_non_coord_z", z_var_addr)),
+        (0x06, link_msg("g", g_addr)),
+        (
+            0x0C,
+            fixed_ascii_attr_msg("_NCProperties", "version=2,netcdf=4.9.0"),
+        ),
+    ]);
+
+    buf[root_addr as usize..root_addr as usize + root_hdr.len()].copy_from_slice(&root_hdr);
+    buf[g_addr as usize..g_addr as usize + g_hdr.len()].copy_from_slice(&g_hdr);
+    buf[foo_addr as usize..foo_addr as usize + foo_hdr.len()].copy_from_slice(&foo_hdr);
+    buf[bar_addr as usize..bar_addr as usize + bar_hdr.len()].copy_from_slice(&bar_hdr);
+    buf[z_scale_addr as usize..z_scale_addr as usize + z_scale_hdr.len()]
+        .copy_from_slice(&z_scale_hdr);
+    buf[z_var_addr as usize..z_var_addr as usize + z_var_hdr.len()].copy_from_slice(&z_var_hdr);
+    buf.truncate(eof as usize);
+    write_superblock_v2(&mut buf, root_addr, eof);
+    buf
+}
+
+#[test]
+fn coordinate_variables_named_nc4_non_coord_resolve_before_and_after_indexing() {
+    let bytes = build_named_non_coord_scale_fixture();
+
+    // 1. Unindexed path (before root_group / light_root_group is called).
+    let unindexed = NcFile::from_vec(bytes.clone()).unwrap();
+    assert_eq!(
+        unindexed.variable_filters("_nc4_non_coord_foo").unwrap()[0].2,
+        vec![4]
+    );
+    assert_eq!(
+        unindexed.variable_filters("g/_nc4_non_coord_bar").unwrap()[0].2,
+        vec![6]
+    );
+    assert_eq!(
+        unindexed
+            .chunk_manifest("_nc4_non_coord_foo")
+            .unwrap()
+            .unwrap()
+            .chunks
+            .len(),
+        2
+    );
+    unindexed
+        .set_var_chunk_cache("_nc4_non_coord_foo", 1024 * 1024, 16, 0.5)
+        .unwrap();
+    assert_eq!(
+        unindexed
+            .read_variable::<f32>("_nc4_non_coord_foo")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[1.5, 2.5, 3.5, 4.5]
+    );
+    assert_eq!(
+        unindexed
+            .read_variable::<f32>("g/_nc4_non_coord_bar")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[10.0, 20.0]
+    );
+    // Stripped non-coord backing dataset must still be rejected via raw `_nc4_non_coord_z`.
+    assert!(unindexed.chunk_manifest("_nc4_non_coord_z").is_err());
+
+    // 2. Indexed path (after chunk_manifests / root_group populates dataset_index).
+    let indexed = NcFile::from_vec(bytes).unwrap();
+    let manifests = indexed.chunk_manifests().unwrap();
+    let summary: Vec<(&str, usize)> = manifests
+        .iter()
+        .map(|(p, m)| (p.as_str(), m.chunks.len()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("/_nc4_non_coord_foo", 2),
+            ("/g/_nc4_non_coord_bar", 1),
+            ("/z", 1)
+        ]
+    );
+    assert_eq!(
+        indexed.variable_filters("_nc4_non_coord_foo").unwrap()[0].2,
+        vec![4]
+    );
+    assert_eq!(
+        indexed
+            .chunk_manifest("g/_nc4_non_coord_bar")
+            .unwrap()
+            .unwrap()
+            .chunks
+            .len(),
+        1
+    );
+    assert!(indexed.chunk_manifest("_nc4_non_coord_z").is_err());
+    let coalesced = indexed
+        .read_batch(
+            &[
+                ReadRequest::full("_nc4_non_coord_foo"),
+                ReadRequest::full("g/_nc4_non_coord_bar"),
+                ReadRequest::full("z"),
+            ],
+            BatchPolicy::default(),
+        )
+        .unwrap();
+    match &coalesced[0] {
+        BatchValue::Float(a) => assert_eq!(a.as_slice().unwrap(), &[1.5, 2.5, 3.5, 4.5]),
+        other => panic!("expected Float for _nc4_non_coord_foo, got {other:?}"),
+    }
+    match &coalesced[1] {
+        BatchValue::Float(a) => assert_eq!(a.as_slice().unwrap(), &[10.0, 20.0]),
+        other => panic!("expected Float for g/_nc4_non_coord_bar, got {other:?}"),
+    }
+    match &coalesced[2] {
+        BatchValue::Float(a) => assert_eq!(a.as_slice().unwrap(), &[7.0, 8.0]),
+        other => panic!("expected Float for z, got {other:?}"),
+    }
 }

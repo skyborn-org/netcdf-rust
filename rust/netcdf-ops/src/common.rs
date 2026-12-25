@@ -337,10 +337,20 @@ pub(crate) fn resolve_target_nc_format(
                     }
                 }
             }
+            let has_large_unlim_dim = dims
+                .iter()
+                .any(|(_, size, is_unlim)| *is_unlim && *size > u64::from(u32::MAX));
+            let probe_format = if has_large_unlim_dim {
+                NcWriteFormat::Cdf5
+            } else {
+                target
+            };
             let writer = StreamingNetcdfWriter::create(
                 NullSeekWriter::default(),
                 schema,
-                NcWriteOptions { format: target },
+                NcWriteOptions {
+                    format: probe_format,
+                },
             )?;
             Ok(writer.format())
         }
@@ -1024,12 +1034,6 @@ pub(crate) fn split_parent_leaf(path: &str) -> (&str, &str) {
     }
 }
 
-/// Return the HDF5 dataset name (without leading slash, empty becomes `""`).
-pub(crate) fn h5_path(path: &str) -> String {
-    let p = path.trim_matches('/');
-    format!("/{p}")
-}
-
 /// Return the basename of `path` as a UTF-8 string slice (empty if unavailable).
 pub(crate) fn path_basename(path: &Path) -> &str {
     path.file_name().and_then(|s| s.to_str()).unwrap_or("")
@@ -1173,4 +1177,36 @@ pub(crate) fn make_filled_buffer(byte_len: usize, pattern: &[u8]) -> Vec<u8> {
         buf[start..].copy_from_slice(&pattern[..rem]);
     }
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_target_nc_format_promotes_unlimited_dim_exceeding_u32_to_cdf5() {
+        let big_unlim_dims = vec![
+            ("time".to_string(), u64::from(u32::MAX) + 1, true),
+            ("x".to_string(), 2, false),
+        ];
+        let small_unlim_dims = vec![("time".to_string(), 4, true), ("x".to_string(), 2, false)];
+        let dim_names = vec!["time".to_string(), "x".to_string()];
+        let vars = vec![ClassicFormatVar {
+            path: "v",
+            dtype: &NcType::Float,
+            dim_names: &dim_names,
+            attributes: &[],
+        }];
+
+        assert_eq!(
+            resolve_target_nc_format(NcWriteFormat::AutoClassic, &big_unlim_dims, &[], &vars)
+                .unwrap(),
+            NcFormat::Cdf5
+        );
+        assert_eq!(
+            resolve_target_nc_format(NcWriteFormat::AutoClassic, &small_unlim_dims, &[], &vars)
+                .unwrap(),
+            NcFormat::Classic
+        );
+    }
 }

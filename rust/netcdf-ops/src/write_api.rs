@@ -2756,8 +2756,22 @@ fn write_classic_or_default_nc4(
         }
         var_ids.push(vid);
     }
-    let mut writer =
-        StreamingNetcdfWriter::create_path(target_path, schema, NcWriteOptions { format })?;
+    let mut effective_format = format;
+    if effective_format == NcWriteFormat::AutoClassic
+        && (dims.iter().any(|(_, dsize)| *dsize > u64::from(u32::MAX))
+            || prepared
+                .iter()
+                .any(|p| p.shape.first().copied().unwrap_or(0) > u64::from(u32::MAX)))
+    {
+        effective_format = NcWriteFormat::Cdf5;
+    }
+    let mut writer = StreamingNetcdfWriter::create_path(
+        target_path,
+        schema,
+        NcWriteOptions {
+            format: effective_format,
+        },
+    )?;
     let mut windows_written = 0usize;
     for (p, &vid) in prepared.iter().zip(&var_ids) {
         if p.data_le.is_empty() {

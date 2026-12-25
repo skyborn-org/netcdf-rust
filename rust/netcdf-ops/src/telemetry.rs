@@ -1071,8 +1071,11 @@ pub fn profile_netcdf_read(
     let var_paths: Vec<String> = match variables {
         Some(list) => list.to_vec(),
         None => {
-            let mut out = Vec::new();
-            let mut stack = vec![("/".to_string(), h5.root_group()?)];
+            let root = h5.root_group()?;
+            let has_nc_props = root.has_attribute("_NCProperties").unwrap_or(false);
+            let mut has_dim_scale = false;
+            let mut discovered: Vec<(String, String, bool)> = Vec::new();
+            let mut stack = vec![("/".to_string(), root)];
             while let Some((gp, grp)) = stack.pop() {
                 for ds in grp.datasets()? {
                     let class_attr = ds
@@ -1080,6 +1083,10 @@ pub fn profile_netcdf_read(
                         .into_iter()
                         .find(|a| a.name == "CLASS")
                         .and_then(|a| a.read_string().ok());
+                    let is_scale = class_attr.as_deref() == Some("DIMENSION_SCALE");
+                    if is_scale {
+                        has_dim_scale = true;
+                    }
                     let name_attr = ds
                         .attributes()
                         .into_iter()
@@ -1091,19 +1098,25 @@ pub fn profile_netcdf_read(
                     ) {
                         continue;
                     }
-                    let logical_leaf = if class_attr.as_deref() == Some("DIMENSION_SCALE") {
-                        ds.name()
-                    } else {
-                        netcdf_reader::nc4::strip_non_coord_prefix_leaf(ds.name())
-                    };
-                    out.push(crate::common::join_path(&gp, logical_leaf));
+                    discovered.push((gp.clone(), ds.name().to_string(), is_scale));
                 }
                 for child in grp.groups()? {
                     let cp = crate::common::join_path(&gp, child.name());
                     stack.push((cp, child));
                 }
             }
-            out
+            let is_netcdf4 = has_nc_props || has_dim_scale;
+            discovered
+                .into_iter()
+                .map(|(gp, name, is_scale)| {
+                    let logical_leaf = if is_netcdf4 && !is_scale {
+                        netcdf_reader::nc4::strip_non_coord_prefix_leaf(&name)
+                    } else {
+                        name.as_str()
+                    };
+                    crate::common::join_path(&gp, logical_leaf)
+                })
+                .collect()
         }
     };
     let cache_cfg = ChunkCacheConfig {

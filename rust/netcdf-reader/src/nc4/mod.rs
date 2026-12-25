@@ -1191,10 +1191,14 @@ impl Nc4File {
             let resolved = if let Some(prefixed) = index.non_coord_paths.get(normalized) {
                 Some(prefixed.clone())
             } else {
-                let leaf = leaf_name(normalized);
-                if (leaf.starts_with(variables::NON_COORD_PREPEND)
-                    && leaf.len() > variables::NON_COORD_PREPEND.len())
-                    || index.dim_only_scale_paths.contains(normalized)
+                let is_stripped_non_coord_backing = strip_non_coord_logical_path(normalized)
+                    .is_some_and(|logical| {
+                        index
+                            .non_coord_paths
+                            .get(&logical)
+                            .is_some_and(|phys| phys == normalized)
+                    });
+                if is_stripped_non_coord_backing || index.dim_only_scale_paths.contains(normalized)
                 {
                     None
                 } else {
@@ -1228,17 +1232,13 @@ impl Nc4File {
             Err(err) if is_hdf5_dataset_not_found(&err) => {}
             Err(err) => return Err(err.into()),
         }
-        if leaf.starts_with(variables::NON_COORD_PREPEND)
-            && leaf.len() > variables::NON_COORD_PREPEND.len()
-        {
-            self.resolved_datasets
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(normalized.to_string(), None);
-            return Err(Error::VariableNotFound(normalized.to_string()));
-        }
         let dataset = self.hdf5.dataset(normalized)?;
-        if variables::is_dimension_only_scale(&dataset, false)? {
+        let is_scale = dimensions::is_dimension_scale(&dataset);
+        if (!is_scale
+            && leaf.starts_with(variables::NON_COORD_PREPEND)
+            && leaf.len() > variables::NON_COORD_PREPEND.len())
+            || (is_scale && variables::is_dimension_only_scale_known_scale(&dataset, false)?)
+        {
             self.resolved_datasets
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1567,6 +1567,20 @@ pub fn strip_non_coord_prefix_leaf(leaf: &str) -> &str {
     leaf.strip_prefix(variables::NON_COORD_PREPEND)
         .filter(|s| !s.is_empty())
         .unwrap_or(leaf)
+}
+
+fn strip_non_coord_logical_path(normalized: &str) -> Option<String> {
+    let (parent, leaf) = match normalized.rsplit_once('/') {
+        Some((parent, leaf)) => (Some(parent), leaf),
+        None => (None, normalized),
+    };
+    let stripped = leaf
+        .strip_prefix(variables::NON_COORD_PREPEND)
+        .filter(|s| !s.is_empty())?;
+    Some(match parent {
+        Some(parent) => format!("{parent}/{stripped}"),
+        None => stripped.to_string(),
+    })
 }
 
 /// Resolve a logical NetCDF-4 variable path (`"lat"` or `"g/lat"`) against an
