@@ -1025,7 +1025,12 @@ fn udt_def_var_fill_and_late_fill_guard() {
             NC_NOERR
         );
         assert_eq!(
-            nc_insert_enum(ncid, enum_tid, c"SEVEN".as_ptr(), (&m7 as *const i32).cast()),
+            nc_insert_enum(
+                ncid,
+                enum_tid,
+                c"SEVEN".as_ptr(),
+                (&m7 as *const i32).cast()
+            ),
             NC_NOERR
         );
         assert_eq!(
