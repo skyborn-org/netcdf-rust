@@ -39,6 +39,7 @@ mod ops;
 mod planner;
 mod remote;
 mod security;
+mod write_api;
 
 pub(crate) use exceptions::nc_err_to_py;
 use ffi_detach::{detach_scoped, detach_serial};
@@ -3729,6 +3730,7 @@ fn _netcdfrust_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     planner::register(m)?;
     remote::register(m)?;
     security::register(m)?;
+    write_api::register(m)?;
     Ok(())
 }
 

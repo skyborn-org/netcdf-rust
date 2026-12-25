@@ -789,6 +789,44 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         })
     }
 
+    /// Return `(full_shape, origin, slab_shape)` for appending `count` slices
+    /// along `dim_name` to `var_name`.
+    pub fn variable_append_geometry(
+        &self,
+        var_name: &str,
+        dim_name: &str,
+        count: u64,
+    ) -> Result<(Vec<u64>, Vec<u64>, Vec<u64>)> {
+        let dim_key = dim_name.trim_matches('/');
+        let dim = self
+            .dims
+            .get(dim_key)
+            .ok_or_else(|| Error::InvalidDefinition(format!("dimension '{dim_key}' not found")))?;
+        let var_key = var_name.trim_matches('/');
+        let h5_key = self.h5_path_for(var_key);
+        let info = self
+            .h5
+            .dataset_info(h5_key)
+            .ok_or_else(|| Error::InvalidDefinition(format!("variable '{var_key}' not found")))?;
+        let dnames = self.var_dims.get(var_key).ok_or_else(|| {
+            Error::InvalidDefinition(format!(
+                "variable '{var_key}' has unresolved dimension mapping"
+            ))
+        })?;
+        let axis = dnames.iter().position(|n| n == dim_key).ok_or_else(|| {
+            Error::InvalidDefinition(format!(
+                "variable '{var_key}' does not span dimension '{dim_key}'"
+            ))
+        })?;
+        let mut origin = vec![0u64; info.shape.len()];
+        origin[axis] = dim.size;
+        let mut slab_shape = info.shape.clone();
+        slab_shape[axis] = count;
+        let mut full_shape = info.shape.clone();
+        full_shape[axis] = checked_add(dim.size, count, "appended dimension size")?;
+        Ok((full_shape, origin, slab_shape))
+    }
+
     /// Append `count` new slices along unlimited dimension `dim_name` across
     /// one or more variables (and optionally its coordinate variable) without
     /// rewriting existing chunks on disk.
@@ -811,8 +849,7 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         if count == 0 {
             return Ok(());
         }
-        let start = dim.size;
-        let new_size = checked_add(start, count, "appended dimension size")?;
+        let new_size = checked_add(dim.size, count, "appended dimension size")?;
 
         // Validate every entry (existence, dimension mapping, exact datatype) before mutating.
         let mut validated = Vec::with_capacity(entries.len());
@@ -825,25 +862,9 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
                 .dataset_info(&h5_key)
                 .ok_or_else(|| Error::InvalidDefinition(format!("variable '{var_key}' not found")))?
                 .clone();
-            let dnames = self
-                .var_dims
-                .get(&var_key)
-                .ok_or_else(|| {
-                    Error::InvalidDefinition(format!(
-                        "variable '{var_key}' has unresolved dimension mapping"
-                    ))
-                })?
-                .clone();
-            let axis = dnames.iter().position(|n| n == &dim_key).ok_or_else(|| {
-                Error::InvalidDefinition(format!(
-                    "variable '{var_key}' does not span dimension '{dim_key}'"
-                ))
-            })?;
+            let (_full_shape, origin, slab_shape) =
+                self.variable_append_geometry(&var_key, &dim_key, count)?;
             let target_order = validate_appender_dtype_and_order(&entry.dtype, &info)?;
-            let mut origin = vec![0u64; info.shape.len()];
-            origin[axis] = start;
-            let mut slab_shape = info.shape.clone();
-            slab_shape[axis] = count;
             let expected_elems = checked_shape_elements(&slab_shape, "append slab element count")?;
             let elem_bytes = u64::try_from(entry.dtype.size()?)
                 .map_err(|_| Error::InvalidDefinition("element size overflow".into()))?;

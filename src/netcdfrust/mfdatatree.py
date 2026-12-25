@@ -10,7 +10,7 @@ import itertools
 import math
 import os
 import threading
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from .budget import active_max_mem
@@ -845,20 +845,73 @@ def _extract_storage_spec(var_name: str, merged_enc: dict[str, Any]) -> dict[str
     }
 
 
-def _encode_dt_variable(
+def _dt_has_streaming_inputs(dt: Any) -> bool:
+    from .write import _is_streaming_data_obj
+
+    for node in dt.subtree:
+        ds = node.to_dataset(inherit=False) if hasattr(node, "to_dataset") else node.ds
+        for vname in (*ds.coords, *ds.data_vars):
+            var = ds[vname].variable
+            if _is_streaming_data_obj(var.data):
+                return True
+    return False
+
+
+def _encode_dt_variable_lazy(
     name: str,
     var: Any,
     merged_enc: dict[str, Any],
     np_mod: Any,
     xr_mod: Any,
-) -> tuple[tuple[str, ...], str | dict[str, Any], Any, dict[str, Any], bytes | None, list[tuple[str, str | None, Any]], Any, dict[str, Any]]:
+    *,
+    allow_streaming: bool = True,
+    supports_nc_string: bool = True,
+) -> tuple[tuple[str, ...], str | dict[str, Any], Any, dict[str, Any], bytes | None, list[tuple[str, str | None, Any]], Any, dict[str, Any], bool]:
     from .compat import _encode_udt_payload, _normalize_write_dtype, _var_attr_tuples
-    from .write import _encode_cf_var_to_array, _flatten_string_payload
+    from .write import (
+        _encode_cf_var_lazy,
+        _encode_scalar_fill_le,
+        _flatten_string_payload,
+        _is_dask_array,
+        _is_streaming_data_obj,
+        _materialize_array,
+    )
 
     storage = _extract_storage_spec(name, merged_enc)
-    out_dims, arr, out_attrs, _cf_enc = _encode_cf_var_to_array(
-        name, tuple(str(d) for d in var.dims), var.values, var.attrs, merged_enc, np_mod, xr_mod
+    out_dims, data_out, out_attrs, _cf_enc = _encode_cf_var_lazy(
+        name, tuple(str(d) for d in var.dims), var.data, var.attrs, merged_enc, np_mod, xr_mod
     )
+    if allow_streaming and _is_streaming_data_obj(data_out):
+        dt = np_mod.dtype(data_out.dtype)
+        if dt.kind == "b":
+            if _is_dask_array(data_out):
+                data_out = data_out.astype(np_mod.int8)
+            dt = np_mod.dtype("int8")
+        if dt.kind in {"U", "O"} or (dt.kind == "S" and dt.itemsize > 1):
+            if supports_nc_string:
+                dtype_spec: str | dict[str, Any] = "string"
+                var_attr_tuples = _var_attr_tuples(out_attrs, dtype_spec, None)
+                return (
+                    out_dims,
+                    dtype_spec,
+                    data_out,
+                    storage,
+                    None,
+                    var_attr_tuples,
+                    data_out,
+                    out_attrs,
+                    True,
+                )
+            arr = _materialize_array(data_out, np_mod)
+        else:
+            dtype_spec, np_dtype = _normalize_write_dtype(dt)
+            fill_le = _encode_scalar_fill_le(out_attrs.get("_FillValue"), dtype_spec, np_dtype, np_mod)
+            var_attr_tuples = _var_attr_tuples(out_attrs, dtype_spec, fill_le)
+            return out_dims, dtype_spec, data_out, storage, fill_le, var_attr_tuples, data_out, out_attrs, True
+    elif _is_streaming_data_obj(data_out):
+        arr = _materialize_array(data_out, np_mod)
+    else:
+        arr = np_mod.asarray(data_out)
 
     if arr.dtype.kind == "b":
         arr = arr.astype(np_mod.int8)
@@ -867,7 +920,7 @@ def _encode_dt_variable(
         or (arr.dtype.kind == "S" and arr.dtype.itemsize > 1)
         or (arr.dtype == object and (arr.size == 0 or all(x is None or isinstance(x, str) for x in arr.ravel())))
     ):
-        dtype_spec: str | dict[str, Any] = "string"
+        dtype_spec = "string"
         np_dtype = np_mod.dtype(object)
         payload: Any = _flatten_string_payload(arr, np_mod)
     else:
@@ -878,13 +931,23 @@ def _encode_dt_variable(
             np_dtype,
             fill_value=out_attrs.get("_FillValue"),
         )
-
-    fill_le: bytes | None = None
-    if "_FillValue" in out_attrs and isinstance(dtype_spec, str) and dtype_spec not in {"string", "S1"}:
-        fill_arr = np_mod.asarray(out_attrs["_FillValue"], dtype=np_dtype.newbyteorder("<"))
-        if fill_arr.size == 1:
-            fill_le = fill_arr.tobytes()
+    fill_le = _encode_scalar_fill_le(out_attrs.get("_FillValue"), dtype_spec, np_dtype, np_mod)
     var_attr_tuples = _var_attr_tuples(out_attrs, dtype_spec, fill_le)
+    return out_dims, dtype_spec, payload, storage, fill_le, var_attr_tuples, arr, out_attrs, False
+
+
+def _encode_dt_variable(
+    name: str,
+    var: Any,
+    merged_enc: dict[str, Any],
+    np_mod: Any,
+    xr_mod: Any,
+) -> tuple[tuple[str, ...], str | dict[str, Any], Any, dict[str, Any], bytes | None, list[tuple[str, str | None, Any]], Any, dict[str, Any]]:
+    out_dims, dtype_spec, payload, storage, fill_le, var_attr_tuples, arr, out_attrs, _is_stream = (
+        _encode_dt_variable_lazy(
+            name, var, merged_enc, np_mod, xr_mod, allow_streaming=False
+        )
+    )
     return out_dims, dtype_spec, payload, storage, fill_le, var_attr_tuples, arr, out_attrs
 
 
@@ -895,10 +958,12 @@ def _write_datatree_append_mode(
     group: str | None,
     encoding: dict[str, Any] | None,
     unlimited_dims: Iterable[str] | dict[str, Iterable[str]] | None,
+    max_mem_bytes: int | None,
     np_mod: Any,
     xr_mod: Any,
 ) -> None:
     from .compat import Dataset as CompatDataset
+    from .write import _flatten_string_payload, _is_dask_array, _stream_indexable_slabs
 
     with CompatDataset(path_str, "a") as nc:
         for node in dt.subtree:
@@ -937,8 +1002,8 @@ def _write_datatree_append_mode(
                 merged_enc = _resolve_node_var_encoding(
                     rel_gpath, full_gpath, vn, dict(ds[vn].encoding), encoding
                 )
-                out_dims, dtype_spec, payload, storage, fill_le, _attr_tuples, raw_arr, out_attrs = _encode_dt_variable(
-                    vn, ds[vn].variable, merged_enc, np_mod, xr_mod
+                out_dims, dtype_spec, payload, storage, fill_le, _attr_tuples, raw_arr, out_attrs, is_stream = _encode_dt_variable_lazy(
+                    vn, ds[vn].variable, merged_enc, np_mod, xr_mod, allow_streaming=True
                 )
                 if vn in grp.variables:
                     continue
@@ -948,8 +1013,9 @@ def _write_datatree_append_mode(
                     except KeyError:
                         grp.createDimension(dn, int(raw_arr.shape[ax]))
                 fv_arg: Any = False if storage["no_fill"] else None
+                raw_dt = np_mod.dtype(raw_arr.dtype)
                 if fill_le is not None:
-                    fv_arg = np_mod.frombuffer(fill_le, dtype=raw_arr.dtype.newbyteorder("<")).item()
+                    fv_arg = np_mod.frombuffer(fill_le, dtype=raw_dt.newbyteorder("<")).item()
                 kw: dict[str, Any] = {
                     "zlib": storage["deflate_level"] is not None,
                     "complevel": storage["deflate_level"] if storage["deflate_level"] is not None else (storage["complevel"] if storage["complevel"] is not None else 4),
@@ -966,15 +1032,228 @@ def _write_datatree_append_mode(
                     kw["blosc_shuffle"] = storage["blosc_shuffle"]
                 if storage["blocksize"] is not None:
                     kw["blocksize"] = storage["blocksize"]
-                nvar = grp.createVariable(vn, str if dtype_spec == "string" else raw_arr.dtype, out_dims, **kw)
+                create_dtype: Any = str if dtype_spec == "string" else raw_dt
+                nvar = grp.createVariable(vn, create_dtype, out_dims, **kw)
+                # Variables returned by _encode_dt_variable_lazy are already CF-encoded/packed.
+                nvar.set_auto_maskandscale(False)
                 for ak, av in out_attrs.items():
                     if ak == "_FillValue":
                         continue
                     nvar.setncattr(ak, av)
-                if dtype_spec == "string":
+                if is_stream:
+                    vshape = tuple(int(s) for s in raw_arr.shape)
+
+                    def _write_compat_slab(orig: tuple[int, ...], slab_sh: tuple[int, ...], raw_slab: Any) -> None:
+                        sel = tuple(slice(o, o + s) for o, s in zip(orig, slab_sh, strict=True))
+                        if dtype_spec == "string":
+                            nvar[sel] = np_mod.asarray(
+                                _flatten_string_payload(raw_slab, np_mod), dtype=object
+                            ).reshape(slab_sh)
+                        else:
+                            nvar[sel] = raw_slab
+
+                    _stream_indexable_slabs(
+                        payload,
+                        vshape,
+                        is_dask=_is_dask_array(payload),
+                        max_mem_bytes=max_mem_bytes,
+                        np_mod=np_mod,
+                        emit_slab=_write_compat_slab,
+                    )
+                elif dtype_spec == "string":
                     nvar[...] = np_mod.asarray(payload, dtype=object).reshape(raw_arr.shape)
                 else:
                     nvar[...] = raw_arr
+
+
+def _emit_dt_var_slabs(
+    v: Mapping[str, Any],
+    emit_slab: Any,
+    max_mem_bytes: int | None,
+    np_mod: Any,
+) -> None:
+    from .write import (
+        _array_to_le_bytes,
+        _flatten_string_payload,
+        _is_dask_array,
+        _stream_indexable_slabs,
+    )
+
+    qpath = v["qpath"]
+    dtag = v["dtype_spec"]
+    shape = v["shape"]
+    if not v["is_stream"]:
+        if dtag == "string" or not shape or math.prod(shape) > 0:
+            emit_slab(qpath, [0] * len(shape), list(shape), dtag, v["payload"])
+        return
+
+    src = v["payload"]
+
+    def _on_slab(orig: tuple[int, ...], slab_sh: tuple[int, ...], raw_slab: Any) -> None:
+        if dtag == "string":
+            emit_slab(qpath, list(orig), list(slab_sh), "string", _flatten_string_payload(raw_slab, np_mod))
+            return
+        pl, arr_ref = _array_to_le_bytes(raw_slab, np_mod)
+        emit_slab(qpath, list(orig), list(slab_sh), dtag, pl)
+        del pl, arr_ref
+
+    _stream_indexable_slabs(
+        src,
+        shape,
+        is_dask=_is_dask_array(src),
+        max_mem_bytes=max_mem_bytes,
+        np_mod=np_mod,
+        emit_slab=_on_slab,
+    )
+
+
+def _stream_datatree_to_netcdf(
+    path_str: str,
+    format: str,
+    dims_out: list[tuple[str, int, bool]],
+    attrs_out: list[tuple[str, str, str | None, Any]],
+    groups_out: list[str],
+    dt_vars: list[dict[str, Any]],
+    max_mem_bytes: int | None,
+    np_mod: Any,
+) -> str:
+    from ._netcdfrust_rs import Nc4Editor, StreamingNcWriter
+    from .write import (
+        _add_nc4_editor_variable,
+        _build_compat_var_spec,
+        _editor_write_slab,
+        _emit_compat_dataset_spec,
+    )
+
+    needs_nc4_editor = any(
+        v["dtype_spec"] == "string"
+        or isinstance(v["dtype_spec"], dict)
+        or (v["dtype_spec"] == "S1" and "/" in v["qpath"].strip("/"))
+        for v in dt_vars
+    )
+    if not needs_nc4_editor:
+        schema_vars: list[dict[str, Any]] = []
+        for v in dt_vars:
+            st = v["storage"]
+            qcfg = None
+            if st["quantize_digits"] is not None:
+                qcfg = {
+                    "mode": st["quantize_mode"] or "bitgroom",
+                    "precision": int(st["quantize_digits"]),
+                    "write_cf_metadata": False,
+                }
+            schema_vars.append(
+                {
+                    "name": v["qpath"],
+                    "dims": v["resolved_dim_paths"],
+                    "dtype": v["dtype_spec"],
+                    "chunksizes": st["chunks"],
+                    "deflate_level": st["deflate_level"],
+                    "shuffle": st["shuffle"],
+                    "fletcher32": st["fletcher32"],
+                    "compression": st["compression"],
+                    "complevel": st["complevel"],
+                    "blosc_shuffle": st["blosc_shuffle"],
+                    "blocksize": st["blocksize"],
+                    "quantize": qcfg,
+                    "fill_value_le": v["fill_le"],
+                    "no_fill": st["no_fill"],
+                    "byte_order": st["endian"],
+                    "attrs": v["attr_tuples"],
+                }
+            )
+        writer = StreamingNcWriter.create(
+            path_str,
+            dims_out,
+            schema_vars,
+            groups=groups_out,
+            attrs=attrs_out,
+            format=format,
+            atomic=True,
+        )
+        try:
+            for v in dt_vars:
+                _emit_dt_var_slabs(v, writer.write_slab_bytes, max_mem_bytes, np_mod)
+            writer.finish()
+        except BaseException:
+            writer.close()
+            raise
+        return path_str
+
+    # Mixed DataTree with NC_STRING / UDT / subgroup S1: write base spec + stream Dask via Nc4Editor.
+    non_stream_specs: list[dict[str, Any]] = []
+    stream_items: list[dict[str, Any]] = []
+    for v in dt_vars:
+        if v["is_stream"]:
+            stream_items.append(v)
+        else:
+            st = v["storage"]
+            non_stream_specs.append(
+                _build_compat_var_spec(
+                    v["qpath"],
+                    v["resolved_dim_paths"],
+                    v["dtype_spec"],
+                    v["payload"],
+                    chunks=st["chunks"],
+                    deflate_level=st["deflate_level"],
+                    shuffle=st["shuffle"],
+                    fletcher32=st["fletcher32"],
+                    no_fill=st["no_fill"],
+                    fill_value_le=v["fill_le"],
+                    quantize_digits=st["quantize_digits"],
+                    quantize_mode=st["quantize_mode"],
+                    compression=st["compression"],
+                    complevel=st["complevel"],
+                    blosc_shuffle=st["blosc_shuffle"],
+                    blocksize=st["blocksize"],
+                    endian=st["endian"],
+                    attrs=v["attr_tuples"],
+                )
+            )
+    parent = os.path.dirname(os.path.abspath(path_str)) or "."
+    os.makedirs(parent, exist_ok=True)
+    work_path = f"{path_str}.dtstream_{os.getpid()}.tmp"
+    try:
+        base_spec = {
+            "format": format,
+            "fill_mode": "fill",
+            "dims": dims_out,
+            "attrs": attrs_out,
+            "vars": non_stream_specs,
+            "groups": groups_out,
+            "atomic": False,
+        }
+        _emit_compat_dataset_spec(base_spec, path=work_path)
+        editor = Nc4Editor.open(work_path)
+        try:
+            for v in stream_items:
+                _add_nc4_editor_variable(
+                    editor,
+                    v["qpath"],
+                    v["resolved_dim_paths"],
+                    v["dtype_spec"],
+                    v["storage"],
+                    fill_value_le=v["fill_le"],
+                    attrs=v["attr_tuples"],
+                    default_chunks_shape=v["shape"],
+                )
+                _emit_dt_var_slabs(
+                    v,
+                    lambda vn, orig, sh, dt, pl: _editor_write_slab(editor, vn, orig, sh, dt, pl),
+                    max_mem_bytes,
+                    np_mod,
+                )
+        finally:
+            editor.close()
+        os.replace(work_path, path_str)
+    except BaseException:
+        if os.path.exists(work_path):
+            try:
+                os.remove(work_path)
+            except OSError:
+                pass
+        raise
+    return path_str
 
 
 def datatree_to_netcdf(
@@ -986,6 +1265,7 @@ def datatree_to_netcdf(
     encoding: dict[str, Any] | None = None,
     unlimited_dims: Iterable[str] | dict[str, Iterable[str]] | None = None,
     group: str | None = None,
+    max_mem_bytes: int | None = None,
 ) -> str | bytes | None:
     """Write a hierarchical ``xarray.DataTree`` to a single multi-group NetCDF-4 file.
 
@@ -993,7 +1273,9 @@ def datatree_to_netcdf(
     dimensions, group/variable attributes, CF time/mask/scale encoding, custom
     compression filters, byte order, quantization, and ``_NCProperties``.
     Supports filesystem paths, writable binary streams, and ``path=None``
-    (returning serialized ``bytes``).
+    (returning serialized ``bytes``). Bounded-memory slab streaming is used
+    automatically for Dask-backed variables via ``max_mem_bytes`` or
+    ``resource_budget``.
     """
     import numpy as np  # noqa: TID251
     import xarray as xr  # noqa: TID251
@@ -1016,14 +1298,18 @@ def datatree_to_netcdf(
             group=group,
             encoding=encoding,
             unlimited_dims=unlimited_dims,
+            max_mem_bytes=max_mem_bytes,
             np_mod=np,
             xr_mod=xr,
         )
         return path_str
 
+    use_streaming = path_str is not None and _dt_has_streaming_inputs(dt)
+
     dims_out: list[tuple[str, int, bool]] = []
-    attrs_out: list[tuple[str, str | None, str | None, Any]] = []
+    attrs_out: list[tuple[str, str, str | None, Any]] = []
     vars_out: list[dict[str, Any]] = []
+    dt_stream_vars: list[dict[str, Any]] = []
     groups_out: list[str] = []
     defined_dims: dict[str, dict[str, tuple[int, bool]]] = {}
 
@@ -1076,9 +1362,21 @@ def datatree_to_netcdf(
             merged_enc = _resolve_node_var_encoding(
                 rel_gpath, full_gpath, vn, dict(ds[vn].encoding), encoding
             )
-            out_dims, dtype_spec, payload, storage, fill_le, attr_tuples, raw_arr, _out_attrs = _encode_dt_variable(
-                vn, ds[vn].variable, merged_enc, np, xr
-            )
+            if use_streaming:
+                out_dims, dtype_spec, payload, storage, fill_le, attr_tuples, raw_arr, _out_attrs, is_stream_var = _encode_dt_variable_lazy(
+                    vn,
+                    ds[vn].variable,
+                    merged_enc,
+                    np,
+                    xr,
+                    allow_streaming=True,
+                    supports_nc_string=format.strip().upper() in {"NETCDF4", "NC4"},
+                )
+            else:
+                out_dims, dtype_spec, payload, storage, fill_le, attr_tuples, raw_arr, _out_attrs = _encode_dt_variable(
+                    vn, ds[vn].variable, merged_enc, np, xr
+                )
+                is_stream_var = False
             resolved_dim_paths: list[str] = []
             for ax, dn in enumerate(out_dims):
                 if dn not in dim_map:
@@ -1095,28 +1393,57 @@ def datatree_to_netcdf(
                         found = qname
                     dim_map[dn] = found
                 resolved_dim_paths.append(dim_map[dn])
-            vars_out.append(
-                _build_compat_var_spec(
-                    _qualify_path(full_gpath, vn),
-                    resolved_dim_paths,
-                    dtype_spec,
-                    payload,
-                    chunks=storage["chunks"],
-                    deflate_level=storage["deflate_level"],
-                    shuffle=storage["shuffle"],
-                    fletcher32=storage["fletcher32"],
-                    no_fill=storage["no_fill"],
-                    fill_value_le=fill_le,
-                    quantize_digits=storage["quantize_digits"],
-                    quantize_mode=storage["quantize_mode"],
-                    compression=storage["compression"],
-                    complevel=storage["complevel"],
-                    blosc_shuffle=storage["blosc_shuffle"],
-                    blocksize=storage["blocksize"],
-                    endian=storage["endian"],
-                    attrs=attr_tuples,
+            qpath = _qualify_path(full_gpath, vn)
+            if use_streaming:
+                dt_stream_vars.append(
+                    {
+                        "qpath": qpath,
+                        "resolved_dim_paths": resolved_dim_paths,
+                        "dtype_spec": dtype_spec,
+                        "payload": payload,
+                        "shape": tuple(int(s) for s in raw_arr.shape),
+                        "storage": storage,
+                        "fill_le": fill_le,
+                        "attr_tuples": attr_tuples,
+                        "is_stream": is_stream_var,
+                    }
                 )
-            )
+            else:
+                vars_out.append(
+                    _build_compat_var_spec(
+                        qpath,
+                        resolved_dim_paths,
+                        dtype_spec,
+                        payload,
+                        chunks=storage["chunks"],
+                        deflate_level=storage["deflate_level"],
+                        shuffle=storage["shuffle"],
+                        fletcher32=storage["fletcher32"],
+                        no_fill=storage["no_fill"],
+                        fill_value_le=fill_le,
+                        quantize_digits=storage["quantize_digits"],
+                        quantize_mode=storage["quantize_mode"],
+                        compression=storage["compression"],
+                        complevel=storage["complevel"],
+                        blosc_shuffle=storage["blosc_shuffle"],
+                        blocksize=storage["blocksize"],
+                        endian=storage["endian"],
+                        attrs=attr_tuples,
+                    )
+                )
+
+    if use_streaming:
+        assert path_str is not None
+        return _stream_datatree_to_netcdf(
+            path_str,
+            format,
+            dims_out,
+            attrs_out,
+            groups_out,
+            dt_stream_vars,
+            max_mem_bytes,
+            np,
+        )
 
     spec = {
         "format": format,

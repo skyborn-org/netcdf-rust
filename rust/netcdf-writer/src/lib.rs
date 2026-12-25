@@ -6685,6 +6685,81 @@ pub(crate) fn apply_nc4_quantize_in_place(
     }
 }
 
+/// Apply IEEE-754 quantization in-place across a row-major little-endian hyperslab,
+/// preserving element parity offsets across full-dataset coordinates for BitGroom.
+#[cfg(feature = "netcdf4")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "row-major BitGroom parity offset depends on slab origin, shape, and full dataset extents"
+)]
+pub fn quantize_slab_le_in_place(
+    dtype: &NcType,
+    config: &QuantizeConfig,
+    exempt_f32: &[u32],
+    exempt_f64: &[u64],
+    le_bytes: &mut [u8],
+    full_shape: &[u64],
+    origin: &[u64],
+    slab_shape: &[u64],
+) -> Result<()> {
+    let apply = |slice: &mut [u8], element_offset: u64| -> Result<()> {
+        match dtype {
+            NcType::Float => quantize_f32_le_in_place(slice, config, element_offset, exempt_f32)
+                .map_err(hdf5_error_to_unsupported),
+            NcType::Double => quantize_f64_le_in_place(slice, config, element_offset, exempt_f64)
+                .map_err(hdf5_error_to_unsupported),
+            other => Err(Error::InvalidDefinition(format!(
+                "quantization requires float or double variable, got {other:?}"
+            ))),
+        }
+    };
+    let rank = slab_shape.len();
+    if rank <= 1 || config.mode != hdf5_writer::QuantizeMode::BitGroom {
+        return apply(le_bytes, origin.first().copied().unwrap_or(0));
+    }
+    let elem_u64 = u64::try_from(dtype.size()?)
+        .map_err(|_| Error::InvalidDefinition("element size overflow".into()))?;
+    let dst_strides = row_major_strides(full_shape, "quantize full stride")?;
+    let row_elems = slab_shape[rank - 1];
+    let row_bytes = require_usize(
+        checked_mul_u64(row_elems, elem_u64, "quantize row bytes")?,
+        "quantize row bytes",
+    )?;
+    let outer = require_usize(
+        checked_shape_elements(&slab_shape[..rank - 1], "quantize outer rows")?,
+        "quantize outer rows",
+    )?;
+    let mut coords = vec![0u64; rank - 1];
+    for row_idx in 0..outer {
+        let mut elem_off = origin[rank - 1];
+        for d in 0..rank - 1 {
+            elem_off = checked_add(
+                elem_off,
+                checked_mul_u64(
+                    checked_add(origin[d], coords[d], "quantize coord")?,
+                    dst_strides[d],
+                    "quantize stride offset",
+                )?,
+                "quantize element offset",
+            )?;
+        }
+        let start = row_idx
+            .checked_mul(row_bytes)
+            .ok_or_else(|| Error::InvalidDefinition("quantize row byte offset overflow".into()))?;
+        let end = start
+            .checked_add(row_bytes)
+            .ok_or_else(|| Error::InvalidDefinition("quantize row byte end overflow".into()))?;
+        let row_slice = le_bytes.get_mut(start..end).ok_or_else(|| {
+            Error::InvalidDefinition("quantize row slice exceeds input buffer".into())
+        })?;
+        apply(row_slice, elem_off)?;
+        if row_idx + 1 < outer {
+            netcdf_core::advance_row_major_coords(&mut coords, &slab_shape[..rank - 1]);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "netcdf4")]
 pub(crate) fn quantize_metadata_attrs(
     variable: &VariableDef,

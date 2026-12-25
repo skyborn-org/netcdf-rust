@@ -687,16 +687,22 @@ def test_inplace_quantize_reopen_sync_and_ncattrs(tmp_path: pathlib.Path) -> Non
         assert "_QuantizeGranularBitRoundNumberOfSignificantDigits" in q_gbr.ncattrs()
         q_gbr[:] = raw2
 
-    # Reference quantized output for raw1 from a fresh write.
+    # Reference quantized output from fresh monolithic writes (1D offset 0 + 2D row-major parity).
     ref_path = tmp_path / "quantize_ref.nc"
     with compat.Dataset(ref_path, "w", format="NETCDF4") as rds:
+        rds.createDimension("t", 4)
         rds.createDimension("x", 3)
-        rq = rds.createVariable(
-            "q_bg", "f4", ("x",), chunksizes=(3,), significant_digits=2, quantize_mode="bitgroom"
+        rq_1d = rds.createVariable(
+            "q_bg_1d", "f4", ("x",), chunksizes=(3,), significant_digits=2, quantize_mode="bitgroom"
         )
-        rq[:] = raw1
+        rq_1d[:] = raw1
+        rq_2d = rds.createVariable(
+            "q_bg", "f4", ("t", "x"), chunksizes=(2, 3), significant_digits=2, quantize_mode="bitgroom"
+        )
+        rq_2d[:] = np.stack([raw0, raw1, raw1, raw1], axis=0)
     with compat.Dataset(ref_path, "r") as rds:
-        expected_bg_1 = np.asarray(rds.variables["q_bg"][:])
+        expected_bg_1 = np.asarray(rds.variables["q_bg_1d"][:])
+        expected_bg_2d = np.asarray(rds.variables["q_bg"][:])
 
     with compat.Dataset(path, "r+") as ds:
         ds.variables["q_bg"][1, :] = raw1
@@ -721,9 +727,9 @@ def test_inplace_quantize_reopen_sync_and_ncattrs(tmp_path: pathlib.Path) -> Non
 
     with compat.Dataset(path, "r") as ds:
         got_bg = np.asarray(ds.variables["q_bg"][:])
-        np.testing.assert_allclose(got_bg[1], expected_bg_1, rtol=0.0, atol=0.0)
-        np.testing.assert_allclose(got_bg[2], expected_bg_1, rtol=0.0, atol=0.0)
-        np.testing.assert_allclose(got_bg[3], expected_bg_1, rtol=0.0, atol=0.0)
+        np.testing.assert_allclose(got_bg[1], expected_bg_2d[1], rtol=0.0, atol=0.0)
+        np.testing.assert_allclose(got_bg[2], expected_bg_2d[2], rtol=0.0, atol=0.0)
+        np.testing.assert_allclose(got_bg[3], expected_bg_2d[3], rtol=0.0, atol=0.0)
         assert not np.array_equal(got_bg[1], raw1)
         assert not np.array_equal(np.asarray(ds.variables["q_br"][:]), raw1)
         assert not np.array_equal(

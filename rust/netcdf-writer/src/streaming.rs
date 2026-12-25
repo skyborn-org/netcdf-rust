@@ -38,9 +38,9 @@ use crate::{
     insert_reserved_path_ancestors, nc4_coordinates_attribute, nc4_default_fill_bytes,
     nc_attr_to_hdf5_with_meta, nc_endianness_to_hdf5, nc_fill_time_to_hdf5,
     nc_type_to_hdf5_with_order, path_leaf_name, plan_cf_quant_container, plan_nc4_var_h5_paths,
-    quantize_f32_le_in_place, quantize_f64_le_in_place, quantize_float_type,
-    quantize_metadata_attrs, validate_nc4_classic_strict_model, validate_nc4_var_paths,
-    QuantizeConfig, QuantizeMode, StorageClass, NC_PROPERTIES_ATTR_NAME, NC_PROPERTIES_VALUE,
+    quantize_float_type, quantize_metadata_attrs, quantize_slab_le_in_place,
+    validate_nc4_classic_strict_model, validate_nc4_var_paths, QuantizeConfig, QuantizeMode,
+    StorageClass, NC_PROPERTIES_ATTR_NAME, NC_PROPERTIES_VALUE,
 };
 
 /// Default per-variable interval cap for deferred classic fixed-variable
@@ -2695,88 +2695,26 @@ fn quantize_stream_slab(
     dtype: &NcType,
     qstate: &QuantizedStreamVar,
     le_bytes: &mut [u8],
-    elem_size: usize,
+    _elem_size: usize,
     dim_ids: &[DimensionId],
     dim_extents: &[u64],
     origin: &[u64],
     slab_shape: &[u64],
 ) -> Result<()> {
-    let rank = slab_shape.len();
-    if rank <= 1 || qstate.config.mode != QuantizeMode::BitGroom {
-        return apply_stream_quantize(
-            dtype,
-            qstate,
-            le_bytes,
-            origin.first().copied().unwrap_or(0),
-        );
-    }
     let full_shape: Vec<u64> = dim_ids
         .iter()
         .map(|did| dim_extents[did.0].max(1))
         .collect();
-    let dst_strides = row_major_strides(&full_shape, "quantize full stride")?;
-    let row_elems = slab_shape[rank - 1];
-    let elem_u64 = u64::try_from(elem_size)
-        .map_err(|_| Error::InvalidDefinition("element size overflow".into()))?;
-    let row_bytes = require_usize(
-        checked_mul_u64(row_elems, elem_u64, "quantize row bytes")?,
-        "quantize row bytes",
-    )?;
-    let outer = require_usize(
-        checked_shape_elements(&slab_shape[..rank - 1], "quantize outer rows")?,
-        "quantize outer rows",
-    )?;
-    let mut coords = vec![0u64; rank - 1];
-    for row_idx in 0..outer {
-        let mut elem_off = origin[rank - 1];
-        for d in 0..rank - 1 {
-            elem_off = checked_add(
-                elem_off,
-                checked_mul_u64(
-                    checked_add(origin[d], coords[d], "quantize coord")?,
-                    dst_strides[d],
-                    "quantize stride offset",
-                )?,
-                "quantize element offset",
-            )?;
-        }
-        let start = row_idx
-            .checked_mul(row_bytes)
-            .ok_or_else(|| Error::InvalidDefinition("quantize row byte offset overflow".into()))?;
-        let end = start
-            .checked_add(row_bytes)
-            .ok_or_else(|| Error::InvalidDefinition("quantize row byte end overflow".into()))?;
-        let row_slice = le_bytes.get_mut(start..end).ok_or_else(|| {
-            Error::InvalidDefinition("quantize row slice exceeds input buffer".into())
-        })?;
-        apply_stream_quantize(dtype, qstate, row_slice, elem_off)?;
-        if row_idx + 1 < outer {
-            netcdf_core::advance_row_major_coords(&mut coords, &slab_shape[..rank - 1]);
-        }
-    }
-    Ok(())
-}
-
-#[cfg(feature = "netcdf4")]
-fn apply_stream_quantize(
-    dtype: &NcType,
-    qstate: &QuantizedStreamVar,
-    le_bytes: &mut [u8],
-    element_offset: u64,
-) -> Result<()> {
-    match dtype {
-        NcType::Float => {
-            quantize_f32_le_in_place(le_bytes, &qstate.config, element_offset, &qstate.exempt_f32)
-                .map_err(hdf5_error_to_unsupported)
-        }
-        NcType::Double => {
-            quantize_f64_le_in_place(le_bytes, &qstate.config, element_offset, &qstate.exempt_f64)
-                .map_err(hdf5_error_to_unsupported)
-        }
-        other => Err(Error::InvalidDefinition(format!(
-            "quantization requires float or double variable, got {other:?}"
-        ))),
-    }
+    quantize_slab_le_in_place(
+        dtype,
+        &qstate.config,
+        &qstate.exempt_f32,
+        &qstate.exempt_f64,
+        le_bytes,
+        &full_shape,
+        origin,
+        slab_shape,
+    )
 }
 
 #[cfg(feature = "netcdf4")]

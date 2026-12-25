@@ -13,10 +13,10 @@ use netcdf_core::{
 use netcdf_ops::parse_compression_spec;
 use netcdf_ops::unique_temp_path;
 use netcdf_ops::writer::{
-    quantize_f32_le_in_place, quantize_f64_le_in_place, replace_file_with_retry, AppendVarSlice,
-    AppendVariableSpec, AtomicReplacePolicy, DimensionId, H5FilterDescription, Nc4Appender,
-    NcArchivalProfile, NcEndianness, NcFileBuilder, NcFillMode, NcWriteFormat, NcWriteOptions,
-    QuantizeConfig, QuantizeFloatType, QuantizeMode, VariableId, H5_FILTER_DEFLATE, H5_FILTER_SZIP,
+    quantize_slab_le_in_place, replace_file_with_retry, AppendVarSlice, AppendVariableSpec,
+    AtomicReplacePolicy, DimensionId, H5FilterDescription, Nc4Appender, NcArchivalProfile,
+    NcEndianness, NcFileBuilder, NcFillMode, NcWriteFormat, NcWriteOptions, QuantizeConfig,
+    QuantizeFloatType, QuantizeMode, VariableId, H5_FILTER_DEFLATE, H5_FILTER_SZIP,
 };
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -27,7 +27,7 @@ use crate::ops::{
     extract_byte_payload, extract_untagged_attr_value, parse_nc_type_name, PyBytePayload,
 };
 
-fn writer_err_to_py(err: netcdf_ops::writer::Error) -> PyErr {
+pub(crate) fn writer_err_to_py(err: netcdf_ops::writer::Error) -> PyErr {
     use netcdf_ops::writer::Error as WriterError;
     let msg = err.to_string();
     match &err {
@@ -56,11 +56,11 @@ fn parse_write_format(raw: &str) -> PyResult<NcWriteFormat> {
     }
 }
 
-fn parse_endianness(raw: Option<&str>) -> PyResult<NcEndianness> {
+pub(crate) fn parse_endianness(raw: Option<&str>) -> PyResult<NcEndianness> {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("") | Some("native") => Ok(NcEndianness::Native),
-        Some("little") => Ok(NcEndianness::Little),
-        Some("big") => Ok(NcEndianness::Big),
+        None | Some("") | Some("native") | Some("=") => Ok(NcEndianness::Native),
+        Some("little") | Some("le") | Some("<") => Ok(NcEndianness::Little),
+        Some("big") | Some("be") | Some(">") => Ok(NcEndianness::Big),
         Some(other) => Err(PyValueError::new_err(format!(
             "unsupported endian value '{other}'"
         ))),
@@ -153,7 +153,7 @@ fn nc_type_filter_elem_size(dtype: &NcType) -> usize {
     clippy::too_many_arguments,
     reason = "centralizes NetCDF-4 filter resolution across write_nc_dataset_spec and Nc4Editor"
 )]
-fn resolve_variable_filters(
+pub(crate) fn resolve_variable_filters(
     compression: Option<&str>,
     complevel: Option<u32>,
     blosc_shuffle: Option<i64>,
@@ -365,7 +365,7 @@ fn parse_dtype_spec(obj: &Bound<'_, PyAny>) -> PyResult<NcType> {
     }
 }
 
-fn extract_typed_attr(
+pub(crate) fn extract_typed_attr(
     name: String,
     dtype_tag: Option<&str>,
     value: &Bound<'_, PyAny>,
@@ -1147,18 +1147,30 @@ impl QuantizeState {
         })
     }
 
+    fn apply_slab(
+        &self,
+        le_bytes: &mut [u8],
+        full_shape: &[u64],
+        origin: &[u64],
+        slab_shape: &[u64],
+    ) -> PyResult<()> {
+        quantize_slab_le_in_place(
+            &self.dtype,
+            &self.config,
+            &self.exempt_f32,
+            &self.exempt_f64,
+            le_bytes,
+            full_shape,
+            origin,
+            slab_shape,
+        )
+        .map_err(writer_err_to_py)
+    }
+
     fn apply(&self, le_bytes: &mut [u8], element_offset: u64) -> PyResult<()> {
-        match self.dtype {
-            NcType::Float => {
-                quantize_f32_le_in_place(le_bytes, &self.config, element_offset, &self.exempt_f32)
-                    .map_err(|e| PyValueError::new_err(e.to_string()))
-            }
-            NcType::Double => {
-                quantize_f64_le_in_place(le_bytes, &self.config, element_offset, &self.exempt_f64)
-                    .map_err(|e| PyValueError::new_err(e.to_string()))
-            }
-            _ => Ok(()),
-        }
+        let origin = [element_offset];
+        let slab = [u64::try_from(le_bytes.len()).unwrap_or(0)];
+        self.apply_slab(le_bytes, &slab, &origin, &slab)
     }
 }
 
@@ -1471,7 +1483,11 @@ impl Nc4Editor {
         let qkey = name.trim_matches('/').to_string();
         self.with_editor_detached(py, move |app, quantized| {
             if let Some(st) = quantized.get(&qkey) {
-                st.apply(payload_ref.as_mut_slice(), 0)?;
+                let mut full_shape = app.variable_shape(name).map_err(writer_err_to_py)?;
+                for ((fs, &o), &s) in full_shape.iter_mut().zip(&origin).zip(&shape) {
+                    *fs = (*fs).max(o.saturating_add(s));
+                }
+                st.apply_slab(payload_ref.as_mut_slice(), &full_shape, &origin, &shape)?;
             }
             app.write_region_bytes(name, dtype, &origin, &shape, payload_ref.as_slice())
                 .map_err(writer_err_to_py)
@@ -1574,7 +1590,10 @@ impl Nc4Editor {
             for (vname, _dt, raw) in parsed_ref.iter_mut() {
                 let qkey = vname.trim_matches('/');
                 if let Some(st) = quantized.get(qkey) {
-                    st.apply(raw.as_mut_slice(), 0)?;
+                    let (full_shape, origin, slab_shape) = app
+                        .variable_append_geometry(vname, dim_name, count)
+                        .map_err(writer_err_to_py)?;
+                    st.apply_slab(raw.as_mut_slice(), &full_shape, &origin, &slab_shape)?;
                 }
             }
             let slices: Vec<AppendVarSlice<'_>> = parsed_ref
