@@ -72,15 +72,13 @@ use superblock::Superblock;
 pub use attribute_api::{Attribute, RawAttribute};
 pub use cache::{
     global_shared_chunk_cache, ChunkCache, ChunkCacheAutoPolicy, ChunkCacheConfig, ChunkCacheStats,
-    SharedChunkCache, SharedChunkCacheConfig, SharedChunkCacheStats, SharedChunkKey,
-    SharedFileIdentity, DEFAULT_CACHE_SLOT_MULTIPLIER, DEFAULT_CHUNK_CACHE_PREEMPTION,
-    DEFAULT_MIN_AUTO_CACHE_SLOTS, DEFAULT_SHARED_CHUNK_CACHE_BYTES,
-    DEFAULT_SHARED_CHUNK_CACHE_SLOTS,
+    SharedChunkCache, SharedChunkCacheConfig, SharedChunkCacheStats, SharedFileIdentity,
+    DEFAULT_CACHE_SLOT_MULTIPLIER, DEFAULT_CHUNK_CACHE_PREEMPTION, DEFAULT_MIN_AUTO_CACHE_SLOTS,
+    DEFAULT_SHARED_CHUNK_CACHE_BYTES, DEFAULT_SHARED_CHUNK_CACHE_SLOTS,
 };
 use dataset::DatasetTemplate;
 pub use dataset::{
-    Dataset, DatasetChunk, DatasetChunkIterator, RawChunk, RawChunkBatch, RawChunkBatchItem,
-    SliceInfo, SliceInfoElem,
+    Dataset, DatasetChunk, DatasetChunkIterator, RawChunk, RawChunkBatch, SliceInfo, SliceInfoElem,
 };
 pub use datatype_api::{
     dtype_element_size, CompoundField, EnumMember, H5Type, ReferenceType, StringEncoding,
@@ -876,6 +874,23 @@ pub(crate) struct FileContext {
     full_file_cache: OnceLock<StorageBuffer>,
 }
 
+fn resolve_shared_file_id(
+    storage: &DynStorage,
+    strict_snapshot: bool,
+    registry: &FilterRegistry,
+    security_limits: &SecurityLimits,
+) -> Option<SharedFileIdentity> {
+    if strict_snapshot
+        || registry.has_custom_filters()
+        || *security_limits != SecurityLimits::default()
+    {
+        return None;
+    }
+    storage
+        .file_snapshot()
+        .and_then(|snap| SharedFileIdentity::from_snapshot(&snap))
+}
+
 #[derive(Clone)]
 struct SwmrSource {
     path: PathBuf,
@@ -1364,15 +1379,12 @@ impl Hdf5File {
             ChunkCache::with_config(parent.chunk_cache.config())
                 .unwrap_or_else(|_| ChunkCache::new(0, parent.chunk_cache.capacity_slots())),
         );
-        let shared_file_id = if !parent.file_open_policy.strict_snapshot
-            && !parent.filter_registry.has_custom_filters()
-        {
-            storage
-                .file_snapshot()
-                .and_then(|snap| SharedFileIdentity::from_snapshot(&snap))
-        } else {
-            None
-        };
+        let shared_file_id = resolve_shared_file_id(
+            &storage,
+            parent.file_open_policy.strict_snapshot,
+            &parent.filter_registry,
+            &parent.security_limits,
+        );
         Ok(Hdf5File {
             context: Arc::new(FileContext {
                 storage,
@@ -1536,14 +1548,12 @@ impl Hdf5File {
         let external_file_resolver = options.external_file_resolver;
         let external_link_resolver = options.external_link_resolver;
 
-        let shared_file_id = if !file_open_policy.strict_snapshot && !registry.has_custom_filters()
-        {
-            storage
-                .file_snapshot()
-                .and_then(|snap| SharedFileIdentity::from_snapshot(&snap))
-        } else {
-            None
-        };
+        let shared_file_id = resolve_shared_file_id(
+            &storage,
+            file_open_policy.strict_snapshot,
+            &registry,
+            &options.security_limits,
+        );
 
         Ok(Hdf5File {
             context: Arc::new(FileContext {

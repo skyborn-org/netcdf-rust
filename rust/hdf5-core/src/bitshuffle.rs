@@ -226,17 +226,21 @@ fn bit_shuffle_tile_neon(
     let weights = unsafe { vld1q_u8(BIT_WEIGHTS.as_ptr()) };
     for p in 0..pairs {
         let k = p * 2;
-        // SAFETY: `done <= tile_len` and `col_tile.len() >= done * 8`, so `k * 8 + 16 <= col_tile.len()`.
-        let mut v = unsafe { vld1q_u8(col_tile.as_ptr().add(k * 8)) };
-        for step in 0..8usize {
-            let msb = vreinterpretq_u8_s8(vshrq_n_s8::<7>(vreinterpretq_s8_u8(v)));
-            let weighted = vandq_u8(msb, weights);
-            let lo = vaddv_u8(vget_low_u8(weighted));
-            let hi = vaddv_u8(vget_high_u8(weighted));
-            let plane = &mut planes[7 - step];
-            plane[k] = lo;
-            plane[k + 1] = hi;
-            v = vaddq_u8(v, v);
+        // SAFETY: NEON is mandatory on aarch64; `done <= tile_len` and `col_tile.len() >= done * 8`,
+        // so `k * 8 + 16 <= col_tile.len()`. Grouping load and register ops supports both MSRV 1.95
+        // and newer toolchains without `E0133` or `unused_unsafe`.
+        unsafe {
+            let mut v = vld1q_u8(col_tile.as_ptr().add(k * 8));
+            for step in 0..8usize {
+                let msb = vreinterpretq_u8_s8(vshrq_n_s8::<7>(vreinterpretq_s8_u8(v)));
+                let weighted = vandq_u8(msb, weights);
+                let lo = vaddv_u8(vget_low_u8(weighted));
+                let hi = vaddv_u8(vget_high_u8(weighted));
+                let plane = &mut planes[7 - step];
+                plane[k] = lo;
+                plane[k + 1] = hi;
+                v = vaddq_u8(v, v);
+            }
         }
     }
     done
@@ -282,24 +286,28 @@ fn bit_unshuffle_tile_neon(
             planes[6][k1],
             planes[7][k1],
         ];
-        // SAFETY: NEON is mandatory on aarch64 and `packed` has 16 initialized bytes.
-        let mut v = unsafe { vld1q_u8(packed.as_ptr()) };
         let o0 = k * BITSHUFFLE_GROUP_ELEMS;
         let o1 = k1 * BITSHUFFLE_GROUP_ELEMS;
-        for step in 0..8usize {
-            let msb = vreinterpretq_u8_s8(vshrq_n_s8::<7>(vreinterpretq_s8_u8(v)));
-            let weighted = vandq_u8(msb, weights);
-            let lo = vaddv_u8(vget_low_u8(weighted));
-            let hi = vaddv_u8(vget_high_u8(weighted));
-            let idx = 7 - step;
-            col_tile[o0 + idx] = lo;
-            col_tile[o1 + idx] = hi;
-            v = vaddq_u8(v, v);
+        // SAFETY: NEON is mandatory on aarch64 and `packed` has 16 initialized bytes.
+        // Grouping load and register ops supports both MSRV 1.95 and newer toolchains.
+        unsafe {
+            let mut v = vld1q_u8(packed.as_ptr());
+            for step in 0..8usize {
+                let msb = vreinterpretq_u8_s8(vshrq_n_s8::<7>(vreinterpretq_s8_u8(v)));
+                let weighted = vandq_u8(msb, weights);
+                let lo = vaddv_u8(vget_low_u8(weighted));
+                let hi = vaddv_u8(vget_high_u8(weighted));
+                let idx = 7 - step;
+                col_tile[o0 + idx] = lo;
+                col_tile[o1 + idx] = hi;
+                v = vaddq_u8(v, v);
+            }
         }
     }
     done
 }
 
+#[inline(never)]
 fn bit_shuffle_tile(
     col_tile: &[u8],
     out: &mut [u8],
@@ -360,6 +368,7 @@ fn bit_shuffle_tile(
     }
 }
 
+#[inline(never)]
 fn bit_unshuffle_tile(
     inp: &[u8],
     col_tile: &mut [u8],

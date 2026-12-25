@@ -76,13 +76,12 @@ pub use hdf5_reader::{
     CoalescedGroup, CoalescedSlice, Dataset, DatasetChunk, DatasetChunkIterator, DirectFileStorage,
     DynAsyncStorage, ExternalFileResolver, ExternalLinkResolver, FileStorage,
     FilesystemExternalFileResolver, FilesystemExternalLinkResolver, HeaderCacheStats,
-    ManifestLayout, PrefetchedSpan, RangeRequestStorage, RawChunkBatch, RawChunkBatchItem,
-    SharedChunkCache, SharedChunkCacheConfig, SharedChunkCacheStats, SharedChunkKey,
-    SharedFileIdentity, Storage, StorageBuffer, SyncToAsyncStorage, ZarrCodec, ZarrCodecValue,
-    ZarrFilterMapping, DEFAULT_CACHE_SLOT_MULTIPLIER, DEFAULT_CHUNK_CACHE_PREEMPTION,
-    DEFAULT_COALESCE_MAX_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES, DEFAULT_DIRECT_BOUNCE_BYTES,
-    DEFAULT_MIN_AUTO_CACHE_SLOTS, DEFAULT_SHARED_CHUNK_CACHE_BYTES,
-    DEFAULT_SHARED_CHUNK_CACHE_SLOTS,
+    ManifestLayout, PrefetchedSpan, RangeRequestStorage, RawChunkBatch, SharedChunkCache,
+    SharedChunkCacheConfig, SharedChunkCacheStats, SharedFileIdentity, Storage, StorageBuffer,
+    SyncToAsyncStorage, ZarrCodec, ZarrCodecValue, ZarrFilterMapping,
+    DEFAULT_CACHE_SLOT_MULTIPLIER, DEFAULT_CHUNK_CACHE_PREEMPTION, DEFAULT_COALESCE_MAX_GAP_BYTES,
+    DEFAULT_COALESCE_MAX_SPAN_BYTES, DEFAULT_DIRECT_BOUNCE_BYTES, DEFAULT_MIN_AUTO_CACHE_SLOTS,
+    DEFAULT_SHARED_CHUNK_CACHE_BYTES, DEFAULT_SHARED_CHUNK_CACHE_SLOTS,
 };
 pub use io_guard::{
     detect_storage_medium, global_registry, recommend_io_concurrency_for_medium, AccessMode,
@@ -92,7 +91,6 @@ pub use io_guard::{
 };
 pub use manifest::{
     NcChunkManifest, NcManifestChunk, NcManifestFilter, NcManifestLayout, NcRawChunkBatch,
-    NcRawChunkItem,
 };
 #[cfg(feature = "netcdf4")]
 pub use nc4::types::{complex_compound_kind, ComplexKind};
@@ -1018,14 +1016,14 @@ impl NcFile {
         match &self.inner {
             NcFileInner::Classic(c) => {
                 let var = self.variable(name)?;
-                let manifest = NcChunkManifest::from_classic_with_options(
+                let mut manifest = NcChunkManifest::from_classic_with_options(
                     var,
                     c.numrecs,
                     c.record_stride,
                     None,
                 )?;
-                let ndim = manifest.chunk_grid_shape.len();
-                let selected: Vec<&NcManifestChunk> = if let Some(req) = chunk_coords {
+                if let Some(req) = chunk_coords {
+                    let ndim = manifest.chunk_grid_shape.len();
                     for coord in req {
                         if coord.len() != ndim {
                             return Err(Error::InvalidData(format!(
@@ -1043,7 +1041,8 @@ impl NcFile {
                             }
                         }
                     }
-                    req.iter()
+                    manifest.chunks = req
+                        .iter()
                         .filter_map(|coord| {
                             manifest
                                 .chunks
@@ -1051,17 +1050,15 @@ impl NcFile {
                                     ch.chunk_coords.as_slice().cmp(coord.as_slice())
                                 })
                                 .ok()
-                                .map(|idx| &manifest.chunks[idx])
+                                .map(|idx| manifest.chunks[idx].clone())
                         })
-                        .collect()
-                } else {
-                    manifest.chunks.iter().collect()
-                };
+                        .collect();
+                }
 
-                let mut total_bytes = 0usize;
-                let mut items = Vec::with_capacity(selected.len());
-                for ch in selected {
-                    let data = if include_bytes {
+                let payloads = if include_bytes {
+                    let mut total_bytes = 0usize;
+                    let mut bufs = Vec::with_capacity(manifest.chunks.len());
+                    for ch in &manifest.chunks {
                         let len = usize::try_from(ch.length).map_err(|_| {
                             Error::InvalidData("classic raw chunk length exceeds usize".into())
                         })?;
@@ -1074,24 +1071,13 @@ impl NcFile {
                                 c.max_read_bytes
                             )));
                         }
-                        let buf = c.storage.read_range(ch.offset, len)?;
-                        Some(buf.to_vec())
-                    } else {
-                        None
-                    };
-                    items.push(NcRawChunkItem {
-                        chunk_coords: ch.chunk_coords.clone(),
-                        element_offsets: ch.offsets.clone(),
-                        file_offset: ch.offset,
-                        byte_length: ch.length,
-                        filter_mask: ch.filter_mask,
-                        data,
-                    });
-                }
-                Ok(NcRawChunkBatch {
-                    manifest,
-                    chunks: items,
-                })
+                        bufs.push(c.storage.read_range(ch.offset, len)?.to_vec());
+                    }
+                    Some(bufs)
+                } else {
+                    None
+                };
+                Ok(NcRawChunkBatch { manifest, payloads })
             }
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => {
@@ -1100,19 +1086,10 @@ impl NcFile {
                 let dims = var.dimensions.iter().map(|d| d.name.clone()).collect();
                 let manifest =
                     NcChunkManifest::from_hdf5(&raw_batch.manifest, var.dtype.clone(), dims);
-                let chunks = raw_batch
-                    .chunks
-                    .into_iter()
-                    .map(|item| NcRawChunkItem {
-                        chunk_coords: item.chunk_coords,
-                        element_offsets: item.element_offsets,
-                        file_offset: item.file_offset,
-                        byte_length: item.byte_length,
-                        filter_mask: item.filter_mask,
-                        data: item.data,
-                    })
-                    .collect();
-                Ok(NcRawChunkBatch { manifest, chunks })
+                Ok(NcRawChunkBatch {
+                    manifest,
+                    payloads: raw_batch.payloads,
+                })
             }
         }
     }

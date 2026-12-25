@@ -746,10 +746,11 @@ impl StreamingNcWriter {
                 .map_err(|e| PyIOError::new_err(e.to_string()))?;
             drop(file);
             if let Some(ref tmp) = state.tmp_path {
+                crate::batch_manifest::invalidate_shared_cache_path(&state.final_path);
                 replace_file_with_retry(tmp, &state.final_path, AtomicReplacePolicy::default())
                     .map_err(|e| PyIOError::new_err(e.to_string()))?;
             }
-            netcdf_reader::global_shared_chunk_cache().invalidate_path(&state.final_path);
+            crate::batch_manifest::invalidate_shared_cache_path(&state.final_path);
             state.committed = true;
             Ok::<_, PyErr>((
                 state.final_path.display().to_string(),

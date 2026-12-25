@@ -223,3 +223,62 @@ def test_shared_chunk_cache_respects_resource_budget_and_validation(
             preemption=prev_cfg["preemption"],
         )
         clear_shared_chunk_cache()
+
+
+def test_shared_chunk_cache_security_isolation_and_write_path_invalidation(
+    tmp_path: pathlib.Path,
+) -> None:
+    nc_path = tmp_path / "sec_and_writes.nc"
+    v1 = np.ones((4, 8, 8), dtype=np.float32) * 3.0
+    v2 = np.ones((4, 8, 8), dtype=np.float32) * 19.5
+    v3 = np.ones((4, 8, 8), dtype=np.float32) * -4.25
+
+    prev_cfg = shared_chunk_cache_config()
+    try:
+        configure_shared_chunk_cache(max_bytes="16MiB", max_slots=512)
+        clear_shared_chunk_cache()
+
+        _write_chunked_file(nc_path, v1)
+        with netcdfrust.open(nc_path) as ds_default:
+            np.testing.assert_array_equal(ds_default["var"][:], v1)
+        s_after_default = shared_chunk_cache_stats()
+        assert s_after_default["entries"] > 0
+
+        # Non-default security policy must bypass SharedChunkCache completely.
+        hits_before = s_after_default["hits"]
+        with netcdfrust.open(nc_path, security="untrusted") as ds_untrusted:
+            np.testing.assert_array_equal(ds_untrusted["var"][:], v1)
+        assert shared_chunk_cache_stats()["hits"] == hits_before
+
+        # Overwrite via compat.Dataset (atomic=True default) invalidates old inode entries.
+        _write_chunked_file(nc_path, v2)
+        with netcdfrust.open(nc_path) as ds_v2:
+            np.testing.assert_array_equal(ds_v2["var"][:], v2)
+
+        # Overwrite via write_netcdf_dataset (in-place atomic=False) invalidates cache.
+        from netcdfrust import _netcdfrust_rs as _rs
+
+        _rs.write_netcdf_dataset(
+            str(nc_path),
+            dims=[("t", 4), ("y", 8), ("x", 8)],
+            vars=[
+                {
+                    "name": "var",
+                    "dims": ["t", "y", "x"],
+                    "data": v3,
+                    "chunks": [2, 8, 8],
+                    "zlib": True,
+                }
+            ],
+            format="NETCDF4",
+            atomic=False,
+        )
+        with netcdfrust.open(nc_path) as ds_v3:
+            np.testing.assert_array_equal(ds_v3["var"][:], v3)
+    finally:
+        configure_shared_chunk_cache(
+            max_bytes=prev_cfg["max_bytes"],
+            max_slots=prev_cfg["max_slots"],
+            preemption=prev_cfg["preemption"],
+        )
+        clear_shared_chunk_cache()

@@ -66,23 +66,16 @@ pub struct NcManifestChunk {
     pub filter_mask: u32,
 }
 
-/// One raw on-disk chunk entry returned by [`crate::NcFile::read_raw_chunks`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NcRawChunkItem {
-    pub chunk_coords: Vec<u64>,
-    pub element_offsets: Vec<u64>,
-    pub file_offset: u64,
-    pub byte_length: u64,
-    pub filter_mask: u32,
-    pub data: Option<Vec<u8>>,
-}
-
 /// Batched raw chunk metadata and optional compressed payloads returned by
 /// [`crate::NcFile::read_raw_chunks`].
+///
+/// `manifest.chunks` contains the selected (allocated) chunks with absolute
+/// file offsets; when `include_bytes == true`, `payloads` holds the 1:1 raw
+/// on-disk byte vectors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NcRawChunkBatch {
     pub manifest: NcChunkManifest,
-    pub chunks: Vec<NcRawChunkItem>,
+    pub payloads: Option<Vec<Vec<u8>>>,
 }
 
 /// Ordered filter description preserved from an HDF5 filter pipeline.

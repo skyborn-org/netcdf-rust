@@ -42,6 +42,11 @@ use netcdf_ops::write_api::{
 };
 use netcdf_ops::writer::{QuantizeConfig, QuantizeMode};
 use netcdf_ops::{common_parse_format, FileSpaceStrategy, OpsError};
+
+#[inline(never)]
+fn invalidate_out_str(path: &str) {
+    crate::batch_manifest::invalidate_shared_cache_path(std::path::Path::new(path));
+}
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -319,7 +324,10 @@ fn write_netcdf_with_encoding(
     }
     let out_path = PathBuf::from(path);
     detach_scoped(py, None, move || {
-        rs_write_netcdf_mode(&out_path, &dims, &specs, &g_attrs, fmt, atomic)
+        crate::batch_manifest::invalidate_shared_cache_path(&out_path);
+        let res = rs_write_netcdf_mode(&out_path, &dims, &specs, &g_attrs, fmt, atomic);
+        crate::batch_manifest::invalidate_shared_cache_path(&out_path);
+        res
     })
     .map_err(|err| match &err {
         OpsError::Unsupported(_) => PyValueError::new_err(err.to_string()),
@@ -649,7 +657,10 @@ fn ensemble_mean<'py>(
     )?;
     let out_path = output.to_string();
     let rep = detach_scoped(py, jobs, move || {
-        rs_ensemble_mean(&inputs, &out_path, &opts)
+        invalidate_out_str(&out_path);
+        let res = rs_ensemble_mean(&inputs, &out_path, &opts);
+        invalidate_out_str(&out_path);
+        res
     })
     .map_err(ops_err_to_py)?;
     ensemble_report_to_py(py, &rep)
@@ -735,7 +746,10 @@ fn ensemble_diff<'py>(
     let right_path = right.to_string();
     let out_path = output.to_string();
     let rep = detach_scoped(py, jobs, move || {
-        rs_ensemble_diff(&left_path, &right_path, &out_path, parsed_op, &opts)
+        invalidate_out_str(&out_path);
+        let res = rs_ensemble_diff(&left_path, &right_path, &out_path, parsed_op, &opts);
+        invalidate_out_str(&out_path);
+        res
     })
     .map_err(ops_err_to_py)?;
     ensemble_report_to_py(py, &rep)
@@ -787,8 +801,13 @@ fn concat_netcdf<'py>(
         open_limits: crate::security::ops_open_limits(parsed_security),
     };
     let out_path = output.to_string();
-    let rep = detach_scoped(py, jobs, move || rs_concat(&inputs, &out_path, &opts))
-        .map_err(ops_err_to_py)?;
+    let rep = detach_scoped(py, jobs, move || {
+        invalidate_out_str(&out_path);
+        let res = rs_concat(&inputs, &out_path, &opts);
+        invalidate_out_str(&out_path);
+        res
+    })
+    .map_err(ops_err_to_py)?;
     op_report_to_py(py, &rep)
 }
 
@@ -851,8 +870,13 @@ fn subset_netcdf<'py>(
     };
     let in_path = input.to_string();
     let out_path = output.to_string();
-    let rep = detach_scoped(py, jobs, move || rs_subset(&in_path, &out_path, &opts))
-        .map_err(ops_err_to_py)?;
+    let rep = detach_scoped(py, jobs, move || {
+        invalidate_out_str(&out_path);
+        let res = rs_subset(&in_path, &out_path, &opts);
+        invalidate_out_str(&out_path);
+        res
+    })
+    .map_err(ops_err_to_py)?;
     op_report_to_py(py, &rep)
 }
 
@@ -933,8 +957,13 @@ fn convert_netcdf_kind<'py>(
     };
     let in_path = input.to_string();
     let out_path = output.to_string();
-    let rep = detach_scoped(py, jobs, move || rs_convert(&in_path, &out_path, &opts))
-        .map_err(ops_err_to_py)?;
+    let rep = detach_scoped(py, jobs, move || {
+        invalidate_out_str(&out_path);
+        let res = rs_convert(&in_path, &out_path, &opts);
+        invalidate_out_str(&out_path);
+        res
+    })
+    .map_err(ops_err_to_py)?;
     op_report_to_py(py, &rep)
 }
 
@@ -1083,8 +1112,13 @@ fn rechunk_netcdf<'py>(
     };
     let in_path = input.to_string();
     let out_path = output.to_string();
-    let rep = detach_scoped(py, jobs, move || rs_rechunk(&in_path, &out_path, &opts))
-        .map_err(ops_err_to_py)?;
+    let rep = detach_scoped(py, jobs, move || {
+        invalidate_out_str(&out_path);
+        let res = rs_rechunk(&in_path, &out_path, &opts);
+        invalidate_out_str(&out_path);
+        res
+    })
+    .map_err(ops_err_to_py)?;
     rechunk_report_to_py(py, &rep)
 }
 
@@ -1157,7 +1191,10 @@ fn transpose_netcdf<'py>(
     let in_path = input.to_string();
     let out_path = output.to_string();
     let rep = detach_scoped(py, jobs, move || {
-        rs_transpose(&in_path, &out_path, order, opts)
+        invalidate_out_str(&out_path);
+        let res = rs_transpose(&in_path, &out_path, order, opts);
+        invalidate_out_str(&out_path);
+        res
     })
     .map_err(ops_err_to_py)?;
     rechunk_report_to_py(py, &rep)
@@ -1221,8 +1258,13 @@ fn recover_file<'py>(
     };
     let in_path = input.to_string();
     let out_path = output.to_string();
-    let rep = detach_scoped(py, None, move || rs_recover(&in_path, &out_path, &opts))
-        .map_err(ops_err_to_py)?;
+    let rep = detach_scoped(py, None, move || {
+        invalidate_out_str(&out_path);
+        let res = rs_recover(&in_path, &out_path, &opts);
+        invalidate_out_str(&out_path);
+        res
+    })
+    .map_err(ops_err_to_py)?;
     let d = PyDict::new(py);
     d.set_item("output_path", rep.output_path.display().to_string())?;
     d.set_item("intact_chunks_copied_raw", rep.intact_chunks_copied_raw)?;
@@ -1429,7 +1471,10 @@ fn create_virtual_variable<'py>(
         .collect();
     let vname = name.to_string();
     let rep = detach_scoped(py, None, move || {
-        rs_create_virtual_var(&out_path, &vname, &inputs, &opts)
+        invalidate_out_str(&out_path);
+        let res = rs_create_virtual_var(&out_path, &vname, &inputs, &opts);
+        invalidate_out_str(&out_path);
+        res
     })
     .map_err(ops_err_to_py)?;
     let d = PyDict::new(py);
@@ -1480,7 +1525,10 @@ fn aggregate_netcdf<'py>(
             };
             let out_path = out.to_string();
             let rep = detach_scoped(py, None, move || {
-                rs_aggregate_virtual(&paths, &out_path, &opts)
+                invalidate_out_str(&out_path);
+                let res = rs_aggregate_virtual(&paths, &out_path, &opts);
+                invalidate_out_str(&out_path);
+                res
             })
             .map_err(ops_err_to_py)?;
             let d = PyDict::new(py);
@@ -1500,8 +1548,13 @@ fn aggregate_netcdf<'py>(
                 ..ConcatOptions::default()
             };
             let out_path = out.to_string();
-            let rep = detach_scoped(py, None, move || rs_concat(&paths, &out_path, &opts))
-                .map_err(ops_err_to_py)?;
+            let rep = detach_scoped(py, None, move || {
+                invalidate_out_str(&out_path);
+                let res = rs_concat(&paths, &out_path, &opts);
+                invalidate_out_str(&out_path);
+                res
+            })
+            .map_err(ops_err_to_py)?;
             op_report_to_py(py, &rep)
         }
         other => Err(PyValueError::new_err(format!(
@@ -1850,7 +1903,10 @@ fn write_netcdf_dataset<'py>(
     }
     let var_refs: Vec<WriteVarRef<'_>> = parsed_vars.iter().map(PyWriteVarInput::as_ref).collect();
     let rep = detach_scoped(py, None, move || {
-        rs_write_dataset_refs_ext(&out_path, &dims, &var_refs, &ext_dtypes, &opts)
+        invalidate_out_str(&out_path);
+        let res = rs_write_dataset_refs_ext(&out_path, &dims, &var_refs, &ext_dtypes, &opts);
+        invalidate_out_str(&out_path);
+        res
     })
     .map_err(|err| match &err {
         OpsError::Unsupported(_) => PyValueError::new_err(err.to_string()),

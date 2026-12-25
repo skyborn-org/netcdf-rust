@@ -981,7 +981,10 @@ fn write_nc_dataset_spec<'py>(
     let out_path_ret = out_path.clone();
     if empty_groups.is_empty() {
         detach_scoped(py, None, move || -> netcdf_ops::writer::Result<()> {
+            let target = std::path::Path::new(&out_path);
+            crate::batch_manifest::invalidate_shared_cache_path(target);
             let _ = builder.write_path(&out_path, opts, atomic)?;
+            crate::batch_manifest::invalidate_shared_cache_path(target);
             Ok(())
         })
         .map_err(writer_err_to_py)?;
@@ -997,6 +1000,7 @@ fn write_nc_dataset_spec<'py>(
         std::fs::create_dir_all(parent)?;
         let verify = builder.effective_verify_on_close();
         if !atomic {
+            crate::batch_manifest::invalidate_shared_cache_path(target);
             let file = File::create(target)?;
             let _written = builder.write_seek(file, opts)?;
             if is_nc4 {
@@ -1010,6 +1014,7 @@ fn write_nc_dataset_spec<'py>(
                     let _ = app.finish()?;
                 }
             }
+            crate::batch_manifest::invalidate_shared_cache_path(target);
             return Ok(());
         }
         let stem = target
@@ -1054,7 +1059,9 @@ fn write_nc_dataset_spec<'py>(
         synced.sync_all()?;
         drop(synced);
 
+        crate::batch_manifest::invalidate_shared_cache_path(target);
         replace_file_with_retry(&tmp_path, target, AtomicReplacePolicy::default())?;
+        crate::batch_manifest::invalidate_shared_cache_path(target);
         guard.committed = true;
         Ok(())
     })
@@ -1779,14 +1786,17 @@ impl Nc4Editor {
                 .inner
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("Nc4Editor lock poisoned"))?;
-            match guard
+            let path = guard.path.clone();
+            let res = match guard
                 .backend
                 .as_mut()
                 .ok_or_else(|| PyRuntimeError::new_err("Nc4Editor is closed"))?
             {
                 EditorBackend::Swmr(w) => w.flush().map_err(writer_err_to_py),
                 EditorBackend::Standard(app) => app.flush().map_err(writer_err_to_py),
-            }
+            };
+            crate::batch_manifest::invalidate_shared_cache_path(std::path::Path::new(&path));
+            res
         })
     }
 
@@ -1821,8 +1831,9 @@ impl Nc4Editor {
                     }
                 }
             }
-            netcdf_reader::global_shared_chunk_cache()
-                .invalidate_path(std::path::Path::new(&path_to_invalidate));
+            crate::batch_manifest::invalidate_shared_cache_path(std::path::Path::new(
+                &path_to_invalidate,
+            ));
             Ok(())
         })
     }

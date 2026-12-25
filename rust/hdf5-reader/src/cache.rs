@@ -163,12 +163,12 @@ fn is_prime(n: usize) -> bool {
 
 /// Key for the chunk cache: (dataset object header address, chunk offset tuple).
 ///
-/// Uses `SmallVec<[u64; 4]>` to avoid heap allocation for datasets with up to
-/// 4 dimensions (the common case for climate/science data).
+/// Uses `SmallVec<[u64; 5]>` to avoid heap allocation for datasets with up to
+/// 4 dimensions even when prefixed with a file-identity tag in [`SharedChunkCache`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ChunkKey {
     pub dataset_addr: u64,
-    pub chunk_offsets: SmallVec<[u64; 4]>,
+    pub chunk_offsets: SmallVec<[u64; 5]>,
 }
 
 struct CacheEntry {
@@ -177,23 +177,11 @@ struct CacheEntry {
 }
 
 fn hash_chunk_key(key: &ChunkKey) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for byte in key.dataset_addr.to_le_bytes() {
-        h ^= u64::from(byte);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
+    let mut h = fnv_mix_u64(0xcbf2_9ce4_8422_2325u64, key.dataset_addr);
     for &offset in &key.chunk_offsets {
-        for byte in offset.to_le_bytes() {
-            h ^= u64::from(byte);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
+        h = fnv_mix_u64(h, offset);
     }
-    // SplitMix64 finalizer so sequential chunk offsets spread evenly across power-of-two shards.
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    h ^= h >> 27;
-    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
-    h ^ (h >> 31)
+    fnv_finish(h)
 }
 
 /// LRU cache for decompressed chunks with HDF5 `rdcc_w0` preemption support.
@@ -593,21 +581,26 @@ impl ChunkCache {
         *cfg = next;
         self.max_bytes_fast.store(max_bytes, Ordering::Release);
         if max_bytes == 0 {
-            for shard in &*self.shards {
-                let mut state = shard.lock();
-                let drained = state.total_entries();
-                let freed = state.current_bytes;
-                state.partial.clear();
-                state.full.clear();
-                state.current_bytes = 0;
-                state.evictions = state.evictions.saturating_add(drained as u64);
-                self.current_bytes.fetch_sub(freed, Ordering::AcqRel);
-                self.entries.fetch_sub(drained, Ordering::AcqRel);
-            }
+            self.drain_all_shards();
         } else {
             self.evict_over_budget(usize::MAX, None, next);
         }
         Ok(())
+    }
+
+    #[inline(never)]
+    fn drain_all_shards(&self) {
+        for shard in &*self.shards {
+            let mut state = shard.lock();
+            let drained = state.total_entries();
+            let freed = state.current_bytes;
+            state.partial.clear();
+            state.full.clear();
+            state.current_bytes = 0;
+            state.evictions = state.evictions.saturating_add(drained as u64);
+            self.current_bytes.fetch_sub(freed, Ordering::AcqRel);
+            self.entries.fetch_sub(drained, Ordering::AcqRel);
+        }
     }
 
     /// Return the active cache configuration.
@@ -871,17 +864,24 @@ impl ChunkCache {
     #[inline(never)]
     pub fn clear(&self) {
         let _cfg = self.config.read();
+        self.drain_all_shards();
+    }
+
+    /// Collect all distinct first-coordinate tags currently resident across shards.
+    #[inline(never)]
+    fn active_first_tags(&self) -> Vec<u64> {
+        let mut live = Vec::new();
         for shard in &*self.shards {
-            let mut state = shard.lock();
-            let drained = state.total_entries();
-            let freed = state.current_bytes;
-            state.partial.clear();
-            state.full.clear();
-            state.current_bytes = 0;
-            state.evictions = state.evictions.saturating_add(drained as u64);
-            self.current_bytes.fetch_sub(freed, Ordering::AcqRel);
-            self.entries.fetch_sub(drained, Ordering::AcqRel);
+            let state = shard.lock();
+            for (k, _) in state.partial.iter().chain(state.full.iter()) {
+                if let Some(&tag) = k.chunk_offsets.first() {
+                    live.push(tag);
+                }
+            }
         }
+        live.sort_unstable();
+        live.dedup();
+        live
     }
 
     /// Remove all cached chunks whose key matches `predicate`, returning the count removed.
@@ -945,7 +945,7 @@ impl Default for ChunkCache {
 /// Captures `(dev, ino, size, mtime_secs, mtime_nanos)` from the open-time OS
 /// metadata snapshot so replaced, truncated, or modified files never collide
 /// with stale entries in [`SharedChunkCache`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SharedFileIdentity {
     pub dev: u64,
     pub ino: u64,
@@ -957,9 +957,11 @@ pub struct SharedFileIdentity {
 impl SharedFileIdentity {
     /// Construct a [`SharedFileIdentity`] from an open-time [`io_guard::FileSnapshot`].
     ///
-    /// Returns `None` when `(dev, ino)` are both zero (unidentifiable / synthetic source).
+    /// Returns `None` when either `dev` or `ino` is zero (e.g. synthetic sources or
+    /// FAT32/exFAT/SMB/virtual volumes without unique per-file inode numbers) so
+    /// distinct files can never collide.
     pub fn from_snapshot(snap: &io_guard::FileSnapshot) -> Option<Self> {
-        if snap.dev == 0 && snap.ino == 0 {
+        if snap.dev == 0 || snap.ino == 0 {
             return None;
         }
         Some(Self {
@@ -970,14 +972,6 @@ impl SharedFileIdentity {
             mtime_nanos: snap.mtime_nanos,
         })
     }
-}
-
-/// Cross-handle key for [`SharedChunkCache`]: `(file_identity, var_hash, chunk_coords)`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SharedChunkKey {
-    pub file_identity: SharedFileIdentity,
-    pub var_hash: u64,
-    pub chunk_coords: SmallVec<[u64; 4]>,
 }
 
 /// Configuration for [`SharedChunkCache`].
@@ -1035,15 +1029,23 @@ impl SharedBudgetState {
 
 struct FileTagTable {
     next_tag: u64,
-    to_tag: HashMap<SharedFileIdentity, u64>,
+    entries: Vec<(SharedFileIdentity, u64)>,
 }
 
 impl FileTagTable {
     fn new() -> Self {
         Self {
             next_tag: 1,
-            to_tag: HashMap::new(),
+            entries: Vec::new(),
         }
+    }
+
+    #[inline]
+    fn get(&self, id: &SharedFileIdentity) -> Option<u64> {
+        self.entries
+            .binary_search_by_key(id, |&(k, _)| k)
+            .ok()
+            .map(|idx| self.entries[idx].1)
     }
 }
 
@@ -1062,22 +1064,12 @@ pub struct SharedChunkCache {
 
 impl SharedChunkCache {
     /// Create a new [`SharedChunkCache`] with explicit byte and slot bounds.
+    #[inline(never)]
     pub fn new(max_bytes: usize, max_slots: usize) -> Self {
-        Self::with_config(max_bytes, max_slots, DEFAULT_CHUNK_CACHE_PREEMPTION).unwrap_or_else(
-            |_| Self::build_unchecked(max_bytes, max_slots, DEFAULT_CHUNK_CACHE_PREEMPTION),
-        )
-    }
-
-    /// Create a new [`SharedChunkCache`] with validated `preemption` (`rdcc_w0`).
-    pub fn with_config(max_bytes: usize, max_slots: usize, preemption: f64) -> Result<Self> {
-        let preemption = validate_preemption(preemption)?;
-        Ok(Self::build_unchecked(max_bytes, max_slots, preemption))
-    }
-
-    fn build_unchecked(max_bytes: usize, max_slots: usize, preemption: f64) -> Self {
         let slots = NonZeroUsize::new(max_slots)
             .map(NonZeroUsize::get)
             .unwrap_or(DEFAULT_SHARED_CHUNK_CACHE_SLOTS);
+        let preemption = DEFAULT_CHUNK_CACHE_PREEMPTION;
         let inner = ChunkCache::build(ChunkCacheConfig {
             max_bytes,
             max_slots: slots,
@@ -1097,24 +1089,38 @@ impl SharedChunkCache {
         }
     }
 
+    #[inline]
     fn resolve_tag(&self, id: SharedFileIdentity, create: bool) -> Option<u64> {
-        {
-            let guard = self.tags.read();
-            if let Some(&tag) = guard.to_tag.get(&id) {
-                return Some(tag);
-            }
+        if let Some(tag) = self.tags.read().get(&id) {
+            return Some(tag);
         }
         if !create {
             return None;
         }
+        Some(self.insert_tag_slow(id))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert_tag_slow(&self, id: SharedFileIdentity) -> u64 {
+        let prune_limit = self.inner.capacity_slots().saturating_mul(2).max(256);
+        let should_prune = self.tags.read().entries.len() >= prune_limit;
+        let live_tags = should_prune.then(|| self.inner.active_first_tags());
         let mut guard = self.tags.write();
-        if let Some(&tag) = guard.to_tag.get(&id) {
-            return Some(tag);
+        if let Some(live) = live_tags {
+            guard
+                .entries
+                .retain(|&(_, tag)| live.binary_search(&tag).is_ok());
         }
-        let tag = guard.next_tag;
-        guard.next_tag = guard.next_tag.wrapping_add(1).max(1);
-        guard.to_tag.insert(id, tag);
-        Some(tag)
+        match guard.entries.binary_search_by_key(&id, |&(k, _)| k) {
+            Ok(idx) => guard.entries[idx].1,
+            Err(pos) => {
+                let tag = guard.next_tag;
+                guard.next_tag = guard.next_tag.wrapping_add(1).max(1);
+                guard.entries.insert(pos, (id, tag));
+                tag
+            }
+        }
     }
 
     #[inline]
@@ -1149,16 +1155,6 @@ impl SharedChunkCache {
         self.inner.get_hit_only(&key)
     }
 
-    /// Look up a cached decoded chunk (recording a miss on absence).
-    pub fn get(&self, key: &SharedChunkKey) -> Option<Arc<Vec<u8>>> {
-        if !self.is_enabled() {
-            return None;
-        }
-        let tag = self.resolve_tag(key.file_identity, true)?;
-        let encoded = Self::encode_key(tag, key.var_hash, &key.chunk_coords);
-        self.inner.get(&encoded)
-    }
-
     /// Insert a decoded chunk into the shared cache without copying its `Arc<Vec<u8>>`.
     pub fn insert_arc(
         &self,
@@ -1189,33 +1185,30 @@ impl SharedChunkCache {
         F: FnOnce() -> Result<Vec<u8>>,
     {
         let mut slot = Some(load);
-        self.get_or_insert_dyn(file_identity, var_hash, chunk_coords, &mut || {
+        self.get_or_insert_arc_dyn(file_identity, var_hash, chunk_coords, &mut || {
             let Some(f) = slot.take() else {
-                return Err(Error::InvalidData(
-                    "shared chunk loader invoked twice".into(),
-                ));
+                return Err(Error::InvalidData("chunk loader invoked twice".into()));
             };
-            f()
+            f().map(Arc::new)
         })
     }
 
     #[inline(never)]
-    fn get_or_insert_dyn(
+    fn get_or_insert_arc_dyn(
         &self,
         file_identity: SharedFileIdentity,
         var_hash: u64,
         chunk_coords: &[u64],
-        load: &mut dyn FnMut() -> Result<Vec<u8>>,
+        load: &mut dyn FnMut() -> Result<Arc<Vec<u8>>>,
     ) -> Result<Arc<Vec<u8>>> {
         if !self.is_enabled() {
-            return load().map(Arc::new);
+            return load();
         }
         let Some(tag) = self.resolve_tag(file_identity, true) else {
-            return load().map(Arc::new);
+            return load();
         };
         let encoded = Self::encode_key(tag, var_hash, chunk_coords);
-        self.inner
-            .get_or_insert_arc_dyn(encoded, &mut || load().map(Arc::new))
+        self.inner.get_or_insert_arc_dyn(encoded, load)
     }
 
     /// Mark an already-resident chunk as fully read for `rdcc_w0` preemption.
@@ -1234,8 +1227,20 @@ impl SharedChunkCache {
         }
     }
 
+    #[inline(never)]
+    fn apply_budget_locked(&self, b: &SharedBudgetState) -> Result<()> {
+        let eff = b.effective_max_bytes();
+        self.inner
+            .reconfigure(eff, b.configured_max_slots, b.configured_preemption)?;
+        if eff == 0 {
+            self.tags.write().entries.clear();
+        }
+        Ok(())
+    }
+
     /// Reconfigure capacity and `rdcc_w0` preemption, respecting any active
     /// `resource_budget` ceiling and immediately evicting excess entries.
+    #[inline(never)]
     pub fn configure(&self, max_bytes: usize, max_slots: usize, preemption: f64) -> Result<()> {
         let preemption = validate_preemption(preemption)?;
         let slots = NonZeroUsize::new(max_slots)
@@ -1245,47 +1250,46 @@ impl SharedChunkCache {
         b.configured_max_bytes = max_bytes;
         b.configured_max_slots = slots;
         b.configured_preemption = preemption;
-        let eff = b.effective_max_bytes();
-        self.inner.reconfigure(eff, slots, preemption)
+        self.apply_budget_locked(&b)
     }
 
     /// Push a scoped `resource_budget` byte limit, returning an opaque token
     /// to pass to [`SharedChunkCache::pop_budget_limit`].
+    #[inline(never)]
     pub fn push_budget_limit(&self, max_bytes: usize) -> u64 {
         let mut b = self.budget.lock();
         let token = b.next_token;
         b.next_token = b.next_token.wrapping_add(1).max(1);
         b.active_limits.push((token, max_bytes));
-        let eff = b.effective_max_bytes();
-        let _ = self
-            .inner
-            .reconfigure(eff, b.configured_max_slots, b.configured_preemption);
+        let _ = self.apply_budget_locked(&b);
         token
     }
 
     /// Pop a previously pushed `resource_budget` token and restore the effective capacity.
+    #[inline(never)]
     pub fn pop_budget_limit(&self, token: u64) {
         let mut b = self.budget.lock();
         b.active_limits.retain(|&(t, _)| t != token);
-        let eff = b.effective_max_bytes();
-        let _ = self
-            .inner
-            .reconfigure(eff, b.configured_max_slots, b.configured_preemption);
+        let _ = self.apply_budget_locked(&b);
     }
 
     /// Clear all cached chunks and file-identity mappings.
+    #[inline(never)]
     pub fn clear(&self) {
         self.inner.clear();
-        let mut guard = self.tags.write();
-        guard.to_tag.clear();
+        self.tags.write().entries.clear();
     }
 
     /// Evict all cached chunks belonging to `(dev, ino)` regardless of snapshot version.
+    #[inline(never)]
     pub fn invalidate_dev_ino(&self, dev: u64, ino: u64) -> usize {
+        if dev == 0 || ino == 0 {
+            return 0;
+        }
         let doomed_tags: Vec<u64> = {
             let mut guard = self.tags.write();
             let mut tags = Vec::new();
-            guard.to_tag.retain(|id, &mut tag| {
+            guard.entries.retain(|&(id, tag)| {
                 if id.dev == dev && id.ino == ino {
                     tags.push(tag);
                     false
@@ -1306,6 +1310,7 @@ impl SharedChunkCache {
     }
 
     /// Evict all cached chunks associated with the file currently at `path`.
+    #[inline(never)]
     pub fn invalidate_path(&self, path: &Path) -> usize {
         let Ok(file) = std::fs::File::open(path) else {
             return 0;
@@ -1313,13 +1318,14 @@ impl SharedChunkCache {
         let Ok(snap) = io_guard::FileSnapshot::from_file(&file) else {
             return 0;
         };
-        if snap.dev == 0 && snap.ino == 0 {
+        if snap.dev == 0 || snap.ino == 0 {
             return 0;
         }
         self.invalidate_dev_ino(snap.dev, snap.ino)
     }
 
     /// Return active configuration including effective budget-clamped capacity.
+    #[inline(never)]
     pub fn config(&self) -> SharedChunkCacheConfig {
         let b = self.budget.lock();
         SharedChunkCacheConfig {
@@ -1332,6 +1338,7 @@ impl SharedChunkCache {
     }
 
     /// Return point-in-time hit/miss/eviction telemetry.
+    #[inline(never)]
     pub fn stats(&self) -> SharedChunkCacheStats {
         let cfg = self.config();
         let s = self.inner.stats();

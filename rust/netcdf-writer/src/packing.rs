@@ -396,11 +396,18 @@ fn pack_one_f64(val: f64, dtype: &NcType, p: PackParams) -> Result<i64> {
     }
 }
 
-#[inline(always)]
 fn write_packed_i64(dtype: &NcType, slot: &mut [u8], packed: i64) {
     match dtype {
-        NcType::Byte => slot[0] = (packed as i8) as u8,
-        NcType::UByte => slot[0] = packed as u8,
+        NcType::Byte => {
+            if let Some(b) = slot.first_mut() {
+                *b = (packed as i8) as u8;
+            }
+        }
+        NcType::UByte => {
+            if let Some(b) = slot.first_mut() {
+                *b = packed as u8;
+            }
+        }
         NcType::Short => slot.copy_from_slice(&(packed as i16).to_le_bytes()),
         NcType::UShort => slot.copy_from_slice(&(packed as u16).to_le_bytes()),
         NcType::Int => slot.copy_from_slice(&(packed as i32).to_le_bytes()),
@@ -408,38 +415,45 @@ fn write_packed_i64(dtype: &NcType, slot: &mut [u8], packed: i64) {
     }
 }
 
-#[inline(always)]
+#[cfg(target_arch = "x86_64")]
+#[inline]
 fn store_four_i32(dtype: &NcType, dst: &mut [u8], vals: [i32; 4]) {
     match dtype {
         NcType::Byte => {
-            dst[0] = (vals[0] as i8) as u8;
-            dst[1] = (vals[1] as i8) as u8;
-            dst[2] = (vals[2] as i8) as u8;
-            dst[3] = (vals[3] as i8) as u8;
+            let bytes = [
+                (vals[0] as i8) as u8,
+                (vals[1] as i8) as u8,
+                (vals[2] as i8) as u8,
+                (vals[3] as i8) as u8,
+            ];
+            dst.copy_from_slice(&bytes);
         }
         NcType::UByte => {
-            dst[0] = vals[0] as u8;
-            dst[1] = vals[1] as u8;
-            dst[2] = vals[2] as u8;
-            dst[3] = vals[3] as u8;
+            let bytes = [vals[0] as u8, vals[1] as u8, vals[2] as u8, vals[3] as u8];
+            dst.copy_from_slice(&bytes);
         }
         NcType::Short => {
-            dst[0..2].copy_from_slice(&(vals[0] as i16).to_le_bytes());
-            dst[2..4].copy_from_slice(&(vals[1] as i16).to_le_bytes());
-            dst[4..6].copy_from_slice(&(vals[2] as i16).to_le_bytes());
-            dst[6..8].copy_from_slice(&(vals[3] as i16).to_le_bytes());
+            let [a0, a1] = (vals[0] as i16).to_le_bytes();
+            let [b0, b1] = (vals[1] as i16).to_le_bytes();
+            let [c0, c1] = (vals[2] as i16).to_le_bytes();
+            let [d0, d1] = (vals[3] as i16).to_le_bytes();
+            dst.copy_from_slice(&[a0, a1, b0, b1, c0, c1, d0, d1]);
         }
         NcType::UShort => {
-            dst[0..2].copy_from_slice(&(vals[0] as u16).to_le_bytes());
-            dst[2..4].copy_from_slice(&(vals[1] as u16).to_le_bytes());
-            dst[4..6].copy_from_slice(&(vals[2] as u16).to_le_bytes());
-            dst[6..8].copy_from_slice(&(vals[3] as u16).to_le_bytes());
+            let [a0, a1] = (vals[0] as u16).to_le_bytes();
+            let [b0, b1] = (vals[1] as u16).to_le_bytes();
+            let [c0, c1] = (vals[2] as u16).to_le_bytes();
+            let [d0, d1] = (vals[3] as u16).to_le_bytes();
+            dst.copy_from_slice(&[a0, a1, b0, b1, c0, c1, d0, d1]);
         }
         NcType::Int => {
-            dst[0..4].copy_from_slice(&vals[0].to_le_bytes());
-            dst[4..8].copy_from_slice(&vals[1].to_le_bytes());
-            dst[8..12].copy_from_slice(&vals[2].to_le_bytes());
-            dst[12..16].copy_from_slice(&vals[3].to_le_bytes());
+            let [a0, a1, a2, a3] = vals[0].to_le_bytes();
+            let [b0, b1, b2, b3] = vals[1].to_le_bytes();
+            let [c0, c1, c2, c3] = vals[2].to_le_bytes();
+            let [d0, d1, d2, d3] = vals[3].to_le_bytes();
+            dst.copy_from_slice(&[
+                a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3,
+            ]);
         }
         _ => unreachable!("validated by cf_packed_bounds"),
     }
@@ -546,34 +560,34 @@ fn pack_chunk_neon(
         return Ok(0);
     }
 
-    let v_off = vdupq_n_f64(p.add_offset);
-    let v_scale = vdupq_n_f64(p.scale_factor);
-    let v_min = vdupq_n_f64(p.min_v as f64);
-    let v_max = vdupq_n_f64(p.max_v as f64);
-    let v_fill = vdupq_n_f64(p.fill_v as f64);
-
     for idx in 0..pairs {
         let base = idx * 2;
-        // SAFETY: `base + 2 <= done <= src.len()`, so 2 elements are readable; NEON is mandatory on aarch64.
-        let v = unsafe {
-            match src {
+        // SAFETY: NEON is mandatory on aarch64 and `base + 2 <= done <= src.len()`, so 2
+        // elements are readable. Grouping loads and NEON register ops stays compatible with
+        // MSRV 1.95 and newer toolchains without `E0133` or `unused_unsafe`.
+        let (all_ok, lane0, lane1) = unsafe {
+            let v_off = vdupq_n_f64(p.add_offset);
+            let v_scale = vdupq_n_f64(p.scale_factor);
+            let v_min = vdupq_n_f64(p.min_v as f64);
+            let v_max = vdupq_n_f64(p.max_v as f64);
+            let v_fill = vdupq_n_f64(p.fill_v as f64);
+            let v = match src {
                 PackInput::F64(s) => vld1q_f64(s.as_ptr().add(base)),
                 PackInput::F32(s) => vcvt_f64_f32(vld1_f32(s.as_ptr().add(base))),
+            };
+            let scaled = vdivq_f64(vsubq_f64(v, v_off), v_scale);
+            let rounded = vrndaq_f64(scaled);
+            let ge_min = vcgeq_f64(rounded, v_min);
+            let le_max = vcleq_f64(rounded, v_max);
+            let eq_fill = vceqq_f64(rounded, v_fill);
+            let ne_fill = vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(eq_fill)));
+            let ok = vandq_u64(vandq_u64(ge_min, le_max), ne_fill);
+            if vgetq_lane_u64::<0>(ok) != 0 && vgetq_lane_u64::<1>(ok) != 0 {
+                let ints = vcvtq_s64_f64(rounded);
+                (true, vgetq_lane_s64::<0>(ints), vgetq_lane_s64::<1>(ints))
+            } else {
+                (false, 0, 0)
             }
-        };
-        let scaled = vdivq_f64(vsubq_f64(v, v_off), v_scale);
-        let rounded = vrndaq_f64(scaled);
-        let ge_min = vcgeq_f64(rounded, v_min);
-        let le_max = vcleq_f64(rounded, v_max);
-        let eq_fill = vceqq_f64(rounded, v_fill);
-        let ne_fill = vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(eq_fill)));
-        let ok = vandq_u64(vandq_u64(ge_min, le_max), ne_fill);
-        let (all_ok, lane0, lane1) = if vgetq_lane_u64::<0>(ok) != 0 && vgetq_lane_u64::<1>(ok) != 0
-        {
-            let ints = vcvtq_s64_f64(rounded);
-            (true, vgetq_lane_s64::<0>(ints), vgetq_lane_s64::<1>(ints))
-        } else {
-            (false, 0, 0)
         };
         let byte_off = base * elem_size;
         if all_ok {
@@ -604,19 +618,13 @@ fn pack_chunk_scalar(
     elem_size: usize,
     p: PackParams,
 ) -> Result<()> {
-    match src {
-        PackInput::F64(vals) => {
-            for (&val, slot) in vals.iter().zip(dst.chunks_exact_mut(elem_size)) {
-                let packed = pack_one_f64(val, dtype, p)?;
-                write_packed_i64(dtype, slot, packed);
-            }
-        }
-        PackInput::F32(vals) => {
-            for (&raw, slot) in vals.iter().zip(dst.chunks_exact_mut(elem_size)) {
-                let packed = pack_one_f64(f64::from(raw), dtype, p)?;
-                write_packed_i64(dtype, slot, packed);
-            }
-        }
+    for (idx, slot) in dst.chunks_exact_mut(elem_size).take(src.len()).enumerate() {
+        let val = match src {
+            PackInput::F64(vals) => vals[idx],
+            PackInput::F32(vals) => f64::from(vals[idx]),
+        };
+        let packed = pack_one_f64(val, dtype, p)?;
+        write_packed_i64(dtype, slot, packed);
     }
     Ok(())
 }

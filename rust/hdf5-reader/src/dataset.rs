@@ -920,6 +920,7 @@ pub struct Dataset {
     full_dataset_bytes: Arc<OnceLock<Arc<Vec<u8>>>>,
     external_slots: Arc<OnceLock<Arc<Vec<ResolvedExternalRawSlot>>>>,
     raw_datatype: Arc<OnceLock<Vec<u8>>>,
+    shared_var_hash: Arc<OnceLock<u64>>,
     pub(crate) filter_registry: Arc<FilterRegistry>,
     _header_lease: Option<Arc<crate::header_cache::HeaderLease>>,
 }
@@ -933,29 +934,16 @@ pub struct RawChunk {
     pub data: Vec<u8>,
 }
 
-/// One chunk entry returned by [`Dataset::read_raw_chunks`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RawChunkBatchItem {
-    /// Grid coordinates of this chunk (`element_offsets[d] / chunk_shape[d]`).
-    pub chunk_coords: Vec<u64>,
-    /// Dataset element offsets of the chunk origin.
-    pub element_offsets: Vec<u64>,
-    /// Absolute byte offset in the backing file (including any HDF5 user block).
-    pub file_offset: u64,
-    /// Stored byte length on disk (compressed/filtered payload size).
-    pub byte_length: u64,
-    /// Per-chunk HDF5 filter mask (bit `i` set means filter `i` was skipped).
-    pub filter_mask: u32,
-    /// Raw on-disk chunk bytes when `include_bytes == true`, `None` otherwise.
-    pub data: Option<Vec<u8>>,
-}
-
 /// Batched raw chunk metadata and optional compressed payloads returned by
 /// [`Dataset::read_raw_chunks`].
+///
+/// `manifest.chunks` holds the selected (allocated) chunks with absolute file
+/// offsets (including any HDF5 user block); when `include_bytes == true`,
+/// `payloads` contains the 1:1 on-disk raw byte buffers.
 #[derive(Debug, Clone)]
 pub struct RawChunkBatch {
     pub manifest: ChunkManifest,
-    pub chunks: Vec<RawChunkBatchItem>,
+    pub payloads: Option<Vec<Vec<u8>>>,
 }
 
 /// One decoded chunk from a chunked dataset.
@@ -1037,6 +1025,7 @@ pub(crate) struct DatasetTemplate {
     full_dataset_bytes: Arc<OnceLock<Arc<Vec<u8>>>>,
     external_slots: Arc<OnceLock<Arc<Vec<ResolvedExternalRawSlot>>>>,
     raw_datatype: Arc<OnceLock<Vec<u8>>>,
+    shared_var_hash: Arc<OnceLock<u64>>,
 }
 
 impl Dataset {
@@ -1081,6 +1070,7 @@ impl Dataset {
             full_dataset_bytes: Arc::new(OnceLock::new()),
             external_slots: Arc::new(OnceLock::new()),
             raw_datatype: Arc::new(OnceLock::new()),
+            shared_var_hash: Arc::new(OnceLock::new()),
             _header_lease: None,
         }
     }
@@ -1110,6 +1100,7 @@ impl Dataset {
             full_dataset_bytes: template.full_dataset_bytes.clone(),
             external_slots: template.external_slots.clone(),
             raw_datatype: template.raw_datatype.clone(),
+            shared_var_hash: template.shared_var_hash.clone(),
             _header_lease: header_lease,
         }
     }
@@ -1134,6 +1125,7 @@ impl Dataset {
             full_dataset_bytes: self.full_dataset_bytes.clone(),
             external_slots: self.external_slots.clone(),
             raw_datatype: self.raw_datatype.clone(),
+            shared_var_hash: self.shared_var_hash.clone(),
         })
     }
 
@@ -1230,6 +1222,7 @@ impl Dataset {
             full_dataset_bytes: Arc::new(OnceLock::new()),
             external_slots: Arc::new(OnceLock::new()),
             raw_datatype: Arc::new(OnceLock::new()),
+            shared_var_hash: Arc::new(OnceLock::new()),
             filter_registry: context.context.filter_registry.clone(),
             _header_lease: header_lease,
         })
@@ -1491,18 +1484,8 @@ impl Dataset {
             .unwrap_or(self.data_address)
     }
 
-    /// Compute the `(file_identity, var_hash)` prefix for the process-wide
-    /// [`crate::SharedChunkCache`], or `None` when cross-handle caching is
-    /// disabled or unsafe for this dataset.
     #[inline(never)]
-    fn shared_cache_context(&self) -> Option<(SharedFileIdentity, u64)> {
-        if self.chunk_cache.capacity_bytes() == 0 {
-            return None;
-        }
-        let file_id = self.context.shared_file_id?;
-        if !global_shared_chunk_cache().is_enabled() {
-            return None;
-        }
+    fn compute_shared_var_hash(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         h = fnv_mix_u64(h, self.data_address);
         h = fnv_mix_u64(h, self.chunk_cache_dataset_addr());
@@ -1540,7 +1523,25 @@ impl Dataset {
                 }
             }
         }
-        Some((file_id, fnv_finish(h)))
+        fnv_finish(h)
+    }
+
+    /// Compute the `(file_identity, var_hash)` prefix for the process-wide
+    /// [`crate::SharedChunkCache`], or `None` when cross-handle caching is
+    /// disabled or unsafe for this dataset.
+    #[inline]
+    fn shared_cache_context(&self) -> Option<(SharedFileIdentity, u64)> {
+        if self.chunk_cache.capacity_bytes() == 0 {
+            return None;
+        }
+        let file_id = self.context.shared_file_id?;
+        if !global_shared_chunk_cache().is_enabled() {
+            return None;
+        }
+        let var_hash = *self
+            .shared_var_hash
+            .get_or_init(|| self.compute_shared_var_hash());
+        Some((file_id, var_hash))
     }
 
     #[inline(never)]
@@ -1728,96 +1729,88 @@ impl Dataset {
     /// coordinate against `chunk_grid_shape` and returns only allocated chunks
     /// matching `coords` (omitting sparse/unallocated chunks). When
     /// `include_bytes` is `true`, performs a single offset-sorted batched
-    /// [`Storage::read_ranges_into`] pass enforcing `max_chunk_bytes`,
-    /// `max_read_bytes`, and `security_limits` before allocation.
+    /// [`crate::storage::Storage::read_ranges_into`] pass enforcing
+    /// `max_chunk_bytes`, `max_read_bytes`, and `security_limits` before
+    /// allocation.
     #[inline(never)]
     pub fn read_raw_chunks(
         &self,
         chunk_coords: Option<&[Vec<u64>]>,
         include_bytes: bool,
     ) -> Result<RawChunkBatch> {
-        let manifest = self.chunk_manifest()?;
+        let mut manifest = self.chunk_manifest()?;
         let ndim = manifest.chunk_grid_shape.len();
         let base_addr = self.context.superblock.base_address;
 
-        let selected: Vec<&crate::manifest::ManifestChunk> = if let Some(req) = chunk_coords {
-            for coord in req {
-                if coord.len() != ndim {
-                    return Err(Error::InvalidData(format!(
-                        "dataset '{}' expected {ndim} chunk coordinate(s), got {}",
-                        self.name,
-                        coord.len()
-                    )));
-                }
-                for (dim, (&c, &extent)) in coord.iter().zip(&manifest.chunk_grid_shape).enumerate()
-                {
-                    if c >= extent {
-                        return Err(Error::SliceOutOfBounds {
-                            dim,
-                            index: c,
-                            size: extent,
-                        });
-                    }
-                }
-            }
-            req.iter()
-                .filter_map(|c| {
-                    manifest
-                        .chunks
-                        .binary_search_by(|mc| mc.chunk_coords.as_slice().cmp(c.as_slice()))
-                        .ok()
-                        .map(|idx| &manifest.chunks[idx])
-                })
-                .collect()
-        } else {
-            manifest.chunks.iter().collect()
-        };
-
         if manifest.layout == ManifestLayout::Compact {
-            let mut items = Vec::new();
-            if let Some(ref inline) = manifest.inline_data {
-                let want = chunk_coords.is_none_or(|req| {
-                    req.iter()
-                        .any(|c| c.len() == ndim && c.iter().all(|&v| v == 0))
-                });
-                if want {
-                    items.push(RawChunkBatchItem {
+            if !manifest.dataset_shape.contains(&0) {
+                if let Some(ref inline) = manifest.inline_data {
+                    manifest.chunks.push(ManifestChunk {
                         chunk_coords: vec![0u64; ndim],
-                        element_offsets: vec![0u64; ndim],
-                        file_offset: 0,
-                        byte_length: inline.len() as u64,
+                        offsets: vec![0u64; ndim],
+                        offset: 0,
+                        length: inline.len() as u64,
                         filter_mask: 0,
-                        data: include_bytes.then(|| inline.clone()),
                     });
                 }
             }
-            return Ok(RawChunkBatch {
-                manifest,
-                chunks: items,
-            });
+            if let Some(req) = chunk_coords {
+                manifest.filter_chunks_by_coords(req)?;
+            }
+            let payloads = if include_bytes {
+                if manifest.chunks.is_empty() {
+                    Some(Vec::new())
+                } else if let Some(ref inline) = manifest.inline_data {
+                    let len = check_encoded_chunk_budget(
+                        inline.len() as u64,
+                        self.context.max_chunk_bytes,
+                        &self.context.security_limits,
+                        "batched raw chunk read",
+                    )?;
+                    if len > self.context.max_read_bytes {
+                        return Err(Error::ResourceLimit(format!(
+                            "batched raw chunk read ({len} bytes) exceeds max_read_bytes ({})",
+                            self.context.max_read_bytes
+                        )));
+                    }
+                    self.context
+                        .security_state
+                        .try_reserve_alloc(len, &self.context.security_limits)
+                        .map_err(Error::ResourceLimit)?;
+                    let mut copy = Vec::new();
+                    copy.try_reserve_exact(len).map_err(|err| {
+                        Error::ResourceLimit(format!(
+                            "batched raw chunk allocation failed for {len} bytes: {err}"
+                        ))
+                    })?;
+                    copy.extend_from_slice(inline);
+                    Some(vec![copy])
+                } else {
+                    Some(Vec::new())
+                }
+            } else {
+                None
+            };
+            return Ok(RawChunkBatch { manifest, payloads });
         }
 
-        let mut items: Vec<RawChunkBatchItem> = Vec::with_capacity(selected.len());
-        if !include_bytes || selected.is_empty() {
-            for c in selected {
-                items.push(RawChunkBatchItem {
-                    chunk_coords: c.chunk_coords.clone(),
-                    element_offsets: c.offsets.clone(),
-                    file_offset: c.offset.saturating_add(base_addr),
-                    byte_length: c.length,
-                    filter_mask: c.filter_mask,
-                    data: None,
-                });
+        if let Some(req) = chunk_coords {
+            manifest.filter_chunks_by_coords(req)?;
+        }
+
+        if !include_bytes || manifest.chunks.is_empty() {
+            for c in &mut manifest.chunks {
+                c.offset = c.offset.saturating_add(base_addr);
             }
             return Ok(RawChunkBatch {
                 manifest,
-                chunks: items,
+                payloads: include_bytes.then(Vec::new),
             });
         }
 
         let mut total_bytes = 0usize;
-        let mut lengths: Vec<usize> = Vec::with_capacity(selected.len());
-        for c in &selected {
+        let mut lengths: Vec<usize> = Vec::with_capacity(manifest.chunks.len());
+        for c in &manifest.chunks {
             let len = check_encoded_chunk_budget(
                 c.length,
                 self.context.max_chunk_bytes,
@@ -1854,12 +1847,12 @@ impl Dataset {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let mut read_order: Vec<usize> = (0..selected.len()).collect();
-        read_order.sort_by_key(|&i| selected[i].offset);
-        let mut sorted_bufs: Vec<(u64, Vec<u8>)> = Vec::with_capacity(selected.len());
+        let mut read_order: Vec<usize> = (0..manifest.chunks.len()).collect();
+        read_order.sort_by_key(|&i| manifest.chunks[i].offset);
+        let mut sorted_bufs: Vec<(u64, Vec<u8>)> = Vec::with_capacity(manifest.chunks.len());
         for &idx in &read_order {
             let buf = std::mem::take(&mut buffers[idx]);
-            sorted_bufs.push((selected[idx].offset, buf));
+            sorted_bufs.push((manifest.chunks[idx].offset, buf));
         }
         {
             let mut ops: Vec<(u64, &mut [u8])> = sorted_bufs
@@ -1871,20 +1864,12 @@ impl Dataset {
         for (&idx, (_, buf)) in read_order.iter().zip(sorted_bufs.into_iter()) {
             buffers[idx] = buf;
         }
-
-        for (c, buf) in selected.into_iter().zip(buffers.into_iter()) {
-            items.push(RawChunkBatchItem {
-                chunk_coords: c.chunk_coords.clone(),
-                element_offsets: c.offsets.clone(),
-                file_offset: c.offset.saturating_add(base_addr),
-                byte_length: c.length,
-                filter_mask: c.filter_mask,
-                data: Some(buf),
-            });
+        for c in &mut manifest.chunks {
+            c.offset = c.offset.saturating_add(base_addr);
         }
         Ok(RawChunkBatch {
             manifest,
-            chunks: items,
+            payloads: Some(buffers),
         })
     }
 
@@ -7055,6 +7040,7 @@ mod tests {
             full_dataset_bytes: Arc::new(OnceLock::new()),
             external_slots: Arc::new(OnceLock::new()),
             raw_datatype: Arc::new(OnceLock::new()),
+            shared_var_hash: Arc::new(OnceLock::new()),
             filter_registry: context.filter_registry.clone(),
             _header_lease: None,
         }
@@ -7104,6 +7090,7 @@ mod tests {
             full_dataset_bytes: Arc::new(OnceLock::new()),
             external_slots: Arc::new(OnceLock::new()),
             raw_datatype: Arc::new(OnceLock::new()),
+            shared_var_hash: Arc::new(OnceLock::new()),
             filter_registry: context.filter_registry.clone(),
             _header_lease: None,
         }

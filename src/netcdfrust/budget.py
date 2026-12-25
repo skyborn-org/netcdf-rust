@@ -141,6 +141,12 @@ def parse_memory_size_bytes(value: int | float | str, *, name: str = "max_mem") 
     raise TypeError(f"{name} must be int, float, or str, got {type(value).__name__!r}")
 
 
+def _parse_nonneg_memory_size_bytes(value: int | float | str, *, name: str) -> int:
+    if isinstance(value, numbers.Integral) and not isinstance(value, bool) and int(value) == 0:
+        return 0
+    return parse_memory_size_bytes(value, name=name)
+
+
 def parse_auto_stream(value: str | bool, *, name: str = "auto_stream") -> AutoStreamLiteral:
     """Normalize ``auto_stream`` (``'auto'``, ``'always'``, ``'never'``, or ``bool``)."""
     if isinstance(value, bool):
@@ -381,13 +387,13 @@ class ResourceBudget:
                 parse_memory_size_bytes(self.io_prefetch_bytes, name="io_prefetch_bytes"),
             )
         if self.shared_chunk_cache_bytes is not None:
-            val = self.shared_chunk_cache_bytes
-            parsed_sc = (
-                0
-                if (isinstance(val, numbers.Integral) and not isinstance(val, bool) and int(val) == 0)
-                else parse_memory_size_bytes(val, name="shared_chunk_cache_bytes")
+            object.__setattr__(
+                self,
+                "shared_chunk_cache_bytes",
+                _parse_nonneg_memory_size_bytes(
+                    self.shared_chunk_cache_bytes, name="shared_chunk_cache_bytes"
+                ),
             )
-            object.__setattr__(self, "shared_chunk_cache_bytes", parsed_sc)
 
 
 def get_active_resource_budget() -> ResourceBudget | None:
@@ -450,14 +456,8 @@ def _extract_budget_mapping(obj: Any) -> dict[str, Any]:
         )
     raw_shared_cache = getter("shared_chunk_cache_bytes")
     if raw_shared_cache is not None:
-        out["shared_chunk_cache_bytes"] = (
-            0
-            if (
-                isinstance(raw_shared_cache, numbers.Integral)
-                and not isinstance(raw_shared_cache, bool)
-                and int(raw_shared_cache) == 0
-            )
-            else parse_memory_size_bytes(raw_shared_cache, name="shared_chunk_cache_bytes")
+        out["shared_chunk_cache_bytes"] = _parse_nonneg_memory_size_bytes(
+            raw_shared_cache, name="shared_chunk_cache_bytes"
         )
     for nkey in ("shared_mmap_bytes", "extra_private_bytes"):
         nval = getter(nkey)
@@ -552,16 +552,8 @@ class resource_budget:
             )
             if io_prefetch_bytes is not None
             else None,
-            "shared_chunk_cache_bytes": (
-                0
-                if (
-                    isinstance(shared_chunk_cache_bytes, numbers.Integral)
-                    and not isinstance(shared_chunk_cache_bytes, bool)
-                    and int(shared_chunk_cache_bytes) == 0
-                )
-                else parse_memory_size_bytes(
-                    shared_chunk_cache_bytes, name="shared_chunk_cache_bytes"
-                )
+            "shared_chunk_cache_bytes": _parse_nonneg_memory_size_bytes(
+                shared_chunk_cache_bytes, name="shared_chunk_cache_bytes"
             )
             if shared_chunk_cache_bytes is not None
             else None,
@@ -598,14 +590,14 @@ class resource_budget:
                 rust_touched = True
             shared_limit = self._effective_shared_cache_limit()
             if shared_limit is not None:
-                from ._netcdfrust_rs import push_shared_chunk_cache_budget
+                from ._netcdfrust_rs import shared_chunk_cache_control
 
-                shared_cache_token = push_shared_chunk_cache_budget(shared_limit)
+                shared_cache_token = shared_chunk_cache_control(push_budget_bytes=shared_limit)
         except BaseException:
             if shared_cache_token is not None:
-                from ._netcdfrust_rs import pop_shared_chunk_cache_budget
+                from ._netcdfrust_rs import shared_chunk_cache_control
 
-                pop_shared_chunk_cache_budget(shared_cache_token)
+                shared_chunk_cache_control(pop_budget_token=shared_cache_token)
             if rust_touched:
                 from ._netcdfrust_rs import set_scoped_threads
 
@@ -621,9 +613,9 @@ class resource_budget:
         token, rust_touched, rust_prev, shared_cache_token = self._stack.pop()
         try:
             if shared_cache_token is not None:
-                from ._netcdfrust_rs import pop_shared_chunk_cache_budget
+                from ._netcdfrust_rs import shared_chunk_cache_control
 
-                pop_shared_chunk_cache_budget(shared_cache_token)
+                shared_chunk_cache_control(pop_budget_token=shared_cache_token)
         finally:
             try:
                 if rust_touched:
@@ -715,9 +707,9 @@ def shared_chunk_cache_stats() -> dict[str, Any]:
 
 def shared_chunk_cache_config() -> dict[str, Any]:
     """Return active configuration for the process-level ``SharedChunkCache``."""
-    from ._netcdfrust_rs import shared_chunk_cache_config as _rs_config
+    from ._netcdfrust_rs import configure_shared_chunk_cache as _rs_configure
 
-    return _rs_config()
+    return _rs_configure()
 
 
 def configure_shared_chunk_cache(
@@ -731,17 +723,11 @@ def configure_shared_chunk_cache(
     Pass ``max_bytes=0`` to disable cross-handle chunk caching. Accepts IEC byte
     strings such as ``"128MiB"`` or integer byte counts.
     """
-    eff_bytes: int | None
-    if max_bytes is None:
-        eff_bytes = None
-    elif (
-        isinstance(max_bytes, numbers.Integral)
-        and not isinstance(max_bytes, bool)
-        and int(max_bytes) == 0
-    ):
-        eff_bytes = 0
-    else:
-        eff_bytes = parse_memory_size_bytes(max_bytes, name="max_bytes")
+    eff_bytes = (
+        _parse_nonneg_memory_size_bytes(max_bytes, name="max_bytes")
+        if max_bytes is not None
+        else None
+    )
     eff_slots = _parse_positive_int(max_slots, "max_slots") if max_slots is not None else None
     eff_w0: float | None = None
     if preemption is not None:
@@ -757,16 +743,16 @@ def configure_shared_chunk_cache(
 
 def clear_shared_chunk_cache() -> None:
     """Evict all entries from the process-level ``SharedChunkCache``."""
-    from ._netcdfrust_rs import clear_shared_chunk_cache as _rs_clear
+    from ._netcdfrust_rs import shared_chunk_cache_control as _rs_control
 
-    _rs_clear()
+    _rs_control(clear=True)
 
 
 def invalidate_shared_chunk_cache(path: str | os.PathLike[str]) -> int:
     """Evict all ``SharedChunkCache`` entries associated with ``path``."""
-    from ._netcdfrust_rs import invalidate_shared_chunk_cache as _rs_invalidate
+    from ._netcdfrust_rs import shared_chunk_cache_control as _rs_control
 
-    return _rs_invalidate(os.fspath(path))
+    return int(_rs_control(invalidate_path=os.fspath(path)))
 
 
 class SharedChunkCache:
