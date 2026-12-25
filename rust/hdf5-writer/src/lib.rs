@@ -103,9 +103,9 @@ pub use hdf5_core::{
     ChunkIndexing, CompoundField, DataLayout, DataspaceMessage, DataspaceType, Datatype,
     EnumMember, FillTime, FillValueMessage, FilterCapability, FilterDescription,
     FilterPipelineMessage, ReferenceType, StringEncoding, StringPadding, StringSize, VarLenKind,
-    FILTER_BITSHUFFLE, FILTER_BLOSC, FILTER_BLOSC2, FILTER_BZIP2, FILTER_DEFLATE,
-    FILTER_FLETCHER32, FILTER_LZ4, FILTER_NBIT, FILTER_SCALEOFFSET, FILTER_SHUFFLE, FILTER_SZ,
-    FILTER_SZ3, FILTER_SZIP, FILTER_ZFP, FILTER_ZSTD, UNLIMITED,
+    FILTER_BITSHUFFLE, FILTER_BLOSC, FILTER_BLOSC2, FILTER_BZIP2, FILTER_DEFLATE, FILTER_FCIDECOMP,
+    FILTER_FLETCHER32, FILTER_LZ4, FILTER_LZF, FILTER_NBIT, FILTER_SCALEOFFSET, FILTER_SHUFFLE,
+    FILTER_SZ, FILTER_SZ3, FILTER_SZIP, FILTER_ZFP, FILTER_ZSTD, UNLIMITED,
 };
 
 pub(crate) const HDF5_MAGIC: [u8; 8] = [0x89, b'H', b'D', b'F', 0x0d, 0x0a, 0x1a, 0x0a];
@@ -6597,6 +6597,19 @@ pub(crate) fn validate_writer_filters_raw(
                 filters.push(FilterDescription {
                     id: FILTER_ZSTD,
                     name: filter.name.clone().or_else(|| Some("zstd".into())),
+                    client_data: cd,
+                });
+            }
+            FILTER_LZF => {
+                let chunk_bytes = chunk_shape
+                    .iter()
+                    .try_fold(element_size as u64, |acc, &d| acc.checked_mul(d))
+                    .unwrap_or(0);
+                let cd = hdf5_core::lzf::normalize_cd_values(&filter.client_data, chunk_bytes)
+                    .map_err(|e| Error::InvalidDefinition(e.to_string()))?;
+                filters.push(FilterDescription {
+                    id: FILTER_LZF,
+                    name: filter.name.clone().or_else(|| Some("lzf".into())),
                     client_data: cd,
                 });
             }

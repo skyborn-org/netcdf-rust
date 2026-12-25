@@ -10,8 +10,9 @@ use crate::{OpsError, Result};
 use hdf5_core::blosc::{BloscCname, BloscShuffle};
 use hdf5_core::{
     format_filter_id, registered_filter_name, FilterCapability, FilterDescription, FloatElemKind,
-    FILTER_BITSHUFFLE, FILTER_BLOSC, FILTER_BLOSC2, FILTER_BZIP2, FILTER_DEFLATE, FILTER_LZ4,
-    FILTER_NBIT, FILTER_SCALEOFFSET, FILTER_SZ, FILTER_SZ3, FILTER_SZIP, FILTER_ZFP, FILTER_ZSTD,
+    FILTER_BITSHUFFLE, FILTER_BLOSC, FILTER_BLOSC2, FILTER_BZIP2, FILTER_DEFLATE, FILTER_FCIDECOMP,
+    FILTER_LZ4, FILTER_LZF, FILTER_NBIT, FILTER_SCALEOFFSET, FILTER_SZ, FILTER_SZ3, FILTER_SZIP,
+    FILTER_ZFP, FILTER_ZSTD,
 };
 use netcdf_core::{NcAttribute, NcType};
 use netcdf_writer::{DimensionId, NcFileBuilder, NcWriteFormat, NcWriteOptions, VariableId};
@@ -305,6 +306,16 @@ pub fn resolve_var_filters(
                                 .clamp(ppb, ppb.saturating_mul(4096));
                             f.client_data[3] = scanline;
                         }
+                    } else if f.id == FILTER_LZF {
+                        let chunk_bytes = chunk_shape
+                            .and_then(|cs| {
+                                netcdf_core::checked_shape_elements(cs, "lzf chunk").ok()
+                            })
+                            .and_then(|elems| elems.checked_mul(elem_size as u64))
+                            .unwrap_or(0);
+                        f.client_data =
+                            hdf5_core::lzf::normalize_cd_values(&f.client_data, chunk_bytes)
+                                .map_err(|e| OpsError::InvalidOption(e.to_string()))?;
                     }
                 }
                 codec_filters.extend(parsed);
@@ -395,6 +406,15 @@ pub fn parse_compression_spec(
             name: Some("zstd".into()),
             client_data: vec![level.max(1)],
         }],
+        "lzf" => vec![FilterDescription {
+            id: FILTER_LZF,
+            name: Some("lzf".into()),
+            client_data: vec![
+                hdf5_core::lzf::H5PY_FILTER_LZF_VERSION,
+                hdf5_core::lzf::LZF_VERSION,
+                0,
+            ],
+        }],
         "bzip2" => {
             let bz_level = level.clamp(1, 9);
             vec![FilterDescription {
@@ -480,10 +500,15 @@ pub fn parse_compression_spec(
                 format_filter_id(FILTER_ZFP)
             )));
         }
-        "sz" => {
+        "sz" | "fcidecomp" => {
+            let fid = if key == "sz" {
+                FILTER_SZ
+            } else {
+                FILTER_FCIDECOMP
+            };
             return Err(OpsError::Unsupported(format!(
                 "{} is not supported for writing",
-                format_filter_id(FILTER_SZ)
+                format_filter_id(fid)
             )));
         }
         "sz3" => {

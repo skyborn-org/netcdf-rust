@@ -6,7 +6,9 @@ pub mod bzip2;
 pub mod codec;
 pub mod fletcher32;
 pub mod float16;
+pub mod jpegls;
 pub mod lz4_frame;
+pub mod lzf;
 pub mod security;
 pub mod shuffle;
 pub mod sz3;
@@ -18,9 +20,10 @@ pub mod zstd;
 pub use codec::{
     format_filter_id, registered_filter_name, CodecError, CodecResult, FilterCapability,
     FloatElemKind, FILTER_BITSHUFFLE, FILTER_BLOSC, FILTER_BLOSC2, FILTER_BZIP2, FILTER_DEFLATE,
-    FILTER_FCIDECOMP, FILTER_FLETCHER32, FILTER_JPEG, FILTER_LZ4, FILTER_LZF, FILTER_LZO,
-    FILTER_MAFISC, FILTER_NBIT, FILTER_NDZIP, FILTER_SCALEOFFSET, FILTER_SHUFFLE, FILTER_SNAPPY,
-    FILTER_SPERR, FILTER_SZ, FILTER_SZ3, FILTER_SZIP, FILTER_VBZ, FILTER_ZFP, FILTER_ZSTD,
+    FILTER_FCIDECOMP, FILTER_FCIDECOMP_JPEGLS, FILTER_FLETCHER32, FILTER_JPEG, FILTER_LZ4,
+    FILTER_LZF, FILTER_LZO, FILTER_MAFISC, FILTER_NBIT, FILTER_NDZIP, FILTER_SCALEOFFSET,
+    FILTER_SHUFFLE, FILTER_SNAPPY, FILTER_SPERR, FILTER_SZ, FILTER_SZ3, FILTER_SZIP, FILTER_VBZ,
+    FILTER_ZFP, FILTER_ZSTD,
 };
 pub use fletcher32::fletcher32;
 pub use security::{

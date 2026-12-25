@@ -2,8 +2,9 @@ use hdf5_reader::filters::FilterRegistry;
 use hdf5_reader::Hdf5File;
 use hdf5_writer::{
     AttributeBuilder, ByteOrder, DatasetBuilder, Datatype, FilterDescription, Hdf5Builder,
-    WriteOptions, FILTER_BITSHUFFLE, FILTER_BLOSC, FILTER_BLOSC2, FILTER_BZIP2, FILTER_LZ4,
-    FILTER_NBIT, FILTER_SCALEOFFSET, FILTER_SZ, FILTER_SZ3, FILTER_SZIP, FILTER_ZFP, FILTER_ZSTD,
+    WriteOptions, FILTER_BITSHUFFLE, FILTER_BLOSC, FILTER_BLOSC2, FILTER_BZIP2, FILTER_FCIDECOMP,
+    FILTER_LZ4, FILTER_LZF, FILTER_NBIT, FILTER_SCALEOFFSET, FILTER_SHUFFLE, FILTER_SZ, FILTER_SZ3,
+    FILTER_SZIP, FILTER_ZFP, FILTER_ZSTD,
 };
 
 fn make_filter(id: u16, name: Option<&str>, client_data: Vec<u32>) -> FilterDescription {
@@ -47,6 +48,7 @@ fn roundtrip_i32_filter(label: &str, filter: FilterDescription) {
 fn roundtrip_zstd_bzip2_lz4_and_bitshuffle_with_edge_chunks() {
     roundtrip_i32_filter("zstd", make_filter(FILTER_ZSTD, Some("zstd"), vec![3]));
     roundtrip_i32_filter("bzip2", make_filter(FILTER_BZIP2, Some("bzip2"), vec![5]));
+    roundtrip_i32_filter("lzf", make_filter(FILTER_LZF, Some("lzf"), vec![]));
     #[cfg(feature = "lz4")]
     roundtrip_i32_filter("lz4", make_filter(FILTER_LZ4, Some("lz4"), vec![]));
     for comp in [0u32, 2, 3] {
@@ -238,6 +240,34 @@ fn unwritable_filters_and_oversized_headers_fail_cleanly() {
         );
     }
 
+    // Shuffle + LZF roundtrip with edge chunks.
+    let shape = vec![11u64, 15u64];
+    let chunks = vec![4u64, 6u64];
+    let values: Vec<i32> = (0..(11 * 15)).map(|i| (i * 19) % 500 - 100).collect();
+    let lzf_shuf_bytes = Hdf5Builder::new()
+        .dataset(
+            DatasetBuilder::typed_data("shuf_lzf", shape, &values)
+                .unwrap()
+                .chunked(chunks)
+                .filter(make_filter(FILTER_SHUFFLE, None, vec![]))
+                .filter(make_filter(FILTER_LZF, Some("lzf"), vec![])),
+        )
+        .into_plan()
+        .unwrap()
+        .encode(WriteOptions::default())
+        .unwrap();
+    let lzf_shuf_file = Hdf5File::from_bytes(&lzf_shuf_bytes).unwrap();
+    assert_eq!(
+        lzf_shuf_file
+            .dataset("/shuf_lzf")
+            .unwrap()
+            .read_array::<i32>()
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        values.as_slice()
+    );
+
     // Blosc1 header claiming 1 GiB output must be rejected before allocation.
     let mut blosc_bomb = vec![0u8; 16];
     blosc_bomb[0] = 2;
@@ -417,6 +447,8 @@ fn supported_filters_table_matches_reader_and_writer() {
     for (id, expect_read, expect_write) in [
         (FILTER_ZSTD, true, true),
         (FILTER_BZIP2, true, true),
+        (FILTER_LZF, true, true),
+        (FILTER_FCIDECOMP, true, false),
         (FILTER_BLOSC, true, true),
         (FILTER_BLOSC2, true, true),
         (FILTER_BITSHUFFLE, true, true),
