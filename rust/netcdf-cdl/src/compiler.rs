@@ -107,6 +107,7 @@ struct DeferredUnlimitedVar {
     dtype: NcType,
     dims: Vec<(DimensionId, Option<u64>, bool)>,
     fill_attr: Option<NcAttrValue>,
+    no_fill: bool,
     has_data: bool,
     written_unlim: Option<(usize, u64)>,
     span: Span,
@@ -138,8 +139,6 @@ fn build_nc_file(
         &mut deferred_unlim_vars,
     )?;
 
-    finalize_unlimited_variables(&mut builder, &unlim_extents, &deferred_unlim_vars)?;
-
     let default_format = if requires_nc4 {
         NcWriteFormat::Nc4
     } else {
@@ -170,6 +169,12 @@ fn build_nc_file(
             ));
         }
     }
+    finalize_unlimited_variables(
+        &mut builder,
+        &unlim_extents,
+        &deferred_unlim_vars,
+        is_nc4_output,
+    )?;
     Ok((builder, format))
 }
 
@@ -518,6 +523,7 @@ fn compile_group(
                 dtype: cvar.dtype.clone(),
                 dims,
                 fill_attr: cvar.fill_attr.clone(),
+                no_fill: cvar.no_fill,
                 has_data: cvar.has_data,
                 written_unlim: cvar.written_unlim,
                 span: cvar.span,
@@ -532,13 +538,14 @@ fn compile_group(
         if count == 0 {
             continue;
         }
-        write_default_fill(
+        write_fill_region(
             builder,
             cvar.id,
             &cvar.dtype,
+            None,
             &shape,
             cvar.fill_attr.as_ref(),
-            count,
+            false,
             group.span,
         )?;
     }
@@ -1184,6 +1191,7 @@ fn finalize_unlimited_variables(
     builder: &mut NcFileBuilder,
     unlim_extents: &BTreeMap<DimensionId, u64>,
     vars: &[DeferredUnlimitedVar],
+    is_nc4_output: bool,
 ) -> Result<()> {
     for var in vars {
         let final_shape: Vec<u64> = var
@@ -1201,14 +1209,23 @@ fn finalize_unlimited_variables(
         if count == 0 {
             continue;
         }
+        if var.no_fill
+            && is_nc4_output
+            && !var.has_data
+            && !matches!(var.dtype, NcType::String | NcType::VLen { .. })
+        {
+            continue;
+        }
         if !var.has_data {
-            write_default_fill(
+            let origin = var.no_fill.then(|| vec![0u64; final_shape.len()]);
+            write_fill_region(
                 builder,
                 var.id,
                 &var.dtype,
+                origin.as_deref(),
                 &final_shape,
                 var.fill_attr.as_ref(),
-                count,
+                var.no_fill,
                 var.span,
             )?;
         } else if let Some((u_ax, written_len)) = var.written_unlim {
@@ -1224,6 +1241,7 @@ fn finalize_unlimited_variables(
                     Some(&origin),
                     &tail_shape,
                     var.fill_attr.as_ref(),
+                    var.no_fill,
                     var.span,
                 )?;
             }
@@ -1337,7 +1355,7 @@ fn compile_data_stmt(
                 .all(|v| v.as_str_bytes().is_some() || matches!(v, CdlScalar::Fill(_)));
             let has_str = scalars.iter().any(|v| v.as_str_bytes().is_some());
             let fill_byte = fill_char_byte(fill_attr);
-            if all_strings && !has_raw_bytes && !dim_info.is_empty() {
+            if all_strings && !has_raw_bytes && dim_info.last().and_then(|(s, _)| *s).is_some() {
                 let mut strings = Vec::with_capacity(scalars.len());
                 for v in scalars {
                     if let CdlScalar::Str(s, _) = v {
@@ -1877,19 +1895,7 @@ fn shift_selection_origin(mut sel: NcSliceInfo, origin: Option<&[u64]>) -> NcSli
     sel
 }
 
-fn write_default_fill(
-    builder: &mut NcFileBuilder,
-    var_id: VariableId,
-    dtype: &NcType,
-    shape: &[u64],
-    fill_attr: Option<&NcAttrValue>,
-    count: u64,
-    span: Span,
-) -> Result<()> {
-    let _ = count;
-    write_fill_region(builder, var_id, dtype, None, shape, fill_attr, span)
-}
-
+#[allow(clippy::too_many_arguments)]
 fn write_fill_region(
     builder: &mut NcFileBuilder,
     var_id: VariableId,
@@ -1897,6 +1903,7 @@ fn write_fill_region(
     origin: Option<&[u64]>,
     shape: &[u64],
     fill_attr: Option<&NcAttrValue>,
+    zero_fill: bool,
     span: Span,
 ) -> Result<()> {
     let count = checked_shape_elements(shape, "fill region element count")?;
@@ -1906,10 +1913,14 @@ fn write_fill_region(
     let use_slice = origin.is_some() || count > STREAM_BATCH_ELEMENTS;
 
     macro_rules! fill_prim {
-        ($ty:ty, $variant:ident, $default:expr) => {{
-            let v: $ty = match fill_attr {
-                Some(NcAttrValue::$variant(f)) => f.first().copied().unwrap_or($default),
-                _ => $default,
+        ($ty:ty, $variant:ident, $default:expr, $zero:expr) => {{
+            let v: $ty = if zero_fill {
+                $zero
+            } else {
+                match fill_attr {
+                    Some(NcAttrValue::$variant(f)) => f.first().copied().unwrap_or($default),
+                    _ => $default,
+                }
             };
             if !use_slice {
                 let n = usize::try_from(count)
@@ -1940,18 +1951,22 @@ fn write_fill_region(
     }
 
     match dtype {
-        NcType::Byte => fill_prim!(i8, Bytes, NC_FILL_BYTE),
-        NcType::UByte => fill_prim!(u8, UBytes, NC_FILL_UBYTE),
-        NcType::Short => fill_prim!(i16, Shorts, NC_FILL_SHORT),
-        NcType::UShort => fill_prim!(u16, UShorts, NC_FILL_USHORT),
-        NcType::Int => fill_prim!(i32, Ints, NC_FILL_INT),
-        NcType::UInt => fill_prim!(u32, UInts, NC_FILL_UINT),
-        NcType::Int64 => fill_prim!(i64, Int64s, NC_FILL_INT64),
-        NcType::UInt64 => fill_prim!(u64, UInt64s, NC_FILL_UINT64),
-        NcType::Float => fill_prim!(f32, Floats, NC_FILL_FLOAT),
-        NcType::Double => fill_prim!(f64, Doubles, NC_FILL_DOUBLE),
+        NcType::Byte => fill_prim!(i8, Bytes, NC_FILL_BYTE, 0),
+        NcType::UByte => fill_prim!(u8, UBytes, NC_FILL_UBYTE, 0),
+        NcType::Short => fill_prim!(i16, Shorts, NC_FILL_SHORT, 0),
+        NcType::UShort => fill_prim!(u16, UShorts, NC_FILL_USHORT, 0),
+        NcType::Int => fill_prim!(i32, Ints, NC_FILL_INT, 0),
+        NcType::UInt => fill_prim!(u32, UInts, NC_FILL_UINT, 0),
+        NcType::Int64 => fill_prim!(i64, Int64s, NC_FILL_INT64, 0),
+        NcType::UInt64 => fill_prim!(u64, UInt64s, NC_FILL_UINT64, 0),
+        NcType::Float => fill_prim!(f32, Floats, NC_FILL_FLOAT, 0.0),
+        NcType::Double => fill_prim!(f64, Doubles, NC_FILL_DOUBLE, 0.0),
         NcType::Char => {
-            let fill_byte = fill_char_byte(fill_attr);
+            let fill_byte = if zero_fill {
+                0
+            } else {
+                fill_char_byte(fill_attr)
+            };
             let mut buf = Vec::new();
             for_each_slab(
                 shape,
@@ -1977,7 +1992,11 @@ fn write_fill_region(
             )?;
         }
         NcType::String => {
-            let fill_val = fill_string(fill_attr);
+            let fill_val = if zero_fill {
+                ""
+            } else {
+                fill_string(fill_attr)
+            };
             let mut buf: Vec<&str> = Vec::new();
             for_each_slab(
                 shape,
@@ -2003,7 +2022,7 @@ fn write_fill_region(
             )?;
         }
         NcType::Enum { base, members } => {
-            let fill_val = fill_enum_value(fill_attr, base, members)
+            let fill_val = fill_enum_value(if zero_fill { None } else { fill_attr }, base, members)
                 .ok_or_else(|| sem_err(span, "enum variable has no members for default fill"))?;
             let mut buf = Vec::new();
             for_each_slab(
@@ -2032,7 +2051,11 @@ fn write_fill_region(
         NcType::Opaque { size, .. } => {
             let elem_len = usize::try_from(*size)
                 .map_err(|_| sem_err(span, "opaque element size exceeds usize"))?;
-            let fill_blob = fill_opaque_bytes(fill_attr, elem_len);
+            let fill_blob = if zero_fill {
+                vec![0u8; elem_len]
+            } else {
+                fill_opaque_bytes(fill_attr, elem_len)
+            };
             let mut buf: Vec<&[u8]> = Vec::new();
             for_each_slab(
                 shape,

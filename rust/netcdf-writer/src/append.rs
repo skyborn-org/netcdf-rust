@@ -318,28 +318,14 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
             self.var_h5_paths.get(&old_key).cloned().ok_or_else(|| {
                 Error::InvalidDefinition(format!("variable '{old_key}' not found"))
             })?;
-        let is_coord = self
-            .dims
-            .get(&old_key)
-            .is_some_and(|d| d.is_coordinate_var && d.scale_path == old_h5);
-        let new_parent = parent_group_path(&new_key);
-        let new_leaf = path_leaf_name(&new_key);
-        let collides_with_hidden_scale = self.dims.values().any(|d| {
-            !d.is_coordinate_var
-                && parent_group_path(&d.scale_path) == new_parent
-                && path_leaf_name(&d.scale_path) == new_leaf
-        });
-        let new_h5 = if collides_with_hidden_scale {
-            Self::non_coord_h5_path(&new_key)
-        } else {
-            new_key.clone()
-        };
+        let is_coord = self.is_var_coordinate_scale(&old_key);
+        let new_h5 = self.resolve_non_coord_h5_path(&new_key);
         self.h5
             .rename_link(&old_h5, &new_h5)
             .map_err(hdf5_error_to_unsupported)?;
-        if let Some(dnames) = self.var_dims.remove(&old_key) {
-            self.var_dims.insert(new_key.clone(), dnames);
-        }
+        let dnames_for_demote = self.var_dims.remove(&old_key).unwrap_or_default();
+        self.var_dims
+            .insert(new_key.clone(), dnames_for_demote.clone());
         self.var_h5_paths.remove(&old_key);
         self.var_h5_paths.insert(new_key.clone(), new_h5.clone());
         if is_coord {
@@ -388,6 +374,20 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
                 d.scale_address = new_scale_addr;
                 d.is_coordinate_var = false;
             }
+            if let Some(var_addr) = self.h5.dataset_info(&new_h5).map(|i| i.address) {
+                for (pos, d) in dnames_for_demote.iter().enumerate() {
+                    if d == &old_key {
+                        continue;
+                    }
+                    let scale_path = self.dims[d].scale_path.clone();
+                    let pos_u32 = u32::try_from(pos).map_err(|_| {
+                        Error::InvalidDefinition("dimension index exceeds u32 capacity".into())
+                    })?;
+                    self.h5
+                        .append_reference_list_entry(&scale_path, var_addr, pos_u32)
+                        .map_err(hdf5_error_to_unsupported)?;
+                }
+            }
             let vars_to_update: Vec<(String, String, Vec<String>)> = self
                 .var_dims
                 .iter()
@@ -405,12 +405,7 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
                 })
                 .collect();
             for (vkey, vh5, vdnames) in vars_to_update {
-                let target_refs: Vec<Vec<String>> = vdnames
-                    .iter()
-                    .map(|d| vec![self.dims[d].scale_path.clone()])
-                    .collect();
-                let dim_list_attr =
-                    H5AttributeBuilder::vlen_object_references("DIMENSION_LIST", target_refs);
+                let dim_list_attr = self.dimension_list_attribute(&vdnames);
                 self.h5
                     .set_attribute(&vh5, &dim_list_attr)
                     .map_err(hdf5_error_to_unsupported)?;
@@ -1129,7 +1124,6 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
 
         let mut shape = Vec::with_capacity(spec.dim_names.len());
         let mut has_unlimited = false;
-        let mut target_refs = Vec::with_capacity(spec.dim_names.len());
         let mut scale_addrs = BTreeMap::new();
         let mut resolved_dims = Vec::with_capacity(spec.dim_names.len());
         for raw_dname in &spec.dim_names {
@@ -1142,7 +1136,6 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
             if dim.is_unlimited {
                 has_unlimited = true;
             }
-            target_refs.push(vec![dim.scale_path.clone()]);
             scale_addrs.insert(dim.scale_path.clone(), dim.scale_address);
             resolved_dims.push(dkey.to_string());
         }
@@ -1242,18 +1235,7 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
             None
         };
         let ordered_raw_ref = ordered_raw.as_deref();
-        let var_parent = parent_group_path(&var_key);
-        let var_leaf = path_leaf_name(&var_key);
-        let collides_with_hidden_scale = self.dims.values().any(|d| {
-            !d.is_coordinate_var
-                && parent_group_path(&d.scale_path) == var_parent
-                && path_leaf_name(&d.scale_path) == var_leaf
-        });
-        let h5_path = if collides_with_hidden_scale {
-            Self::non_coord_h5_path(&var_key)
-        } else {
-            var_key.clone()
-        };
+        let h5_path = self.resolve_non_coord_h5_path(&var_key);
         let h5_dtype = nc_type_to_hdf5_with_order(&spec.dtype, target_order)?;
         let mut def =
             StreamingDatasetDef::new(&h5_path, h5_dtype, shape.clone()).fill_time(fill_time);
@@ -1305,16 +1287,9 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         if resolved_dims.is_empty() {
             def = def.attribute(crate::empty_dimension_list_attribute());
         } else {
-            def = def.attribute(H5AttributeBuilder::vlen_object_references(
-                "DIMENSION_LIST",
-                target_refs,
-            ));
+            def = def.attribute(self.dimension_list_attribute(&resolved_dims));
             if h5_path != var_key {
-                let dim_ids: Vec<crate::DimensionId> = resolved_dims
-                    .iter()
-                    .map(|d| crate::DimensionId(self.dims[d].dim_id as usize))
-                    .collect();
-                def = def.attribute(crate::nc4_coordinates_attribute(&dim_ids)?);
+                def = def.attribute(self.coordinates_attribute(&resolved_dims)?);
             }
         }
         for attr in &spec.attributes {
@@ -1536,6 +1511,37 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         }
     }
 
+    fn resolve_non_coord_h5_path(&self, logical_path: &str) -> String {
+        let parent = parent_group_path(logical_path);
+        let leaf = path_leaf_name(logical_path);
+        let collides_with_hidden_scale = self.dims.values().any(|d| {
+            !d.is_coordinate_var
+                && parent_group_path(&d.scale_path) == parent
+                && path_leaf_name(&d.scale_path) == leaf
+        });
+        if collides_with_hidden_scale {
+            Self::non_coord_h5_path(logical_path)
+        } else {
+            logical_path.to_string()
+        }
+    }
+
+    fn dimension_list_attribute(&self, dnames: &[String]) -> H5AttributeBuilder {
+        let target_refs: Vec<Vec<String>> = dnames
+            .iter()
+            .map(|d| vec![self.dims[d].scale_path.clone()])
+            .collect();
+        H5AttributeBuilder::vlen_object_references("DIMENSION_LIST", target_refs)
+    }
+
+    fn coordinates_attribute(&self, dnames: &[String]) -> Result<H5AttributeBuilder> {
+        let dim_ids: Vec<crate::DimensionId> = dnames
+            .iter()
+            .map(|d| crate::DimensionId(self.dims[d].dim_id as usize))
+            .collect();
+        crate::nc4_coordinates_attribute(&dim_ids)
+    }
+
     fn is_var_coordinate_scale(&self, var_key: &str) -> bool {
         self.dims.get(var_key).is_some_and(|d| {
             d.is_coordinate_var
@@ -1556,11 +1562,7 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         if dnames.is_empty() {
             return Ok(());
         }
-        let dim_ids: Vec<crate::DimensionId> = dnames
-            .iter()
-            .map(|d| crate::DimensionId(self.dims[d].dim_id as usize))
-            .collect();
-        let coords_attr = crate::nc4_coordinates_attribute(&dim_ids)?;
+        let coords_attr = self.coordinates_attribute(dnames)?;
         self.h5
             .set_attribute(h5_path, &coords_attr)
             .map_err(hdf5_error_to_unsupported)

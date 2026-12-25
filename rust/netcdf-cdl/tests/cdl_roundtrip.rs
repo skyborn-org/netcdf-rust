@@ -1638,3 +1638,73 @@ data:
         vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8]]
     );
 }
+
+#[test]
+fn cdl_1d_unlimited_char_variable_preserves_full_string_and_nofill_unlimited_skips_prefill() {
+    // 1. 1-D unlimited char variable `label(time)` with 5-byte string must not be truncated/overwritten.
+    let cdl_1d_char = r#"netcdf char_1d_unlim {
+dimensions:
+  time = UNLIMITED ;
+variables:
+  int time(time) ;
+  char label(time) ;
+data:
+  time = 1, 2, 3, 4, 5 ;
+  label = "hello" ;
+}"#;
+    let formats = [
+        NcWriteFormat::Classic,
+        #[cfg(feature = "netcdf4")]
+        NcWriteFormat::Nc4,
+    ];
+    for fmt in formats {
+        let (_, bytes) = compile_cdl_to_bytes(cdl_1d_char, Some(fmt)).unwrap();
+        let nc = NcFile::from_bytes(&bytes).unwrap();
+        assert_eq!(nc.dimension("time").unwrap().size, 5);
+        assert_eq!(
+            nc.read_variable_string_bytes("label").unwrap(),
+            vec![b"hello".to_vec()]
+        );
+    }
+
+    // 2. Omitted unlimited variable with `_NoFill = "true"` stays unallocated in NC4
+    //    and remains valid (zero-padded without NC_FILL_FLOAT) in Classic.
+    let cdl_nofill = r#"netcdf unlim_nofill {
+dimensions:
+  time = UNLIMITED ;
+variables:
+  int time(time) ;
+  float skipped(time) ;
+    skipped:_NoFill = "true" ;
+data:
+  time = 1, 2, 3 ;
+}"#;
+    let (_, classic_bytes) =
+        compile_cdl_to_bytes(cdl_nofill, Some(NcWriteFormat::Classic)).unwrap();
+    let nc_classic = NcFile::from_bytes(&classic_bytes).unwrap();
+    assert_eq!(nc_classic.dimension("time").unwrap().size, 3);
+    assert_eq!(
+        nc_classic
+            .read_variable::<f32>("skipped")
+            .unwrap()
+            .as_slice_memory_order()
+            .unwrap(),
+        &[0.0_f32, 0.0, 0.0]
+    );
+
+    #[cfg(feature = "netcdf4")]
+    {
+        let (_, nc4_bytes) = compile_cdl_to_bytes(cdl_nofill, Some(NcWriteFormat::Nc4)).unwrap();
+        let nc4 = NcFile::from_bytes(&nc4_bytes).unwrap();
+        assert_eq!(nc4.dimension("time").unwrap().size, 3);
+        let info = nc4.variable_storage_info("skipped").unwrap();
+        assert!(info.no_fill, "expected no_fill on NC4 skipped variable");
+        assert_eq!(
+            nc4.read_variable::<f32>("skipped")
+                .unwrap()
+                .as_slice_memory_order()
+                .unwrap(),
+            &[0.0_f32, 0.0, 0.0]
+        );
+    }
+}
