@@ -707,6 +707,30 @@ def _qualify_path(group_path: str, name: str) -> str:
     return f"{gp}/{nm}"
 
 
+def _extract_scalar_int_index(elem: Any) -> int | None:
+    if isinstance(elem, (bool, np.bool_)):
+        return None
+    if isinstance(elem, (int, np.integer)):
+        return int(elem)
+    if isinstance(elem, np.ndarray) and elem.ndim == 0 and elem.dtype.kind in {"i", "u"}:
+        return int(elem.item())
+    return None
+
+
+def _normalize_scalar_index(
+    raw: int,
+    dim_len: int,
+    axis: int,
+    *,
+    unlimited_axes: set[int] | None,
+) -> int:
+    idx = raw + dim_len if raw < 0 else raw
+    is_unlim = unlimited_axes is not None and axis in unlimited_axes
+    if idx < 0 or (idx >= dim_len and not is_unlim):
+        raise IndexError(f"index {raw} out of bounds for axis {axis} with size {dim_len}")
+    return idx
+
+
 def _parse_indexing_key(
     key: Any,
     shape: tuple[int, ...],
@@ -748,13 +772,11 @@ def _parse_indexing_key(
         dim_len = shape[axis]
         if isinstance(elem, (bool, np.bool_)):
             raise IndexError("scalar boolean indexing is not supported")
-        if isinstance(elem, (int, np.integer)):
-            idx = int(elem)
-            if idx < 0:
-                idx += dim_len
-            is_unlim = unlimited_axes is not None and axis in unlimited_axes
-            if idx < 0 or (idx >= dim_len and not is_unlim):
-                raise IndexError(f"index {elem} out of bounds for axis {axis} with size {dim_len}")
+        scalar_raw = _extract_scalar_int_index(elem)
+        if scalar_raw is not None:
+            idx = _normalize_scalar_index(
+                scalar_raw, dim_len, axis, unlimited_axes=unlimited_axes
+            )
             normalized.append(idx)
             scalar_axes.append(axis)
         elif isinstance(elem, slice):
@@ -770,11 +792,7 @@ def _parse_indexing_key(
                     )
                 normalized.append(np.flatnonzero(arr).astype(np.int64))
             elif arr.dtype.kind in {"i", "u"}:
-                if arr.ndim == 0:
-                    idx = int(arr.item())
-                    normalized.append(idx + dim_len if idx < 0 else idx)
-                    scalar_axes.append(axis)
-                elif arr.ndim == 1:
+                if arr.ndim == 1:
                     idxs = arr.astype(np.int64, copy=True)
                     idxs[idxs < 0] += dim_len
                     normalized.append(idxs)
@@ -1031,6 +1049,78 @@ def _apply_mask_and_scale(
     return working
 
 
+_QUANTIZE_MODE_ATTRS: dict[str, str] = {
+    "bitgroom": "_QuantizeBitGroomNumberOfSignificantDigits",
+    "granularbitround": "_QuantizeGranularBitRoundNumberOfSignificantDigits",
+    "granular_bitround": "_QuantizeGranularBitRoundNumberOfSignificantDigits",
+    "granular_bit_round": "_QuantizeGranularBitRoundNumberOfSignificantDigits",
+    "bitround": "_QuantizeBitRoundNumberOfSignificantBits",
+    "bit_round": "_QuantizeBitRoundNumberOfSignificantBits",
+}
+
+
+def _build_extra_filter_entry(
+    comp_name: str,
+    elem_size: int,
+    complevel: int | None,
+    *,
+    blosc_shuffle: int | None = None,
+    last_chunk: int | None = None,
+) -> dict[str, Any] | None:
+    level = 5 if complevel is None else int(complevel)
+    if comp_name == "zstd":
+        return {"id": 32015, "name": "zstd", "client_data": [max(1, level)]}
+    if comp_name == "bzip2":
+        return {"id": 307, "name": "bzip2", "client_data": [max(1, min(9, level))]}
+    if comp_name == "szip":
+        ppb = 16
+        scanline = (
+            min(ppb * 4096, max(ppb, int(last_chunk)))
+            if last_chunk is not None
+            else ppb * 8
+        )
+        return {
+            "id": 4,
+            "name": "szip",
+            "client_data": [40, ppb, max(1, elem_size) * 8, scanline],
+        }
+    if comp_name == "lz4":
+        return {"id": 32004, "name": "lz4", "client_data": []}
+    if comp_name.startswith(("blosc2", "blosc")):
+        cid = 32026 if comp_name.startswith("blosc2") else 32001
+        b_shuf = 1 if blosc_shuffle is None else int(blosc_shuffle)
+        cname_map = {"lz4": 1, "lz4hc": 2, "zlib": 4, "zstd": 5}
+        cname_code = next(
+            (code for suf, code in cname_map.items() if comp_name.endswith(f"_{suf}")),
+            0,
+        )
+        return {
+            "id": cid,
+            "name": comp_name,
+            "client_data": [
+                2,
+                1,
+                max(1, elem_size),
+                0,
+                min(9, max(0, level)),
+                b_shuf,
+                cname_code,
+            ],
+        }
+    if comp_name.startswith("bitshuffle"):
+        comp_code = (
+            2
+            if comp_name == "bitshuffle_lz4"
+            else (3 if comp_name == "bitshuffle_zstd" else 0)
+        )
+        return {
+            "id": 32008,
+            "name": comp_name,
+            "client_data": [0, 0, max(1, elem_size), 0, comp_code],
+        }
+    return None
+
+
 _COMPAT_UDT_READ_KWARGS: dict[str, Any] = {
     "decode_complex": False,
     "compound_mode": "structured",
@@ -1182,9 +1272,11 @@ class Variable(_AttrObject):
         return None
 
     def _attr_store(self) -> dict[str, Any]:
+        root = self._group._root()
+        if root._closed:
+            raise RuntimeError("Dataset is closed")
         attrs = self.__dict__["_attrs"]
         if attrs is None:
-            root = self._group._root()
             handle = root._handle
             if handle is not None and hasattr(handle, "variable_attrs"):
                 attrs = dict(
@@ -1196,9 +1288,11 @@ class Variable(_AttrObject):
         return attrs
 
     def _ensure_storage(self) -> dict[str, Any] | None:
+        root = self._group._root()
+        if root._closed:
+            raise RuntimeError("Dataset is closed")
         storage = self.__dict__["_storage"]
         if storage is None and self._write_spec is None:
-            root = self._group._root()
             handle = root._handle
             if handle is not None and hasattr(handle, "variable_storage_meta"):
                 storage = dict(
@@ -1210,10 +1304,16 @@ class Variable(_AttrObject):
     def _full_path(self) -> str:
         return _qualify_path(self._group.path, self.name)
 
-    def _on_set_attr(self, name: str, value: Any) -> None:
+    def _require_writable_root(self) -> Dataset:
         root = self._group._root()
+        if root._closed:
+            raise RuntimeError("Dataset is closed")
         if root._mode == "r":
             raise RuntimeError("Dataset is opened read-only")
+        return root
+
+    def _on_set_attr(self, name: str, value: Any) -> None:
+        root = self._require_writable_root()
         dt_tag, norm_val = _attr_value_and_tag(value)
         if root._editor is not None:
             root._editor.set_attribute(self._full_path(), name, norm_val, dtype_tag=dt_tag)
@@ -1221,9 +1321,7 @@ class Variable(_AttrObject):
         root._dirty = True
 
     def _on_del_attr(self, name: str) -> None:
-        root = self._group._root()
-        if root._mode == "r":
-            raise RuntimeError("Dataset is opened read-only")
+        root = self._require_writable_root()
         store = self._attr_store()
         if name not in store:
             raise AttributeError(f"NetCDF: Attribute not found: {name!r}")
@@ -1420,6 +1518,8 @@ class Variable(_AttrObject):
 
     def _read_raw(self, key: Any) -> np.ndarray:
         root = self._group._root()
+        if root._closed:
+            raise RuntimeError("Dataset is closed")
         cur_shape = self.shape
         if self._staged_data is not None:
             staged_key, _ = self._staged_index(key, self._staged_data.shape)
@@ -1427,9 +1527,11 @@ class Variable(_AttrObject):
         if root._handle is None and root._editor is not None:
             return root._with_read_handle(lambda h: self._read_raw_from_handle(h, key, cur_shape))
         handle = root._handle
-        if handle is None:
-            raise RuntimeError("Dataset is closed")
-        return self._read_raw_from_handle(handle, key, cur_shape)
+        if handle is not None:
+            return self._read_raw_from_handle(handle, key, cur_shape)
+        staged_buf = self._init_staged_buffer(cur_shape)
+        staged_key, _ = self._staged_index(key, staged_buf.shape)
+        return np.asarray(staged_buf[staged_key])
 
     def _read_raw_from_handle(
         self,
@@ -1534,8 +1636,12 @@ class Variable(_AttrObject):
             fill = self._attr_store().get("_FillValue", 0)
             return np.full(shape, fill, dtype=self.dtype)
         if self._dtype_tag in {"object", "string"}:
-            return np.empty(shape, dtype=object)
+            arr = np.empty(shape, dtype=object)
+            arr.fill("" if (self._udt_kind() == "string" or self._dtype_tag == "string") else None)
+            return arr
         fill = self._attr_store().get("_FillValue", default_fillvals.get(self._dtype_tag, 0))
+        if self._dtype_tag == "S1" and isinstance(fill, str):
+            fill = fill.encode("latin-1")
         return np.full(shape, fill, dtype=self.dtype)
 
     def _sync_sibling_staged_for_dim(self, dim: Dimension, new_size: int) -> None:
@@ -1716,9 +1822,7 @@ class Variable(_AttrObject):
         return out
 
     def __setitem__(self, key: Any, value: Any) -> None:
-        root = self._group._root()
-        if root._mode == "r":
-            raise RuntimeError("Dataset is opened read-only")
+        root = self._require_writable_root()
         cur_shape = self.shape
         value = self._prepare_write_value(value)
         if root._editor is not None:
@@ -1751,7 +1855,7 @@ class Variable(_AttrObject):
                 padded_key = tuple(expanded_key) + (slice(None),) * (self.ndim - len(expanded_key))
                 new_shape = list(self._staged_data.shape)
                 non_int_axes = [
-                    i for i, e in enumerate(padded_key) if not isinstance(e, (int, np.integer))
+                    i for i, e in enumerate(padded_key) if _extract_scalar_int_index(e) is None
                 ]
                 for ax, elem in enumerate(padded_key):
                     dim = self._group._lookup_dimension(self.dimensions[ax])
@@ -1767,8 +1871,10 @@ class Variable(_AttrObject):
                                 req = int(elem.start or 0) + int(val_shape[val_ax])
                                 if req > new_shape[ax]:
                                     new_shape[ax] = req
-                    elif isinstance(elem, (int, np.integer)) and int(elem) >= new_shape[ax]:
-                        new_shape[ax] = int(elem) + 1
+                    else:
+                        scalar_raw = _extract_scalar_int_index(elem)
+                        if scalar_raw is not None and scalar_raw >= new_shape[ax]:
+                            new_shape[ax] = scalar_raw + 1
                 if tuple(new_shape) != self._staged_data.shape:
                     resized = self._init_staged_buffer(tuple(new_shape))
                     old_slices = tuple(slice(0, s) for s in self._staged_data.shape)
@@ -2221,7 +2327,17 @@ class Group(_AttrObject):
         return trimmed or None
 
     def _attr_store(self) -> dict[str, Any]:
+        if self._root()._closed:
+            raise RuntimeError("Dataset is closed")
         return object.__getattribute__(self, "_attrs")
+
+    def _require_writable_root(self) -> Dataset:
+        root = self._root()
+        if root._closed:
+            raise RuntimeError("Dataset is closed")
+        if root._mode == "r":
+            raise RuntimeError("Dataset is opened read-only")
+        return root
 
     def _lookup_dimension(self, name: str) -> Dimension:
         cur: Group | None = self
@@ -2232,9 +2348,7 @@ class Group(_AttrObject):
         raise KeyError(f"dimension {name!r} not found in group {self.path!r}")
 
     def _on_set_attr(self, name: str, value: Any) -> None:
-        root = self._root()
-        if root._mode == "r":
-            raise RuntimeError("Dataset is opened read-only")
+        root = self._require_writable_root()
         dt_tag, norm_val = _attr_value_and_tag(value)
         if root._editor is not None:
             root._editor.set_attribute(self.path, name, norm_val, dtype_tag=dt_tag)
@@ -2242,9 +2356,7 @@ class Group(_AttrObject):
         root._dirty = True
 
     def _on_del_attr(self, name: str) -> None:
-        root = self._root()
-        if root._mode == "r":
-            raise RuntimeError("Dataset is opened read-only")
+        root = self._require_writable_root()
         if name not in self._attrs:
             raise AttributeError(f"NetCDF: Attribute not found: {name!r}")
         if root._editor is not None:
@@ -2293,9 +2405,7 @@ class Group(_AttrObject):
         return prev
 
     def createDimension(self, dimname: str, size: int | None = None) -> Dimension:
-        root = self._root()
-        if root._mode == "r":
-            raise RuntimeError("Dataset is opened read-only")
+        root = self._require_writable_root()
         if dimname in self.dimensions:
             raise RuntimeError(f"NetCDF: String match to name in use: {dimname!r}")
         is_unlim = size is None or size == 0
@@ -2312,9 +2422,7 @@ class Group(_AttrObject):
         return dim
 
     def createGroup(self, groupname: str) -> Group:
-        root = self._root()
-        if root._mode == "r":
-            raise RuntimeError("Dataset is opened read-only")
+        root = self._require_writable_root()
         parts = [p for p in groupname.strip("/").split("/") if p]
         if not parts:
             return self
@@ -2381,9 +2489,7 @@ class Group(_AttrObject):
             comp_norm = None
         blosc_shuffle = kwargs.get("blosc_shuffle")
         blocksize = kwargs.get("blocksize")
-        root = self._root()
-        if root._mode == "r":
-            raise RuntimeError("Dataset is opened read-only")
+        root = self._require_writable_root()
         if "/" in varname.strip("/"):
             gpath, leaf = varname.strip("/").rsplit("/", 1)
             target_group = self.createGroup(gpath) if not varname.startswith("/") else root.createGroup(gpath)
@@ -2471,38 +2577,16 @@ class Group(_AttrObject):
                 {"id": 1, "name": "deflate", "client_data": [eff_deflate], "level": eff_deflate}
             )
         if eff_extra_comp is not None:
-            comp_id_map = {
-                "szip": 4,
-                "bzip2": 307,
-                "zstd": 32015,
-            }
-            cid = comp_id_map.get(eff_extra_comp)
-            if cid is None and eff_extra_comp.startswith("blosc2"):
-                cid = 32026
-            elif cid is None and eff_extra_comp.startswith("blosc"):
-                cid = 32001
-            elif cid is None and eff_extra_comp == "lz4":
-                cid = 32004
-            elif cid is None and eff_extra_comp.startswith("bitshuffle"):
-                cid = 32008
-            if cid is not None:
-                cdata: list[int] = []
-                if cid == 307:
-                    cdata = [max(1, min(9, int(complevel)))]
-                elif cid == 32015:
-                    cdata = [max(1, int(complevel))]
-                elif cid in {32001, 32026}:
-                    elem_sz = int(np_dtype.itemsize) if dtype_tag not in {"string", "object"} else 16
-                    b_shuf = 1 if blosc_shuffle is None else int(blosc_shuffle)
-                    cname_map = {"lz4": 1, "lz4hc": 2, "zlib": 4, "zstd": 5}
-                    cname_code = next(
-                        (code for suf, code in cname_map.items() if eff_extra_comp.endswith(f"_{suf}")),
-                        0,
-                    )
-                    cdata = [2, 1, elem_sz, 0, min(9, max(0, int(complevel))), b_shuf, cname_code]
-                storage_dict["filters"].append(
-                    {"id": cid, "name": eff_extra_comp, "client_data": cdata}
-                )
+            elem_sz = int(np_dtype.itemsize) if dtype_tag not in {"string", "object"} else 16
+            flt_entry = _build_extra_filter_entry(
+                eff_extra_comp,
+                elem_sz,
+                complevel,
+                blosc_shuffle=int(blosc_shuffle) if blosc_shuffle is not None else None,
+                last_chunk=eff_chunks[-1] if eff_chunks else None,
+            )
+            if flt_entry is not None:
+                storage_dict["filters"].append(flt_entry)
         if fletcher32:
             storage_dict["filters"].append({"id": 3, "name": "fletcher32", "client_data": []})
 
@@ -2554,6 +2638,11 @@ class Group(_AttrObject):
                 blocksize=write_spec["blocksize"],
                 endian=endian,
             )
+        if write_spec["quantize_digits"] is not None:
+            q_mode_key = (quantize_mode or "bitgroom").strip().lower()
+            q_attr_name = _QUANTIZE_MODE_ATTRS.get(q_mode_key)
+            if q_attr_name is not None and q_attr_name not in attrs:
+                attrs[q_attr_name] = np.int32(write_spec["quantize_digits"])
 
         if isinstance(datatype, (CompoundType, EnumType, VLType)):
             var_dtype: Any = datatype.dtype
@@ -2590,9 +2679,7 @@ class Group(_AttrObject):
         return var
 
     def renameDimension(self, oldname: str, newname: str) -> None:
-        root = self._root()
-        if root._mode == "r":
-            raise RuntimeError("Dataset is opened read-only")
+        root = self._require_writable_root()
         if oldname not in self.dimensions:
             raise KeyError(oldname)
         if newname in self.dimensions and newname != oldname:
@@ -2628,9 +2715,7 @@ class Group(_AttrObject):
         root._dirty = True
 
     def renameVariable(self, oldname: str, newname: str) -> None:
-        root = self._root()
-        if root._mode == "r":
-            raise RuntimeError("Dataset is opened read-only")
+        root = self._require_writable_root()
         if oldname not in self.variables:
             raise KeyError(oldname)
         if newname in self.variables and newname != oldname:
@@ -2648,9 +2733,7 @@ class Group(_AttrObject):
         root._dirty = True
 
     def renameGroup(self, oldname: str, newname: str) -> None:
-        root = self._root()
-        if root._mode == "r":
-            raise RuntimeError("Dataset is opened read-only")
+        root = self._require_writable_root()
         if oldname not in self.groups:
             raise KeyError(oldname)
         if newname in self.groups and newname != oldname:

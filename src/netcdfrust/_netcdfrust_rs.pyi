@@ -1617,6 +1617,7 @@ class NczarrDatasetHandle:
         group_path: str | None = None,
         decode_complex: bool = True,
         compound_mode: str = "dict",
+        enum_mode: str = "object",
     ) -> Any: ...
     def read_slice(
         self,
@@ -1625,12 +1626,16 @@ class NczarrDatasetHandle:
         group_path: str | None = None,
         decode_complex: bool = True,
         compound_mode: str = "dict",
+        enum_mode: str = "object",
     ) -> Any: ...
     def read_outer(
         self,
         name: str,
         axes: list[tuple[Any, ...]],
         group_path: str | None = None,
+        decode_complex: bool = True,
+        compound_mode: str = "dict",
+        enum_mode: str = "object",
     ) -> Any: ...
 
 class NczarrWriterHandle:
@@ -1727,6 +1732,7 @@ class DapDatasetHandle:
         group_path: str | None = None,
         decode_complex: bool = True,
         compound_mode: str = "dict",
+        enum_mode: str = "object",
     ) -> Any: ...
     def read_slice(
         self,
@@ -1735,12 +1741,16 @@ class DapDatasetHandle:
         group_path: str | None = None,
         decode_complex: bool = True,
         compound_mode: str = "dict",
+        enum_mode: str = "object",
     ) -> Any: ...
     def read_outer(
         self,
         name: str,
         axes: list[tuple[Any, ...]],
         group_path: str | None = None,
+        decode_complex: bool = True,
+        compound_mode: str = "dict",
+        enum_mode: str = "object",
     ) -> Any: ...
     def read_variables(
         self,

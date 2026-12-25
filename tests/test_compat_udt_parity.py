@@ -442,3 +442,40 @@ def test_open_backward_compat_and_pyo3_enum_mode_validation(tmp_path: Path) -> N
     ph = NcFileHandle.open(str(plain_nc4))
     assert ph.has_committed_types is False
     assert ph.group_udt_types() == {"enum": [], "compound": [], "vlen": []}
+
+
+def test_netcdf_variable_object_dtype_1d_fancy_indexing(tmp_path: Path) -> None:
+    netCDF4 = pytest.importorskip("netCDF4")
+    path = tmp_path / "open_object_fancy.nc"
+    ri_dt = np.dtype([("r", "<f4"), ("i", "<f4")])
+
+    with netCDF4.Dataset(path, "w", format="NETCDF4") as nc:
+        nc.createDimension("n", 4)
+        vs = nc.createVariable("labels", str, ("n",))
+        vs[:] = np.array(["zero", "one", "two", "three"], dtype=object)
+        vt = nc.createVLType(np.int32, "vl_t")
+        vv = nc.createVariable("seqs", vt, ("n",))
+        for i in range(4):
+            vv[i] = np.arange(i + 1, dtype=np.int32)
+        ct = nc.createCompoundType(ri_dt, "ri_t")
+        vc = nc.createVariable("ri", ct, ("n",))
+        vc[:] = np.array([(float(i), float(i + 10)) for i in range(4)], dtype=ri_dt)
+        et = nc.createEnumType(np.uint8, "flag_t", {"OFF": 0, "ON": 1})
+        ve = nc.createVariable("flag", et, ("n",))
+        ve[:] = np.array([0, 1, 0, 1], dtype=np.uint8)
+
+    with netcdfrust.open(path) as ds:
+        assert list(ds.variables["labels"][[0, 2]]) == ["zero", "two"]
+        assert list(ds.variables["labels"][np.array([3, 1])]) == ["three", "one"]
+
+        seqs_sel = ds.variables["seqs"][[2, 0]]
+        assert len(seqs_sel) == 2
+        np.testing.assert_array_equal(seqs_sel[0], np.array([0, 1, 2], dtype=np.int32))
+        np.testing.assert_array_equal(seqs_sel[1], np.array([0], dtype=np.int32))
+
+        ri_sel = ds.variables["ri"][[3, 1]]
+        np.testing.assert_array_equal(ri_sel, np.array([3 + 13j, 1 + 11j], dtype=np.complex64))
+
+        flag_sel = ds.variables["flag"][[1, 2]]
+        assert flag_sel.dtype == np.dtype(object)
+        assert list(flag_sel) == [1, 0]

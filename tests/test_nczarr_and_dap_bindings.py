@@ -770,3 +770,75 @@ def test_writer_rejects_invalid_zip_deflate_level(tmp_path: pathlib.Path) -> Non
     with pytest.raises(ValueError, match="0\\.\\.=9"):
         NczarrWriterHandle.create(str(target), format="zarr_v3", zip_compression="deflate:99")
     assert not target.exists()
+
+
+def test_compat_dap_and_nczarr_udt_kwargs_parity(tmp_path: pathlib.Path) -> None:
+    from netcdfrust import UnsupportedEncodingError, compat
+
+    grid = np.arange(8 * 12, dtype="<f4").reshape(8, 12)
+    zarr_dir = tmp_path / "zarr_udt.zarr"
+    _create_sample_store(zarr_dir, "zarr_v3", consolidate=True)
+    # Add a Zarr v3 string (object-dtype) array to verify read_outer accepts UDT kwargs without TypeError.
+    vlen_meta = {
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [8],
+        "dimension_names": ["y"],
+        "data_type": "string",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8]}},
+        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+        "fill_value": "",
+        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+        "attributes": {},
+    }
+    (zarr_dir / "labels_vlen").mkdir()
+    (zarr_dir / "labels_vlen" / "zarr.json").write_text(json.dumps(vlen_meta), encoding="utf-8")
+    root_meta = json.loads((zarr_dir / "zarr.json").read_text(encoding="utf-8"))
+    if "consolidated_metadata" in root_meta:
+        root_meta["consolidated_metadata"]["metadata"]["labels_vlen"] = vlen_meta
+        (zarr_dir / "zarr.json").write_text(json.dumps(root_meta), encoding="utf-8")
+
+    with _MockDapAndZarrServer(grid, zarr_root=zarr_dir) as srv:
+        dap4_url = srv.url("/grid.nc") + "#mode=dap4"
+        expected_labels = [f"row-{i}" for i in range(grid.shape[0])]
+        with compat.Dataset(dap4_url, "r") as ds:
+            assert list(ds.variables["label"][:]) == expected_labels
+            assert list(ds.variables["label"][1:3]) == ["row-1", "row-2"]
+            assert list(ds.variables["label"][[3, 0]]) == ["row-3", "row-0"]
+
+        dh = DapDatasetHandle.open(dap4_url)
+        assert (
+            list(dh.read_variable("label", decode_complex=False, compound_mode="structured", enum_mode="int"))
+            == expected_labels
+        )
+        assert list(
+            dh.read_outer(
+                "label",
+                [("s", 1, 3, 1)],
+                decode_complex=False,
+                compound_mode="structured",
+                enum_mode="int",
+            )
+        ) == ["row-1", "row-2"]
+        with pytest.raises(ValueError, match="enum_mode"):
+            dh.read_outer("label", [("s", 0, 2, 1)], enum_mode="bad")
+
+        zarr_url = f"file://{zarr_dir}#mode=nczarr,file"
+        with compat.Dataset(zarr_url, "r") as zds:
+            np.testing.assert_array_equal(zds.variables["temp"][0:2, 0:3], grid[0:2, 0:3])
+            with pytest.raises(UnsupportedEncodingError):
+                _ = zds.variables["labels_vlen"][0:2]
+
+        zh = NczarrDatasetHandle.open_uri(zarr_url)
+        np.testing.assert_array_equal(
+            zh.read_outer(
+                "temp",
+                [("s", 0, 2, 1), ("s", 0, 3, 1)],
+                decode_complex=False,
+                compound_mode="structured",
+                enum_mode="int",
+            ),
+            grid[0:2, 0:3],
+        )
+        with pytest.raises(ValueError, match="compound_mode"):
+            zh.read_variable("temp", compound_mode="bad")
