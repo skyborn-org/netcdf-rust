@@ -764,3 +764,31 @@ fn open_path_with_profile_enforces_io_guard_reader_and_writer_leases() {
     let reopened = NcFile::open(&path).unwrap();
     assert_eq!(reopened.format(), NcFormat::Nc4Classic);
 }
+
+#[test]
+fn userblock_verify_on_close_with_fletcher32_chunks_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("userblock_verified.nc");
+
+    let mut b = NcFileBuilder::new();
+    b.set_userblock_size(512).unwrap();
+    b.set_verify_on_close(true);
+    let x = b.add_dimension("x", 8).unwrap();
+    let v = b.add_variable::<f32>("v", &[x]).unwrap();
+    b.set_variable_chunking(v, vec![4]).unwrap();
+    b.set_variable_fletcher32(v, true).unwrap();
+    let vals: Vec<f32> = (0..8).map(|i| i as f32 * 1.5).collect();
+    b.write_variable(v, &vals).unwrap();
+    b.write_path(&path, nc4_classic_opts(), true).unwrap();
+
+    let raw = std::fs::read(&path).unwrap();
+    assert_eq!(&raw[512..520], b"\x89HDF\r\n\x1a\n");
+    let report = hdf5_writer::verify_hdf5_bytes(&raw, None).unwrap();
+    assert_eq!(report.fletcher32_chunks_verified, 2);
+
+    let nc = NcFile::open(&path).unwrap();
+    assert_eq!(
+        nc.read_variable::<f32>("v").unwrap().as_slice().unwrap(),
+        vals.as_slice()
+    );
+}

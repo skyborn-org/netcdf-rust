@@ -822,6 +822,13 @@ fn write_nc_dataset_spec<'py>(
         }
     }
 
+    let allow_zero_fixed_dims: bool = spec
+        .get_item("allow_zero_fixed_dims")?
+        .filter(|o| !o.is_none())
+        .map(|o| o.extract())
+        .transpose()?
+        .unwrap_or(false);
+
     let mut dim_map: BTreeMap<String, DimensionId> = BTreeMap::new();
     let mut populated_groups: HashSet<String> = HashSet::new();
     if let Some(dims_obj) = spec.get_item("dims")?.filter(|o| !o.is_none()) {
@@ -834,6 +841,10 @@ fn write_nc_dataset_spec<'py>(
             let id = if is_unlim {
                 builder
                     .add_unlimited_dimension_path(&key)
+                    .map_err(writer_err_to_py)?
+            } else if size == 0 && is_nc4 && allow_zero_fixed_dims {
+                builder
+                    .add_zero_sized_fixed_dimension_path(&key)
                     .map_err(writer_err_to_py)?
             } else {
                 builder

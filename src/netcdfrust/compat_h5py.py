@@ -1617,6 +1617,7 @@ class Group(Mapping[str, Any]):
             if len(parts) > 1:
                 target_group = self.file.require_group("/" + "/".join(parts[:-1]))
             leaf = parts[-1]
+            resolved_path = _qualify_path(target_group._name, leaf)
             if leaf in target_group._children or leaf in target_group._links:
                 raise ValueError(f"Unable to create link (name already exists: {norm!r})")
 
@@ -1649,7 +1650,7 @@ class Group(Mapping[str, Any]):
                 # Validate target exists in this file before recording the hard link.
                 target_obj = self.file[target_norm]
                 if isinstance(target_obj, Group) and (
-                    norm == target_norm or norm.startswith(f"{target_norm}/")
+                    resolved_path == target_norm or resolved_path.startswith(f"{target_norm}/")
                 ):
                     raise ValueError(
                         f"HardLink {norm!r} cannot create a cycle into ancestor group {target_norm!r}"
@@ -1658,7 +1659,7 @@ class Group(Mapping[str, Any]):
                 kind, target_arg, ext_file = "hard", target_norm.lstrip("/"), None
 
             if root._editor is not None:
-                root._editor.add_link(kind, norm.lstrip("/"), target_arg, ext_file)
+                root._editor.add_link(kind, resolved_path.lstrip("/"), target_arg, ext_file)
                 if kind == "hard":
                     target_group._children[leaf] = self.file[target_arg]
             target_group._links[leaf] = link_obj
@@ -2033,6 +2034,7 @@ class Group(Mapping[str, Any]):
             if len(parts) > 1:
                 target_group = self.file.require_group("/" + "/".join(parts[:-1]))
             leaf = parts[-1]
+            resolved_path = _qualify_path(target_group._name, leaf)
             if leaf in target_group._children or leaf in target_group._links:
                 raise ValueError(f"Unable to create dataset (name already exists: {norm!r})")
 
@@ -2067,7 +2069,7 @@ class Group(Mapping[str, Any]):
             if root._editor is not None:
                 self._emit_created_dataset_to_editor(
                     root._editor,
-                    norm.lstrip("/"),
+                    resolved_path.lstrip("/"),
                     dim_names,
                     eff_shape,
                     eff_maxshape,
@@ -2206,9 +2208,13 @@ class Group(Mapping[str, Any]):
         entries = handle.walk_groups_metadata(group_path=self._rel_path(), schema_version=2)
         groups_by_path: dict[str, Group] = {self._name: self}
         for gpath, dims_list, vars_list, attrs, child_names in entries:
-            grp = groups_by_path[gpath]
+            grp = groups_by_path.get(gpath)
+            if grp is None:
+                continue
             grp._populate_group_entry(handle, dims_list, vars_list, attrs)
             for cname in child_names:
+                if str(cname) in grp._links:
+                    continue
                 cpath = f"{gpath.rstrip('/')}/{cname}" if gpath != "/" else f"/{cname}"
                 child = Group(grp, str(cname), cpath)
                 grp._children[str(cname)] = child
@@ -2532,6 +2538,7 @@ class File(Group):
         spec: dict[str, Any] = {
             "format": "NETCDF4",
             "fill_mode": "fill",
+            "allow_zero_fixed_dims": True,
             "dims": dims_out,
             "attrs": attrs_out,
             "vars": vars_out,

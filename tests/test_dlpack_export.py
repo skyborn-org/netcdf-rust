@@ -394,3 +394,44 @@ def test_dlpack_unconsumed_capsule_destructor_clears_errors(tmp_path: pathlib.Pa
     # Ensure no dangling CPython exception was left by capsule destructors.
     assert int("123") == 123
     assert netcdfrust.dlpack_live_buffer_count() == baseline
+
+
+def test_dlpack_cpu_read_tensor_and_read_dlpack_negative_selections(
+    tmp_path: pathlib.Path,
+) -> None:
+    path = tmp_path / "dlpack_neg_sel.nc"
+    arr = np.arange(4 * 5 * 6, dtype=np.float32).reshape(4, 5, 6)
+    with netcdfrust.Dataset(path, "w") as ds:
+        ds.createDimension("z", 4)
+        ds.createDimension("y", 5)
+        ds.createDimension("x", 6)
+        v = ds.createVariable("cube", "f4", ("z", "y", "x"), chunksizes=(2, 3, 3))
+        v[:] = arr
+
+    neg_sel = [(False, -1, 0, 1), (True, 1, -1, 2), (True, -4, -1, 1)]
+    expected = arr[-1, 1:-1:2, -4:-1:1]
+
+    with netcdfrust.open(path) as ds:
+        t_cpu = netcdfrust.read_tensor(ds, "cube", selections=neg_sel, device="cpu")
+        np.testing.assert_array_equal(np.from_dlpack(t_cpu), expected)
+
+        cap_cpu = netcdfrust.read_dlpack(
+            ds, "cube", selections=neg_sel, device="cpu", max_version=(1, 0)
+        )
+        assert _PY.PyCapsule_GetName(cap_cpu) == b"dltensor_versioned"
+        raw_cap = _PY.PyCapsule_GetPointer(cap_cpu, b"dltensor_versioned")
+        managed = ctypes.cast(raw_cap, ctypes.POINTER(_DLManagedTensorVersioned))
+        dl_t = managed.contents.dl_tensor
+        cap_shape = tuple(dl_t.shape[i] for i in range(dl_t.ndim))
+        assert cap_shape == expected.shape
+        cap_arr = np.ctypeslib.as_array(
+            ctypes.cast(dl_t.data, ctypes.POINTER(ctypes.c_float)),
+            shape=cap_shape,
+        ).copy()
+        assert _PY.PyCapsule_SetName(cap_cpu, b"used_dltensor_versioned") == 0
+        managed.contents.deleter(managed)
+        np.testing.assert_array_equal(cap_arr, expected)
+
+        # Also verify negative selections when device is omitted (defaults to CPU).
+        t_default = netcdfrust.read_tensor(ds, "cube", selections=neg_sel)
+        np.testing.assert_array_equal(np.from_dlpack(t_default), expected)

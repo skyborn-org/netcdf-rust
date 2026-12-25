@@ -313,3 +313,106 @@ fn plain_hdf5_without_dim_scales_rechunks_cleanly() {
         vals.as_slice()
     );
 }
+
+#[test]
+fn chunk_geometry_filters_refresh_across_rechunk_transpose_convert_and_concat_new_dim() {
+    use netcdf_ops::filters::{resolve_var_filters, VarFilterOptions};
+    use netcdf_ops::ops::{
+        concat_netcdf, convert_netcdf_kind, ConcatMode, ConcatOptions, ConvertOptions, VarOverride,
+    };
+    use netcdf_writer::NcFileBuilder;
+
+    let dir = TempDir::new().unwrap();
+    let vals: Vec<f32> = (0..32).map(|i| (i as f32) * 0.5 + 1.0).collect();
+
+    for codec in ["lzf", "nbit", "scaleoffset", "szip", "zfp", "sz3"] {
+        let src = dir.path().join(format!("src_{codec}.nc"));
+        let mut b = NcFileBuilder::new();
+        let y = b.add_dimension("y", 4).unwrap();
+        let x = b.add_dimension("x", 8).unwrap();
+        let v = b.add_variable::<f32>("v", &[y, x]).unwrap();
+        b.set_variable_chunking(v, vec![4, 8]).unwrap();
+        let flts = resolve_var_filters(
+            &netcdf_core::NcType::Float,
+            Some(&[4, 8]),
+            None,
+            VarFilterOptions {
+                compression: Some(codec),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for flt in flts {
+            b.add_variable_filter(v, flt).unwrap();
+        }
+        b.write_variable(v, &vals).unwrap();
+        b.write(
+            fs::File::create(&src).unwrap(),
+            NcWriteOptions {
+                format: NcWriteFormat::Nc4,
+            },
+        )
+        .unwrap();
+
+        // 1. rechunk_netcdf
+        let out_rechunk = dir.path().join(format!("rechunk_{codec}.nc"));
+        let mut ropts = RechunkOptions::default();
+        ropts.variable_chunks.insert("v".into(), vec![2, 4]);
+        rechunk_netcdf(&src, &out_rechunk, &ropts).unwrap();
+        let r_nc = NcFile::open(&out_rechunk).unwrap();
+        let r_vals = r_nc.read_variable::<f32>("v").unwrap();
+        assert_eq!(r_vals.shape(), &[4, 8]);
+        assert_eq!(
+            r_vals.as_slice().unwrap(),
+            vals.as_slice(),
+            "rechunk {codec}"
+        );
+
+        // 2. transpose_netcdf
+        let out_trans = dir.path().join(format!("trans_{codec}.nc"));
+        let mut orders = BTreeMap::new();
+        orders.insert("v".into(), vec![1, 0]);
+        transpose_netcdf(&src, &out_trans, orders, RechunkOptions::default()).unwrap();
+        let t_nc = NcFile::open(&out_trans).unwrap();
+        let t_vals = t_nc.read_variable::<f32>("v").unwrap();
+        assert_eq!(t_vals.shape(), &[8, 4]);
+        for iy in 0..4usize {
+            for ix in 0..8usize {
+                assert_eq!(t_vals.as_slice().unwrap()[ix * 4 + iy], vals[iy * 8 + ix]);
+            }
+        }
+
+        // 3. convert_netcdf_kind with chunk_shape override
+        let out_conv = dir.path().join(format!("conv_{codec}.nc"));
+        let mut copts = ConvertOptions::new(NcWriteFormat::Nc4);
+        copts.var_overrides.insert(
+            "v".into(),
+            VarOverride {
+                chunk_shape: Some(vec![2, 8]),
+                ..Default::default()
+            },
+        );
+        convert_netcdf_kind(&src, &out_conv, &copts).unwrap();
+        let c_nc = NcFile::open(&out_conv).unwrap();
+        let c_vals = c_nc.read_variable::<f32>("v").unwrap();
+        assert_eq!(
+            c_vals.as_slice().unwrap(),
+            vals.as_slice(),
+            "convert {codec}"
+        );
+
+        // 4. concat_netcdf(ConcatMode::NewDim)
+        let out_cat = dir.path().join(format!("cat_{codec}.nc"));
+        let cat_opts = ConcatOptions {
+            mode: ConcatMode::NewDim,
+            dim: "member".into(),
+            ..Default::default()
+        };
+        concat_netcdf(&[&src, &src], &out_cat, &cat_opts).unwrap();
+        let k_nc = NcFile::open(&out_cat).unwrap();
+        let k_vals = k_nc.read_variable::<f32>("v").unwrap();
+        assert_eq!(k_vals.shape(), &[2, 4, 8]);
+        assert_eq!(&k_vals.as_slice().unwrap()[..32], vals.as_slice());
+        assert_eq!(&k_vals.as_slice().unwrap()[32..], vals.as_slice());
+    }
+}

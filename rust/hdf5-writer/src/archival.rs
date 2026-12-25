@@ -352,7 +352,7 @@ pub fn verify_hdf5_storage(
 
         for ds in datasets {
             let ohdr = ObjectHeader::parse_at_storage(
-                &*storage,
+                ds.storage(),
                 ds.address(),
                 sb.offset_size,
                 sb.length_size,
@@ -435,12 +435,15 @@ pub fn verify_hdf5_storage(
                     let raw_len = usize::try_from(chunk.length).map_err(|_| {
                         Error::InvalidDefinition("chunk byte length exceeds usize".into())
                     })?;
-                    let raw = storage.read_range(chunk.offset, raw_len).map_err(|e| {
-                        Error::InvalidDefinition(format!(
-                            "dataset '{}' chunk read failed during verification: {e}",
-                            ds.name()
-                        ))
-                    })?;
+                    let raw = ds
+                        .storage()
+                        .read_range(chunk.offset, raw_len)
+                        .map_err(|e| {
+                            Error::InvalidDefinition(format!(
+                                "dataset '{}' chunk read failed during verification: {e}",
+                                ds.name()
+                            ))
+                        })?;
                     if fletcher_is_last {
                         let _ = hdf5_reader::filters::fletcher32::verify_and_strip_slice(
                             raw.as_ref(),

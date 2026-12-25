@@ -669,6 +669,16 @@ impl NcFileBuilder {
         self.add_dimension_def(path, size, false)
     }
 
+    /// Add a 0-sized fixed dimension path for HDF5/NetCDF-4 empty datasets.
+    #[cfg(feature = "netcdf4")]
+    pub fn add_zero_sized_fixed_dimension_path(
+        &mut self,
+        path: impl Into<String>,
+    ) -> Result<DimensionId> {
+        let path = validate_path_name(path.into(), "dimension")?;
+        self.add_dimension_def_unchecked(path, 0, false)
+    }
+
     pub fn add_unlimited_dimension(&mut self, name: impl Into<String>) -> Result<DimensionId> {
         let name = name.into();
         validate_name(&name, "dimension")?;
@@ -3144,6 +3154,15 @@ impl NcFileBuilder {
                 "fixed dimensions must have non-zero size; use add_unlimited_dimension".into(),
             ));
         }
+        self.add_dimension_def_unchecked(name, size, is_unlimited)
+    }
+
+    fn add_dimension_def_unchecked(
+        &mut self,
+        name: String,
+        size: u64,
+        is_unlimited: bool,
+    ) -> Result<DimensionId> {
         self.ensure_unique_dimension(&name)?;
         let id = DimensionId(self.dimensions.len());
         self.dimensions.push(DimensionDef {
@@ -3699,6 +3718,15 @@ impl NcFileBuilder {
             return Err(Error::RequiresNetcdf4 {
                 reason: "classic NetCDF supports at most one unlimited dimension".into(),
             });
+        }
+        if self
+            .dimensions
+            .iter()
+            .any(|d| !d.is_unlimited && d.size == 0)
+        {
+            return Err(Error::InvalidDefinition(
+                "fixed dimensions must have non-zero size in classic NetCDF formats".into(),
+            ));
         }
         if format != NcFormat::Cdf5 && self.requires_cdf5() {
             return Err(Error::FormatCapacityExceeded {

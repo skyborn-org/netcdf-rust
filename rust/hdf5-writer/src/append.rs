@@ -3262,10 +3262,23 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         Ok(())
     }
 
-    /// Read raw file bytes at `offset` into `dst` (used for diskless snapshots).
+    /// Return the HDF5 superblock base address (the userblock byte length).
+    pub fn base_address(&self) -> u64 {
+        self.file.base_address
+    }
+
+    /// Read raw file bytes at logical offset `offset` (relative to `base_address`) into `dst`.
     pub fn read_raw_range(&mut self, offset: u64, dst: &mut [u8]) -> Result<()> {
         self.file.seek(SeekFrom::Start(offset))?;
         self.file.read_exact(dst)?;
+        Ok(())
+    }
+
+    /// Read raw physical file bytes at physical `offset` (including any `[0..base_address)`
+    /// userblock prefix) into `dst`.
+    pub fn read_physical_range(&mut self, offset: u64, dst: &mut [u8]) -> Result<()> {
+        self.file.inner.seek(SeekFrom::Start(offset))?;
+        self.file.inner.read_exact(dst)?;
         Ok(())
     }
 

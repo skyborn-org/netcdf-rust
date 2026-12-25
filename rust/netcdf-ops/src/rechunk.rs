@@ -24,9 +24,10 @@ use crate::common::{
     checked_product_u64, classic_write_slab_bytes, collect_groups, default_fill_bytes_le,
     extract_fill_bytes_le, for_each_box_row, increment_coords, is_nc4_write_format, join_path,
     maybe_append_history_attr, nc_format_to_write, nc_type_to_h5, normalize_rel_path,
-    path_basename, read_var_slab_bytes_le, resolve_dim_path_in_ancestors, resolve_h5_dataset,
-    resolve_target_nc_format, schema_add_variable, slice_for_box, split_parent_leaf,
-    transpose_bytes, unique_temp_path, validate_permutation, ClassicFormatVar,
+    path_basename, read_var_slab_bytes_le, refresh_filters_for_chunk_shape,
+    resolve_dim_path_in_ancestors, resolve_h5_dataset, resolve_target_nc_format,
+    schema_add_variable, slice_for_box, split_parent_leaf, transpose_bytes, unique_temp_path,
+    validate_permutation, ClassicFormatVar,
 };
 use crate::filters::{resolve_var_filters, VarFilterOptions};
 use crate::nc4_sink::{Nc4SinkBuilder, SinkVar};
@@ -887,7 +888,12 @@ fn rechunk_inner(
                             .and_then(|f| resolve_h5_dataset(f, &vm.rel_path).ok())
                             .map(|ds| ds.filters().to_vec())
                             .unwrap_or_default();
-                        build_rechunk_filters(&src_filters, opts, elem_sz)?
+                        let base_filters = build_rechunk_filters(&src_filters, opts, elem_sz)?;
+                        refresh_filters_for_chunk_shape(
+                            &base_filters,
+                            chunk_shape.as_deref(),
+                            elem_sz,
+                        )?
                     }
                 } else {
                     Vec::new()

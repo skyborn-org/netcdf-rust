@@ -1765,6 +1765,62 @@ where
     Ok(arr.into_pyarray(py).into_any().unbind())
 }
 
+fn normalize_signed_slice_bound(bound: i64, dim_len: u64) -> u64 {
+    let dim_i128 = i128::from(dim_len);
+    let raw = i128::from(bound);
+    let adjusted = if raw < 0 {
+        raw.saturating_add(dim_i128)
+    } else {
+        raw
+    };
+    u64::try_from(adjusted.clamp(0, dim_i128)).unwrap_or(0)
+}
+
+pub(crate) fn parse_signed_selections(
+    selections: Vec<(bool, i64, i64, i64)>,
+    var_shape: &[u64],
+    var_name: &str,
+) -> PyResult<(NcSliceInfo, Vec<usize>)> {
+    if selections.len() != var_shape.len() {
+        return Err(PyValueError::new_err(format!(
+            "selection rank {} does not match variable '{}' rank {}",
+            selections.len(),
+            var_name,
+            var_shape.len()
+        )));
+    }
+    let mut normalized = Vec::with_capacity(selections.len());
+    for (axis, (is_slice, start, stop, step)) in selections.into_iter().enumerate() {
+        let dim_len = var_shape[axis];
+        if !is_slice {
+            let dim_i128 = i128::from(dim_len);
+            let raw = i128::from(start);
+            let idx_i128 = if raw < 0 {
+                raw.saturating_add(dim_i128)
+            } else {
+                raw
+            };
+            if idx_i128 < 0 || idx_i128 >= dim_i128 {
+                return Err(pyo3::exceptions::PyIndexError::new_err(format!(
+                    "index {start} out of bounds for axis {axis} with size {dim_len}"
+                )));
+            }
+            let idx_u64 = u64::try_from(idx_i128).map_err(|_| {
+                PyValueError::new_err(format!("index {start} out of range for axis {axis}"))
+            })?;
+            normalized.push((false, idx_u64, idx_u64.saturating_add(1), 1));
+        } else {
+            let step_u64 = u64::try_from(step).ok().filter(|&s| s > 0).ok_or_else(|| {
+                PyValueError::new_err(format!("selection step must be positive, got {step}"))
+            })?;
+            let s_start = normalize_signed_slice_bound(start, dim_len);
+            let s_stop = normalize_signed_slice_bound(stop, dim_len);
+            normalized.push((true, s_start, s_stop, step_u64));
+        }
+    }
+    parse_selections(normalized, var_shape, var_name)
+}
+
 pub(crate) fn parse_selections(
     selections: Vec<(bool, u64, u64, u64)>,
     var_shape: &[u64],
@@ -3639,7 +3695,7 @@ impl NcFileHandle {
         py: Python<'_>,
         name: &str,
         group_path: Option<&str>,
-        selections: Option<Vec<(bool, u64, u64, u64)>>,
+        selections: Option<Vec<(bool, i64, i64, i64)>>,
         order: &str,
         read_only: bool,
     ) -> PyResult<dlpack::DlpackTensor> {
@@ -3666,7 +3722,7 @@ impl NcFileHandle {
         py: Python<'py>,
         name: &str,
         group_path: Option<&str>,
-        selections: Option<Vec<(bool, u64, u64, u64)>>,
+        selections: Option<Vec<(bool, i64, i64, i64)>>,
         order: &str,
         read_only: bool,
         max_version: Option<(i32, i32)>,
@@ -3693,7 +3749,7 @@ impl NcFileHandle {
         py: Python<'_>,
         name: &str,
         group_path: Option<&str>,
-        selections: Option<Vec<(bool, u64, u64, u64)>>,
+        selections: Option<Vec<(bool, i64, i64, i64)>>,
         mask_fill: bool,
         scale_values: bool,
         nan_as_null: bool,
@@ -3723,12 +3779,12 @@ impl NcFileHandle {
         py: Python<'_>,
         name: &str,
         group_path: Option<&str>,
-        selections: Option<Vec<(bool, u64, u64, u64)>>,
+        selections: Option<Vec<(bool, i64, i64, i64)>>,
     ) -> PyResult<(String, OptionalSelection)> {
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
         let parsed = if let Some(sels) = selections {
             let var = variable_detached(py, &self.file, &full_path)?;
-            Some(parse_selections(sels, &var.shape(), &full_path)?)
+            Some(parse_signed_selections(sels, &var.shape(), &full_path)?)
         } else {
             None
         };

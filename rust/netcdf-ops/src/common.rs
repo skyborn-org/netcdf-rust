@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hdf5_core::{
-    ByteOrder, Datatype, FilterDescription, FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_SHUFFLE,
+    ByteOrder, Datatype, FilterDescription, FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_LZF,
+    FILTER_NBIT, FILTER_SCALEOFFSET, FILTER_SHUFFLE, FILTER_SZ3, FILTER_SZIP, FILTER_ZFP,
 };
 use hdf5_writer::AttributeBuilder as H5AttrBuilder;
 use netcdf_core::{
@@ -459,6 +460,98 @@ pub(crate) fn build_canonical_filters(
             name: None,
             client_data: Vec::new(),
         });
+    }
+    Ok(out)
+}
+
+pub(crate) fn filters_embed_chunk_dims(filters: &[FilterDescription]) -> bool {
+    filters
+        .iter()
+        .any(|f| matches!(f.id, FILTER_ZFP | FILTER_SZ3))
+}
+
+fn chunk_dims_u32(cs: &[u64], codec: &str) -> Result<Vec<u32>> {
+    let mut dims = Vec::with_capacity(cs.len());
+    for &d in cs {
+        let d_u32 = u32::try_from(d).map_err(|_| {
+            OpsError::InvalidOption(format!("{codec} chunk dimension {d} exceeds u32::MAX"))
+        })?;
+        dims.push(d_u32);
+    }
+    Ok(dims)
+}
+
+/// Recompute chunk-geometry-dependent filter `client_data` for `chunk_shape`.
+pub(crate) fn refresh_filters_for_chunk_shape(
+    filters: &[FilterDescription],
+    chunk_shape: Option<&[u64]>,
+    elem_size: usize,
+) -> Result<Vec<FilterDescription>> {
+    let Some(cs) = chunk_shape else {
+        return Ok(filters.to_vec());
+    };
+    if cs.is_empty() {
+        return Ok(filters.to_vec());
+    }
+    let chunk_elems = netcdf_core::checked_shape_elements(cs, "chunk element count")?;
+    let chunk_bytes = chunk_elems
+        .checked_mul(u64::try_from(elem_size.max(1)).unwrap_or(1))
+        .unwrap_or(0);
+
+    let mut out = Vec::with_capacity(filters.len());
+    for f in filters {
+        let mut refreshed = f.clone();
+        match f.id {
+            FILTER_LZF => {
+                if refreshed.client_data.len() >= 3 {
+                    refreshed.client_data[2] = 0;
+                }
+                refreshed.client_data =
+                    hdf5_core::lzf::normalize_cd_values(&refreshed.client_data, chunk_bytes)
+                        .map_err(|e| OpsError::InvalidOption(e.to_string()))?;
+            }
+            FILTER_ZFP => {
+                let (cfg, kind, _old_dims) =
+                    hdf5_core::zfp::ZfpConfig::from_cd_values(&f.client_data)
+                        .map_err(|e| OpsError::InvalidOption(e.to_string()))?;
+                let dims_u32 = chunk_dims_u32(cs, "ZFP")?;
+                refreshed.client_data = cfg
+                    .to_cd_values(kind, &dims_u32)
+                    .map_err(|e| OpsError::InvalidOption(e.to_string()))?;
+            }
+            FILTER_SZ3 => {
+                let (cfg, kind, _old_dims) =
+                    hdf5_core::sz3::Sz3Config::from_cd_values(&f.client_data)
+                        .map_err(|e| OpsError::InvalidOption(e.to_string()))?;
+                let dims_u32 = chunk_dims_u32(cs, "SZ3")?;
+                refreshed.client_data = cfg
+                    .to_cd_values(kind, &dims_u32)
+                    .map_err(|e| OpsError::InvalidOption(e.to_string()))?;
+            }
+            FILTER_NBIT | FILTER_SCALEOFFSET => {
+                if refreshed.client_data.len() >= 3 {
+                    let count = u32::try_from(chunk_elems).map_err(|_| {
+                        OpsError::InvalidOption(format!(
+                            "packed filter chunk element count {chunk_elems} exceeds u32::MAX"
+                        ))
+                    })?;
+                    refreshed.client_data[2] = count;
+                }
+            }
+            FILTER_SZIP => {
+                if refreshed.client_data.len() == 4 {
+                    if let Some(&last_chunk) = cs.last() {
+                        let ppb = refreshed.client_data[1].max(1);
+                        let scanline = u32::try_from(last_chunk)
+                            .unwrap_or(ppb.saturating_mul(4096))
+                            .clamp(ppb, ppb.saturating_mul(4096));
+                        refreshed.client_data[3] = scanline;
+                    }
+                }
+            }
+            _ => {}
+        }
+        out.push(refreshed);
     }
     Ok(out)
 }

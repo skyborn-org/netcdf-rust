@@ -982,3 +982,196 @@ fn udt_validation_and_pending_var_endian_defaults() {
         assert_eq!(nc_close(encid), NC_NOERR);
     }
 }
+
+#[cfg(feature = "netcdf4")]
+#[test]
+fn udt_def_var_fill_and_late_fill_guard() {
+    #[repr(C)]
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    struct Pair {
+        a: i32,
+        b: f64,
+        arr: [i32; 2],
+    }
+
+    let out = TempNcFile::new("udt_def_fill");
+    let cpath = out.c_path();
+    let mut ncid = -1;
+    let mut dim = -1;
+    let mut enum_tid = -1;
+    let mut comp_tid = -1;
+    let mut opq_tid = -1;
+    let mut v_enum = -1;
+    let mut v_comp = -1;
+    let mut v_opq = -1;
+
+    // SAFETY: valid C strings and stack pointers matching the defined UDT sizes.
+    unsafe {
+        assert_eq!(
+            nc_create(cpath.as_ptr(), NC_CLOBBER | NC_NETCDF4, &mut ncid),
+            NC_NOERR
+        );
+        assert_eq!(nc_def_dim(ncid, c"n".as_ptr(), 3, &mut dim), NC_NOERR);
+
+        // Enum
+        assert_eq!(
+            nc_def_enum(ncid, NC_INT, c"e_t".as_ptr(), &mut enum_tid),
+            NC_NOERR
+        );
+        let m0 = 0_i32;
+        let m7 = 7_i32;
+        assert_eq!(
+            nc_insert_enum(ncid, enum_tid, c"NONE".as_ptr(), (&m0 as *const i32).cast()),
+            NC_NOERR
+        );
+        assert_eq!(
+            nc_insert_enum(
+                ncid,
+                enum_tid,
+                c"SEVEN".as_ptr(),
+                (&m7 as *const i32).cast()
+            ),
+            NC_NOERR
+        );
+        assert_eq!(
+            nc_def_var(ncid, c"ve".as_ptr(), enum_tid, 1, &dim, &mut v_enum),
+            NC_NOERR
+        );
+        assert_eq!(
+            nc_def_var_fill(ncid, v_enum, NC_FILL, (&m7 as *const i32).cast()),
+            NC_NOERR
+        );
+
+        // Compound
+        assert_eq!(
+            nc_def_compound(
+                ncid,
+                std::mem::size_of::<Pair>(),
+                c"pair_t".as_ptr(),
+                &mut comp_tid
+            ),
+            NC_NOERR
+        );
+        assert_eq!(
+            nc_insert_compound(
+                ncid,
+                comp_tid,
+                c"a".as_ptr(),
+                std::mem::offset_of!(Pair, a),
+                NC_INT
+            ),
+            NC_NOERR
+        );
+        assert_eq!(
+            nc_insert_compound(
+                ncid,
+                comp_tid,
+                c"b".as_ptr(),
+                std::mem::offset_of!(Pair, b),
+                NC_DOUBLE
+            ),
+            NC_NOERR
+        );
+        let arr_dims = [2_i32];
+        assert_eq!(
+            nc_insert_array_compound(
+                ncid,
+                comp_tid,
+                c"arr".as_ptr(),
+                std::mem::offset_of!(Pair, arr),
+                NC_INT,
+                1,
+                arr_dims.as_ptr(),
+            ),
+            NC_NOERR
+        );
+        assert_eq!(
+            nc_def_var(ncid, c"vc".as_ptr(), comp_tid, 1, &dim, &mut v_comp),
+            NC_NOERR
+        );
+        let fill_pair = Pair {
+            a: -42,
+            b: 3.25,
+            arr: [11, 22],
+        };
+        assert_eq!(
+            nc_def_var_fill(ncid, v_comp, NC_FILL, (&fill_pair as *const Pair).cast()),
+            NC_NOERR
+        );
+
+        // Opaque
+        assert_eq!(
+            nc_def_opaque(ncid, 4, c"opq4_t".as_ptr(), &mut opq_tid),
+            NC_NOERR
+        );
+        assert_eq!(
+            nc_def_var(ncid, c"vo".as_ptr(), opq_tid, 1, &dim, &mut v_opq),
+            NC_NOERR
+        );
+        let fill_opq = [0xAA_u8, 0xBB, 0xCC, 0xDD];
+        assert_eq!(
+            nc_def_var_fill(ncid, v_opq, NC_FILL, fill_opq.as_ptr().cast()),
+            NC_NOERR
+        );
+
+        // Verify nc_inq_var_fill matches every configured UDT fill value.
+        let mut nf = -1;
+        let mut got_e = 0_i32;
+        assert_eq!(
+            nc_inq_var_fill(ncid, v_enum, &mut nf, (&mut got_e as *mut i32).cast()),
+            NC_NOERR
+        );
+        assert_eq!(nf, 0);
+        assert_eq!(got_e, 7);
+
+        let mut got_c = Pair {
+            a: 0,
+            b: 0.0,
+            arr: [0, 0],
+        };
+        assert_eq!(
+            nc_inq_var_fill(ncid, v_comp, &mut nf, (&mut got_c as *mut Pair).cast()),
+            NC_NOERR
+        );
+        assert_eq!(got_c, fill_pair);
+
+        let mut got_o = [0_u8; 4];
+        assert_eq!(
+            nc_inq_var_fill(ncid, v_opq, &mut nf, got_o.as_mut_ptr().cast()),
+            NC_NOERR
+        );
+        assert_eq!(got_o, fill_opq);
+
+        // Write one element to v_enum, then late _FillValue via nc_put_att or nc_def_var_fill must fail.
+        assert_eq!(nc_enddef(ncid), NC_NOERR);
+        let idx0 = [0_usize];
+        let cnt1 = [1_usize];
+        assert_eq!(
+            nc_put_vara(
+                ncid,
+                v_enum,
+                idx0.as_ptr(),
+                cnt1.as_ptr(),
+                (&m0 as *const i32).cast()
+            ),
+            NC_NOERR
+        );
+        assert_eq!(nc_redef(ncid), NC_NOERR);
+        assert_eq!(
+            nc_put_att(
+                ncid,
+                v_enum,
+                c"_FillValue".as_ptr(),
+                enum_tid,
+                1,
+                (&m0 as *const i32).cast()
+            ),
+            NC_EINVAL
+        );
+        assert_eq!(
+            nc_def_var_fill(ncid, v_enum, NC_FILL, (&m0 as *const i32).cast()),
+            NC_EINVAL
+        );
+        assert_eq!(nc_close(ncid), NC_NOERR);
+    }
+}

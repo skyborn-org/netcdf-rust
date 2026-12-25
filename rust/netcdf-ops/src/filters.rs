@@ -5,6 +5,7 @@ use std::path::Path;
 
 use crate::common::{
     atomic_write_file, build_canonical_filters, check_chunk_nonzero, is_nc4_write_format,
+    refresh_filters_for_chunk_shape,
 };
 use crate::{OpsError, Result};
 use hdf5_core::blosc::{BloscCname, BloscShuffle};
@@ -290,35 +291,15 @@ pub fn resolve_var_filters(
                 });
             }
             _ => {
-                let mut parsed = parse_compression_spec(
+                let parsed = parse_compression_spec(
                     comp,
                     opts.complevel,
                     opts.blosc_shuffle,
                     opts.blocksize,
                     elem_size,
                 )?;
-                for f in &mut parsed {
-                    if f.id == FILTER_SZIP && f.client_data.len() == 4 {
-                        if let Some(last_chunk) = chunk_shape.and_then(|c| c.last()) {
-                            let ppb = f.client_data[1].max(2);
-                            let scanline = u32::try_from(*last_chunk)
-                                .unwrap_or(ppb.saturating_mul(4096))
-                                .clamp(ppb, ppb.saturating_mul(4096));
-                            f.client_data[3] = scanline;
-                        }
-                    } else if f.id == FILTER_LZF {
-                        let chunk_bytes = chunk_shape
-                            .and_then(|cs| {
-                                netcdf_core::checked_shape_elements(cs, "lzf chunk").ok()
-                            })
-                            .and_then(|elems| elems.checked_mul(elem_size as u64))
-                            .unwrap_or(0);
-                        f.client_data =
-                            hdf5_core::lzf::normalize_cd_values(&f.client_data, chunk_bytes)
-                                .map_err(|e| OpsError::InvalidOption(e.to_string()))?;
-                    }
-                }
-                codec_filters.extend(parsed);
+                let refreshed = refresh_filters_for_chunk_shape(&parsed, chunk_shape, elem_size)?;
+                codec_filters.extend(refreshed);
             }
         }
     }

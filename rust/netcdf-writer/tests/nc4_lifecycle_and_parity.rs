@@ -831,3 +831,101 @@ fn append_along_dim_prevalidates_all_entry_lengths() {
         "entry 1 must not be mutated when entry 2 fails validation"
     );
 }
+
+#[test]
+fn resize_dataset_shape_syncs_coordinate_and_shared_dimensions() {
+    use netcdf_writer::AppendVarSlice;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("resize_shared_dims.nc");
+    let mut b = NcFileBuilder::new();
+    let t = b.add_unlimited_dimension("time").unwrap();
+    let s = b.add_unlimited_dimension("step").unwrap();
+    let coord = b.add_variable::<f64>("time", &[t]).unwrap();
+    let var = b.add_variable::<f32>("temp", &[t]).unwrap();
+    let sh1 = b.add_variable::<i32>("s1", &[s]).unwrap();
+    let sh2 = b.add_variable::<i32>("s2", &[s]).unwrap();
+    b.write_variable_native(coord, &[0.0_f64, 1.0, 2.0, 3.0])
+        .unwrap();
+    b.write_variable_native(var, &[10.0_f32, 11.0, 12.0, 13.0])
+        .unwrap();
+    b.write_variable_native(sh1, &[1_i32, 2, 3, 4]).unwrap();
+    b.write_variable_native(sh2, &[5_i32, 6, 7, 8]).unwrap();
+    std::fs::write(&path, b.to_vec(nc4_opts()).unwrap().1).unwrap();
+
+    let mut app = Nc4Appender::open_path(&path).unwrap();
+    app.resize_dataset_shape("time", &[2]).unwrap();
+    app.resize_dataset_shape("temp", &[2]).unwrap();
+    assert_eq!(app.dimension_size("time").unwrap(), 2);
+
+    app.resize_dataset_shape("s1", &[2]).unwrap();
+    assert_eq!(app.dimension_size("step").unwrap(), 4);
+    app.resize_dataset_shape("s2", &[2]).unwrap();
+    assert_eq!(app.dimension_size("step").unwrap(), 2);
+
+    let extra_t = 9.0_f64.to_le_bytes();
+    let extra_v = 99.0_f32.to_le_bytes();
+    app.append_along_dim(
+        "time",
+        1,
+        &[
+            AppendVarSlice::from_le_bytes("time", NcType::Double, &extra_t),
+            AppendVarSlice::from_le_bytes("temp", NcType::Float, &extra_v),
+        ],
+    )
+    .unwrap();
+    app.finish().unwrap();
+
+    let nc = NcFile::open(&path).unwrap();
+    assert_eq!(nc.dimension("time").unwrap().size, 3);
+    assert_eq!(nc.dimension("step").unwrap().size, 2);
+    assert_eq!(
+        nc.read_variable::<f64>("time").unwrap().as_slice().unwrap(),
+        &[0.0, 1.0, 9.0]
+    );
+    assert_eq!(
+        nc.read_variable::<f32>("temp").unwrap().as_slice().unwrap(),
+        &[10.0, 11.0, 99.0]
+    );
+    assert_eq!(
+        nc.read_variable::<i32>("s1").unwrap().as_slice().unwrap(),
+        &[1, 2]
+    );
+    assert_eq!(
+        nc.read_variable::<i32>("s2").unwrap().as_slice().unwrap(),
+        &[5, 6]
+    );
+}
+
+#[test]
+fn nc4_appender_preserves_userblock_in_snapshot_and_persist() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_path = dir.path().join("persisted_userblock.nc");
+
+    let mut b = NcFileBuilder::new();
+    b.set_userblock_size(512).unwrap();
+    let x = b.add_dimension("x", 3).unwrap();
+    let v = b.add_variable::<i32>("v", &[x]).unwrap();
+    b.write_variable_native(v, &[7_i32, 8, 9]).unwrap();
+    let mut raw = b.to_vec(nc4_opts()).unwrap().1;
+    let banner = b"USERBLOCK_PROLOGUE_512";
+    raw[..banner.len()].copy_from_slice(banner);
+
+    let mut app = Nc4Appender::open_bytes(raw).unwrap();
+    app.create_group("meta").unwrap();
+    let snap = app.snapshot_bytes().unwrap();
+    assert_eq!(&snap[..banner.len()], banner);
+    assert_eq!(&snap[512..520], b"\x89HDF\r\n\x1a\n");
+
+    app.persist_to(&out_path).unwrap();
+    let persisted = std::fs::read(&out_path).unwrap();
+    assert_eq!(&persisted[..banner.len()], banner);
+    assert_eq!(&persisted[512..520], b"\x89HDF\r\n\x1a\n");
+
+    let nc = NcFile::open(&out_path).unwrap();
+    assert!(nc.group("meta").is_ok());
+    assert_eq!(
+        nc.read_variable::<i32>("v").unwrap().as_slice().unwrap(),
+        &[7, 8, 9]
+    );
+}
