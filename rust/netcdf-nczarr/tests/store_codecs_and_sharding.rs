@@ -1705,3 +1705,165 @@ fn zarr_v3_fortran_order_with_explicit_transpose_codec_is_not_inverted() {
     assert_eq!(ds.read_variable_bytes("v3_explicit_f").unwrap(), d3);
     assert_eq!(ds.read_variable_bytes("v2_ident_f").unwrap(), d2);
 }
+
+#[test]
+fn chained_non_cubic_transpose_pipeline_and_empty_typed_attrs() {
+    use netcdf_nczarr::dtype::json_to_nc_attr;
+
+    let reg = CodecRegistry::new();
+    let limits = CodecLimits::default();
+    let shape = [2usize, 3, 4];
+    let elem_size = 4usize;
+    let raw: Vec<u8> = (0i32..24).flat_map(|v| v.to_le_bytes()).collect();
+
+    // [1, 2, 0] followed by [2, 0, 1] is the mathematical identity permutation on [2, 3, 4],
+    // so encoded wire bytes must match the original little-endian bytes verbatim.
+    let identity_chain = [
+        CodecSpec::Transpose {
+            order: vec![1, 2, 0],
+        },
+        CodecSpec::Transpose {
+            order: vec![2, 0, 1],
+        },
+        CodecSpec::Bytes {
+            endian: Endian::Little,
+        },
+    ];
+    let wire_ident =
+        encode_pipeline(raw.clone(), &identity_chain, &shape, elem_size, &reg).unwrap();
+    assert_eq!(wire_ident, raw);
+    let dec_ident = decode_pipeline(
+        wire_ident,
+        &identity_chain,
+        &shape,
+        elem_size,
+        Some(raw.len()),
+        &limits,
+        &reg,
+    )
+    .unwrap();
+    assert_eq!(dec_ident, raw);
+
+    // Non-identity composition: [1, 2, 0] followed by [0, 2, 1] == single Transpose([1, 0, 2]).
+    let composed_chain = [
+        CodecSpec::Transpose {
+            order: vec![1, 2, 0],
+        },
+        CodecSpec::Transpose {
+            order: vec![0, 2, 1],
+        },
+        CodecSpec::Bytes {
+            endian: Endian::Little,
+        },
+    ];
+    let single_equiv = [
+        CodecSpec::Transpose {
+            order: vec![1, 0, 2],
+        },
+        CodecSpec::Bytes {
+            endian: Endian::Little,
+        },
+    ];
+    let wire_composed =
+        encode_pipeline(raw.clone(), &composed_chain, &shape, elem_size, &reg).unwrap();
+    let wire_single = encode_pipeline(raw.clone(), &single_equiv, &shape, elem_size, &reg).unwrap();
+    assert_eq!(wire_composed, wire_single);
+    let dec_composed = decode_pipeline(
+        wire_composed,
+        &composed_chain,
+        &shape,
+        elem_size,
+        Some(raw.len()),
+        &limits,
+        &reg,
+    )
+    .unwrap();
+    assert_eq!(dec_composed, raw);
+
+    // Empty JSON arrays with numeric `_nczarr_attr.types` hints must preserve typed empty vectors.
+    assert_eq!(
+        json_to_nc_attr(&json!([]), Some("<i1")),
+        NcAttrValue::Bytes(vec![])
+    );
+    assert_eq!(
+        json_to_nc_attr(&json!([]), Some("<u1")),
+        NcAttrValue::UBytes(vec![])
+    );
+    assert_eq!(
+        json_to_nc_attr(&json!([]), Some("<i2")),
+        NcAttrValue::Shorts(vec![])
+    );
+    assert_eq!(
+        json_to_nc_attr(&json!([]), Some("<u2")),
+        NcAttrValue::UShorts(vec![])
+    );
+    assert_eq!(
+        json_to_nc_attr(&json!([]), Some("<i4")),
+        NcAttrValue::Ints(vec![])
+    );
+    assert_eq!(
+        json_to_nc_attr(&json!([]), Some(">i4")),
+        NcAttrValue::Ints(vec![])
+    );
+    assert_eq!(
+        json_to_nc_attr(&json!([]), Some("<u4")),
+        NcAttrValue::UInts(vec![])
+    );
+    assert_eq!(
+        json_to_nc_attr(&json!([]), Some("<i8")),
+        NcAttrValue::Int64s(vec![])
+    );
+    assert_eq!(
+        json_to_nc_attr(&json!([]), Some("<u8")),
+        NcAttrValue::UInt64s(vec![])
+    );
+    assert_eq!(
+        json_to_nc_attr(&json!([]), Some("<f4")),
+        NcAttrValue::Floats(vec![])
+    );
+    assert_eq!(
+        json_to_nc_attr(&json!([]), Some("<f8")),
+        NcAttrValue::Doubles(vec![])
+    );
+    assert_eq!(
+        json_to_nc_attr(&json!([]), Some("|S128")),
+        NcAttrValue::Strings(vec![])
+    );
+    assert_eq!(
+        json_to_nc_attr(&json!([]), None),
+        NcAttrValue::Strings(vec![])
+    );
+
+    // End-to-end NCZarr v2 roundtrip of empty typed attributes.
+    let mem = Arc::new(MemoryStore::new());
+    let mut w =
+        NczarrWriter::new(mem.clone(), ZarrFormat::NczarrV2, WriteOptions::default()).unwrap();
+    w.set_group_attribute(
+        "",
+        NcAttribute {
+            name: "empty_i32".into(),
+            value: NcAttrValue::Ints(vec![]),
+        },
+    )
+    .unwrap();
+    w.set_group_attribute(
+        "",
+        NcAttribute {
+            name: "empty_strs".into(),
+            value: NcAttrValue::Strings(vec![]),
+        },
+    )
+    .unwrap();
+    w.finish().unwrap();
+
+    let ds = NczarrDataset::open(mem, OpenOptions::default()).unwrap();
+    let attrs = &ds.root_group().attributes;
+    assert_eq!(
+        attrs.iter().find(|a| a.name == "empty_i32").unwrap().value,
+        NcAttrValue::Ints(vec![])
+    );
+    assert_eq!(
+        attrs.iter().find(|a| a.name == "empty_strs").unwrap().value,
+        NcAttrValue::Strings(vec![])
+    );
+}

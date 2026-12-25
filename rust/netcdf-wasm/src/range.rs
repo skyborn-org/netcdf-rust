@@ -345,7 +345,7 @@ impl Storage for BudgetedRangeStorage {
 struct BlockLruCache {
     prefix: Vec<u8>,
     prefix_frozen: Option<Arc<[u8]>>,
-    last_exact: Option<(u64, Arc<[u8]>)>,
+    exact_spans: VecDeque<(u64, Arc<[u8]>)>,
     blocks: HashMap<u64, Arc<[u8]>>,
     order: VecDeque<u64>,
 }
@@ -374,6 +374,157 @@ impl BlockLruCache {
             self.prefix_frozen = None;
             self.prefix.extend_from_slice(bytes);
         }
+    }
+
+    fn find_exact_covering(&self, start: u64, end: u64) -> Option<usize> {
+        self.exact_spans.iter().position(|(exact_off, exact_buf)| {
+            let exact_end = exact_off.saturating_add(u64::try_from(exact_buf.len()).unwrap_or(0));
+            start >= *exact_off && end <= exact_end
+        })
+    }
+
+    fn get_exact_covering(&mut self, start: u64, end: u64) -> Option<(u64, Arc<[u8]>)> {
+        let pos = self.find_exact_covering(start, end)?;
+        let entry = self.exact_spans.remove(pos)?;
+        let ret = (entry.0, Arc::clone(&entry.1));
+        self.exact_spans.push_back(entry);
+        Some(ret)
+    }
+
+    fn find_exact_at(&self, pos: u64) -> Option<(u64, &Arc<[u8]>)> {
+        self.exact_spans.iter().find_map(|(exact_off, exact_buf)| {
+            let exact_end = exact_off.saturating_add(u64::try_from(exact_buf.len()).unwrap_or(0));
+            (pos >= *exact_off && pos < exact_end).then_some((*exact_off, exact_buf))
+        })
+    }
+
+    fn insert_exact_span(
+        &mut self,
+        offset: u64,
+        bytes: &[u8],
+        max_spans: usize,
+        max_coalesced_bytes: usize,
+    ) {
+        let end = offset.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        let mut merged_start = offset;
+        let mut merged_end = end;
+        let mut any_overlap = false;
+        loop {
+            let mut changed = false;
+            for (existing_off, existing_buf) in &self.exact_spans {
+                let existing_end =
+                    existing_off.saturating_add(u64::try_from(existing_buf.len()).unwrap_or(0));
+                if *existing_off <= merged_end && existing_end >= merged_start {
+                    any_overlap = true;
+                    let next_start = merged_start.min(*existing_off);
+                    let next_end = merged_end.max(existing_end);
+                    if next_start != merged_start || next_end != merged_end {
+                        merged_start = next_start;
+                        merged_end = next_end;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let merged_len = usize::try_from(merged_end.saturating_sub(merged_start)).ok();
+        let can_coalesce = any_overlap && merged_len.is_some_and(|l| l <= max_coalesced_bytes);
+
+        let final_span = if let (true, Some(total)) = (can_coalesce, merged_len) {
+            let mut buf = vec![0u8; total];
+            let mut remaining = VecDeque::with_capacity(self.exact_spans.len());
+            while let Some((existing_off, existing_buf)) = self.exact_spans.pop_front() {
+                let existing_end =
+                    existing_off.saturating_add(u64::try_from(existing_buf.len()).unwrap_or(0));
+                if existing_off <= merged_end && existing_end >= merged_start {
+                    if let Ok(rel) = usize::try_from(existing_off.saturating_sub(merged_start)) {
+                        if let Some(dst) = buf.get_mut(rel..rel.saturating_add(existing_buf.len()))
+                        {
+                            dst.copy_from_slice(&existing_buf);
+                        }
+                    }
+                } else {
+                    remaining.push_back((existing_off, existing_buf));
+                }
+            }
+            self.exact_spans = remaining;
+            if let Ok(rel) = usize::try_from(offset.saturating_sub(merged_start)) {
+                if let Some(dst) = buf.get_mut(rel..rel.saturating_add(bytes.len())) {
+                    dst.copy_from_slice(bytes);
+                }
+            }
+            (merged_start, Arc::from(buf))
+        } else {
+            self.exact_spans.retain(|(existing_off, existing_buf)| {
+                let existing_end =
+                    existing_off.saturating_add(u64::try_from(existing_buf.len()).unwrap_or(0));
+                !(*existing_off >= offset && existing_end <= end)
+            });
+            (offset, Arc::from(bytes))
+        };
+
+        let cap = max_spans.max(1);
+        while self.exact_spans.len() >= cap {
+            let _ = self.exact_spans.pop_front();
+        }
+        self.exact_spans.push_back(final_span);
+    }
+
+    fn uncovered_gaps(
+        &self,
+        start: u64,
+        end: u64,
+        block_size: u64,
+        total_len: u64,
+    ) -> Vec<(u64, u64)> {
+        let mut covered: Vec<(u64, u64)> = Vec::new();
+        let prefix_len = self.prefix_len();
+        if prefix_len > start {
+            covered.push((start, prefix_len.min(end)));
+        }
+        let first_block = start / block_size;
+        let last_block = end.saturating_sub(1) / block_size;
+        for block_idx in first_block..=last_block {
+            if self.contains_block(block_idx) {
+                let block_start = block_idx.saturating_mul(block_size);
+                let block_end = block_start.saturating_add(block_size).min(total_len);
+                let c_start = block_start.max(start);
+                let c_end = block_end.min(end);
+                if c_start < c_end {
+                    covered.push((c_start, c_end));
+                }
+            }
+        }
+        for (exact_off, exact_buf) in &self.exact_spans {
+            let exact_end = exact_off.saturating_add(u64::try_from(exact_buf.len()).unwrap_or(0));
+            let c_start = (*exact_off).max(start);
+            let c_end = exact_end.min(end);
+            if c_start < c_end {
+                covered.push((c_start, c_end));
+            }
+        }
+        covered.sort_unstable_by_key(|&(c_start, _)| c_start);
+
+        let mut gaps = Vec::new();
+        let mut cursor = start;
+        for (c_start, c_end) in covered {
+            if c_end <= cursor {
+                continue;
+            }
+            if c_start > cursor {
+                gaps.push((cursor, c_start.min(end)));
+            }
+            cursor = cursor.max(c_end);
+            if cursor >= end {
+                break;
+            }
+        }
+        if cursor < end {
+            gaps.push((cursor, end));
+        }
+        gaps
     }
 
     fn contains_block(&self, block_idx: u64) -> bool {
@@ -560,7 +711,7 @@ impl SparseRangeStorage {
         let block_size_u64 = u64::try_from(self.config.block_size).unwrap_or(1);
         let first_block = offset / block_size_u64;
         let last_block = end.saturating_sub(1) / block_size_u64;
-        let mut stored_whole_block = false;
+        let mut stored_blocks = 0u64;
         for block_idx in first_block..=last_block {
             let block_start = block_idx.saturating_mul(block_size_u64);
             let expected_block_len = usize::try_from(
@@ -578,12 +729,17 @@ impl SparseRangeStorage {
                 let rel = usize::try_from(block_start.saturating_sub(offset)).unwrap_or(0);
                 if let Some(slice) = bytes.get(rel..rel.saturating_add(expected_block_len)) {
                     cache.insert_block(block_idx, Arc::from(slice), self.config.max_cached_blocks);
-                    stored_whole_block = true;
+                    stored_blocks += 1;
                 }
             }
         }
-        if !stored_whole_block {
-            cache.last_exact = Some((offset, Arc::from(bytes)));
+        let spanned_blocks = last_block.saturating_sub(first_block).saturating_add(1);
+        if stored_blocks < spanned_blocks {
+            let max_coalesced = self
+                .config
+                .max_cached_blocks
+                .saturating_mul(self.config.block_size);
+            cache.insert_exact_span(offset, bytes, self.config.max_cached_blocks, max_coalesced);
         }
     }
 
@@ -699,22 +855,19 @@ impl Storage for SparseRangeStorage {
             .lock()
             .map_err(|_| H5Error::InvalidData("sparse range cache lock poisoned".to_string()))?;
 
-        if end <= cache.prefix_len() {
+        let prefix_len = cache.prefix_len();
+        if end <= prefix_len {
             let prefix_arc = cache.get_prefix_arc();
             let start = usize::try_from(offset).map_err(|_| H5Error::OffsetOutOfBounds(offset))?;
             self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(StorageBuffer::from_shared(prefix_arc, start, len)?);
         }
 
-        if let Some((exact_off, exact_buf)) = &cache.last_exact {
-            let exact_end = exact_off.saturating_add(u64::try_from(exact_buf.len()).unwrap_or(0));
-            if offset >= *exact_off && end <= exact_end {
-                let start = usize::try_from(offset.saturating_sub(*exact_off))
-                    .map_err(|_| H5Error::OffsetOutOfBounds(offset))?;
-                let hit = Arc::clone(exact_buf);
-                self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(StorageBuffer::from_shared(hit, start, len)?);
-            }
+        if let Some((exact_off, exact_buf)) = cache.get_exact_covering(offset, end) {
+            let start = usize::try_from(offset.saturating_sub(exact_off))
+                .map_err(|_| H5Error::OffsetOutOfBounds(offset))?;
+            self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(StorageBuffer::from_shared(exact_buf, start, len)?);
         }
 
         if blocks_needed > self.config.max_cached_blocks {
@@ -727,34 +880,44 @@ impl Storage for SparseRangeStorage {
             return Err(map_wasm_err_to_h5(err, &self.last_error));
         }
 
-        for block_idx in first_block..=last_block {
-            if !cache.contains_block(block_idx) {
-                drop(cache);
-                self.counters.cache_misses.fetch_add(1, Ordering::Relaxed);
-                let block_start = block_idx.saturating_mul(block_size_u64);
-                let req_start = offset.max(block_start);
-                let req_end = end.min(block_start.saturating_add(block_size_u64));
-                let min_needed = req_end.saturating_sub(req_start);
-                let planned = match self.plan_block_miss(block_idx, min_needed) {
-                    Ok((off, planned_len))
-                        if u64::try_from(planned_len).unwrap_or(0)
-                            == self
-                                .total_len
-                                .saturating_sub(block_start)
-                                .min(block_size_u64) =>
-                    {
-                        Ok((off, planned_len))
-                    }
-                    Ok(_) => self.plan_exact_miss(req_start, min_needed),
-                    Err(err) => Err(err),
+        let gaps = cache.uncovered_gaps(offset, end, block_size_u64, self.total_len);
+        if let Some(&(gap_start, gap_end)) = gaps.first() {
+            drop(cache);
+            self.counters.cache_misses.fetch_add(1, Ordering::Relaxed);
+            let total_min_needed: u64 = gaps
+                .iter()
+                .fold(0u64, |acc, &(s, e)| acc.saturating_add(e.saturating_sub(s)));
+            let fetched = self.counters.bytes_fetched.load(Ordering::Acquire);
+            let remaining_budget = self.config.max_total_fetch_bytes.saturating_sub(fetched);
+            if total_min_needed > remaining_budget {
+                let err = WasmError::FetchBudgetExceeded {
+                    requested: total_min_needed,
+                    fetched,
+                    max_total_fetch_bytes: self.config.max_total_fetch_bytes,
                 };
-                return match planned {
-                    Ok((fetch_off, fetch_len)) => {
-                        Err(self.record_miss_and_err(fetch_off, fetch_len))
-                    }
-                    Err(err) => Err(map_wasm_err_to_h5(err, &self.last_error)),
-                };
+                return Err(map_wasm_err_to_h5(err, &self.last_error));
             }
+            let miss_block_idx = gap_start / block_size_u64;
+            let block_start = miss_block_idx.saturating_mul(block_size_u64);
+            let block_end = block_start.saturating_add(block_size_u64);
+            let expected_block_len = self
+                .total_len
+                .saturating_sub(block_start)
+                .min(block_size_u64);
+            let min_needed = gap_end.min(block_end).saturating_sub(gap_start);
+            let planned = match self.plan_block_miss(miss_block_idx, min_needed) {
+                Ok((off, planned_len))
+                    if u64::try_from(planned_len).unwrap_or(0) == expected_block_len =>
+                {
+                    Ok((off, planned_len))
+                }
+                Ok(_) => self.plan_exact_miss(gap_start, gap_end.saturating_sub(gap_start)),
+                Err(err) => Err(err),
+            };
+            return match planned {
+                Ok((fetch_off, fetch_len)) => Err(self.record_miss_and_err(fetch_off, fetch_len)),
+                Err(err) => Err(map_wasm_err_to_h5(err, &self.last_error)),
+            };
         }
 
         if first_block == last_block {
@@ -771,26 +934,54 @@ impl Storage for SparseRangeStorage {
         out.try_reserve_exact(len).map_err(|err| {
             H5Error::ResourceLimit(format!("range allocation failed for {len} bytes: {err}"))
         })?;
-        for block_idx in first_block..=last_block {
-            let Some(block) = cache.get_block(block_idx) else {
-                drop(cache);
-                return Err(H5Error::OffsetOutOfBounds(offset));
+        let mut cursor = offset;
+        while cursor < end {
+            if cursor < prefix_len {
+                let chunk_end = end.min(prefix_len);
+                let p_start =
+                    usize::try_from(cursor).map_err(|_| H5Error::OffsetOutOfBounds(cursor))?;
+                let p_end = usize::try_from(chunk_end)
+                    .map_err(|_| H5Error::OffsetOutOfBounds(chunk_end))?;
+                let Some(slice) = cache.prefix.get(p_start..p_end) else {
+                    return Err(H5Error::OffsetOutOfBounds(cursor));
+                };
+                out.extend_from_slice(slice);
+                cursor = chunk_end;
+                continue;
+            }
+            let block_idx = cursor / block_size_u64;
+            if let Some(block) = cache.get_block(block_idx) {
+                let block_start = block_idx.saturating_mul(block_size_u64);
+                let chunk_end = end.min(block_start.saturating_add(block_size_u64));
+                let rel = usize::try_from(cursor.saturating_sub(block_start))
+                    .map_err(|_| H5Error::OffsetOutOfBounds(cursor))?;
+                let copy_len = usize::try_from(chunk_end.saturating_sub(cursor))
+                    .map_err(|_| H5Error::OffsetOutOfBounds(cursor))?;
+                let Some(slice) = block.get(rel..rel.saturating_add(copy_len)) else {
+                    return Err(H5Error::UnexpectedEof {
+                        offset: cursor,
+                        needed: u64::try_from(copy_len).unwrap_or(u64::MAX),
+                        available: u64::try_from(block.len().saturating_sub(rel)).unwrap_or(0),
+                    });
+                };
+                out.extend_from_slice(slice);
+                cursor = chunk_end;
+                continue;
+            }
+            let Some((exact_off, exact_buf)) = cache.find_exact_at(cursor) else {
+                return Err(H5Error::OffsetOutOfBounds(cursor));
             };
-            let block_start = block_idx.saturating_mul(block_size_u64);
-            let copy_start = offset.max(block_start);
-            let copy_end = end.min(block_start.saturating_add(block_size_u64));
-            let rel = usize::try_from(copy_start.saturating_sub(block_start))
-                .map_err(|_| H5Error::OffsetOutOfBounds(offset))?;
-            let copy_len = usize::try_from(copy_end.saturating_sub(copy_start))
-                .map_err(|_| H5Error::OffsetOutOfBounds(offset))?;
-            let Some(slice) = block.get(rel..rel.saturating_add(copy_len)) else {
-                return Err(H5Error::UnexpectedEof {
-                    offset: copy_start,
-                    needed: u64::try_from(copy_len).unwrap_or(u64::MAX),
-                    available: u64::try_from(block.len().saturating_sub(rel)).unwrap_or(0),
-                });
+            let exact_end = exact_off.saturating_add(u64::try_from(exact_buf.len()).unwrap_or(0));
+            let chunk_end = end.min(exact_end);
+            let rel = usize::try_from(cursor.saturating_sub(exact_off))
+                .map_err(|_| H5Error::OffsetOutOfBounds(cursor))?;
+            let copy_len = usize::try_from(chunk_end.saturating_sub(cursor))
+                .map_err(|_| H5Error::OffsetOutOfBounds(cursor))?;
+            let Some(slice) = exact_buf.get(rel..rel.saturating_add(copy_len)) else {
+                return Err(H5Error::OffsetOutOfBounds(cursor));
             };
             out.extend_from_slice(slice);
+            cursor = chunk_end;
         }
         self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
         Ok(StorageBuffer::from_vec(out))

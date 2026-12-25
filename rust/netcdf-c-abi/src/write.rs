@@ -334,7 +334,6 @@ fn convert_slice_to_wire_bytes<Src: NcCastSource>(
     }
 }
 
-#[cfg(feature = "netcdf4")]
 fn attr_value_nc_type(attr: &NcAttrValue) -> Option<NcType> {
     match attr {
         NcAttrValue::Bytes(_) => Some(NcType::Byte),
@@ -353,7 +352,6 @@ fn attr_value_nc_type(attr: &NcAttrValue) -> Option<NcType> {
     }
 }
 
-#[cfg(feature = "netcdf4")]
 fn attr_value_to_pending_fill_le(attr: &NcAttrValue) -> Result<Option<Vec<u8>>, c_int> {
     let mut le = Vec::new();
     match attr {
@@ -379,11 +377,7 @@ fn attr_value_to_pending_fill_le(attr: &NcAttrValue) -> Result<Option<Vec<u8>>, 
     Ok(Some(le))
 }
 
-#[cfg(feature = "netcdf4")]
-fn validate_nc4_fill_attr(
-    dtype: &NcType,
-    attr_val: &NcAttrValue,
-) -> Result<Option<Vec<u8>>, c_int> {
+fn validate_fill_attr(dtype: &NcType, attr_val: &NcAttrValue) -> Result<Option<Vec<u8>>, c_int> {
     if attr_value_nc_type(attr_val).as_ref() != Some(dtype) {
         return Err(NC_EBADTYPE);
     }
@@ -392,7 +386,7 @@ fn validate_nc4_fill_attr(
 
 #[cfg(feature = "netcdf4")]
 fn set_pending_nc4_fill(pv: &mut PendingNc4Var, attr_val: NcAttrValue) -> Result<(), c_int> {
-    let le = validate_nc4_fill_attr(&pv.dtype, &attr_val)?;
+    let le = validate_fill_attr(&pv.dtype, &attr_val)?;
     pv.fill_value = Some(attr_val.clone());
     pv.fill_value_le = le;
     pv.attrs.retain(|a| a.name != "_FillValue");
@@ -1423,14 +1417,20 @@ unsafe fn put_attr_for_edit_handle(
             // SAFETY: validated non-NULL inside `read_object_name_for_format`.
             let att_name = unsafe { read_object_name_for_format(name, false)? };
             let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
-            let var_name = if varid == NC_GLOBAL {
-                None
+            let (var_name, var_dtype) = if varid == NC_GLOBAL {
+                (None, None)
             } else {
-                Some(guard.find_var(varid)?.name.clone())
+                let var = guard.find_var(varid)?;
+                (Some(var.name.clone()), Some(var.dtype.clone()))
             };
             let ed = guard.editor_mut()?;
             if !ed.in_define_mode() {
                 return Err(NC_ENOTINDEFINE);
+            }
+            if att_name == "_FillValue" {
+                if let Some(ref dtype) = var_dtype {
+                    validate_fill_attr(dtype, &attr_val)?;
+                }
             }
             ed.set_attribute(
                 var_name.as_deref(),
@@ -1488,7 +1488,7 @@ fn put_nc4_edit_attr(
         let slot = guard.var_slot(gid, varid)?;
         let var = &guard.vars[slot];
         if att_name == "_FillValue" {
-            validate_nc4_fill_attr(&var.dtype, &attr_val)?;
+            validate_fill_attr(&var.dtype, &attr_val)?;
         }
         Some(var.full_path.clone())
     };
