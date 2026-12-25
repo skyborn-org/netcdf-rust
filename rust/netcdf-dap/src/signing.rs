@@ -528,7 +528,8 @@ fn decode_percent_once(input: &str) -> Result<String> {
         .map_err(|_| Error::InvalidUrl(format!("non-UTF-8 percent-encoded value in '{input}'")))
 }
 
-fn encode_uri_path(path: &str) -> String {
+/// RFC 3986 percent-encode a URI path while preserving `'/'` segment separators.
+pub fn encode_uri_path(path: &str) -> String {
     let base = if path.is_empty() { "/" } else { path };
     percent_encode_with(base, |b| b == b'/')
 }
@@ -986,6 +987,7 @@ pub fn resolve_object_store_uri(
 }
 
 /// Sign an Azure Blob `GET`/`HEAD` request using SharedKey HMAC-SHA256.
+#[allow(clippy::too_many_arguments)]
 pub fn sign_azure_shared_key(
     method: &str,
     account_name: &str,
@@ -1097,66 +1099,119 @@ impl<T: DapTransport> SigningTransport<T> {
     }
 }
 
-impl<T: DapTransport> DapTransport for SigningTransport<T> {
-    fn execute(&self, request: &DapRequest, limits: &DapLimits) -> Result<DapResponse> {
-        let mut req = request.clone();
-        let now = (self.clock)();
-        let extra = match &self.target.auth {
-            ResolvedAuth::None => Vec::new(),
-            ResolvedAuth::Bearer(tok) => {
-                vec![("Authorization".to_string(), format!("Bearer {tok}"))]
+#[inline(never)]
+fn execute_signed(
+    inner: &dyn DapTransport,
+    target: &ResolvedObjectStore,
+    clock: &(dyn Fn() -> u64 + Send + Sync),
+    request: &DapRequest,
+    limits: &DapLimits,
+) -> Result<DapResponse> {
+    let mut req = request.clone();
+    let now = clock();
+    let extra = match &target.auth {
+        ResolvedAuth::None => Vec::new(),
+        ResolvedAuth::Bearer(tok) => {
+            vec![("Authorization".to_string(), format!("Bearer {tok}"))]
+        }
+        ResolvedAuth::S3SigV4 {
+            region,
+            service,
+            payload_hash,
+            creds,
+        } => {
+            let amz_date = format_amz_date(now);
+            let parsed = if req.url == target.url {
+                &target.parsed
+            } else {
+                // Sign the concrete request target (e.g. Zarr sub-keys under a store prefix).
+                &ParsedUrl::parse_raw_http(&req.url)?
+            };
+            let host = parsed.host_header();
+            let computed_hash;
+            let eff_payload_hash: &str = if payload_hash == "UNSIGNED-PAYLOAD" {
+                "UNSIGNED-PAYLOAD"
+            } else if let Some(body) = &req.body {
+                computed_hash = sha256_hex(body);
+                &computed_hash
+            } else {
+                payload_hash
+            };
+            let sig_req = SigV4Request {
+                method: req.method.as_str(),
+                uri: &parsed.path,
+                query: parsed.query.as_deref().unwrap_or(""),
+                host: &host,
+                headers: &req.headers,
+                payload_hash: eff_payload_hash,
+                amz_date: &amz_date,
+                include_content_sha256_header: true,
+            };
+            sign_aws_sigv4_inner(&sig_req, creds, region, service, true)?
+        }
+        ResolvedAuth::AzureSharedKey {
+            account_name,
+            account_key_b64,
+            api_version,
+            canonical_resource_path,
+        } => {
+            let http_date = format_http_date(now);
+            if let Some(body) = &req.body {
+                if !body.is_empty()
+                    && !req
+                        .headers
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                {
+                    req.headers
+                        .push(("Content-Length".to_string(), body.len().to_string()));
+                }
             }
-            ResolvedAuth::S3SigV4 {
-                region,
-                service,
-                payload_hash,
-                creds,
-            } => {
-                let amz_date = format_amz_date(now);
-                let host = self.target.parsed.host_header();
-                let sig_req = SigV4Request {
-                    method: match req.method {
-                        crate::transport::HttpMethod::Get => "GET",
-                        crate::transport::HttpMethod::Head => "HEAD",
-                    },
-                    uri: &self.target.parsed.path,
-                    query: self.target.parsed.query.as_deref().unwrap_or(""),
-                    host: &host,
-                    headers: &req.headers,
-                    payload_hash,
-                    amz_date: &amz_date,
-                    include_content_sha256_header: true,
+            let parsed_owned;
+            let (parsed, res_path): (&ParsedUrl, std::borrow::Cow<'_, str>) =
+                if req.url == target.url {
+                    (
+                        &target.parsed,
+                        std::borrow::Cow::Borrowed(canonical_resource_path.as_str()),
+                    )
+                } else {
+                    parsed_owned = ParsedUrl::parse_raw_http(&req.url)?;
+                    let derived =
+                        match canonical_resource_path.strip_suffix(target.parsed.path.as_str()) {
+                            Some(prefix) => format!("{prefix}{}", parsed_owned.path),
+                            None => format!("/{account_name}{}", parsed_owned.path),
+                        };
+                    (&parsed_owned, std::borrow::Cow::Owned(derived))
                 };
-                sign_aws_sigv4_inner(&sig_req, creds, region, service, true)?
-            }
-            ResolvedAuth::AzureSharedKey {
+            sign_azure_shared_key(
+                req.method.as_str(),
                 account_name,
                 account_key_b64,
                 api_version,
-                canonical_resource_path,
-            } => {
-                let http_date = format_http_date(now);
-                sign_azure_shared_key(
-                    match req.method {
-                        crate::transport::HttpMethod::Get => "GET",
-                        crate::transport::HttpMethod::Head => "HEAD",
-                    },
-                    account_name,
-                    account_key_b64,
-                    api_version,
-                    canonical_resource_path,
-                    self.target.parsed.query.as_deref(),
-                    &http_date,
-                    &req.headers,
-                )?
-            }
-        };
-        for (name, value) in extra {
-            req.headers
-                .retain(|(existing, _)| !existing.eq_ignore_ascii_case(&name));
-            req.headers.push((name, value));
+                res_path.as_ref(),
+                parsed.query.as_deref(),
+                &http_date,
+                &req.headers,
+            )?
         }
-        self.inner.execute(&req, limits)
+    };
+    for (name, value) in extra {
+        req.headers
+            .retain(|(existing, _)| !existing.eq_ignore_ascii_case(&name));
+        req.headers.push((name, value));
+    }
+    inner.execute(&req, limits)
+}
+
+impl<T: DapTransport> DapTransport for SigningTransport<T> {
+    fn execute(&self, request: &DapRequest, limits: &DapLimits) -> Result<DapResponse> {
+        execute_signed(
+            &self.inner,
+            &self.target,
+            self.clock.as_ref(),
+            request,
+            limits,
+        )
     }
 }
 
@@ -1405,5 +1460,164 @@ mod tests {
         let mismatch =
             resolve_object_store_uri("abfss://data@acct1.dfs.core.windows.net/x.nc", &az_cfg);
         assert!(matches!(mismatch, Err(Error::InvalidUrl(_))));
+    }
+
+    #[test]
+    fn signing_transport_signs_put_payload_and_subkeys() {
+        let mut s3_cfg = ObjectStoreConfig::default();
+        s3_cfg.s3.endpoint = Some("http://127.0.0.1:9000".to_string());
+        s3_cfg.s3.path_style = true;
+        let creds = S3Credentials {
+            access_key_id: "AKIDEXAMPLE".to_string(),
+            secret_access_key: "SECRETEXAMPLE".to_string(),
+            session_token: None,
+        };
+        s3_cfg.s3.credentials = Some(creds.clone());
+        let resolved = resolve_object_store_uri("s3://bucket/store.zarr", &s3_cfg).unwrap();
+
+        struct CaptureHeaders(std::sync::Mutex<Vec<(String, String)>>);
+        impl DapTransport for CaptureHeaders {
+            fn execute(&self, req: &DapRequest, _limits: &DapLimits) -> Result<DapResponse> {
+                *self.0.lock().unwrap_or_else(|e| e.into_inner()) = req.headers.clone();
+                Ok(DapResponse {
+                    status: 200,
+                    reason: "OK".to_string(),
+                    headers: vec![],
+                    body: vec![],
+                })
+            }
+        }
+        let body = b"{\"zarr_format\":3}".to_vec();
+        let sub_url = format!("{}/zarr.json", resolved.url);
+        let expected_hash = sha256_hex(&body);
+        let expected_art = compute_aws_sigv4_inner(
+            &SigV4Request {
+                method: "PUT",
+                uri: "/bucket/store.zarr/zarr.json",
+                query: "",
+                host: "127.0.0.1:9000",
+                headers: &[],
+                payload_hash: &expected_hash,
+                amz_date: "20130524T000000Z",
+                include_content_sha256_header: true,
+            },
+            &creds,
+            "us-east-1",
+            "s3",
+            true,
+        )
+        .unwrap();
+
+        let cap = Arc::new(CaptureHeaders(std::sync::Mutex::new(Vec::new())));
+        let st = SigningTransport::with_clock(cap.clone(), resolved, Arc::new(|| 1_369_353_600));
+        st.execute(
+            &DapRequest::put(sub_url, body, std::time::Duration::from_secs(1)),
+            &DapLimits::default(),
+        )
+        .unwrap();
+        let captured = cap.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(captured
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-amz-content-sha256") && v == &expected_hash));
+        assert!(captured
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("authorization")
+                && v == &expected_art.authorization));
+    }
+
+    #[test]
+    fn signing_transport_azure_subkey_container_equals_account_name() {
+        let key_b64 = "aGVsbG8td29ybGQtMzItYnl0ZS10ZXN0LWtleS0xMjM0NTY=";
+        let mut cfg = ObjectStoreConfig::default();
+        cfg.azure.account = Some("myacct".to_string());
+        cfg.azure.auth = AzureAuth::SharedKey {
+            account_name: "myacct".to_string(),
+            account_key_b64: key_b64.to_string(),
+        };
+
+        struct CaptureAuth(std::sync::Mutex<Vec<(String, String)>>);
+        impl DapTransport for CaptureAuth {
+            fn execute(&self, req: &DapRequest, _limits: &DapLimits) -> Result<DapResponse> {
+                *self.0.lock().unwrap_or_else(|e| e.into_inner()) = req.headers.clone();
+                Ok(DapResponse {
+                    status: 200,
+                    reason: "OK".to_string(),
+                    headers: vec![],
+                    body: vec![],
+                })
+            }
+        }
+
+        // Standard Azure Blob where container == account_name ("myacct").
+        let resolved = resolve_object_store_uri("az://myacct/store.zarr", &cfg).unwrap();
+        let cap = Arc::new(CaptureAuth(std::sync::Mutex::new(Vec::new())));
+        let st =
+            SigningTransport::with_clock(cap.clone(), resolved.clone(), Arc::new(|| 1_700_000_000));
+        let sub_url = format!("{}/zarr.json", resolved.url);
+        let body = b"{\"zarr_format\":3}".to_vec();
+        st.execute(
+            &DapRequest::put(sub_url, body.clone(), std::time::Duration::from_secs(1)),
+            &DapLimits::default(),
+        )
+        .unwrap();
+        let captured = cap.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let expected = sign_azure_shared_key(
+            "PUT",
+            "myacct",
+            key_b64,
+            &cfg.azure.api_version,
+            "/myacct/myacct/store.zarr/zarr.json",
+            None,
+            &format_http_date(1_700_000_000),
+            &[("Content-Length".to_string(), body.len().to_string())],
+        )
+        .unwrap();
+        let expected_auth = expected
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert!(captured
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == expected_auth));
+
+        // Azurite emulator endpoint already carrying /{account_name} must not double-prefix.
+        let mut azurite_cfg = cfg.clone();
+        azurite_cfg.azure.endpoint = Some("http://127.0.0.1:10000/myacct".to_string());
+        let az_resolved = resolve_object_store_uri("az://data/store.zarr", &azurite_cfg).unwrap();
+        let cap2 = Arc::new(CaptureAuth(std::sync::Mutex::new(Vec::new())));
+        let st2 = SigningTransport::with_clock(
+            cap2.clone(),
+            az_resolved.clone(),
+            Arc::new(|| 1_700_000_000),
+        );
+        st2.execute(
+            &DapRequest::get(
+                format!("{}/zarr.json", az_resolved.url),
+                std::time::Duration::from_secs(1),
+            ),
+            &DapLimits::default(),
+        )
+        .unwrap();
+        let captured2 = cap2.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let expected2 = sign_azure_shared_key(
+            "GET",
+            "myacct",
+            key_b64,
+            &azurite_cfg.azure.api_version,
+            "/myacct/data/store.zarr/zarr.json",
+            None,
+            &format_http_date(1_700_000_000),
+            &[],
+        )
+        .unwrap();
+        let expected_auth2 = expected2
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert!(captured2
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == expected_auth2));
     }
 }

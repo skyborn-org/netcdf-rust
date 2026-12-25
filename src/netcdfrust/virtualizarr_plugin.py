@@ -8,12 +8,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import bz2
 import glob as _glob
+import gzip
 import json
 import os
+import struct
 import threading
 import urllib.parse
 import urllib.request
+import zlib
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -547,40 +551,86 @@ class NetcdfRustVirtualiZarrParser:
         spec = self.extract_manifest_spec(url)
         uri = _to_file_or_remote_uri(spec["path"])
         manifest_arrays: dict[str, Any] = {}
-        for var_name, arr in spec["arrays"].items():
-            if arr.get("inline_data") is not None:
-                raise NotImplementedError(
-                    f"HDF5 compact inline dataset {var_name!r} is not supported in VirtualiZarr ManifestStore; "
-                    "use `to_zarr_manifest_store()` or `to_kerchunk_refs()` for inline refs"
+        readers: dict[str, _SyncRangeReader] = {}
+        try:
+            for var_name, arr in spec["arrays"].items():
+                shape_list = [int(d) for d in arr["shape"]]
+                raw_grid = [int(g) for g in arr.get("chunk_grid_shape") or ()]
+                if not shape_list:
+                    grid_shape: tuple[int, ...] = ()
+                elif raw_grid:
+                    grid_shape = tuple(raw_grid)
+                else:
+                    grid_shape = (1,) * len(shape_list)
+                entries_map: dict[str, dict[str, Any]] = {}
+                inline_data = arr.get("inline_data")
+                if inline_data is not None and not arr["entries"]:
+                    if 0 not in shape_list:
+                        raw_inline = bytes(inline_data)
+                        str_key = ".".join("0" for _ in grid_shape) if grid_shape else "0"
+                        entries_map[str_key] = {
+                            "path": _inline_data_uri(raw_inline),
+                            "offset": 0,
+                            "length": len(raw_inline),
+                        }
+                else:
+                    elem_size = int(
+                        arr.get("element_size")
+                        or _DTYPE_ITEMSIZE.get(str(arr.get("dtype_tag", "")), 1)
+                    )
+                    for coord_key, span in arr["entries"].items():
+                        str_key = ".".join(str(c) for c in coord_key) if coord_key else "0"
+                        fmask = int(span.get("filter_mask", 0))
+                        if fmask != 0:
+                            src_path = str(span.get("path") or spec["path"])
+                            normalized = _read_and_normalize_filtered_chunk(
+                                readers,
+                                src_path,
+                                source=src_path,
+                                obj_path=None,
+                                offset=int(span["offset"]),
+                                length=int(span["length"]),
+                                filter_mask=fmask,
+                                filters=arr.get("filters") or (),
+                                codecs=arr["codecs"],
+                                element_size=elem_size,
+                                config=self._config,
+                                storage_options=self._storage_options,
+                            )
+                            entries_map[str_key] = {
+                                "path": _inline_data_uri(normalized),
+                                "offset": 0,
+                                "length": len(normalized),
+                            }
+                        else:
+                            entries_map[str_key] = {
+                                "path": uri,
+                                "offset": span["offset"],
+                                "length": span["length"],
+                            }
+                cm = ChunkManifest(entries=entries_map, shape=grid_shape)
+                vz_fill = arr["fill_value"]
+                if arr["data_type"] == "S1" and isinstance(vz_fill, str):
+                    try:
+                        vz_fill = base64.b64decode(vz_fill, validate=True)[:1] or b"\x00"
+                    except Exception:
+                        vz_fill = vz_fill.encode("latin-1", errors="replace")[:1] or b"\x00"
+                raw_chunk_shape = arr.get("chunk_shape") or shape_list
+                vz_chunk_shape = (
+                    tuple(max(1, int(c)) for c in raw_chunk_shape) if shape_list else ()
                 )
-            grid_shape = tuple(arr["chunk_grid_shape"]) if arr["shape"] else ()
-            entries_map: dict[str, dict[str, Any]] = {}
-            for coord_key, span in arr["entries"].items():
-                str_key = ".".join(str(c) for c in coord_key) if coord_key else "0"
-                entries_map[str_key] = {
-                    "path": uri,
-                    "offset": span["offset"],
-                    "length": span["length"],
-                }
-            cm = ChunkManifest(entries=entries_map, shape=grid_shape)
-            vz_fill = arr["fill_value"]
-            if arr["data_type"] == "S1" and isinstance(vz_fill, str):
-                try:
-                    vz_fill = base64.b64decode(vz_fill, validate=True)[:1] or b"\x00"
-                except Exception:
-                    vz_fill = vz_fill.encode("latin-1", errors="replace")[:1] or b"\x00"
-            vz_chunk_shape = (
-                tuple(max(1, int(c)) for c in arr["chunk_shape"]) if arr["shape"] else ()
-            )
-            meta = create_v3_array_metadata(
-                shape=tuple(arr["shape"]),
-                data_type=np.dtype(arr["data_type"]),
-                chunk_shape=vz_chunk_shape,
-                fill_value=vz_fill,
-                codecs=arr["codecs"],
-                dimension_names=tuple(arr["dimension_names"]),
-            )
-            manifest_arrays[var_name] = ManifestArray(metadata=meta, chunkmanifest=cm)
+                meta = create_v3_array_metadata(
+                    shape=tuple(shape_list),
+                    data_type=np.dtype(arr["data_type"]),
+                    chunk_shape=vz_chunk_shape,
+                    fill_value=vz_fill,
+                    codecs=arr["codecs"],
+                    dimension_names=tuple(arr["dimension_names"]),
+                )
+                manifest_arrays[var_name] = ManifestArray(metadata=meta, chunkmanifest=cm)
+        finally:
+            for reader in readers.values():
+                reader.close()
         group = ManifestGroup(arrays=manifest_arrays)
         if registry is not None:
             return ManifestStore(group=group, registry=registry)
@@ -599,6 +649,275 @@ def _zarr_v3_dtype_and_fill(arr: Mapping[str, Any]) -> tuple[Any, Any]:
             encoded = base64.b64encode(b"\x00").decode("ascii")
         return {"name": "null_terminated_bytes", "configuration": {"length_bytes": 1}}, encoded
     return dtype_str, fill_val
+
+
+def _fletcher32_checksum(data: bytes) -> int:
+    """Compute HDF5 Fletcher-32 checksum over big-endian 16-bit halfwords."""
+    padded = data if len(data) % 2 == 0 else data + b"\x00"
+    n_words = len(padded) // 2
+    sum1 = 0
+    sum2 = 0
+    for off in range(0, n_words, 360):
+        chunk = padded[off * 2 : min(n_words, off + 360) * 2]
+        words = struct.unpack(f">{len(chunk) // 2}H", chunk)
+        for w in words:
+            sum1 += w
+            sum2 += sum1
+        sum1 = (sum1 & 0xFFFF) + (sum1 >> 16)
+        sum2 = (sum2 & 0xFFFF) + (sum2 >> 16)
+    sum1 = (sum1 & 0xFFFF) + (sum1 >> 16)
+    sum2 = (sum2 & 0xFFFF) + (sum2 >> 16)
+    return ((sum2 & 0xFFFF) << 16) | (sum1 & 0xFFFF)
+
+
+def _shuffle_bytes(data: bytes, elementsize: int) -> bytes:
+    if elementsize <= 1 or len(data) < elementsize:
+        return data
+    count = len(data) // elementsize
+    body_len = count * elementsize
+    out = bytearray(body_len)
+    for i in range(elementsize):
+        out[i * count : (i + 1) * count] = data[i:body_len:elementsize]
+    if body_len < len(data):
+        out.extend(data[body_len:])
+    return bytes(out)
+
+
+def _unshuffle_bytes(data: bytes, elementsize: int) -> bytes:
+    if elementsize <= 1 or len(data) < elementsize:
+        return data
+    count = len(data) // elementsize
+    body_len = count * elementsize
+    out = bytearray(body_len)
+    for i in range(elementsize):
+        out[i::elementsize] = data[i * count : (i + 1) * count]
+    if body_len < len(data):
+        out.extend(data[body_len:])
+    return bytes(out)
+
+
+def _filters_from_zarr_v3_codecs(
+    codecs: Sequence[Mapping[str, Any]],
+    element_size: int,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for codec in codecs:
+        name = str(codec.get("name", ""))
+        cfg = codec.get("configuration") or {}
+        if name == "bytes":
+            continue
+        if name == "numcodecs.shuffle":
+            out.append({"id": 2, "name": "shuffle", "client_data": [int(cfg.get("elementsize", element_size))]})
+        elif name == "numcodecs.zlib":
+            out.append({"id": 1, "name": "deflate", "client_data": [int(cfg.get("level", 6))]})
+        elif name == "gzip":
+            out.append({"id": 0, "name": "gzip", "client_data": [int(cfg.get("level", 5))]})
+        elif name == "numcodecs.fletcher32":
+            out.append({"id": 3, "name": "fletcher32", "client_data": []})
+        elif name == "numcodecs.bz2":
+            out.append({"id": 307, "name": "bz2", "client_data": [int(cfg.get("level", 5))]})
+        elif name == "zstd":
+            out.append({"id": 32015, "name": "zstd", "client_data": [int(cfg.get("level", 3))]})
+        elif name == "numcodecs.lz4":
+            out.append({"id": 32004, "name": "lz4", "client_data": [int(cfg.get("acceleration", 1))]})
+        elif name == "blosc":
+            out.append({"id": 32001, "name": "blosc", "client_data": []})
+        else:
+            out.append({"id": 0, "name": name, "client_data": []})
+    return out
+
+
+def _apply_hdf5_filter_decode(
+    data: bytes,
+    filt: Mapping[str, Any],
+    element_size: int,
+) -> bytes:
+    fid = int(filt.get("id", 0))
+    name = str(filt.get("name") or "").strip().lower()
+    cd = [int(x) for x in (filt.get("client_data") or ())]
+    if fid == 1 or name in ("deflate", "zlib"):
+        return zlib.decompress(data)
+    if name == "gzip":
+        return gzip.decompress(data)
+    if fid == 2 or name == "shuffle":
+        elem = cd[0] if cd and cd[0] > 0 else max(1, element_size)
+        return _unshuffle_bytes(data, elem)
+    if fid == 3 or name == "fletcher32":
+        if len(data) < 4:
+            raise ValueError("chunk payload too short for Fletcher-32 checksum")
+        payload = data[:-4]
+        stored = int.from_bytes(data[-4:], "little")
+        computed = _fletcher32_checksum(payload)
+        legacy = ((computed & 0x00FF00FF) << 8) | ((computed & 0xFF00FF00) >> 8)
+        if stored != computed and stored != legacy:
+            raise ValueError(
+                f"Fletcher-32 checksum mismatch on filtered chunk: stored=0x{stored:08x}, computed=0x{computed:08x}"
+            )
+        return payload
+    if fid == 307 or name == "bz2":
+        return bz2.decompress(data)
+    if fid == 32015 or name == "zstd":
+        import numcodecs  # type: ignore[import-not-found,unused-ignore]
+
+        return bytes(numcodecs.Zstd().decode(data))
+    if fid == 32004 or name == "lz4":
+        return _decode_hdf5_lz4(data)
+    if fid == 32001 or name == "blosc":
+        import numcodecs  # type: ignore[import-not-found,unused-ignore]
+
+        return bytes(numcodecs.Blosc().decode(data))
+    raise ValueError(f"Unsupported HDF5 filter id={fid} ({name!r}) during filter_mask normalization")
+
+
+def _decode_hdf5_lz4(data: bytes) -> bytes:
+    """Decode HDF5 ``H5Z-lz4`` (filter ID 32004) big-endian framed block stream."""
+    if len(data) < 8:
+        raise ValueError("HDF5 LZ4 payload too short for 8-byte header")
+    orig_size = int.from_bytes(data[:8], "big")
+    max_expansion = max(len(data) * 256, 64 * 1024)
+    if orig_size > max_expansion:
+        raise ValueError(
+            f"HDF5 LZ4 declared output size {orig_size} exceeds safe bound {max_expansion}"
+        )
+    out = bytearray()
+    pos = 8
+    lz4_codec: Any = None
+    while pos < len(data) and len(out) < orig_size:
+        if pos + 8 > len(data):
+            raise ValueError("HDF5 LZ4 truncated block header")
+        orig_block_size = int.from_bytes(data[pos : pos + 4], "big")
+        comp_size = int.from_bytes(data[pos + 4 : pos + 8], "big")
+        pos += 8
+        if orig_block_size == 0 and comp_size == 0:
+            raise ValueError("HDF5 LZ4 empty block makes no progress")
+        if len(out) + orig_block_size > orig_size:
+            raise ValueError("HDF5 LZ4 block output exceeds declared size")
+        if pos + comp_size > len(data):
+            raise ValueError("HDF5 LZ4 truncated block payload")
+        block = data[pos : pos + comp_size]
+        pos += comp_size
+        if comp_size == orig_block_size:
+            out.extend(block)
+        else:
+            if lz4_codec is None:
+                import numcodecs  # type: ignore[import-not-found,unused-ignore]
+
+                lz4_codec = numcodecs.LZ4()
+            decoded = bytes(lz4_codec.decode(orig_block_size.to_bytes(4, "little") + block))
+            if len(decoded) != orig_block_size:
+                raise ValueError(
+                    f"HDF5 LZ4 block decoded {len(decoded)} bytes, expected {orig_block_size}"
+                )
+            out.extend(decoded)
+    if len(out) != orig_size:
+        raise ValueError(f"HDF5 LZ4 decoded {len(out)} bytes, header declares {orig_size}")
+    return bytes(out)
+
+
+def _read_and_normalize_filtered_chunk(
+    readers: dict[str, _SyncRangeReader],
+    reader_key: str,
+    *,
+    source: Any,
+    obj_path: str | None,
+    offset: int,
+    length: int,
+    filter_mask: int,
+    filters: Sequence[Mapping[str, Any]],
+    codecs: Sequence[Mapping[str, Any]],
+    element_size: int,
+    config: Any,
+    storage_options: Mapping[str, Any] | None,
+) -> bytes:
+    reader = readers.get(reader_key)
+    if reader is None:
+        reader = _SyncRangeReader(
+            source,
+            obj_path=obj_path,
+            config=config,
+            storage_options=storage_options,
+        )
+        readers[reader_key] = reader
+    raw_chunk = reader.read_range(offset, length)
+    return _normalize_filtered_chunk_bytes(
+        raw_chunk,
+        filter_mask=filter_mask,
+        filters=filters,
+        codecs=codecs,
+        element_size=element_size,
+    )
+
+
+def _apply_zarr_v3_codec_encode(
+    data: bytes,
+    codec: Mapping[str, Any],
+    element_size: int,
+) -> bytes:
+    name = str(codec.get("name", ""))
+    cfg = codec.get("configuration") or {}
+    if name == "bytes":
+        return data
+    if name == "numcodecs.shuffle":
+        elem = int(cfg.get("elementsize") or max(1, element_size))
+        return _shuffle_bytes(data, elem)
+    if name == "numcodecs.zlib":
+        return zlib.compress(data, int(cfg.get("level", 6)))
+    if name == "gzip":
+        return gzip.compress(data, compresslevel=int(cfg.get("level", 5)))
+    if name == "numcodecs.fletcher32":
+        return data + _fletcher32_checksum(data).to_bytes(4, "little")
+    if name == "numcodecs.bz2":
+        return bz2.compress(data, compresslevel=int(cfg.get("level", 5)))
+    if name == "zstd":
+        import numcodecs  # type: ignore[import-not-found,unused-ignore]
+
+        return bytes(numcodecs.Zstd(level=int(cfg.get("level", 3))).encode(data))
+    if name == "numcodecs.lz4":
+        import numcodecs  # type: ignore[import-not-found,unused-ignore]
+
+        return bytes(numcodecs.LZ4(acceleration=int(cfg.get("acceleration", 1))).encode(data))
+    if name == "blosc":
+        import numcodecs  # type: ignore[import-not-found,unused-ignore]
+
+        sh_map = {"noshuffle": 0, "shuffle": 1, "bitshuffle": 2}
+        sh = sh_map.get(str(cfg.get("shuffle", "shuffle")), 1)
+        return bytes(
+            numcodecs.Blosc(
+                cname=str(cfg.get("cname", "blosclz")),
+                clevel=int(cfg.get("clevel", 5)),
+                shuffle=sh,
+                blocksize=int(cfg.get("blocksize", 0)),
+            ).encode(data)
+        )
+    raise ValueError(f"Unsupported Zarr v3 codec {name!r} during filter_mask normalization")
+
+
+def _normalize_filtered_chunk_bytes(
+    raw: bytes,
+    *,
+    filter_mask: int,
+    filters: Sequence[Mapping[str, Any]],
+    codecs: Sequence[Mapping[str, Any]],
+    element_size: int,
+) -> bytes:
+    """Normalize an HDF5 chunk with ``filter_mask != 0`` to match the array's Zarr v3 codecs."""
+    if filter_mask == 0:
+        return raw
+    eff_filters = list(filters) if filters else _filters_from_zarr_v3_codecs(codecs, element_size)
+    buf = raw
+    for idx in range(len(eff_filters) - 1, -1, -1):
+        if (filter_mask >> idx) & 1:
+            continue
+        buf = _apply_hdf5_filter_decode(buf, eff_filters[idx], element_size)
+    for codec in codecs:
+        if str(codec.get("name", "")) == "bytes":
+            continue
+        buf = _apply_zarr_v3_codec_encode(buf, codec, element_size)
+    return buf
+
+
+def _inline_data_uri(payload: bytes) -> str:
+    return "data:application/octet-stream;base64," + base64.b64encode(payload).decode("ascii")
 
 
 def _build_zarr_v3_metadata_map(
@@ -668,7 +987,11 @@ def _build_zarr_v3_metadata_map(
 
         inline_data = arr.get("inline_data")
         if inline_data is not None:
-            chunk_key = f"{full_var}/c" if not shape else f"{full_var}/c/{'/'.join('0' for _ in shape)}"
+            if 0 in shape:
+                continue
+            chunk_key = (
+                f"{full_var}/c" if not shape else f"{full_var}/c/{'/'.join('0' for _ in shape)}"
+            )
             chunk_table[chunk_key] = {
                 "inline_data": bytes(inline_data),
                 "expected_bytes": expected_chunk_bytes,
@@ -683,15 +1006,21 @@ def _build_zarr_v3_metadata_map(
                 if not coord_key
                 else f"{full_var}/c/{'/'.join(str(int(c)) for c in coord_key)}"
             )
-            chunk_table[chunk_key] = {
+            fmask = int(span.get("filter_mask", 0))
+            entry_rec: dict[str, Any] = {
                 "path": span["path"],
                 "offset": int(span["offset"]),
                 "length": int(span["length"]),
-                "filter_mask": int(span.get("filter_mask", 0)),
+                "filter_mask": fmask,
                 "expected_bytes": expected_chunk_bytes,
                 "is_uncompressed": is_uncompressed,
                 "var_name": full_var,
             }
+            if fmask != 0:
+                entry_rec["filters"] = list(arr.get("filters") or ())
+                entry_rec["codecs"] = codecs
+                entry_rec["element_size"] = int(arr.get("element_size") or 1)
+            chunk_table[chunk_key] = entry_rec
 
     return meta_files, chunk_table
 
@@ -725,11 +1054,7 @@ class _SyncRangeReader:
             RemoteRangeConfig,
             _is_fsspec_fs,
             _is_obstore_sync,
-            _prepare_http_storage_options,
-            _resolve_fsspec_fs_and_path,
-            _resolve_object_store_or_fsspec,
-            _UrllibRangeSource,
-            _url_scheme,
+            _resolve_remote_url_backend,
             is_range_reader_obj,
             is_remote_url,
         )
@@ -737,30 +1062,15 @@ class _SyncRangeReader:
         src = self._source
         if isinstance(src, str) and is_remote_url(src):
             cfg = self._config or RemoteRangeConfig()
-            scheme = _url_scheme(src)
-            if scheme in ("http", "https"):
-                eff_cfg, extra_opts = _prepare_http_storage_options(cfg, self._storage_options)
-                if extra_opts is None:
-                    self._backend = "urllib"
-                    self._urllib_src = _UrllibRangeSource(src, eff_cfg)
-                    return
-                fs_opts = dict(extra_opts)
-                if eff_cfg.headers:
-                    fs_opts.setdefault("headers", dict(eff_cfg.headers))
-                fs_pair = _resolve_fsspec_fs_and_path(src, fs_opts)
-                if fs_pair is None:
-                    raise ImportError(
-                        f"HTTP(S) storage_options keys {sorted(extra_opts)!r} require 'fsspec' to be installed."
-                    )
-                self._backend = "fsspec"
-                self._store_obj, self._store_path = fs_pair
-                return
-            backend, store_obj, obj_path = _resolve_object_store_or_fsspec(
-                src, self._storage_options, scheme
+            backend, store_obj, obj_path = _resolve_remote_url_backend(
+                src, cfg, self._storage_options
             )
             self._backend = backend
-            self._store_obj = store_obj
-            self._store_path = obj_path
+            if backend == "urllib":
+                self._urllib_src = store_obj
+            else:
+                self._store_obj = store_obj
+                self._store_path = obj_path
             return
 
         if _is_obstore_sync(src):
@@ -955,13 +1265,17 @@ def _build_zarr_store_class() -> type[Any]:
             if inline_data is not None:
                 raw = bytes(inline_data)
             else:
-                if int(entry.get("filter_mask", 0)) != 0:
-                    raise NotImplementedError(
-                        f"Chunk on variable {entry.get('var_name')!r} has non-zero HDF5 filter_mask="
-                        f"{entry['filter_mask']} (per-chunk skipped filter cannot be decoded verbatim via Zarr v3)"
-                    )
                 reader = self._readers[str(entry["path"])]
                 raw = reader.read_range(int(entry["offset"]), int(entry["length"]))
+                fmask = int(entry.get("filter_mask", 0))
+                if fmask != 0:
+                    raw = _normalize_filtered_chunk_bytes(
+                        raw,
+                        filter_mask=fmask,
+                        filters=entry.get("filters") or (),
+                        codecs=entry.get("codecs") or (),
+                        element_size=int(entry.get("element_size") or 1),
+                    )
             expected_bytes = int(entry.get("expected_bytes") or 0)
             if entry.get("is_uncompressed") and expected_bytes > len(raw):
                 raw = raw.ljust(expected_bytes, b"\x00")
@@ -1207,6 +1521,8 @@ def _write_spec_to_icechunk_session(
     spec: Mapping[str, Any],
     *,
     group: str | None = None,
+    config: Any = None,
+    storage_options: Mapping[str, Any] | None = None,
 ) -> None:
     store = session.store
     for var_name, arr in spec["arrays"].items():
@@ -1216,37 +1532,60 @@ def _write_spec_to_icechunk_session(
     for key, payload in meta_files.items():
         store.set(key, payload)
 
-    uri_by_label = {str(s["label"]): str(s["uri"]) for s in spec.get("sources") or ()}
+    src_by_label = {str(s["label"]): s for s in spec.get("sources") or ()}
+    uri_by_label = {lbl: str(s["uri"]) for lbl, s in src_by_label.items()}
     virtual_specs: list[Any] = []
     has_spec_cls = hasattr(icechunk_mod, "VirtualChunkSpec")
     has_batch_set = hasattr(store, "set_virtual_refs")
+    readers: dict[str, _SyncRangeReader] = {}
 
-    for chunk_key, entry in chunk_table.items():
-        inline_data = entry.get("inline_data")
-        if inline_data is not None:
-            store.set(chunk_key, inline_data)
-            continue
-        if int(entry.get("filter_mask", 0)) != 0:
-            raise NotImplementedError(
-                f"Chunk on variable {entry.get('var_name')!r} has non-zero HDF5 filter_mask="
-                f"{entry['filter_mask']} (cannot commit skipped-filter chunk to Icechunk)"
-            )
-        location = uri_by_label.get(str(entry["path"]), _to_file_or_remote_uri(str(entry["path"])))
-        offset = int(entry["offset"])
-        length = int(entry["length"])
-        if has_batch_set and has_spec_cls:
-            virtual_specs.append(
-                icechunk_mod.VirtualChunkSpec(
-                    index=chunk_key,
-                    location=location,
-                    offset=offset,
-                    length=length,
+    try:
+        for chunk_key, entry in chunk_table.items():
+            inline_data = entry.get("inline_data")
+            if inline_data is not None:
+                store.set(chunk_key, inline_data)
+                continue
+            fmask = int(entry.get("filter_mask", 0))
+            if fmask != 0:
+                label = str(entry["path"])
+                src_rec = src_by_label.get(label)
+                normalized = _read_and_normalize_filtered_chunk(
+                    readers,
+                    label,
+                    source=src_rec["source"] if src_rec is not None else label,
+                    obj_path=src_rec.get("obj_path") if src_rec is not None else None,
+                    offset=int(entry["offset"]),
+                    length=int(entry["length"]),
+                    filter_mask=fmask,
+                    filters=entry.get("filters") or (),
+                    codecs=entry.get("codecs") or (),
+                    element_size=int(entry.get("element_size") or 1),
+                    config=config,
+                    storage_options=storage_options,
                 )
-            )
-        elif hasattr(store, "set_virtual_ref"):
-            store.set_virtual_ref(chunk_key, location, offset=offset, length=length)
-        else:
-            raise AttributeError("Icechunk session store exposes neither `set_virtual_ref` nor `set_virtual_refs`")
+                store.set(chunk_key, normalized)
+                continue
+            location = uri_by_label.get(str(entry["path"]), _to_file_or_remote_uri(str(entry["path"])))
+            offset = int(entry["offset"])
+            length = int(entry["length"])
+            if has_batch_set and has_spec_cls:
+                virtual_specs.append(
+                    icechunk_mod.VirtualChunkSpec(
+                        index=chunk_key,
+                        location=location,
+                        offset=offset,
+                        length=length,
+                    )
+                )
+            elif hasattr(store, "set_virtual_ref"):
+                store.set_virtual_ref(chunk_key, location, offset=offset, length=length)
+            else:
+                raise AttributeError(
+                    "Icechunk session store exposes neither `set_virtual_ref` nor `set_virtual_refs`"
+                )
+    finally:
+        for reader in readers.values():
+            reader.close()
 
     if virtual_specs:
         store.set_virtual_refs(virtual_specs)
@@ -1335,7 +1674,14 @@ def commit_to_icechunk(
     else:
         session = repo_or_session
 
-    _write_spec_to_icechunk_session(icechunk_mod, session, spec, group=group)
+    _write_spec_to_icechunk_session(
+        icechunk_mod,
+        session,
+        spec,
+        group=group,
+        config=config,
+        storage_options=storage_options,
+    )
     return session.commit(message)
 
 

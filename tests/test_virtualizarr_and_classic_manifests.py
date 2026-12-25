@@ -104,14 +104,17 @@ def test_virtualizarr_parser_spec_and_parallel_scan(tmp_path: Path) -> None:
             parser(paths[0])
 
 
-def test_zarr_v3_bytes1_fill_and_compact_rejection(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_zarr_v3_bytes1_fill_and_compact_inline_materialization(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import base64
     import sys
     import types
     from netcdfrust.virtualizarr_plugin import _decode_fill_value_v3
 
     assert _decode_fill_value_v3({"dtype": "S1", "fill_value": None, "byte_order": None}) == b"\x00"
 
-    # Provide minimal virtualizarr stub to verify compact inline_data rejection and 0-D grid_shape.
+    # Provide minimal virtualizarr stub to verify compact inline_data materialization and 0-D grid_shape.
     vz_mod = types.ModuleType("virtualizarr")
     manifests_mod = types.ModuleType("virtualizarr.manifests")
     utils_mod = types.ModuleType("virtualizarr.manifests.utils")
@@ -121,6 +124,7 @@ def test_zarr_v3_bytes1_fill_and_compact_rejection(monkeypatch: pytest.MonkeyPat
     class _ChunkManifest:
         def __init__(self, entries: object, shape: object) -> None:
             captured["grid_shape"] = shape
+            captured["entries"] = entries
             self.entries = entries
             self.shape = shape
 
@@ -151,6 +155,7 @@ def test_zarr_v3_bytes1_fill_and_compact_rejection(monkeypatch: pytest.MonkeyPat
     monkeypatch.setitem(sys.modules, "virtualizarr.manifests.utils", utils_mod)
 
     parser = ncr.NetcdfRustVirtualiZarrParser()
+    compact_payload = np.array([1.5], dtype="<f4").tobytes()
     monkeypatch.setattr(
         parser,
         "extract_manifest_spec",
@@ -166,13 +171,19 @@ def test_zarr_v3_bytes1_fill_and_compact_rejection(monkeypatch: pytest.MonkeyPat
                     "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
                     "dimension_names": [],
                     "entries": {},
-                    "inline_data": b"\x00\x00\x00\x00",
+                    "inline_data": compact_payload,
                 }
             },
         },
     )
-    with pytest.raises(NotImplementedError, match="compact inline dataset"):
-        parser(tmp_path / "compact.nc")
+    store = parser(tmp_path / "compact.nc")
+    c_entries = store.group.arrays["c"].chunkmanifest.entries
+    assert "0" in c_entries
+    assert c_entries["0"]["offset"] == 0
+    assert c_entries["0"]["length"] == len(compact_payload)
+    prefix = "data:application/octet-stream;base64,"
+    assert c_entries["0"]["path"].startswith(prefix)
+    assert base64.b64decode(c_entries["0"]["path"][len(prefix) :]) == compact_payload
 
     monkeypatch.setattr(
         parser,

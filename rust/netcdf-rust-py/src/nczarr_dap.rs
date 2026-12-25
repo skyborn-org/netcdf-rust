@@ -11,6 +11,9 @@ use std::time::Duration;
 use crate::ffi_detach::{detach_scoped, detach_serial};
 
 use netcdf_core::{NcAttrValue, NcAttribute, NcGroup, NcSliceInfo, NcSliceInfoElem, NcType};
+use netcdf_reader::netcdf_dap::signing::{
+    is_object_store_uri, resolve_object_store_uri, ObjectStoreConfig, SigningTransport,
+};
 use netcdf_reader::netcdf_dap::{
     self, parse_content_length_value, parse_content_range_header, ChecksumMode, DapArray,
     DapClientOptions, DapData, DapDataset, DapLimits, DapRequest, DapTransport, DapVarKind,
@@ -22,7 +25,6 @@ use netcdf_reader::netcdf_nczarr::{
     ObjectStoreAdapter, OpenOptions, ShardingConfig, StoreKind, VariableSpec, WriteOptions,
     ZarrDType, ZarrFormat, ZarrStore, ZipCompression, ZipStore, ZipStoreWriter,
 };
-use numpy::IntoPyArray;
 use pyo3::exceptions::{PyFileNotFoundError, PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
@@ -401,6 +403,9 @@ fn codec_spec_to_py<'py>(py: Python<'py>, spec: &CodecSpec) -> PyResult<Py<PyDic
             d.set_item("name", "bytes")?;
             d.set_item("endian", endian.as_v3_str())?;
         }
+        CodecSpec::VLenUtf8 => {
+            d.set_item("name", "vlen-utf8")?;
+        }
         CodecSpec::Transpose { order } => {
             d.set_item("name", "transpose")?;
             d.set_item("order", order)?;
@@ -510,6 +515,7 @@ fn parse_codec_dict(d: &Bound<'_, PyDict>) -> PyResult<CodecSpec> {
         }
         "fletcher32" => Ok(CodecSpec::Fletcher32),
         "crc32c" => Ok(CodecSpec::Crc32c),
+        "vlen-utf8" => Ok(CodecSpec::VLenUtf8),
         "bytes" => {
             let endian_raw = d
                 .get_item("endian")?
@@ -907,15 +913,26 @@ fn format_http_key_url(base_url: &str, key: &str) -> String {
         Some((b, q)) => (b, Some(q)),
         None => (without_frag, None),
     };
-    let joined = format!(
-        "{}/{}",
-        base.trim_end_matches('/'),
-        key.trim_start_matches('/')
-    );
+    let trimmed_key = key.trim_start_matches('/');
+    let joined = if trimmed_key.is_empty() {
+        base.trim_end_matches('/').to_string()
+    } else {
+        let encoded = netcdf_dap::signing::encode_uri_path(trimmed_key);
+        format!(
+            "{}/{}",
+            base.trim_end_matches('/'),
+            encoded.trim_start_matches('/')
+        )
+    };
     match query {
         Some(q) if !q.is_empty() => format!("{joined}?{q}"),
         _ => joined,
     }
+}
+
+fn is_remote_zarr_store(kind: StoreKind, scheme: &str) -> bool {
+    matches!(kind, StoreKind::Http | StoreKind::S3)
+        || (kind == StoreKind::Bytes && matches!(scheme, "http" | "https"))
 }
 
 fn is_zarr_metadata_key(key: &str) -> bool {
@@ -1030,14 +1047,16 @@ fn validate_http_206_range(
     Ok(())
 }
 
-/// Read-only HTTP/1.1 `ObjectStoreAdapter` delegating to `netcdf_dap::StdHttpTransport`
-/// (strictly direct-only; zero proxy reading; supports byte-range Zarr v3 sharding).
+/// Direct-only HTTP/1.1 / signed object-store `ObjectStoreAdapter` delegating to
+/// `netcdf_dap::DapTransport` + `netcdf_dap::signing` (supports byte-range Zarr v3
+/// sharding reads and optional remote PUT/DELETE writes).
 struct HttpZarrAdapter {
     base_url: String,
-    transport: StdHttpTransport,
+    transport: Arc<dyn DapTransport>,
     timeout: Duration,
     chunk_limits: DapLimits,
     metadata_limits: DapLimits,
+    writable: bool,
 }
 
 impl HttpZarrAdapter {
@@ -1141,17 +1160,90 @@ impl ObjectStoreAdapter for HttpZarrAdapter {
         Ok(Some(resp.body))
     }
 
-    fn put(&self, key: &str, _value: &[u8]) -> netcdf_nczarr::Result<()> {
-        Err(netcdf_nczarr::Error::ReadOnlyStore(key.to_string()))
+    fn put(&self, key: &str, value: &[u8]) -> netcdf_nczarr::Result<()> {
+        if !self.writable {
+            return Err(netcdf_nczarr::Error::ReadOnlyStore(key.to_string()));
+        }
+        let req = DapRequest::put(self.key_url(key), value.to_vec(), self.timeout);
+        let resp = self
+            .transport
+            .execute(&req, self.limits_for_key(key))
+            .map_err(|e| netcdf_nczarr::Error::Io(std::io::Error::other(e.to_string())))?;
+        if !resp.is_success() {
+            return Err(netcdf_nczarr::Error::Io(std::io::Error::other(format!(
+                "HTTP {} {} for PUT '{}'",
+                resp.status, resp.reason, key
+            ))));
+        }
+        Ok(())
     }
 
     fn delete(&self, key: &str) -> netcdf_nczarr::Result<()> {
-        Err(netcdf_nczarr::Error::ReadOnlyStore(key.to_string()))
+        if !self.writable {
+            return Err(netcdf_nczarr::Error::ReadOnlyStore(key.to_string()));
+        }
+        let req = DapRequest::delete(self.key_url(key), self.timeout);
+        let resp = self
+            .transport
+            .execute(&req, &self.metadata_limits)
+            .map_err(|e| netcdf_nczarr::Error::Io(std::io::Error::other(e.to_string())))?;
+        if resp.is_success() || resp.status == 404 {
+            return Ok(());
+        }
+        Err(netcdf_nczarr::Error::Io(std::io::Error::other(format!(
+            "HTTP {} {} for DELETE '{}'",
+            resp.status, resp.reason, key
+        ))))
     }
 
     fn list_prefix(&self, _prefix: &str) -> netcdf_nczarr::Result<Vec<String>> {
         Ok(Vec::new())
     }
+
+    fn supports_write(&self) -> bool {
+        self.writable
+    }
+}
+
+fn build_remote_zarr_store(
+    target: &str,
+    timeout: Duration,
+    chunk_limits: DapLimits,
+    metadata_limits: DapLimits,
+    writable: bool,
+    mut http_cfg: HttpClientConfig,
+    obj_cfg: &ObjectStoreConfig,
+) -> netcdf_nczarr::Result<Arc<dyn ZarrStore>> {
+    http_cfg.read_timeout = timeout;
+    http_cfg.connect_timeout = timeout.min(Duration::from_secs(10));
+    let (base_url, transport): (String, Arc<dyn DapTransport>) = if is_object_store_uri(target) {
+        let resolved = resolve_object_store_uri(target, obj_cfg)
+            .map_err(|e| netcdf_nczarr::Error::InvalidUri(e.to_string()))?;
+        if resolved.parsed.scheme == "https" && http_cfg.tls_connector.is_none() {
+            return Err(netcdf_nczarr::Error::InvalidUri(format!(
+                "object-store URI '{target}' resolved to https:// which requires a configured TlsConnector"
+            )));
+        }
+        let http = StdHttpTransport::new(http_cfg);
+        (
+            resolved.url.clone(),
+            Arc::new(SigningTransport::new(http, resolved)),
+        )
+    } else {
+        (
+            target.to_string(),
+            Arc::new(StdHttpTransport::new(http_cfg)),
+        )
+    };
+    let adapter = HttpZarrAdapter {
+        base_url,
+        transport,
+        timeout,
+        chunk_limits,
+        metadata_limits,
+        writable,
+    };
+    Ok(Arc::new(ObjectStore::new(adapter)))
 }
 
 fn build_http_zarr_limits(
@@ -1249,6 +1341,7 @@ fn nczarr_codecs_to_filters<'py>(
                 )?)?;
             }
             CodecSpec::Bytes { .. }
+            | CodecSpec::VLenUtf8
             | CodecSpec::Lz4 { .. }
             | CodecSpec::Transpose { .. }
             | CodecSpec::Crc32c
@@ -1347,6 +1440,31 @@ impl NczarrDatasetHandle {
         Ok(items)
     }
 
+    fn finish_payload<'py>(
+        py: Python<'py>,
+        payload: ZarrReadPayload,
+        dtype: &ZarrDType,
+        out_shape: &[usize],
+    ) -> PyResult<Py<PyAny>> {
+        match payload {
+            ZarrReadPayload::Strings(vals) => Self::finish_strings(py, vals, out_shape),
+            ZarrReadPayload::Bytes(raw) => Self::finish_bytes(py, raw, dtype, out_shape),
+        }
+    }
+
+    fn finish_strings<'py>(
+        py: Python<'py>,
+        vals: Vec<String>,
+        out_shape: &[usize],
+    ) -> PyResult<Py<PyAny>> {
+        if out_shape.contains(&0) {
+            return empty_object_array_py(py, out_shape);
+        }
+        let arr = ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(out_shape), vals)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        array_to_object_py(py, &arr, |s| Ok(s.into_pyobject(py)?.into_any().unbind()))
+    }
+
     fn finish_bytes<'py>(
         py: Python<'py>,
         raw: Vec<u8>,
@@ -1355,9 +1473,7 @@ impl NczarrDatasetHandle {
     ) -> PyResult<Py<PyAny>> {
         let descr = zarr_dtype_numpy_descr(dtype);
         if descr == "object" {
-            return Err(UnsupportedEncodingError::new_err(
-                "variable-length string chunk decoding is not supported yet",
-            ));
+            return empty_object_array_py(py, out_shape);
         }
         bytes_to_numpy_array(
             py,
@@ -1382,6 +1498,7 @@ impl NczarrDatasetHandle {
         num_threads=None,
         timeout_s=30.0,
         security=None,
+        storage_options=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
@@ -1398,10 +1515,15 @@ impl NczarrDatasetHandle {
         num_threads: Option<usize>,
         timeout_s: f64,
         security: Option<&Bound<'_, PyAny>>,
+        storage_options: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let checked_threads = validate_num_threads(num_threads)?;
         let timeout = validate_duration("timeout_s", timeout_s, false)?;
         let parsed_security = crate::security::parse_security_arg(security)?;
+        let parsed_remote =
+            crate::remote::parse_http_and_object_store_config(None, storage_options)?;
+        let http_range_cfg = parsed_remote.http;
+        let obj_cfg = parsed_remote.object_store;
         let (eff_chunk, eff_meta, eff_zip_entry) = crate::security::merge_nczarr_limits(
             parsed_security,
             max_chunk_bytes,
@@ -1410,11 +1532,14 @@ impl NczarrDatasetHandle {
         );
         let limits = build_codec_limits(eff_chunk, eff_meta, eff_zip_entry, max_zip_entries);
         let parsed = parse_nczarr_uri(uri).map_err(nczarr_err_to_py)?;
-        let is_http_backend = parsed.store_kind == StoreKind::Http
-            || (matches!(parsed.scheme.as_str(), "http" | "https")
-                && parsed.store_kind == StoreKind::Bytes);
-        let (storage_kind, fs_kind) = if is_http_backend {
-            ("http", "remote")
+        let is_remote_backend = is_remote_zarr_store(parsed.store_kind, parsed.scheme.as_str());
+        let (storage_kind, fs_kind) = if is_remote_backend {
+            let sk = if parsed.store_kind == StoreKind::S3 {
+                "s3"
+            } else {
+                "http"
+            };
+            (sk, "remote")
         } else {
             match parsed.store_kind {
                 StoreKind::File => ("directory", "local"),
@@ -1434,18 +1559,16 @@ impl NczarrDatasetHandle {
         };
         let (chunk_limits, metadata_limits) = build_http_zarr_limits(eff_chunk, eff_meta);
         let ds = detach_serial(py, move || {
-            if is_http_backend {
-                let mut http_cfg = HttpClientConfig::default();
-                http_cfg.read_timeout = timeout;
-                http_cfg.connect_timeout = timeout.min(Duration::from_secs(10));
-                let adapter = HttpZarrAdapter {
-                    base_url: target_owned,
-                    transport: StdHttpTransport::new(http_cfg),
+            if is_remote_backend {
+                let store = build_remote_zarr_store(
+                    &target_owned,
                     timeout,
                     chunk_limits,
                     metadata_limits,
-                };
-                let store: Arc<dyn ZarrStore> = Arc::new(ObjectStore::new(adapter));
+                    false,
+                    http_range_cfg.http,
+                    &obj_cfg,
+                )?;
                 NczarrDataset::open(store, opts)
             } else {
                 NczarrDataset::open_uri(&uri_owned, opts)
@@ -1710,11 +1833,20 @@ impl NczarrDatasetHandle {
         };
         let ds_cloned = Arc::clone(&self.dataset);
         let path_owned = var_path.to_string();
-        let raw = detach_serial(py, move || {
-            ds_cloned.read_chunk_bytes(&path_owned, &chunk_coords)
+        let is_vlen = meta.dtype == ZarrDType::VLenString;
+        let payload = detach_serial(py, move || {
+            if is_vlen {
+                ds_cloned
+                    .read_chunk_strings(&path_owned, &chunk_coords)
+                    .map(ZarrReadPayload::Strings)
+            } else {
+                ds_cloned
+                    .read_chunk_bytes(&path_owned, &chunk_coords)
+                    .map(ZarrReadPayload::Bytes)
+            }
         })
         .map_err(nczarr_err_to_py)?;
-        Self::finish_bytes(py, raw, &meta.dtype, &out_shape)
+        Self::finish_payload(py, payload, &meta.dtype, &out_shape)
     }
 
     #[pyo3(signature = (name, group_path=None, decode_complex=true, compound_mode="dict", enum_mode="object"))]
@@ -1747,11 +1879,20 @@ impl NczarrDatasetHandle {
                 .map_err(|_| PyValueError::new_err("dimension exceeds usize"))?
         };
         let ds_cloned = Arc::clone(&self.dataset);
-        let raw = detach_scoped(py, self.num_threads, move || {
-            ds_cloned.read_variable_bytes(&full_path)
+        let is_vlen = meta.dtype == ZarrDType::VLenString;
+        let payload = detach_scoped(py, self.num_threads, move || {
+            if is_vlen {
+                ds_cloned
+                    .read_variable_strings(&full_path)
+                    .map(ZarrReadPayload::Strings)
+            } else {
+                ds_cloned
+                    .read_variable_bytes(&full_path)
+                    .map(ZarrReadPayload::Bytes)
+            }
         })
         .map_err(nczarr_err_to_py)?;
-        Self::finish_bytes(py, raw, &meta.dtype, &out_shape)
+        Self::finish_payload(py, payload, &meta.dtype, &out_shape)
     }
 
     #[pyo3(signature = (name, selections, group_path=None, decode_complex=true, compound_mode="dict", enum_mode="object"))]
@@ -1793,11 +1934,20 @@ impl NczarrDatasetHandle {
         }
         let (slice_info, out_shape) = parse_selections(selections, &meta.shape, &full_path)?;
         let ds_cloned = Arc::clone(&self.dataset);
-        let raw = detach_scoped(py, self.num_threads, move || {
-            ds_cloned.read_variable_slice_bytes(&full_path, &slice_info)
+        let is_vlen = meta.dtype == ZarrDType::VLenString;
+        let payload = detach_scoped(py, self.num_threads, move || {
+            if is_vlen {
+                ds_cloned
+                    .read_variable_slice_strings(&full_path, &slice_info)
+                    .map(ZarrReadPayload::Strings)
+            } else {
+                ds_cloned
+                    .read_variable_slice_bytes(&full_path, &slice_info)
+                    .map(ZarrReadPayload::Bytes)
+            }
         })
         .map_err(nczarr_err_to_py)?;
-        Self::finish_bytes(py, raw, &meta.dtype, &out_shape)
+        Self::finish_payload(py, payload, &meta.dtype, &out_shape)
     }
 
     #[pyo3(signature = (name, axes, group_path=None, decode_complex=true, compound_mode="dict", enum_mode="object"))]
@@ -1843,20 +1993,41 @@ impl NczarrDatasetHandle {
         }
         let ds_cloned = Arc::clone(&self.dataset);
         let slice_info = plan.server_slice;
-        let raw = detach_scoped(py, self.num_threads, move || {
-            ds_cloned.read_variable_slice_bytes(&full_path, &slice_info)
+        let is_vlen = meta.dtype == ZarrDType::VLenString;
+        let payload = detach_scoped(py, self.num_threads, move || {
+            if is_vlen {
+                ds_cloned
+                    .read_variable_slice_strings(&full_path, &slice_info)
+                    .map(ZarrReadPayload::Strings)
+            } else {
+                ds_cloned
+                    .read_variable_slice_bytes(&full_path, &slice_info)
+                    .map(ZarrReadPayload::Bytes)
+            }
         })
         .map_err(nczarr_err_to_py)?;
-        let elem_size = meta.dtype.byte_size();
-        let transformed = apply_post_ops_bytes(
-            raw,
-            &plan.wire_shape,
-            elem_size,
-            &plan.post_ops,
-            &plan.out_shape,
-        )?;
-        Self::finish_bytes(py, transformed, &meta.dtype, &plan.out_shape)
+        let transformed = match payload {
+            ZarrReadPayload::Strings(vals) => ZarrReadPayload::Strings(apply_post_ops_vec(
+                vals,
+                &plan.wire_shape,
+                &plan.post_ops,
+                &plan.out_shape,
+            )?),
+            ZarrReadPayload::Bytes(raw) => ZarrReadPayload::Bytes(apply_post_ops_bytes(
+                raw,
+                &plan.wire_shape,
+                meta.dtype.byte_size(),
+                &plan.post_ops,
+                &plan.out_shape,
+            )?),
+        };
+        Self::finish_payload(py, transformed, &meta.dtype, &plan.out_shape)
     }
+}
+
+enum ZarrReadPayload {
+    Bytes(Vec<u8>),
+    Strings(Vec<String>),
 }
 
 enum WriterState {
@@ -1895,6 +2066,25 @@ impl NczarrWriterHandle {
         })
     }
 
+    fn with_exclusive_writer_detached(
+        &self,
+        py: Python<'_>,
+        f: impl FnOnce(&mut NczarrWriter) -> netcdf_nczarr::Result<()> + Send,
+    ) -> PyResult<()> {
+        let mut writer = self.take_writer(WriterState::Busy)?;
+        let (res, writer) = detach_scoped(py, None, move || {
+            let r = f(&mut writer);
+            (r, writer)
+        });
+        let mut guard = self
+            .writer
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("NczarrWriterHandle lock poisoned"))?;
+        *guard = WriterState::Ready(writer);
+        drop(guard);
+        res.map_err(nczarr_err_to_py)
+    }
+
     fn take_writer(&self, next: WriterState) -> PyResult<NczarrWriter> {
         let mut guard = self
             .writer
@@ -1928,7 +2118,13 @@ impl NczarrWriterHandle {
         consolidate=true,
         separator='.',
         zip_compression="store",
+        timeout_s=30.0,
+        storage_options=None,
     ))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "supports local directory, zip, and remote HTTP/object-store Zarr writers"
+    )]
     fn create(
         py: Python<'_>,
         path: &str,
@@ -1936,11 +2132,18 @@ impl NczarrWriterHandle {
         consolidate: bool,
         separator: char,
         zip_compression: &str,
+        timeout_s: f64,
+        storage_options: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let zfmt = parse_zarr_format(format)?;
         if separator != '.' && separator != '/' {
             return Err(PyValueError::new_err("separator must be '.' or '/'"));
         }
+        let timeout = validate_duration("timeout_s", timeout_s, false)?;
+        let parsed_remote =
+            crate::remote::parse_http_and_object_store_config(None, storage_options)?;
+        let http_range_cfg = parsed_remote.http;
+        let obj_cfg = parsed_remote.object_store;
         let parsed = parse_nczarr_uri(path).map_err(nczarr_err_to_py)?;
         let comp = match zip_compression.trim().to_ascii_lowercase().as_str() {
             "store" | "none" => ZipCompression::Store,
@@ -1969,11 +2172,13 @@ impl NczarrWriterHandle {
         };
         let target = parsed.target;
         let kind = parsed.store_kind;
+        let scheme = parsed.scheme;
         let opts = WriteOptions {
             consolidate,
             separator,
             registry: Default::default(),
         };
+        let (chunk_limits, metadata_limits) = build_http_zarr_limits(None, None);
         let (writer, zip_target) = detach_serial(
             py,
             move || -> netcdf_nczarr::Result<(
@@ -1992,6 +2197,18 @@ impl NczarrWriterHandle {
                                 NczarrWriter::new(store, zfmt, opts)?,
                                 Some((target, comp, mem)),
                             ))
+                        }
+                        kind if is_remote_zarr_store(kind, scheme.as_str()) => {
+                            let store = build_remote_zarr_store(
+                                &target,
+                                timeout,
+                                chunk_limits,
+                                metadata_limits,
+                                true,
+                                http_range_cfg.http,
+                                &obj_cfg,
+                            )?;
+                            Ok((NczarrWriter::new(store, zfmt, opts)?, None))
                         }
                         other => Err(netcdf_nczarr::Error::InvalidUri(format!(
                             "unsupported writer target store kind {other:?}"
@@ -2127,19 +2344,20 @@ impl NczarrWriterHandle {
     }
 
     fn write_variable(&self, py: Python<'_>, var_path: &str, data: Vec<u8>) -> PyResult<()> {
-        let mut writer = self.take_writer(WriterState::Busy)?;
         let path_owned = var_path.to_string();
-        let (res, writer) = detach_scoped(py, None, move || {
-            let r = writer.write_variable_bytes(&path_owned, &data);
-            (r, writer)
-        });
-        let mut guard = self
-            .writer
-            .lock()
-            .map_err(|_| PyRuntimeError::new_err("NczarrWriterHandle lock poisoned"))?;
-        *guard = WriterState::Ready(writer);
-        drop(guard);
-        res.map_err(nczarr_err_to_py)
+        self.with_exclusive_writer_detached(py, move |w| w.write_variable_bytes(&path_owned, &data))
+    }
+
+    fn write_variable_strings(
+        &self,
+        py: Python<'_>,
+        var_path: &str,
+        data: Vec<String>,
+    ) -> PyResult<()> {
+        let path_owned = var_path.to_string();
+        self.with_exclusive_writer_detached(py, move |w| {
+            w.write_variable_strings(&path_owned, &data)
+        })
     }
 
     fn finish(&self, py: Python<'_>) -> PyResult<()> {
@@ -2156,21 +2374,24 @@ impl NczarrWriterHandle {
     }
 }
 
-#[inline(never)]
-fn dap_num_vec_to_py<'py, T>(
+fn dap_raw_bytes_to_py<'py>(
     py: Python<'py>,
-    v: Vec<T>,
+    raw: Vec<u8>,
+    tag: &str,
+    elem_size: usize,
     wire_shape: &[usize],
     ops: &[PostAxisOp],
     out_shape: &[usize],
-) -> PyResult<Py<PyAny>>
-where
-    T: Copy + numpy::Element,
-{
-    let vals = apply_post_ops_vec(v, wire_shape, ops, out_shape)?;
-    let arr = ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(out_shape), vals)
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-    Ok(arr.into_pyarray(py).into_any().unbind())
+) -> PyResult<Py<PyAny>> {
+    let transformed = apply_post_ops_bytes(raw, wire_shape, elem_size, ops, out_shape)?;
+    let descr = nc_tag_numpy_descr(tag, false)
+        .ok_or_else(|| PyValueError::new_err(format!("unsupported DAP numeric tag '{tag}'")))?;
+    bytes_to_numpy_array(
+        py,
+        &transformed,
+        descr.into_pyobject(py)?.into_any().unbind(),
+        out_shape,
+    )
 }
 
 fn dap_data_to_py<'py>(
@@ -2181,6 +2402,15 @@ fn dap_data_to_py<'py>(
     ops: &[PostAxisOp],
     out_shape: &[usize],
 ) -> PyResult<Py<PyAny>> {
+    macro_rules! num_bytes {
+        ($v:expr, $tag:expr, $sz:expr) => {{
+            let mut raw = Vec::with_capacity($v.len().saturating_mul($sz));
+            for x in $v {
+                raw.extend_from_slice(&x.to_ne_bytes());
+            }
+            dap_raw_bytes_to_py(py, raw, $tag, $sz, wire_shape, ops, out_shape)
+        }};
+    }
     match data {
         DapData::Grid { array, .. } => {
             let inner_kind = match kind {
@@ -2192,16 +2422,16 @@ fn dap_data_to_py<'py>(
         DapData::Enum { values, .. } => {
             dap_data_to_py(py, *values, kind, wire_shape, ops, out_shape)
         }
-        DapData::Int8(v) => dap_num_vec_to_py(py, v, wire_shape, ops, out_shape),
-        DapData::UInt8(v) => dap_num_vec_to_py(py, v, wire_shape, ops, out_shape),
-        DapData::Int16(v) => dap_num_vec_to_py(py, v, wire_shape, ops, out_shape),
-        DapData::UInt16(v) => dap_num_vec_to_py(py, v, wire_shape, ops, out_shape),
-        DapData::Int32(v) => dap_num_vec_to_py(py, v, wire_shape, ops, out_shape),
-        DapData::UInt32(v) => dap_num_vec_to_py(py, v, wire_shape, ops, out_shape),
-        DapData::Int64(v) => dap_num_vec_to_py(py, v, wire_shape, ops, out_shape),
-        DapData::UInt64(v) => dap_num_vec_to_py(py, v, wire_shape, ops, out_shape),
-        DapData::Float32(v) => dap_num_vec_to_py(py, v, wire_shape, ops, out_shape),
-        DapData::Float64(v) => dap_num_vec_to_py(py, v, wire_shape, ops, out_shape),
+        DapData::Int8(v) => num_bytes!(v, "i1", 1),
+        DapData::UInt8(v) => dap_raw_bytes_to_py(py, v, "u1", 1, wire_shape, ops, out_shape),
+        DapData::Int16(v) => num_bytes!(v, "i2", 2),
+        DapData::UInt16(v) => num_bytes!(v, "u2", 2),
+        DapData::Int32(v) => num_bytes!(v, "i4", 4),
+        DapData::UInt32(v) => num_bytes!(v, "u4", 4),
+        DapData::Int64(v) => num_bytes!(v, "i8", 8),
+        DapData::UInt64(v) => num_bytes!(v, "u8", 8),
+        DapData::Float32(v) => num_bytes!(v, "f4", 4),
+        DapData::Float64(v) => num_bytes!(v, "f8", 8),
         DapData::Strings(v) => {
             if out_shape.contains(&0) {
                 return empty_object_array_py(py, out_shape);

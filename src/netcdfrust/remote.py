@@ -99,12 +99,23 @@ def _url_scheme(value: str) -> str | None:
     return low
 
 
+MF_REMOTE_SCHEMES = frozenset({"http", "https", "s3", "gs", "gcs", "az", "abfs", "abfss"})
+
+
 def is_remote_url(value: Any) -> bool:
     """Return ``True`` if ``value`` is a remote URL string (excluding ``file://``)."""
     if not isinstance(value, str):
         return False
     scheme = _url_scheme(value)
     return scheme is not None and scheme in REMOTE_SCHEMES
+
+
+def is_remote_mf_url(value: Any) -> bool:
+    """Return ``True`` if ``value`` is a remote URL supported by multi-file readers."""
+    if not isinstance(value, str):
+        return False
+    scheme = _url_scheme(value)
+    return scheme is not None and scheme in MF_REMOTE_SCHEMES
 
 
 def _fragment_mode_tokens(value: str) -> list[str]:
@@ -270,13 +281,15 @@ def open_nczarr(
     max_archive_bytes: int | None = None,
     num_threads: int | None = None,
     config: RemoteRangeConfig | None = None,
+    storage_options: Mapping[str, Any] | None = None,
     security: Any = None,
 ) -> Any:
-    """Open a local or HTTP NCZarr v2 / Zarr v2 / Zarr v3 directory or ``.zip`` store."""
+    """Open a local or HTTP/object-store NCZarr v2 / Zarr v2 / Zarr v3 directory or ``.zip`` store."""
     from ._netcdfrust_rs import NczarrDatasetHandle
 
     raw = os.fspath(uri_or_path)
     cfg = config or RemoteRangeConfig()
+    so_dict = dict(storage_options) if storage_options is not None else None
     return NczarrDatasetHandle.open_uri(
         raw,
         try_consolidated=try_consolidated,
@@ -286,6 +299,7 @@ def open_nczarr(
         num_threads=num_threads,
         timeout_s=cfg.read_timeout,
         security=security,
+        storage_options=so_dict,
     )
 
 
@@ -1534,6 +1548,7 @@ def open_remote(
             return open_nczarr(
                 source,
                 config=cfg,
+                storage_options=storage_options,
                 max_chunk_bytes=max_chunk_bytes,
                 max_metadata_cache_bytes=max_metadata_cache_bytes,
                 max_archive_bytes=max_archive_bytes,
@@ -1549,24 +1564,10 @@ def open_remote(
                 security=security,
             )
         scheme = _url_scheme(source)
-        if scheme in ("http", "https"):
-            cfg, extra_opts = _prepare_http_storage_options(cfg, storage_options)
-            headers_list = list(cfg.headers.items()) if cfg.headers else None
-            if extra_opts is not None:
-                fs_opts = dict(extra_opts)
-                if cfg.headers:
-                    fs_opts.setdefault("headers", dict(cfg.headers))
-                fs_pair = _resolve_fsspec_fs_and_path(source, fs_opts)
-                if fs_pair is None:
-                    raise ImportError(
-                        f"HTTP(S) storage_options keys {sorted(extra_opts)!r} require 'fsspec' to be installed."
-                    )
-                fs, obj_path = fs_pair
-                return _open_cb(
-                    _fsspec_sync_size(fs, obj_path),
-                    lambda off, ln: _fsspec_sync_read_range(fs, obj_path, off, ln),
-                )
-            if scheme == "http":
+        if scheme == "http":
+            eff_cfg, extra_opts = _prepare_http_storage_options(cfg, storage_options)
+            if extra_opts is None:
+                headers_list = list(eff_cfg.headers.items()) if eff_cfg.headers else None
                 return NcFileHandle.open_http(
                     source,
                     chunk_cache_bytes=chunk_cache_bytes,
@@ -1575,50 +1576,36 @@ def open_remote(
                     max_read_bytes=max_read_bytes,
                     num_threads=num_threads,
                     chunk_cache_preemption=chunk_cache_preemption,
-                    block_size=cfg.block_size,
-                    max_blocks=cfg.max_blocks,
-                    max_concurrency=cfg.max_concurrency,
-                    max_coalesce_gap=cfg.max_coalesce_gap,
-                    max_coalesce_bytes=cfg.max_coalesce_bytes,
-                    connect_timeout_s=cfg.connect_timeout,
-                    read_timeout_s=cfg.read_timeout,
-                    max_retries=cfg.max_retries,
-                    retry_base_backoff_s=cfg.retry_base_backoff,
-                    retry_max_backoff_s=cfg.retry_max_backoff,
+                    block_size=eff_cfg.block_size,
+                    max_blocks=eff_cfg.max_blocks,
+                    max_concurrency=eff_cfg.max_concurrency,
+                    max_coalesce_gap=eff_cfg.max_coalesce_gap,
+                    max_coalesce_bytes=eff_cfg.max_coalesce_bytes,
+                    connect_timeout_s=eff_cfg.connect_timeout,
+                    read_timeout_s=eff_cfg.read_timeout,
+                    max_retries=eff_cfg.max_retries,
+                    retry_base_backoff_s=eff_cfg.retry_base_backoff,
+                    retry_max_backoff_s=eff_cfg.retry_max_backoff,
                     headers=headers_list,
-                    follow_redirects=cfg.follow_redirects,
-                    max_redirects=cfg.max_redirects,
+                    follow_redirects=eff_cfg.follow_redirects,
+                    max_redirects=eff_cfg.max_redirects,
                     member=member,
                     max_archive_bytes=max_archive_bytes,
                     **safety_kwargs,
                 )
-            urllib_src = _UrllibRangeSource(source, cfg)
-
-            def _reader(off: int, ln: int) -> bytes:
-                return urllib_src.read_range(off, ln)
-
+        total_len, reader, closable = _open_url_range_reader(source, cfg, storage_options)
+        try:
+            handle = _open_cb(total_len, reader)
+        except BaseException:
+            if closable is not None:
+                closable.close()
+            raise
+        if closable is not None:
             try:
-                handle = _open_cb(urllib_src.total_len, _reader)
-            except BaseException:
-                urllib_src.close()
-                raise
-            try:
-                weakref.finalize(handle, urllib_src.close)
+                weakref.finalize(handle, closable.close)
             except TypeError:
-                weakref.finalize(_reader, urllib_src.close)
-            return handle
-        backend, store_obj, obj_path = _resolve_object_store_or_fsspec(
-            source, storage_options, scheme
-        )
-        if backend == "obstore":
-            return _open_cb(
-                _obstore_sync_size(store_obj, obj_path),
-                lambda off, ln: _obstore_sync_read_range(store_obj, obj_path, off, ln),
-            )
-        return _open_cb(
-            _fsspec_sync_size(store_obj, obj_path),
-            lambda off, ln: _fsspec_sync_read_range(store_obj, obj_path, off, ln),
-        )
+                weakref.finalize(reader, closable.close)
+        return handle
 
     if _is_obstore_sync(source):
         obj_path = "" if path is None else path
@@ -1642,6 +1629,92 @@ def open_remote(
         )
 
     raise TypeError(f"Unsupported remote NetCDF source type: {type(source)!r}")
+
+
+def _serialize_remote_config(config: Any) -> dict[str, Any] | None:
+    """Convert a ``RemoteRangeConfig`` or mapping into a plain picklable dict."""
+    if config is None:
+        return None
+    if isinstance(config, RemoteRangeConfig):
+        out = dataclasses.asdict(config)
+        if config.headers is not None:
+            out["headers"] = {str(k): str(v) for k, v in config.headers.items()}
+        return out
+    if isinstance(config, Mapping):
+        out = dict(config)
+        if isinstance(out.get("headers"), Mapping):
+            out["headers"] = {str(k): str(v) for k, v in out["headers"].items()}
+        return out
+    raise TypeError(f"config must be a RemoteRangeConfig or mapping, got {type(config)!r}")
+
+
+def _deserialize_remote_config(raw: Mapping[str, Any] | RemoteRangeConfig | None) -> RemoteRangeConfig:
+    if raw is None:
+        return RemoteRangeConfig()
+    if isinstance(raw, RemoteRangeConfig):
+        return raw
+    valid = {f.name for f in dataclasses.fields(RemoteRangeConfig)}
+    kwargs = {k: v for k, v in raw.items() if k in valid}
+    return RemoteRangeConfig(**kwargs)
+
+
+def _resolve_remote_url_backend(
+    url: str,
+    cfg: RemoteRangeConfig,
+    storage_options: Mapping[str, Any] | None = None,
+) -> tuple[str, Any, str]:
+    """Resolve a remote URL to ``(backend, store_or_urllib_obj, obj_path)``."""
+    scheme = _url_scheme(url)
+    if scheme in ("http", "https"):
+        eff_cfg, extra_opts = _prepare_http_storage_options(cfg, storage_options)
+        if extra_opts is None:
+            return "urllib", _UrllibRangeSource(url, eff_cfg), ""
+        fs_opts = dict(extra_opts)
+        if eff_cfg.headers:
+            fs_opts.setdefault("headers", dict(eff_cfg.headers))
+        fs_pair = _resolve_fsspec_fs_and_path(url, fs_opts)
+        if fs_pair is None:
+            raise ImportError(
+                f"HTTP(S) storage_options keys {sorted(extra_opts)!r} require 'fsspec' to be installed."
+            )
+        fs, obj_path = fs_pair
+        return "fsspec", fs, obj_path
+    return _resolve_object_store_or_fsspec(url, storage_options, scheme)
+
+
+def _open_url_range_reader(
+    url: str,
+    cfg: RemoteRangeConfig,
+    storage_options: Mapping[str, Any] | None = None,
+) -> tuple[int, Callable[[int, int], bytes], Any | None]:
+    """Resolve a remote URL into ``(total_len, read_range_fn, closable_or_none)``."""
+    backend, obj, obj_path = _resolve_remote_url_backend(url, cfg, storage_options)
+    if backend == "urllib":
+        return obj.total_len, lambda off, ln: obj.read_range(off, ln), obj
+    if backend == "obstore":
+        return (
+            _obstore_sync_size(obj, obj_path),
+            lambda off, ln: _obstore_sync_read_range(obj, obj_path, off, ln),
+            None,
+        )
+    return (
+        _fsspec_sync_size(obj, obj_path),
+        lambda off, ln: _fsspec_sync_read_range(obj, obj_path, off, ln),
+        None,
+    )
+
+
+def _open_mf_range_source(
+    url: str,
+    remote_config: Mapping[str, Any] | RemoteRangeConfig | None = None,
+    storage_options: Mapping[str, Any] | None = None,
+) -> tuple[int, Callable[[int, int], bytes]]:
+    """Return ``(total_len, read_range_fn)`` for Rust ``MfNcStore`` HTTPS/object-store fallback."""
+    cfg = _deserialize_remote_config(remote_config)
+    total_len, reader, closable = _open_url_range_reader(url, cfg, storage_options)
+    if closable is not None:
+        weakref.finalize(reader, closable.close)
+    return total_len, reader
 
 
 async def open_async(

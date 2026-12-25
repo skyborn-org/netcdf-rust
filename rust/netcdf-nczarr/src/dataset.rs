@@ -258,6 +258,81 @@ impl NczarrDataset {
         decode_v2_or_v3_chunk(meta, raw, elem_size, &self.options)
     }
 
+    /// Read a single unsharded chunk of a `VLenString` variable as UTF-8 strings.
+    #[inline(never)]
+    pub fn read_chunk_strings(&self, var_path: &str, chunk_coords: &[u64]) -> Result<Vec<String>> {
+        let meta = self.require_array(var_path)?;
+        require_unsharded_vlen_string(meta, var_path)?;
+        if chunk_coords.len() != meta.shape.len() {
+            return Err(Error::InvalidShape(format!(
+                "chunk coords rank {} != array rank {}",
+                chunk_coords.len(),
+                meta.shape.len()
+            )));
+        }
+        let key = meta.key_encoding.chunk_key(&meta.path, chunk_coords);
+        let chunk_elems = checked_product_usize(&meta.chunk_shape, "chunk elements")?;
+        let fill_str = vlen_fill_string(meta);
+        let Some(raw) = self.store.get(&key)? else {
+            return Ok(vec![fill_str; chunk_elems]);
+        };
+        decode_vlen_chunk_strings(meta, raw, chunk_elems, &self.options)
+    }
+
+    /// Read an entire `VLenString` variable in row-major order.
+    pub fn read_variable_strings(&self, var_path: &str) -> Result<Vec<String>> {
+        let meta = self.require_array(var_path)?;
+        let logical_ndim = if meta.is_scalar { 0 } else { meta.shape.len() };
+        let slice = NcSliceInfo::all(logical_ndim);
+        self.read_variable_slice_strings(var_path, &slice)
+    }
+
+    /// Read a hyperslab slice of a `VLenString` variable in row-major order.
+    #[inline(never)]
+    pub fn read_variable_slice_strings(
+        &self,
+        var_path: &str,
+        slice: &NcSliceInfo,
+    ) -> Result<Vec<String>> {
+        let meta = self.require_array(var_path)?;
+        require_unsharded_vlen_string(meta, var_path)?;
+        let (ranges, out_shape, total_out_elems) = resolve_slice_ranges(meta, slice)?;
+        let fill_str = vlen_fill_string(meta);
+        let mut output = vec![fill_str.clone(); total_out_elems];
+        if total_out_elems == 0 {
+            return Ok(output);
+        }
+        let tile_shape = meta.chunk_shape.as_slice();
+        let tile_shape_usize = u64_dims_to_usize(tile_shape, "tile extent")?;
+        let tile_coords_list = collect_overlapping_tiles(&ranges, tile_shape)?;
+        let out_strides = row_major_strides(&out_shape)?;
+        let tile_strides = row_major_strides(&tile_shape_usize)?;
+        let chunk_elems = checked_product_usize(tile_shape, "chunk elements")?;
+
+        let keys: Vec<String> = tile_coords_list
+            .iter()
+            .map(|c| meta.key_encoding.chunk_key(&meta.path, c))
+            .collect();
+        let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let raw_items = self.store.get_many(&key_refs)?;
+        for (coords, raw_opt) in tile_coords_list.iter().zip(raw_items) {
+            let chunk_vals = match raw_opt {
+                Some(raw) => decode_vlen_chunk_strings(meta, raw, chunk_elems, &self.options)?,
+                None => vec![fill_str.clone(); chunk_elems],
+            };
+            copy_string_tile_into_slice(
+                &chunk_vals,
+                coords,
+                tile_shape,
+                &tile_strides,
+                &ranges,
+                &out_strides,
+                &mut output,
+            )?;
+        }
+        Ok(output)
+    }
+
     /// Read an entire variable as native little-endian C-order bytes.
     pub fn read_variable_bytes(&self, var_path: &str) -> Result<Vec<u8>> {
         let meta = self.require_array(var_path)?;
@@ -274,58 +349,7 @@ impl NczarrDataset {
     ) -> Result<Vec<u8>> {
         let meta = self.require_array(var_path)?;
         let elem_size = require_fixed_elem_size(&meta.dtype)?;
-        let logical_ndim = if meta.is_scalar { 0 } else { meta.shape.len() };
-        if slice.selections.len() != logical_ndim {
-            return Err(Error::InvalidShape(format!(
-                "slice rank {} != variable rank {logical_ndim}",
-                slice.selections.len()
-            )));
-        }
-
-        let ndim = meta.shape.len();
-        let disk_selections: std::borrow::Cow<'_, [NcSliceInfoElem]> = if meta.is_scalar && ndim > 0
-        {
-            std::borrow::Cow::Owned(vec![NcSliceInfoElem::Index(0); ndim])
-        } else {
-            std::borrow::Cow::Borrowed(&slice.selections)
-        };
-
-        // Resolve each axis into (start, count, step) over the array shape.
-        let mut ranges = Vec::with_capacity(ndim);
-        let mut out_shape = Vec::with_capacity(ndim);
-        for (&dim_len, sel) in meta.shape.iter().zip(disk_selections.iter()) {
-            match *sel {
-                NcSliceInfoElem::Index(idx) => {
-                    if idx >= dim_len {
-                        return Err(Error::InvalidShape(format!(
-                            "slice index {idx} out of bounds for dim length {dim_len}"
-                        )));
-                    }
-                    ranges.push((idx, 1u64, 1u64));
-                    out_shape.push(1usize);
-                }
-                NcSliceInfoElem::Slice { start, end, step } => {
-                    if step == 0 {
-                        return Err(Error::InvalidArgument("slice step must be positive".into()));
-                    }
-                    let clamped_end = end.min(dim_len);
-                    let count = if start >= clamped_end {
-                        0u64
-                    } else {
-                        (clamped_end - start - 1) / step + 1
-                    };
-                    ranges.push((start, count, step));
-                    out_shape.push(usize::try_from(count).map_err(|_| {
-                        Error::InvalidShape("output slice extent exceeds usize".into())
-                    })?);
-                }
-            }
-        }
-
-        let total_out_elems = out_shape
-            .iter()
-            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-            .ok_or_else(|| Error::InvalidShape("output slice element count overflow".into()))?;
+        let (ranges, out_shape, total_out_elems) = resolve_slice_ranges(meta, slice)?;
         let mut output = fill_buffer(&meta.fill_value, total_out_elems)?;
         if total_out_elems == 0 {
             return Ok(output);
@@ -342,47 +366,11 @@ impl NczarrDataset {
             Some(s) if !has_shard_array_transform => s.chunk_shape.as_slice(),
             _ => &meta.chunk_shape,
         };
-        let tile_shape_usize: Vec<usize> = tile_shape
-            .iter()
-            .map(|&d| {
-                usize::try_from(d)
-                    .map_err(|_| Error::InvalidShape("tile extent exceeds usize".into()))
-            })
-            .collect::<Result<_>>()?;
-
-        // Determine tile index intervals intersecting the requested slice.
-        let mut tile_ranges = Vec::with_capacity(ndim);
-        for (&(start, count, step), &tlen) in ranges.iter().zip(tile_shape.iter()) {
-            let last = (count - 1)
-                .checked_mul(step)
-                .and_then(|d| start.checked_add(d))
-                .ok_or_else(|| Error::InvalidShape("slice upper bound overflow".into()))?;
-            let t0 = start / tlen;
-            let t1 = last / tlen;
-            tile_ranges.push((t0, t1));
-        }
-        let tile_counts: Vec<usize> = tile_ranges
-            .iter()
-            .map(|&(t0, t1)| (t1 - t0 + 1) as usize)
-            .collect();
-        let n_tiles = tile_counts
-            .iter()
-            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-            .ok_or_else(|| Error::InvalidShape("overlapping tile count overflow".into()))?;
-
+        let tile_shape_usize = u64_dims_to_usize(tile_shape, "tile extent")?;
+        let tile_coords_list = collect_overlapping_tiles(&ranges, tile_shape)?;
+        let n_tiles = tile_coords_list.len();
         let out_strides = row_major_strides(&out_shape)?;
         let tile_strides = row_major_strides(&tile_shape_usize)?;
-
-        let mut tile_coords_list = Vec::with_capacity(n_tiles);
-        for flat in 0..n_tiles {
-            let rel = unravel_index(flat, &tile_counts);
-            let coords: Vec<u64> = rel
-                .iter()
-                .zip(tile_ranges.iter())
-                .map(|(&r, &(t0, _))| t0 + (r as u64))
-                .collect();
-            tile_coords_list.push(coords);
-        }
 
         // Fetch tiles (batch/parallel for unsharded, cached-index targeted range fetch for sharded).
         let tile_buffers = if let Some(shard) = &meta.sharding {
@@ -828,24 +816,14 @@ fn decode_v2_or_v3_chunk(
     Ok(decoded)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn copy_tile_into_slice(
-    tile_buf: &[u8],
+#[inline(never)]
+#[allow(clippy::type_complexity)]
+fn compute_tile_axis_spans(
     tile_coords: &[u64],
     tile_shape: &[u64],
-    tile_strides: &[usize],
     ranges: &[(u64, u64, u64)],
-    out_strides: &[usize],
-    elem_size: usize,
-    output: &mut [u8],
-) -> Result<()> {
+) -> Result<Option<(Vec<(u64, u64, u64, u64, u64)>, Vec<usize>)>> {
     let ndim = ranges.len();
-    if ndim == 0 {
-        output[..elem_size].copy_from_slice(&tile_buf[..elem_size]);
-        return Ok(());
-    }
-
-    // Compute per-axis (first_out_idx, last_out_idx_exclusive) intersecting this tile.
     let mut axis_spans = Vec::with_capacity(ndim);
     let mut overlap_counts = Vec::with_capacity(ndim);
     for d in 0..ndim {
@@ -863,19 +841,41 @@ fn copy_tile_into_slice(
         };
         let end_val = tile_hi.saturating_sub(1);
         let last_k = if end_val < start {
-            return Ok(());
+            return Ok(None);
         } else {
             ((end_val - start) / step + 1).min(count)
         };
         if first_k >= last_k {
-            return Ok(());
+            return Ok(None);
         }
         axis_spans.push((first_k, last_k, tile_lo, start, step));
         overlap_counts.push((last_k - first_k) as usize);
     }
-    if axis_spans.len() != ndim {
+    Ok(Some((axis_spans, overlap_counts)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_tile_into_slice(
+    tile_buf: &[u8],
+    tile_coords: &[u64],
+    tile_shape: &[u64],
+    tile_strides: &[usize],
+    ranges: &[(u64, u64, u64)],
+    out_strides: &[usize],
+    elem_size: usize,
+    output: &mut [u8],
+) -> Result<()> {
+    let ndim = ranges.len();
+    if ndim == 0 {
+        output[..elem_size].copy_from_slice(&tile_buf[..elem_size]);
         return Ok(());
     }
+
+    let Some((axis_spans, overlap_counts)) =
+        compute_tile_axis_spans(tile_coords, tile_shape, ranges)?
+    else {
+        return Ok(());
+    };
 
     // Fast path for contiguous innermost axis copies.
     let total_rows = overlap_counts[..ndim - 1]
@@ -943,10 +943,333 @@ fn require_fixed_elem_size(dtype: &ZarrDType) -> Result<usize> {
     let sz = dtype.byte_size();
     if sz == 0 {
         return Err(Error::UnsupportedType(
-            "variable-length string chunk decoding is not supported yet".into(),
+            "variable-length string arrays must be read/written via read_variable_strings/write_variable_strings".into(),
         ));
     }
     Ok(sz)
+}
+
+#[allow(clippy::type_complexity)]
+fn resolve_slice_ranges(
+    meta: &ArrayMetadata,
+    slice: &NcSliceInfo,
+) -> Result<(Vec<(u64, u64, u64)>, Vec<usize>, usize)> {
+    let logical_ndim = if meta.is_scalar { 0 } else { meta.shape.len() };
+    if slice.selections.len() != logical_ndim {
+        return Err(Error::InvalidShape(format!(
+            "slice rank {} != variable rank {logical_ndim}",
+            slice.selections.len()
+        )));
+    }
+    let ndim = meta.shape.len();
+    let disk_selections: std::borrow::Cow<'_, [NcSliceInfoElem]> = if meta.is_scalar && ndim > 0 {
+        std::borrow::Cow::Owned(vec![NcSliceInfoElem::Index(0); ndim])
+    } else {
+        std::borrow::Cow::Borrowed(&slice.selections)
+    };
+    let mut ranges = Vec::with_capacity(ndim);
+    let mut out_shape = Vec::with_capacity(ndim);
+    for (&dim_len, sel) in meta.shape.iter().zip(disk_selections.iter()) {
+        match *sel {
+            NcSliceInfoElem::Index(idx) => {
+                if idx >= dim_len {
+                    return Err(Error::InvalidShape(format!(
+                        "slice index {idx} out of bounds for dim length {dim_len}"
+                    )));
+                }
+                ranges.push((idx, 1u64, 1u64));
+                out_shape.push(1usize);
+            }
+            NcSliceInfoElem::Slice { start, end, step } => {
+                if step == 0 {
+                    return Err(Error::InvalidArgument("slice step must be positive".into()));
+                }
+                let clamped_end = end.min(dim_len);
+                let count = if start >= clamped_end {
+                    0u64
+                } else {
+                    (clamped_end - start - 1) / step + 1
+                };
+                ranges.push((start, count, step));
+                out_shape.push(usize::try_from(count).map_err(|_| {
+                    Error::InvalidShape("output slice extent exceeds usize".into())
+                })?);
+            }
+        }
+    }
+    let total_out_elems = out_shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| Error::InvalidShape("output slice element count overflow".into()))?;
+    Ok((ranges, out_shape, total_out_elems))
+}
+
+fn collect_overlapping_tiles(
+    ranges: &[(u64, u64, u64)],
+    tile_shape: &[u64],
+) -> Result<Vec<Vec<u64>>> {
+    let ndim = ranges.len();
+    let mut tile_ranges = Vec::with_capacity(ndim);
+    for (&(start, count, step), &tlen) in ranges.iter().zip(tile_shape.iter()) {
+        let last = (count - 1)
+            .checked_mul(step)
+            .and_then(|d| start.checked_add(d))
+            .ok_or_else(|| Error::InvalidShape("slice upper bound overflow".into()))?;
+        tile_ranges.push((start / tlen, last / tlen));
+    }
+    let tile_counts: Vec<usize> = tile_ranges
+        .iter()
+        .map(|&(t0, t1)| (t1 - t0 + 1) as usize)
+        .collect();
+    let n_tiles = tile_counts
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| Error::InvalidShape("overlapping tile count overflow".into()))?;
+    let mut tile_coords_list = Vec::with_capacity(n_tiles);
+    for flat in 0..n_tiles {
+        let rel = unravel_index(flat, &tile_counts);
+        let coords: Vec<u64> = rel
+            .iter()
+            .zip(tile_ranges.iter())
+            .map(|(&r, &(t0, _))| t0 + (r as u64))
+            .collect();
+        tile_coords_list.push(coords);
+    }
+    Ok(tile_coords_list)
+}
+
+#[inline(never)]
+fn require_unsharded_vlen_string(meta: &ArrayMetadata, var_path: &str) -> Result<()> {
+    if meta.dtype != ZarrDType::VLenString {
+        return Err(Error::UnsupportedType(format!(
+            "variable '{var_path}' is {:?}, not VLenString",
+            meta.dtype
+        )));
+    }
+    if meta.sharding.is_some() {
+        return Err(Error::UnsupportedType(
+            "sharded variable-length string arrays are not supported".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn vlen_fill_string(meta: &ArrayMetadata) -> String {
+    String::from_utf8_lossy(&meta.fill_value).into_owned()
+}
+
+/// Encode UTF-8 strings into the Zarr v2/v3 `vlen-utf8` wire format
+/// (`u32_le count`, then `count` length-prefixed UTF-8 items).
+#[inline(never)]
+pub fn encode_vlen_utf8_chunk(strings: &[String]) -> Result<Vec<u8>> {
+    let count = u32::try_from(strings.len())
+        .map_err(|_| Error::Codec("vlen-utf8 chunk string count exceeds u32".into()))?;
+    let total_bytes = strings
+        .iter()
+        .try_fold(4usize, |acc, s| acc.checked_add(4)?.checked_add(s.len()))
+        .ok_or_else(|| Error::Codec("vlen-utf8 encoded chunk size overflows usize".into()))?;
+    let mut out = Vec::with_capacity(total_bytes);
+    out.extend_from_slice(&count.to_le_bytes());
+    for s in strings {
+        let slen = u32::try_from(s.len())
+            .map_err(|_| Error::Codec("vlen-utf8 string length exceeds u32".into()))?;
+        out.extend_from_slice(&slen.to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+    Ok(out)
+}
+
+/// Decode a Zarr v2/v3 `vlen-utf8` wire buffer into `expected_elems` UTF-8 strings.
+#[inline(never)]
+pub fn decode_vlen_utf8_chunk(
+    raw: &[u8],
+    expected_elems: usize,
+    max_chunk_bytes: usize,
+) -> Result<Vec<String>> {
+    if raw.len() > max_chunk_bytes {
+        return Err(Error::Codec(format!(
+            "vlen-utf8 chunk ({} bytes) exceeds max_chunk_bytes ({max_chunk_bytes})",
+            raw.len()
+        )));
+    }
+    if raw.len() < 4 {
+        return Err(Error::Codec("truncated vlen-utf8 chunk header".into()));
+    }
+    let count = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    if count != expected_elems {
+        return Err(Error::Codec(format!(
+            "vlen-utf8 chunk element count {count} != expected {expected_elems}"
+        )));
+    }
+    let min_wire_bytes = count
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(4))
+        .ok_or_else(|| Error::Codec("vlen-utf8 header length overflow".into()))?;
+    if min_wire_bytes > raw.len() {
+        return Err(Error::Codec(format!(
+            "truncated vlen-utf8 chunk: need at least {min_wire_bytes} bytes for {count} strings, got {}",
+            raw.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut pos = 4usize;
+    for _ in 0..count {
+        let len_end = pos
+            .checked_add(4)
+            .ok_or_else(|| Error::Codec("vlen-utf8 offset overflow".into()))?;
+        if len_end > raw.len() {
+            return Err(Error::Codec("truncated vlen-utf8 string length".into()));
+        }
+        let slen =
+            u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
+        pos = len_end;
+        let str_end = pos
+            .checked_add(slen)
+            .ok_or_else(|| Error::Codec("vlen-utf8 string end overflow".into()))?;
+        if str_end > raw.len() {
+            return Err(Error::Codec("truncated vlen-utf8 string payload".into()));
+        }
+        let s = std::str::from_utf8(&raw[pos..str_end])
+            .map_err(|e| Error::Codec(format!("invalid UTF-8 in vlen-utf8 chunk: {e}")))?;
+        out.push(s.to_string());
+        pos = str_end;
+    }
+    if pos != raw.len() {
+        return Err(Error::Codec(format!(
+            "vlen-utf8 chunk has {} trailing byte(s)",
+            raw.len() - pos
+        )));
+    }
+    Ok(out)
+}
+
+#[inline(never)]
+fn transpose_string_items(
+    items: &[String],
+    shape: &[usize],
+    perm: &[usize],
+) -> Result<Vec<String>> {
+    let ndim = shape.len();
+    crate::codec::validate_permutation(perm, ndim)?;
+    if ndim <= 1 || perm.iter().enumerate().all(|(i, &ax)| i == ax) {
+        return Ok(items.to_vec());
+    }
+    let src_strides = row_major_strides(shape)?;
+    let dst_shape: Vec<usize> = perm.iter().map(|&ax| shape[ax]).collect();
+    let dst_strides = row_major_strides(&dst_shape)?;
+    let mut out = vec![String::new(); items.len()];
+    let mut coords = vec![0usize; ndim];
+    for (src_flat, item) in items.iter().enumerate() {
+        let mut rem = src_flat;
+        for d in 0..ndim {
+            coords[d] = rem / src_strides[d];
+            rem %= src_strides[d];
+        }
+        let mut dst_flat = 0usize;
+        for d in 0..ndim {
+            dst_flat += coords[perm[d]] * dst_strides[d];
+        }
+        out[dst_flat] = item.clone();
+    }
+    Ok(out)
+}
+
+#[inline(never)]
+fn decode_vlen_chunk_strings(
+    meta: &ArrayMetadata,
+    raw: Vec<u8>,
+    chunk_elems: usize,
+    options: &OpenOptions,
+) -> Result<Vec<String>> {
+    let (array_codecs, bytes_codecs) = split_outer_codecs(&meta.codecs);
+    let decompressed = if bytes_codecs.is_empty() {
+        raw
+    } else {
+        decode_pipeline(
+            raw,
+            &bytes_codecs,
+            &[],
+            1,
+            None,
+            &options.limits,
+            &options.registry,
+        )?
+    };
+    let mut items =
+        decode_vlen_utf8_chunk(&decompressed, chunk_elems, options.limits.max_chunk_bytes)?;
+    let mut cur_shape = u64_dims_to_usize(&meta.chunk_shape, "chunk extent")?;
+    for codec in &array_codecs {
+        if let CodecSpec::Transpose { order } = codec {
+            crate::codec::validate_permutation(order, cur_shape.len())?;
+            cur_shape = order.iter().map(|&ax| cur_shape[ax]).collect();
+        }
+    }
+    if needs_raw_f_order(meta) && cur_shape.len() > 1 {
+        let rev_shape: Vec<usize> = cur_shape.iter().copied().rev().collect();
+        let rev_perm: Vec<usize> = (0..cur_shape.len()).rev().collect();
+        items = transpose_string_items(&items, &rev_shape, &rev_perm)?;
+    }
+    for codec in array_codecs.iter().rev() {
+        if let CodecSpec::Transpose { order } = codec {
+            let inv = crate::codec::invert_permutation(order, cur_shape.len())?;
+            items = transpose_string_items(&items, &cur_shape, &inv)?;
+            let mut prev = vec![0usize; cur_shape.len()];
+            for (dst_ax, &src_ax) in order.iter().enumerate() {
+                prev[src_ax] = cur_shape[dst_ax];
+            }
+            cur_shape = prev;
+        }
+    }
+    Ok(items)
+}
+
+#[inline(never)]
+fn copy_string_tile_into_slice(
+    tile_vals: &[String],
+    tile_coords: &[u64],
+    tile_shape: &[u64],
+    tile_strides: &[usize],
+    ranges: &[(u64, u64, u64)],
+    out_strides: &[usize],
+    output: &mut [String],
+) -> Result<()> {
+    let ndim = ranges.len();
+    if ndim == 0 {
+        output[0] = tile_vals[0].clone();
+        return Ok(());
+    }
+    let Some((axis_spans, overlap_counts)) =
+        compute_tile_axis_spans(tile_coords, tile_shape, ranges)?
+    else {
+        return Ok(());
+    };
+    let total = overlap_counts
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| Error::InvalidShape("string copy element count overflow".into()))?;
+    let mut rel = vec![0usize; ndim];
+    for flat in 0..total {
+        let mut src_idx = 0usize;
+        let mut dst_idx = 0usize;
+        for d in 0..ndim {
+            let (fk, _, t_lo, s, st) = axis_spans[d];
+            let k = fk + (rel[d] as u64);
+            let g = s + k * st;
+            src_idx += ((g - t_lo) as usize) * tile_strides[d];
+            dst_idx += (k as usize) * out_strides[d];
+        }
+        output[dst_idx] = tile_vals[src_idx].clone();
+        if flat + 1 < total {
+            for d in (0..ndim).rev() {
+                rel[d] += 1;
+                if rel[d] < overlap_counts[d] {
+                    break;
+                }
+                rel[d] = 0;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn fill_buffer(fill_elem: &[u8], count: usize) -> Result<Vec<u8>> {
@@ -1376,6 +1699,15 @@ impl NczarrWriter {
             }
         }
         if spec.sharding.is_none()
+            && spec.dtype == ZarrDType::VLenString
+            && !codecs.iter().any(|c| matches!(c, CodecSpec::VLenUtf8))
+        {
+            let insert_at = codecs
+                .iter()
+                .position(|c| !matches!(c, CodecSpec::Transpose { .. }))
+                .unwrap_or(codecs.len());
+            codecs.insert(insert_at, CodecSpec::VLenUtf8);
+        } else if spec.sharding.is_none()
             && crate::metadata::needs_endian_codec(&spec.dtype, spec.endian)
             && !codecs.iter().any(|c| matches!(c, CodecSpec::Bytes { .. }))
         {
@@ -1463,6 +1795,103 @@ impl NczarrWriter {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Write a full `VLenString` variable buffer in row-major order.
+    #[inline(never)]
+    pub fn write_variable_strings(&mut self, var_path: &str, data: &[String]) -> Result<()> {
+        let meta = self
+            .arrays
+            .get(var_path.trim_matches('/'))
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("variable '{var_path}' not found")))?;
+        require_unsharded_vlen_string(&meta, var_path)?;
+        let total_elems = checked_product_usize(&meta.shape, "variable elements")?;
+        if data.len() != total_elems {
+            return Err(Error::InvalidShape(format!(
+                "variable '{var_path}' expects {total_elems} strings, got {}",
+                data.len()
+            )));
+        }
+        let ndim = meta.shape.len();
+        let shape_usize = u64_dims_to_usize(&meta.shape, "variable dim")?;
+        let data_strides = row_major_strides(&shape_usize)?;
+        let outer_counts: Vec<usize> = meta
+            .shape
+            .iter()
+            .zip(meta.chunk_shape.iter())
+            .map(|(&s, &c)| checked_div_ceil_u64(s, c, "outer chunk grid").map(|v| v as usize))
+            .collect::<Result<_>>()?;
+        let n_outer = outer_counts
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| Error::InvalidShape("outer chunk count overflow".into()))?;
+        let chunk_usize = u64_dims_to_usize(&meta.chunk_shape, "chunk dim")?;
+        let chunk_elems = checked_product_usize(&meta.chunk_shape, "chunk elements")?;
+        let chunk_strides = row_major_strides(&chunk_usize)?;
+        let fill_str = vlen_fill_string(&meta);
+        let (array_codecs, bytes_codecs) = split_outer_codecs(&meta.codecs);
+
+        for flat in 0..n_outer {
+            let coords_usize = unravel_index(flat, &outer_counts);
+            let coords: Vec<u64> = coords_usize.iter().map(|&c| c as u64).collect();
+            let key = meta.key_encoding.chunk_key(&meta.path, &coords);
+            let mut tile = vec![fill_str.clone(); chunk_elems];
+            if ndim == 0 {
+                tile[0] = data[0].clone();
+            } else {
+                let origin: Vec<usize> = (0..ndim)
+                    .map(|d| (coords[d] as usize) * chunk_usize[d])
+                    .collect();
+                let valid: Vec<usize> = (0..ndim)
+                    .map(|d| shape_usize[d].saturating_sub(origin[d]).min(chunk_usize[d]))
+                    .collect();
+                if !valid.contains(&0) {
+                    let valid_total = valid
+                        .iter()
+                        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                        .ok_or_else(|| Error::InvalidShape("tile valid count overflow".into()))?;
+                    let mut rel = vec![0usize; ndim];
+                    for vflat in 0..valid_total {
+                        let mut src_idx = 0usize;
+                        let mut dst_idx = 0usize;
+                        for d in 0..ndim {
+                            src_idx += (origin[d] + rel[d]) * data_strides[d];
+                            dst_idx += rel[d] * chunk_strides[d];
+                        }
+                        tile[dst_idx] = data[src_idx].clone();
+                        if vflat + 1 < valid_total {
+                            for d in (0..ndim).rev() {
+                                rel[d] += 1;
+                                if rel[d] < valid[d] {
+                                    break;
+                                }
+                                rel[d] = 0;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut cur_shape = chunk_usize.clone();
+            for codec in &array_codecs {
+                if let CodecSpec::Transpose { order } = codec {
+                    tile = transpose_string_items(&tile, &cur_shape, order)?;
+                    cur_shape = order.iter().map(|&ax| cur_shape[ax]).collect();
+                }
+            }
+            if needs_raw_f_order(&meta) && cur_shape.len() > 1 {
+                let rev_perm: Vec<usize> = (0..cur_shape.len()).rev().collect();
+                tile = transpose_string_items(&tile, &cur_shape, &rev_perm)?;
+            }
+            let raw_vlen = encode_vlen_utf8_chunk(&tile)?;
+            let encoded = if bytes_codecs.is_empty() {
+                raw_vlen
+            } else {
+                encode_pipeline(raw_vlen, &bytes_codecs, &[], 1, &self.options.registry)?
+            };
+            self.store.put(&key, &encoded)?;
         }
         Ok(())
     }
@@ -1695,14 +2124,17 @@ impl NczarrWriter {
                 Ok(())
             }
             ZarrFormat::ZarrV3 => {
+                let mut consolidated = serde_json::Map::new();
                 for (path, gmeta) in &self.groups {
-                    let key = if path.is_empty() {
-                        ZARR_JSON_KEY.to_string()
-                    } else {
-                        join_key(path, ZARR_JSON_KEY)?
-                    };
+                    if path.is_empty() {
+                        continue;
+                    }
+                    let key = join_key(path, ZARR_JSON_KEY)?;
                     let doc = v3::encode_group_json(gmeta);
                     self.store.put(&key, &serde_json::to_vec(&doc)?)?;
+                    if self.options.consolidate {
+                        consolidated.insert(path.clone(), doc);
+                    }
                 }
                 for (path, ameta) in &self.arrays {
                     let key = if path.is_empty() {
@@ -1712,6 +2144,26 @@ impl NczarrWriter {
                     };
                     let doc = v3::encode_array_json(ameta)?;
                     self.store.put(&key, &serde_json::to_vec(&doc)?)?;
+                    if self.options.consolidate && !path.is_empty() {
+                        consolidated.insert(path.clone(), doc);
+                    }
+                }
+                if let Some(root_meta) = self.groups.get("") {
+                    let mut root_doc = v3::encode_group_json(root_meta);
+                    if self.options.consolidate {
+                        if let Some(obj) = root_doc.as_object_mut() {
+                            obj.insert(
+                                "consolidated_metadata".to_string(),
+                                serde_json::json!({
+                                    "kind": "inline",
+                                    "must_understand": false,
+                                    "metadata": consolidated,
+                                }),
+                            );
+                        }
+                    }
+                    self.store
+                        .put(ZARR_JSON_KEY, &serde_json::to_vec(&root_doc)?)?;
                 }
                 Ok(())
             }

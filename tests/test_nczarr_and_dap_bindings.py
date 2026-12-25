@@ -773,7 +773,7 @@ def test_writer_rejects_invalid_zip_deflate_level(tmp_path: pathlib.Path) -> Non
 
 
 def test_compat_dap_and_nczarr_udt_kwargs_parity(tmp_path: pathlib.Path) -> None:
-    from netcdfrust import UnsupportedEncodingError, compat
+    from netcdfrust import compat
 
     grid = np.arange(8 * 12, dtype="<f4").reshape(8, 12)
     zarr_dir = tmp_path / "zarr_udt.zarr"
@@ -826,8 +826,7 @@ def test_compat_dap_and_nczarr_udt_kwargs_parity(tmp_path: pathlib.Path) -> None
         zarr_url = f"file://{zarr_dir}#mode=nczarr,file"
         with compat.Dataset(zarr_url, "r") as zds:
             np.testing.assert_array_equal(zds.variables["temp"][0:2, 0:3], grid[0:2, 0:3])
-            with pytest.raises(UnsupportedEncodingError):
-                _ = zds.variables["labels_vlen"][0:2]
+            assert list(zds.variables["labels_vlen"][0:2]) == ["", ""]
 
         zh = NczarrDatasetHandle.open_uri(zarr_url)
         np.testing.assert_array_equal(

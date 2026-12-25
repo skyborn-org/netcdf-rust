@@ -25,7 +25,10 @@ pub mod store;
 
 pub use codec::blosc::{BloscCname, BloscShuffle};
 pub use codec::{CodecLimits, CodecRegistry, CodecSpec, CustomCodec};
-pub use dataset::{NczarrDataset, NczarrWriter, OpenOptions, VariableSpec, WriteOptions};
+pub use dataset::{
+    decode_vlen_utf8_chunk, encode_vlen_utf8_chunk, NczarrDataset, NczarrWriter, OpenOptions,
+    VariableSpec, WriteOptions,
+};
 pub use dtype::{Endian, ZarrDType};
 pub use error::{Error, Result};
 pub use key::{join_key, parse_nczarr_uri, validate_store_key, NczarrUri, StoreKind};

@@ -1867,3 +1867,174 @@ fn chained_non_cubic_transpose_pipeline_and_empty_typed_attrs() {
         NcAttrValue::Strings(vec![])
     );
 }
+
+#[test]
+fn vlen_string_roundtrip_across_v2_nczarr_and_v3() {
+    let values: Vec<String> = vec![
+        "alpha".into(),
+        "".into(),
+        "气候模型-UTF8".into(),
+        "delta".into(),
+        "epsilon".into(),
+        "ζ".into(),
+        "eta".into(),
+        "theta".into(),
+        "iota".into(),
+        "kappa".into(),
+        "lambda".into(),
+        "mu".into(),
+    ];
+
+    for (fmt, compress) in [
+        (ZarrFormat::NczarrV2, vec![CodecSpec::Zlib { level: 3 }]),
+        (
+            ZarrFormat::ZarrV2,
+            vec![CodecSpec::Zstd {
+                level: 1,
+                checksum: false,
+            }],
+        ),
+        (
+            ZarrFormat::ZarrV3,
+            vec![CodecSpec::Zstd {
+                level: 1,
+                checksum: false,
+            }],
+        ),
+    ] {
+        let mem = Arc::new(MemoryStore::new());
+        let mut w = NczarrWriter::new(mem.clone(), fmt, WriteOptions::default()).unwrap();
+        w.define_dimension("", "y", 3, false).unwrap();
+        w.define_dimension("", "x", 4, false).unwrap();
+
+        let mut spec = VariableSpec::new(
+            "labels",
+            ZarrDType::VLenString,
+            vec!["y".into(), "x".into()],
+            vec![2, 2],
+        );
+        spec.fill_value = Some(b"N/A".to_vec());
+        spec.codecs = compress;
+        w.define_variable("", spec).unwrap();
+        w.write_variable_strings("labels", &values).unwrap();
+
+        // Also define an unwritten variable to verify custom fill_value decoding on missing chunks.
+        let mut empty_spec = VariableSpec::new(
+            "missing_labels",
+            ZarrDType::VLenString,
+            vec!["y".into()],
+            vec![2],
+        );
+        empty_spec.fill_value = Some(b"unset".to_vec());
+        w.define_variable("", empty_spec).unwrap();
+        w.finish().unwrap();
+
+        let ds = NczarrDataset::open(mem, OpenOptions::default()).unwrap();
+        assert_eq!(ds.read_variable_strings("labels").unwrap(), values);
+
+        let chunk_1_0 = ds.read_chunk_strings("labels", &[1, 0]).unwrap();
+        assert_eq!(
+            chunk_1_0,
+            vec![
+                "iota".to_string(),
+                "kappa".to_string(),
+                "N/A".to_string(),
+                "N/A".to_string()
+            ]
+        );
+
+        let slice = NcSliceInfo {
+            selections: vec![
+                NcSliceInfoElem::Slice {
+                    start: 0,
+                    end: 3,
+                    step: 2,
+                },
+                NcSliceInfoElem::Slice {
+                    start: 1,
+                    end: 4,
+                    step: 2,
+                },
+            ],
+        };
+        assert_eq!(
+            ds.read_variable_slice_strings("labels", &slice).unwrap(),
+            vec![
+                "".to_string(),
+                "delta".to_string(),
+                "kappa".to_string(),
+                "mu".to_string()
+            ]
+        );
+
+        assert_eq!(
+            ds.read_variable_strings("missing_labels").unwrap(),
+            vec![
+                "unset".to_string(),
+                "unset".to_string(),
+                "unset".to_string()
+            ]
+        );
+    }
+
+    // F-order 2-D VLenString chunk roundtrip.
+    let mem_f = Arc::new(MemoryStore::new());
+    let mut wf =
+        NczarrWriter::new(mem_f.clone(), ZarrFormat::ZarrV2, WriteOptions::default()).unwrap();
+    wf.define_dimension("", "r", 2, false).unwrap();
+    wf.define_dimension("", "c", 3, false).unwrap();
+    let mut fspec = VariableSpec::new(
+        "grid_str",
+        ZarrDType::VLenString,
+        vec!["r".into(), "c".into()],
+        vec![2, 3],
+    );
+    fspec.order = ArrayOrder::F;
+    wf.define_variable("", fspec).unwrap();
+    let fvals: Vec<String> = (0..6).map(|i| format!("s{i}")).collect();
+    wf.write_variable_strings("grid_str", &fvals).unwrap();
+    wf.finish().unwrap();
+    let dsf = NczarrDataset::open(mem_f, OpenOptions::default()).unwrap();
+    assert_eq!(dsf.read_variable_strings("grid_str").unwrap(), fvals);
+
+    // Malformed wire payloads must be rejected cleanly (including huge count with 4-byte buffer).
+    assert!(netcdf_nczarr::decode_vlen_utf8_chunk(&[1, 0], 1, 1024).is_err());
+    assert!(netcdf_nczarr::decode_vlen_utf8_chunk(
+        &1_000_000_000u32.to_le_bytes(),
+        1_000_000_000,
+        1024
+    )
+    .is_err());
+    assert!(
+        netcdf_nczarr::decode_vlen_utf8_chunk(&[2, 0, 0, 0, 1, 0, 0, 0, b'a'], 2, 1024).is_err()
+    );
+    assert!(
+        netcdf_nczarr::decode_vlen_utf8_chunk(&[1, 0, 0, 0, 1, 0, 0, 0, 0xFF], 1, 1024).is_err()
+    );
+
+    // Wrong chunk coordinate rank must return InvalidShape.
+    assert!(matches!(
+        dsf.read_chunk_strings("grid_str", &[0]),
+        Err(netcdf_nczarr::Error::InvalidShape(_))
+    ));
+
+    // Invalid Transpose permutation on VLenString must return InvalidMetadata, never panic.
+    let mem_bad = Arc::new(MemoryStore::new());
+    let mut wb =
+        NczarrWriter::new(mem_bad.clone(), ZarrFormat::ZarrV3, WriteOptions::default()).unwrap();
+    wb.define_dimension("", "r", 2, false).unwrap();
+    wb.define_dimension("", "c", 2, false).unwrap();
+    let mut bad_spec = VariableSpec::new(
+        "bad_perm",
+        ZarrDType::VLenString,
+        vec!["r".into(), "c".into()],
+        vec![2, 2],
+    );
+    bad_spec.codecs = vec![CodecSpec::Transpose { order: vec![0, 0] }];
+    wb.define_variable("", bad_spec).unwrap();
+    let bad_vals: Vec<String> = (0..4).map(|i| format!("x{i}")).collect();
+    assert!(matches!(
+        wb.write_variable_strings("bad_perm", &bad_vals),
+        Err(netcdf_nczarr::Error::InvalidMetadata(_))
+    ));
+}

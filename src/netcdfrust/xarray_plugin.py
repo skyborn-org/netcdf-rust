@@ -2222,8 +2222,12 @@ def _resolve_mf_paths(
 ) -> list[str]:
     import glob as _glob
 
+    from .remote import is_remote_mf_url
+
     if isinstance(paths, (str, os.PathLike)):
         pattern = os.fspath(paths)
+        if is_remote_mf_url(pattern):
+            return [pattern]
         if _glob.has_magic(pattern):
             matched = sorted(_glob.glob(pattern, recursive=True))
             if not matched:
@@ -2601,8 +2605,10 @@ def open_mfdataset(
     target_chunk_bytes: int | float | str | None = None,
     collect_manifests: bool = True,
     security: Any = None,
+    config: Any = None,
+    storage_options: Mapping[str, Any] | None = None,
 ) -> xr.Dataset:
-    """Open multiple NetCDF files via single-pass Rust scanning and ``PlannedSession``."""
+    """Open multiple local or remote NetCDF files via single-pass Rust scanning and ``PlannedSession``."""
     from ._netcdfrust_rs import MfNcStore
     from .session import PlannedSession
 
@@ -2628,6 +2634,8 @@ def open_mfdataset(
         max_metadata_cache_bytes=max_metadata_cache_bytes,
         collect_manifests=collect_manifests,
         security=security,
+        config=config,
+        storage_options=storage_options,
     )
     eff_threads = open_kwargs["num_threads"]
     store = MfNcStore.open(

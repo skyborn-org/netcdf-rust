@@ -571,8 +571,10 @@ def open_mfdatatree(
     max_object_header_bytes: int | None = None,
     max_metadata_cache_bytes: int | None = None,
     security: Any = None,
+    config: Any = None,
+    storage_options: Mapping[str, Any] | None = None,
 ) -> Any:
-    """Open multiple nested NetCDF-4 files into one ``xarray.DataTree``.
+    """Open multiple local or remote nested NetCDF-4 files into one ``xarray.DataTree``.
 
     Discovers all subgroups in a single parallel scan bounded by
     ``max_open_files`` and backs every group leaf with lazy arrays sharing a
@@ -613,6 +615,8 @@ def open_mfdatatree(
         max_metadata_cache_bytes=max_metadata_cache_bytes,
         collect_manifests=False,
         security=security,
+        config=config,
+        storage_options=storage_options,
     )
     store = MfNcStore.open(
         path_list,
