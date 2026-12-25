@@ -247,33 +247,74 @@ pub fn compute_packing_params_f32(
 /// Pack `f64` values into little-endian bytes for `config.target_dtype`,
 /// running across Rayon threads when `values.len() >= config.parallel_threshold_elems`.
 pub fn pack_f64_to_le_bytes(values: &[f64], config: &CfPackingConfig) -> Result<Vec<u8>> {
-    pack_values_to_le_bytes(values, |v| v, config)
+    pack_input_to_le_bytes(PackInput::F64(values), config)
 }
 
 /// Pack `f32` values into little-endian bytes for `config.target_dtype`,
 /// running across Rayon threads when `values.len() >= config.parallel_threshold_elems`.
 pub fn pack_f32_to_le_bytes(values: &[f32], config: &CfPackingConfig) -> Result<Vec<u8>> {
-    pack_values_to_le_bytes(values, f64::from, config)
+    pack_input_to_le_bytes(PackInput::F32(values), config)
 }
 
-fn pack_values_to_le_bytes<T: Copy + Sync>(
-    values: &[T],
-    to_f64: fn(T) -> f64,
-    config: &CfPackingConfig,
-) -> Result<Vec<u8>> {
+#[derive(Clone, Copy)]
+enum PackInput<'a> {
+    F64(&'a [f64]),
+    F32(&'a [f32]),
+}
+
+impl<'a> PackInput<'a> {
+    #[inline]
+    fn len(self) -> usize {
+        match self {
+            Self::F64(s) => s.len(),
+            Self::F32(s) => s.len(),
+        }
+    }
+
+    #[inline]
+    fn slice(self, start: usize, end: usize) -> Self {
+        match self {
+            Self::F64(s) => Self::F64(&s[start..end]),
+            Self::F32(s) => Self::F32(&s[start..end]),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PackParams {
+    add_offset: f64,
+    scale_factor: f64,
+    min_v: i64,
+    max_v: i64,
+    fill_v: i64,
+    sat_lo: i64,
+    sat_hi: i64,
+    allow_saturate: bool,
+}
+
+fn pack_input_to_le_bytes(input: PackInput<'_>, config: &CfPackingConfig) -> Result<Vec<u8>> {
     let (min_v, max_v, fill_v) = config.validate_and_bounds()?;
     let elem_size = config.target_dtype.size()?;
-    let total_bytes = values
+    let total_bytes = input
         .len()
         .checked_mul(elem_size)
         .ok_or_else(|| Error::InvalidDefinition("packed buffer size overflow".into()))?;
     let mut out = vec![0u8; total_bytes];
-    if values.is_empty() {
+    if input.len() == 0 {
         return Ok(out);
     }
 
-    let add_offset = config.add_offset;
-    let allow_saturate = config.allow_saturate;
+    let (sat_lo, sat_hi) = usable_range(min_v, max_v, fill_v);
+    let params = PackParams {
+        add_offset: config.add_offset,
+        scale_factor: config.scale_factor,
+        min_v,
+        max_v,
+        fill_v,
+        sat_lo,
+        sat_hi,
+        allow_saturate: config.allow_saturate,
+    };
     let dtype = config.target_dtype.clone();
     let chunk_bytes = config
         .parallel_chunk_elems
@@ -286,20 +327,8 @@ fn pack_values_to_le_bytes<T: Copy + Sync>(
             .checked_mul(config.parallel_chunk_elems)
             .ok_or_else(|| Error::InvalidDefinition("packing chunk offset overflow".into()))?;
         let elem_count = dst.len() / elem_size;
-        let src = &values[start_elem..start_elem + elem_count];
-        pack_chunk_seq(
-            src,
-            to_f64,
-            dst,
-            &dtype,
-            elem_size,
-            add_offset,
-            config.scale_factor,
-            min_v,
-            max_v,
-            fill_v,
-            allow_saturate,
-        )
+        let src = input.slice(start_elem, start_elem + elem_count);
+        pack_chunk_dispatch(src, dst, &dtype, elem_size, params)
     };
 
     #[cfg(feature = "netcdf4")]
@@ -320,76 +349,388 @@ fn pack_values_to_le_bytes<T: Copy + Sync>(
     Ok(out)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "inner scalar packing loop avoids struct indirection per element"
-)]
-fn pack_chunk_seq<T: Copy>(
-    src: &[T],
-    to_f64: fn(T) -> f64,
+#[inline(never)]
+fn pack_one_f64(val: f64, dtype: &NcType, p: PackParams) -> Result<i64> {
+    if val.is_nan() {
+        return Ok(p.fill_v);
+    }
+    if !val.is_finite() {
+        return Err(Error::InvalidDefinition(format!(
+            "cannot CF-pack non-finite value {val}"
+        )));
+    }
+    let scaled = ((val - p.add_offset) / p.scale_factor).round();
+    if !scaled.is_finite() {
+        return Err(Error::InvalidDefinition(format!(
+            "CF-packed value for {val} overflowed float range"
+        )));
+    }
+    if scaled < (p.min_v as f64) || scaled > (p.max_v as f64) {
+        if p.allow_saturate {
+            Ok(scaled.clamp(p.sat_lo as f64, p.sat_hi as f64) as i64)
+        } else {
+            Err(Error::InvalidDefinition(format!(
+                "CF-packed value {scaled} for input {val} overflows [{}, {}] for {dtype:?}",
+                p.min_v, p.max_v
+            )))
+        }
+    } else {
+        let candidate = scaled as i64;
+        if candidate == p.fill_v && !p.allow_saturate {
+            return Err(Error::InvalidDefinition(format!(
+                "CF-packed value {candidate} for input {val} collides with _FillValue {}",
+                p.fill_v
+            )));
+        }
+        if candidate == p.fill_v {
+            if candidate == p.min_v {
+                Ok(p.sat_lo)
+            } else if candidate == p.max_v {
+                Ok(p.sat_hi)
+            } else {
+                Ok(candidate.saturating_add(1).min(p.sat_hi))
+            }
+        } else {
+            Ok(candidate)
+        }
+    }
+}
+
+#[inline(always)]
+fn write_packed_i64(dtype: &NcType, slot: &mut [u8], packed: i64) {
+    match dtype {
+        NcType::Byte => slot[0] = (packed as i8) as u8,
+        NcType::UByte => slot[0] = packed as u8,
+        NcType::Short => slot.copy_from_slice(&(packed as i16).to_le_bytes()),
+        NcType::UShort => slot.copy_from_slice(&(packed as u16).to_le_bytes()),
+        NcType::Int => slot.copy_from_slice(&(packed as i32).to_le_bytes()),
+        _ => unreachable!("validated by cf_packed_bounds"),
+    }
+}
+
+#[inline(always)]
+fn store_four_i32(dtype: &NcType, dst: &mut [u8], vals: [i32; 4]) {
+    match dtype {
+        NcType::Byte => {
+            dst[0] = (vals[0] as i8) as u8;
+            dst[1] = (vals[1] as i8) as u8;
+            dst[2] = (vals[2] as i8) as u8;
+            dst[3] = (vals[3] as i8) as u8;
+        }
+        NcType::UByte => {
+            dst[0] = vals[0] as u8;
+            dst[1] = vals[1] as u8;
+            dst[2] = vals[2] as u8;
+            dst[3] = vals[3] as u8;
+        }
+        NcType::Short => {
+            dst[0..2].copy_from_slice(&(vals[0] as i16).to_le_bytes());
+            dst[2..4].copy_from_slice(&(vals[1] as i16).to_le_bytes());
+            dst[4..6].copy_from_slice(&(vals[2] as i16).to_le_bytes());
+            dst[6..8].copy_from_slice(&(vals[3] as i16).to_le_bytes());
+        }
+        NcType::UShort => {
+            dst[0..2].copy_from_slice(&(vals[0] as u16).to_le_bytes());
+            dst[2..4].copy_from_slice(&(vals[1] as u16).to_le_bytes());
+            dst[4..6].copy_from_slice(&(vals[2] as u16).to_le_bytes());
+            dst[6..8].copy_from_slice(&(vals[3] as u16).to_le_bytes());
+        }
+        NcType::Int => {
+            dst[0..4].copy_from_slice(&vals[0].to_le_bytes());
+            dst[4..8].copy_from_slice(&vals[1].to_le_bytes());
+            dst[8..12].copy_from_slice(&vals[2].to_le_bytes());
+            dst[12..16].copy_from_slice(&vals[3].to_le_bytes());
+        }
+        _ => unreachable!("validated by cf_packed_bounds"),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_chunk_avx2(
+    src: PackInput<'_>,
     dst: &mut [u8],
     dtype: &NcType,
     elem_size: usize,
-    add_offset: f64,
-    scale_factor: f64,
-    min_v: i64,
-    max_v: i64,
-    fill_v: i64,
-    allow_saturate: bool,
-) -> Result<()> {
-    let (sat_lo, sat_hi) = usable_range(min_v, max_v, fill_v);
-    for (&raw, slot) in src.iter().zip(dst.chunks_exact_mut(elem_size)) {
-        let val = to_f64(raw);
-        let packed = if val.is_nan() {
-            fill_v
-        } else {
-            if !val.is_finite() {
-                return Err(Error::InvalidDefinition(format!(
-                    "cannot CF-pack non-finite value {val}"
-                )));
-            }
-            let scaled = ((val - add_offset) / scale_factor).round();
-            if !scaled.is_finite() {
-                return Err(Error::InvalidDefinition(format!(
-                    "CF-packed value for {val} overflowed float range"
-                )));
-            }
-            if scaled < (min_v as f64) || scaled > (max_v as f64) {
-                if allow_saturate {
-                    scaled.clamp(sat_lo as f64, sat_hi as f64) as i64
-                } else {
-                    return Err(Error::InvalidDefinition(format!(
-                        "CF-packed value {scaled} for input {val} overflows [{min_v}, {max_v}] for {dtype:?}"
-                    )));
-                }
-            } else {
-                let candidate = scaled as i64;
-                if candidate == fill_v && !allow_saturate {
-                    return Err(Error::InvalidDefinition(format!(
-                        "CF-packed value {candidate} for input {val} collides with _FillValue {fill_v}"
-                    )));
-                }
-                if candidate == fill_v {
-                    if candidate == min_v {
-                        sat_lo
-                    } else if candidate == max_v {
-                        sat_hi
-                    } else {
-                        candidate.saturating_add(1).min(sat_hi)
-                    }
-                } else {
-                    candidate
-                }
+    p: PackParams,
+) -> Result<usize> {
+    use std::arch::x86_64::{
+        __m128i, _mm256_add_pd, _mm256_and_pd, _mm256_cmp_pd, _mm256_cvtps_pd, _mm256_cvttpd_epi32,
+        _mm256_div_pd, _mm256_loadu_pd, _mm256_movemask_pd, _mm256_or_pd, _mm256_round_pd,
+        _mm256_set1_pd, _mm256_sub_pd, _mm_loadu_ps, _mm_storeu_si128, _CMP_GE_OQ, _CMP_LE_OQ,
+        _CMP_NEQ_OQ, _MM_FROUND_NO_EXC, _MM_FROUND_TO_ZERO,
+    };
+
+    // Largest f64 strictly less than 0.5 (`0.5_f64.next_down()`), used for exact
+    // IEEE-754 round-half-away-from-zero via `trunc(x + copysign(HALF_DOWN, x))`.
+    const HALF_DOWN: f64 = f64::from_bits(0x3fdf_ffff_ffff_ffff);
+
+    let vecs = src.len() / 4;
+    let done = vecs * 4;
+    if dst.len() < done * elem_size {
+        return Ok(0);
+    }
+
+    let v_off = _mm256_set1_pd(p.add_offset);
+    let v_scale = _mm256_set1_pd(p.scale_factor);
+    let v_min = _mm256_set1_pd(p.min_v as f64);
+    let v_max = _mm256_set1_pd(p.max_v as f64);
+    let v_fill = _mm256_set1_pd(p.fill_v as f64);
+    let v_half = _mm256_set1_pd(HALF_DOWN);
+    let v_sign = _mm256_set1_pd(-0.0);
+
+    for idx in 0..vecs {
+        let base = idx * 4;
+        // SAFETY: `base + 4 <= done <= src.len()`, so 4 elements are readable.
+        let v = unsafe {
+            match src {
+                PackInput::F64(s) => _mm256_loadu_pd(s.as_ptr().add(base)),
+                PackInput::F32(s) => _mm256_cvtps_pd(_mm_loadu_ps(s.as_ptr().add(base))),
             }
         };
-        match dtype {
-            NcType::Byte => slot[0] = (packed as i8) as u8,
-            NcType::UByte => slot[0] = packed as u8,
-            NcType::Short => slot.copy_from_slice(&(packed as i16).to_le_bytes()),
-            NcType::UShort => slot.copy_from_slice(&(packed as u16).to_le_bytes()),
-            NcType::Int => slot.copy_from_slice(&(packed as i32).to_le_bytes()),
-            _ => unreachable!("validated by cf_packed_bounds"),
+        let scaled = _mm256_div_pd(_mm256_sub_pd(v, v_off), v_scale);
+        let adj = _mm256_or_pd(_mm256_and_pd(scaled, v_sign), v_half);
+        let rounded = _mm256_round_pd::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(_mm256_add_pd(
+            scaled, adj,
+        ));
+        let ge_min = _mm256_cmp_pd::<_CMP_GE_OQ>(rounded, v_min);
+        let le_max = _mm256_cmp_pd::<_CMP_LE_OQ>(rounded, v_max);
+        let ne_fill = _mm256_cmp_pd::<_CMP_NEQ_OQ>(rounded, v_fill);
+        let ok = _mm256_and_pd(_mm256_and_pd(ge_min, le_max), ne_fill);
+        let (all_ok, out_i32) = if _mm256_movemask_pd(ok) == 0b1111 {
+            let mut lanes = [0i32; 4];
+            // SAFETY: `lanes` holds 4 `i32` (16 writable bytes).
+            unsafe {
+                _mm_storeu_si128(
+                    lanes.as_mut_ptr().cast::<__m128i>(),
+                    _mm256_cvttpd_epi32(rounded),
+                );
+            }
+            (true, lanes)
+        } else {
+            (false, [0i32; 4])
+        };
+        let byte_off = base * elem_size;
+        if all_ok {
+            store_four_i32(dtype, &mut dst[byte_off..byte_off + 4 * elem_size], out_i32);
+        } else {
+            pack_chunk_scalar(
+                src.slice(base, base + 4),
+                &mut dst[byte_off..byte_off + 4 * elem_size],
+                dtype,
+                elem_size,
+                p,
+            )?;
+        }
+    }
+    Ok(done)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn pack_chunk_neon(
+    src: PackInput<'_>,
+    dst: &mut [u8],
+    dtype: &NcType,
+    elem_size: usize,
+    p: PackParams,
+) -> Result<usize> {
+    use std::arch::aarch64::{
+        vandq_u64, vceqq_f64, vcgeq_f64, vcleq_f64, vcvt_f64_f32, vcvtq_s64_f64, vdivq_f64,
+        vdupq_n_f64, vgetq_lane_s64, vgetq_lane_u64, vld1_f32, vld1q_f64, vmvnq_u32,
+        vreinterpretq_u32_u64, vreinterpretq_u64_u32, vrndaq_f64, vsubq_f64,
+    };
+
+    let pairs = src.len() / 2;
+    let done = pairs * 2;
+    if dst.len() < done * elem_size {
+        return Ok(0);
+    }
+
+    let v_off = vdupq_n_f64(p.add_offset);
+    let v_scale = vdupq_n_f64(p.scale_factor);
+    let v_min = vdupq_n_f64(p.min_v as f64);
+    let v_max = vdupq_n_f64(p.max_v as f64);
+    let v_fill = vdupq_n_f64(p.fill_v as f64);
+
+    for idx in 0..pairs {
+        let base = idx * 2;
+        // SAFETY: `base + 2 <= done <= src.len()`, so 2 elements are readable; NEON is mandatory on aarch64.
+        let v = unsafe {
+            match src {
+                PackInput::F64(s) => vld1q_f64(s.as_ptr().add(base)),
+                PackInput::F32(s) => vcvt_f64_f32(vld1_f32(s.as_ptr().add(base))),
+            }
+        };
+        let scaled = vdivq_f64(vsubq_f64(v, v_off), v_scale);
+        let rounded = vrndaq_f64(scaled);
+        let ge_min = vcgeq_f64(rounded, v_min);
+        let le_max = vcleq_f64(rounded, v_max);
+        let eq_fill = vceqq_f64(rounded, v_fill);
+        let ne_fill = vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(eq_fill)));
+        let ok = vandq_u64(vandq_u64(ge_min, le_max), ne_fill);
+        let (all_ok, lane0, lane1) = if vgetq_lane_u64::<0>(ok) != 0 && vgetq_lane_u64::<1>(ok) != 0
+        {
+            let ints = vcvtq_s64_f64(rounded);
+            (true, vgetq_lane_s64::<0>(ints), vgetq_lane_s64::<1>(ints))
+        } else {
+            (false, 0, 0)
+        };
+        let byte_off = base * elem_size;
+        if all_ok {
+            write_packed_i64(dtype, &mut dst[byte_off..byte_off + elem_size], lane0);
+            write_packed_i64(
+                dtype,
+                &mut dst[byte_off + elem_size..byte_off + 2 * elem_size],
+                lane1,
+            );
+        } else {
+            pack_chunk_scalar(
+                src.slice(base, base + 2),
+                &mut dst[byte_off..byte_off + 2 * elem_size],
+                dtype,
+                elem_size,
+                p,
+            )?;
+        }
+    }
+    Ok(done)
+}
+
+#[inline(never)]
+fn pack_chunk_scalar(
+    src: PackInput<'_>,
+    dst: &mut [u8],
+    dtype: &NcType,
+    elem_size: usize,
+    p: PackParams,
+) -> Result<()> {
+    match src {
+        PackInput::F64(vals) => {
+            for (&val, slot) in vals.iter().zip(dst.chunks_exact_mut(elem_size)) {
+                let packed = pack_one_f64(val, dtype, p)?;
+                write_packed_i64(dtype, slot, packed);
+            }
+        }
+        PackInput::F32(vals) => {
+            for (&raw, slot) in vals.iter().zip(dst.chunks_exact_mut(elem_size)) {
+                let packed = pack_one_f64(f64::from(raw), dtype, p)?;
+                write_packed_i64(dtype, slot, packed);
+            }
         }
     }
     Ok(())
+}
+
+fn pack_chunk_dispatch(
+    src: PackInput<'_>,
+    dst: &mut [u8],
+    dtype: &NcType,
+    elem_size: usize,
+    p: PackParams,
+) -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    let done = if src.len() >= 4 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 availability verified at runtime.
+        unsafe { pack_chunk_avx2(src, dst, dtype, elem_size, p)? }
+    } else {
+        0
+    };
+    #[cfg(target_arch = "aarch64")]
+    let done = if src.len() >= 2 {
+        pack_chunk_neon(src, dst, dtype, elem_size, p)?
+    } else {
+        0
+    };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let done = 0usize;
+
+    if done < src.len() {
+        pack_chunk_scalar(
+            src.slice(done, src.len()),
+            &mut dst[done * elem_size..],
+            dtype,
+            elem_size,
+            p,
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack_scalar_ref(input: PackInput<'_>, config: &CfPackingConfig) -> Result<Vec<u8>> {
+        let (min_v, max_v, fill_v) = config.validate_and_bounds()?;
+        let elem_size = config.target_dtype.size()?;
+        let (sat_lo, sat_hi) = usable_range(min_v, max_v, fill_v);
+        let p = PackParams {
+            add_offset: config.add_offset,
+            scale_factor: config.scale_factor,
+            min_v,
+            max_v,
+            fill_v,
+            sat_lo,
+            sat_hi,
+            allow_saturate: config.allow_saturate,
+        };
+        let mut out = vec![0u8; input.len() * elem_size];
+        pack_chunk_scalar(input, &mut out, &config.target_dtype, elem_size, p)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn simd_packing_matches_scalar_across_dtypes_edges_and_halfway_ties() {
+        let dtypes = [
+            NcType::Byte,
+            NcType::UByte,
+            NcType::Short,
+            NcType::UShort,
+            NcType::Int,
+        ];
+        let edge_lens = [0usize, 1, 2, 3, 4, 7, 15, 16, 31, 32, 33, 63, 64, 65, 257];
+        for dtype in dtypes {
+            let mut cfg = CfPackingConfig::new(dtype.clone(), 0.25, 10.0);
+            cfg.allow_saturate = true;
+            for &n in &edge_lens {
+                let f64_vals: Vec<f64> = (0..n)
+                    .map(|i| match i % 11 {
+                        0 => f64::NAN,
+                        1 => 10.0 + 0.25 * 0.5,
+                        2 => 10.0 + 0.25 * f64::from_bits(0x3fdf_ffff_ffff_ffff),
+                        3 => 10.0 - 0.25 * 0.5,
+                        4 => 10.0 - 0.25 * f64::from_bits(0x3fdf_ffff_ffff_ffff),
+                        5 => 10.0 + 0.25 * 2.5,
+                        6 => 10.0 - 0.25 * 3.5,
+                        7 => 10.0,
+                        8 => 10.0 + 0.25 * 100_000.0,
+                        9 => 10.0 - 0.25 * 100_000.0,
+                        _ => 10.0 + (i as f64) * 0.125,
+                    })
+                    .collect();
+                let expected64 = pack_scalar_ref(PackInput::F64(&f64_vals), &cfg).unwrap();
+                let got64 = pack_f64_to_le_bytes(&f64_vals, &cfg).unwrap();
+                assert_eq!(got64, expected64, "f64 mismatch dtype={dtype:?} len={n}");
+
+                let f32_vals: Vec<f32> = f64_vals.iter().map(|&v| v as f32).collect();
+                let expected32 = pack_scalar_ref(PackInput::F32(&f32_vals), &cfg).unwrap();
+                let got32 = pack_f32_to_le_bytes(&f32_vals, &cfg).unwrap();
+                assert_eq!(got32, expected32, "f32 mismatch dtype={dtype:?} len={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn simd_packing_preserves_strict_overflow_fill_and_nonfinite_errors() {
+        let cfg = CfPackingConfig::new(NcType::Short, 0.1, 0.0);
+        // Non-finite infinity triggers error even inside a 4-wide SIMD lane.
+        let inf_vals = [1.0, 2.0, f64::INFINITY, 4.0, 5.0, 6.0, 7.0, 8.0];
+        assert!(pack_f64_to_le_bytes(&inf_vals, &cfg).is_err());
+        // Overflow triggers error when allow_saturate=false.
+        let ovf_vals = [1.0, 2.0, 3.0, 4000.0, 5.0, 6.0, 7.0, 8.0];
+        assert!(pack_f64_to_le_bytes(&ovf_vals, &cfg).is_err());
+        // Fill-value collision (-32767 * 0.1 = -3276.7) triggers error when allow_saturate=false.
+        let fill_vals = [1.0, -3276.7, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        assert!(pack_f64_to_le_bytes(&fill_vals, &cfg).is_err());
+    }
 }

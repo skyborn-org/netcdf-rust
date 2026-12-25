@@ -6,9 +6,10 @@ use std::sync::Arc;
 use crate::ffi_detach::detach_scoped;
 
 use netcdf_reader::{
-    BatchPolicy, BatchSelection, BatchValue, ChunkCacheConfig, ChunkCacheStats, HeaderCacheStats,
-    NcAttrMeta, NcByteOrder, NcChunkManifest, NcFile, NcStringCharset, NcStringPadding, NcType,
-    ReadRequest, ZarrCodec, ZarrCodecValue, DEFAULT_BATCH_MAX_MEMORY_BYTES,
+    global_shared_chunk_cache, BatchPolicy, BatchSelection, BatchValue, ChunkCacheConfig,
+    ChunkCacheStats, HeaderCacheStats, NcAttrMeta, NcByteOrder, NcChunkManifest, NcFile,
+    NcRawChunkBatch, NcStringCharset, NcStringPadding, NcType, ReadRequest, SharedChunkCacheConfig,
+    SharedChunkCacheStats, ZarrCodec, ZarrCodecValue, DEFAULT_BATCH_MAX_MEMORY_BYTES,
     DEFAULT_COALESCE_MAX_SPAN_BYTES,
 };
 use numpy::{IntoPyArray, PyArray1};
@@ -43,6 +44,118 @@ pub(crate) fn cache_config_to_py_dict<'py>(
     d.set_item("max_bytes", cfg.max_bytes)?;
     d.set_item("max_slots", cfg.max_slots)?;
     d.set_item("preemption", cfg.preemption)?;
+    Ok(d.unbind())
+}
+
+pub(crate) fn shared_cache_stats_to_py_dict<'py>(
+    py: Python<'py>,
+    stats: SharedChunkCacheStats,
+) -> PyResult<Py<PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("hits", stats.hits)?;
+    d.set_item("misses", stats.misses)?;
+    d.set_item("inserts", stats.inserts)?;
+    d.set_item("evictions", stats.evictions)?;
+    d.set_item("current_bytes", stats.current_bytes)?;
+    d.set_item("entries", stats.entries)?;
+    d.set_item("in_flight", stats.in_flight)?;
+    d.set_item("max_bytes", stats.max_bytes)?;
+    d.set_item("configured_max_bytes", stats.configured_max_bytes)?;
+    d.set_item("max_slots", stats.max_slots)?;
+    d.set_item("budget_clamped_bytes", stats.budget_clamped_bytes)?;
+    d.set_item("enabled", stats.enabled)?;
+    Ok(d.unbind())
+}
+
+pub(crate) fn shared_cache_config_to_py_dict<'py>(
+    py: Python<'py>,
+    cfg: SharedChunkCacheConfig,
+) -> PyResult<Py<PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("max_bytes", cfg.max_bytes)?;
+    d.set_item("effective_max_bytes", cfg.effective_max_bytes)?;
+    d.set_item("max_slots", cfg.max_slots)?;
+    d.set_item("preemption", cfg.preemption)?;
+    d.set_item("budget_clamped_bytes", cfg.budget_clamped_bytes)?;
+    Ok(d.unbind())
+}
+
+fn populate_manifest_common_fields<'py>(
+    py: Python<'py>,
+    d: &Bound<'py, PyDict>,
+    manifest: &NcChunkManifest,
+) -> PyResult<()> {
+    d.set_item("variable_name", &manifest.variable_name)?;
+    d.set_item("dimensions", &manifest.dimensions)?;
+    d.set_item("layout", manifest.layout.as_str())?;
+    d.set_item("dataset_shape", &manifest.dataset_shape)?;
+    d.set_item("chunk_grid_shape", &manifest.chunk_grid_shape)?;
+    d.set_item("chunk_shape", &manifest.chunk_shape)?;
+    d.set_item("dtype", nc_type_label(&manifest.dtype))?;
+    d.set_item(
+        "byte_order",
+        manifest.byte_order.map(|bo| match bo {
+            NcByteOrder::Little => "<",
+            NcByteOrder::Big => ">",
+        }),
+    )?;
+    d.set_item("element_size", manifest.element_size)?;
+    d.set_item(
+        "fill_value",
+        manifest.fill_value.as_deref().map(|b| PyBytes::new(py, b)),
+    )?;
+
+    let filters = PyList::empty(py);
+    for f in &manifest.filters {
+        let fd = PyDict::new(py);
+        fd.set_item("id", f.id)?;
+        fd.set_item("name", &f.name)?;
+        fd.set_item("client_data", &f.client_data)?;
+        filters.append(fd)?;
+    }
+    d.set_item("filters", filters)?;
+    Ok(())
+}
+
+pub(crate) fn raw_chunk_batch_to_py_dict<'py>(
+    py: Python<'py>,
+    batch: &NcRawChunkBatch,
+    include_bytes: bool,
+) -> PyResult<Py<PyDict>> {
+    let d = PyDict::new(py);
+    populate_manifest_common_fields(py, &d, &batch.manifest)?;
+
+    let n = batch.chunks.len();
+    let offsets: Vec<u64> = batch.chunks.iter().map(|c| c.file_offset).collect();
+    let lengths: Vec<u64> = batch.chunks.iter().map(|c| c.byte_length).collect();
+    let filter_masks: Vec<u32> = batch.chunks.iter().map(|c| c.filter_mask).collect();
+    let chunk_coords = PyList::empty(py);
+    let element_offsets = PyList::empty(py);
+    let payloads = if include_bytes {
+        Some(PyList::empty(py))
+    } else {
+        None
+    };
+    for c in &batch.chunks {
+        chunk_coords.append(&c.chunk_coords)?;
+        element_offsets.append(&c.element_offsets)?;
+        if let Some(ref plist) = payloads {
+            match c.data.as_deref() {
+                Some(bytes) => plist.append(PyBytes::new(py, bytes))?,
+                None => plist.append(py.None())?,
+            }
+        }
+    }
+    d.set_item("offsets", PyArray1::from_vec(py, offsets))?;
+    d.set_item("lengths", PyArray1::from_vec(py, lengths))?;
+    d.set_item("filter_masks", PyArray1::from_vec(py, filter_masks))?;
+    d.set_item("chunk_coords", chunk_coords)?;
+    d.set_item("element_offsets", element_offsets)?;
+    d.set_item("chunk_count", n)?;
+    match payloads {
+        Some(plist) => d.set_item("data", plist)?,
+        None => d.set_item("data", py.None())?,
+    }
     Ok(d.unbind())
 }
 
@@ -131,40 +244,12 @@ pub(crate) fn manifest_to_py_dict<'py>(
     source_path: Option<&str>,
 ) -> PyResult<Py<PyDict>> {
     let d = PyDict::new(py);
-    d.set_item("variable_name", &manifest.variable_name)?;
-    d.set_item("dimensions", &manifest.dimensions)?;
-    d.set_item("layout", manifest.layout.as_str())?;
-    d.set_item("dataset_shape", &manifest.dataset_shape)?;
-    d.set_item("chunk_grid_shape", &manifest.chunk_grid_shape)?;
-    d.set_item("chunk_shape", &manifest.chunk_shape)?;
-    d.set_item("dtype", nc_type_label(&manifest.dtype))?;
-    d.set_item(
-        "byte_order",
-        manifest.byte_order.map(|bo| match bo {
-            NcByteOrder::Little => "<",
-            NcByteOrder::Big => ">",
-        }),
-    )?;
-    d.set_item("element_size", manifest.element_size)?;
-    d.set_item(
-        "fill_value",
-        manifest.fill_value.as_deref().map(|b| PyBytes::new(py, b)),
-    )?;
+    populate_manifest_common_fields(py, &d, manifest)?;
     d.set_item("record_stride", manifest.record_stride)?;
     d.set_item(
         "inline_data",
         manifest.inline_data.as_deref().map(|b| PyBytes::new(py, b)),
     )?;
-
-    let filters = PyList::empty(py);
-    for f in &manifest.filters {
-        let fd = PyDict::new(py);
-        fd.set_item("id", f.id)?;
-        fd.set_item("name", &f.name)?;
-        fd.set_item("client_data", &f.client_data)?;
-        filters.append(fd)?;
-    }
-    d.set_item("filters", filters)?;
 
     match manifest.zarr_codecs() {
         Ok(mapping) => {
@@ -512,7 +597,73 @@ fn extract_chunk_manifests<'py>(
     Ok(out.unbind())
 }
 
+#[pyfunction]
+fn shared_chunk_cache_stats<'py>(py: Python<'py>) -> PyResult<Py<PyDict>> {
+    shared_cache_stats_to_py_dict(py, global_shared_chunk_cache().stats())
+}
+
+#[pyfunction]
+fn shared_chunk_cache_config<'py>(py: Python<'py>) -> PyResult<Py<PyDict>> {
+    shared_cache_config_to_py_dict(py, global_shared_chunk_cache().config())
+}
+
+#[pyfunction]
+#[pyo3(signature = (*, max_bytes=None, max_slots=None, preemption=None))]
+fn configure_shared_chunk_cache<'py>(
+    py: Python<'py>,
+    max_bytes: Option<usize>,
+    max_slots: Option<usize>,
+    preemption: Option<f64>,
+) -> PyResult<Py<PyDict>> {
+    let cache = global_shared_chunk_cache();
+    let cur = cache.config();
+    let eff_w0 = match preemption {
+        Some(w) if w.is_finite() && (0.0..=1.0).contains(&w) => w,
+        Some(w) => {
+            return Err(PyValueError::new_err(format!(
+                "preemption (rdcc_w0) must be finite and within [0.0, 1.0], got {w}"
+            )));
+        }
+        None => cur.preemption,
+    };
+    cache
+        .configure(
+            max_bytes.unwrap_or(cur.max_bytes),
+            max_slots.unwrap_or(cur.max_slots),
+            eff_w0,
+        )
+        .map_err(|e| nc_err_to_py(netcdf_reader::Error::Hdf5(e)))?;
+    shared_cache_config_to_py_dict(py, cache.config())
+}
+
+#[pyfunction]
+fn clear_shared_chunk_cache() {
+    global_shared_chunk_cache().clear();
+}
+
+#[pyfunction]
+fn invalidate_shared_chunk_cache(path: &str) -> usize {
+    global_shared_chunk_cache().invalidate_path(std::path::Path::new(path))
+}
+
+#[pyfunction]
+fn push_shared_chunk_cache_budget(max_bytes: usize) -> u64 {
+    global_shared_chunk_cache().push_budget_limit(max_bytes)
+}
+
+#[pyfunction]
+fn pop_shared_chunk_cache_budget(token: u64) {
+    global_shared_chunk_cache().pop_budget_limit(token);
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(extract_chunk_manifests, m)?)?;
+    m.add_function(wrap_pyfunction!(shared_chunk_cache_stats, m)?)?;
+    m.add_function(wrap_pyfunction!(shared_chunk_cache_config, m)?)?;
+    m.add_function(wrap_pyfunction!(configure_shared_chunk_cache, m)?)?;
+    m.add_function(wrap_pyfunction!(clear_shared_chunk_cache, m)?)?;
+    m.add_function(wrap_pyfunction!(invalidate_shared_chunk_cache, m)?)?;
+    m.add_function(wrap_pyfunction!(push_shared_chunk_cache_budget, m)?)?;
+    m.add_function(wrap_pyfunction!(pop_shared_chunk_cache_budget, m)?)?;
     Ok(())
 }

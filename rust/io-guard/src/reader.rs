@@ -311,6 +311,7 @@ impl PositionalReader {
 
 /// Guards held by an explicit read-only memory map backed by a disk file.
 pub struct MmapGuards {
+    pub snapshot: FileSnapshot,
     pub filesystem_kind: FilesystemKind,
     pub storage_medium: StorageMedium,
     pub locking_mode: FileLockingMode,
@@ -335,6 +336,7 @@ pub fn guard_mmap_file(
     let access_lease = global_registry().acquire(meta.file_id, AccessMode::Read, display)?;
     let lock_guard = acquire_advisory_lock(file, locking_mode, false)?;
     Ok(MmapGuards {
+        snapshot: meta.snapshot,
         filesystem_kind,
         storage_medium,
         locking_mode,

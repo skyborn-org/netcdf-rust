@@ -749,6 +749,7 @@ impl StreamingNcWriter {
                 replace_file_with_retry(tmp, &state.final_path, AtomicReplacePolicy::default())
                     .map_err(|e| PyIOError::new_err(e.to_string()))?;
             }
+            netcdf_reader::global_shared_chunk_cache().invalidate_path(&state.final_path);
             state.committed = true;
             Ok::<_, PyErr>((
                 state.final_path.display().to_string(),

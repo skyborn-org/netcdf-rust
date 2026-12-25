@@ -9,7 +9,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace as _dc_replace
 import math
-from typing import Any, Literal
+import threading
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from ._netcdfrust_rs import (
     DlpackTensor,
@@ -26,6 +27,27 @@ K_DL_CUDA = 2
 
 _DLPACK_NUMERIC_DTYPES = frozenset(
     {"i1", "u1", "S1", "i2", "u2", "i4", "u4", "i8", "u8", "f4", "f8"}
+)
+
+_HDF5_FILTER_DEFLATE = 1
+_HDF5_FILTER_SHUFFLE = 2
+_HDF5_FILTER_FLETCHER32 = 3
+_HDF5_FILTER_LZ4 = 32004
+_HDF5_FILTER_ZSTD = 32015
+
+_GPU_COMPRESSOR_FILTER_IDS: dict[int, str] = {
+    _HDF5_FILTER_DEFLATE: "deflate",
+    _HDF5_FILTER_LZ4: "lz4",
+    _HDF5_FILTER_ZSTD: "zstd",
+}
+_GPU_SUPPORTED_FILTER_IDS = frozenset(
+    {
+        _HDF5_FILTER_DEFLATE,
+        _HDF5_FILTER_SHUFFLE,
+        _HDF5_FILTER_FLETCHER32,
+        _HDF5_FILTER_LZ4,
+        _HDF5_FILTER_ZSTD,
+    }
 )
 
 _DEFAULT_CUDA_MAX_BATCH_BYTES = 64 * 1024 * 1024
@@ -101,6 +123,7 @@ class CudaDeviceStagingConfig:
     allow_host_staging_fallback: bool = True
     require_direct_dma: bool = False
     fallback_on_unsupported_codec: bool = True
+    allow_gpu_decompression: bool = True
 
     def __post_init__(self) -> None:
         _ = parse_dlpack_device(self.device)
@@ -124,6 +147,7 @@ class CudaDeviceStagingConfig:
             "allow_host_staging_fallback",
             "require_direct_dma",
             "fallback_on_unsupported_codec",
+            "allow_gpu_decompression",
         ):
             object.__setattr__(self, flag_name, bool(getattr(self, flag_name)))
 
@@ -189,6 +213,7 @@ class ChunkDmaPlan:
     total_chunks: int
     total_bytes: int
     config: CudaDeviceStagingConfig
+    gpu_decompress_eligible: bool = False
 
     def summary(self) -> dict[str, Any]:
         """Return a lightweight JSON-serializable summary of this DMA plan."""
@@ -202,12 +227,112 @@ class ChunkDmaPlan:
             "dataset_shape": list(self.dataset_shape),
             "chunk_shape": list(self.chunk_shape),
             "direct_dma_eligible": self.direct_dma_eligible,
+            "gpu_decompress_eligible": self.gpu_decompress_eligible,
             "ineligible_reason": self.ineligible_reason,
             "batch_count": len(self.batches),
             "total_chunks": self.total_chunks,
             "total_bytes": self.total_bytes,
             "device": self.config.dl_device,
         }
+
+
+@dataclass(frozen=True)
+class RawChunkRecord:
+    """Metadata and optional raw compressed bytes for one on-disk chunk."""
+
+    chunk_coords: tuple[int, ...]
+    element_offsets: tuple[int, ...]
+    file_offset: int
+    byte_length: int
+    filter_mask: int
+    data: bytes | None = None
+
+
+@dataclass(frozen=True)
+class RawChunkBatch:
+    """Batched raw on-disk chunk metadata and optional compressed payloads."""
+
+    variable_name: str
+    source_path: str | None
+    layout: str
+    dtype: str
+    byte_order: str | None
+    element_size: int
+    dataset_shape: tuple[int, ...]
+    chunk_shape: tuple[int, ...]
+    chunk_grid_shape: tuple[int, ...]
+    fill_value: bytes | None
+    filters: tuple[dict[str, Any], ...]
+    chunks: tuple[RawChunkRecord, ...]
+    total_bytes: int
+
+    def summary(self) -> dict[str, Any]:
+        """Return a lightweight JSON-serializable summary of this raw chunk batch."""
+        return {
+            "variable_name": self.variable_name,
+            "source_path": self.source_path,
+            "layout": self.layout,
+            "dtype": self.dtype,
+            "byte_order": self.byte_order,
+            "element_size": self.element_size,
+            "dataset_shape": list(self.dataset_shape),
+            "chunk_shape": list(self.chunk_shape),
+            "chunk_grid_shape": list(self.chunk_grid_shape),
+            "chunk_count": len(self.chunks),
+            "total_bytes": self.total_bytes,
+            "has_bytes": any(c.data is not None for c in self.chunks),
+        }
+
+
+@runtime_checkable
+class GpuDecompressionBackend(Protocol):
+    """Optional runtime hook for GPU-side compressed chunk DMA, decompression, and scatter."""
+
+    def supports_filters(
+        self,
+        filters: Sequence[Mapping[str, Any]],
+        dtype: str,
+        byte_order: str | None,
+    ) -> bool: ...
+
+    def dma_and_decompress_chunks(
+        self,
+        plan: ChunkDmaPlan,
+        raw_batch: RawChunkBatch,
+        *,
+        dev_id: int,
+        selections: list[tuple[bool, int, int, int]] | None = None,
+        order: MemoryOrder = "C",
+    ) -> Any: ...
+
+
+_GPU_BACKEND_LOCK = threading.RLock()
+_REGISTERED_GPU_BACKEND: GpuDecompressionBackend | None = None
+
+
+def register_gpu_decompression_backend(backend: GpuDecompressionBackend) -> None:
+    """Register a process-level optional GPU decompression backend hook."""
+    if not isinstance(backend, GpuDecompressionBackend):
+        raise TypeError(
+            "backend must implement GpuDecompressionBackend "
+            "(supports_filters and dma_and_decompress_chunks)"
+        )
+    global _REGISTERED_GPU_BACKEND
+    with _GPU_BACKEND_LOCK:
+        _REGISTERED_GPU_BACKEND = backend
+
+
+def unregister_gpu_decompression_backend() -> None:
+    """Clear any registered process-level GPU decompression backend hook."""
+    global _REGISTERED_GPU_BACKEND
+    with _GPU_BACKEND_LOCK:
+        _REGISTERED_GPU_BACKEND = None
+
+
+def get_gpu_decompression_backend() -> GpuDecompressionBackend | None:
+    """Return the currently registered GPU decompression backend hook, or ``None``."""
+    with _GPU_BACKEND_LOCK:
+        return _REGISTERED_GPU_BACKEND
 
 
 @dataclass(frozen=True)
@@ -273,6 +398,388 @@ def _is_full_selection(
         if not is_slice or start != 0 or stop != dim_len or step != 1:
             return False
     return True
+
+
+def _check_gpu_decompress_eligibility(manifest: Mapping[str, Any]) -> bool:
+    dtype_tag = str(manifest.get("dtype", ""))
+    if dtype_tag not in _DLPACK_NUMERIC_DTYPES:
+        return False
+    byte_order = manifest.get("byte_order")
+    elem_size = int(manifest.get("element_size", 0))
+    if byte_order == ">" and elem_size > 1:
+        return False
+    layout = str(manifest.get("layout", ""))
+    if layout != "chunked":
+        return False
+    filters = manifest.get("filters") or []
+    compressor_count = 0
+    for flt in filters:
+        fid = int(flt.get("id", -1))
+        if fid not in _GPU_SUPPORTED_FILTER_IDS:
+            return False
+        if fid in _GPU_COMPRESSOR_FILTER_IDS:
+            compressor_count += 1
+    return compressor_count <= 1
+
+
+def _intersecting_chunk_coords(
+    selections: list[tuple[bool, int, int, int]],
+    dataset_shape: tuple[int, ...],
+    chunk_shape: tuple[int, ...],
+    chunk_grid_shape: tuple[int, ...],
+) -> list[list[int]]:
+    if not dataset_shape:
+        return [[]]
+    if len(selections) != len(dataset_shape):
+        raise ValueError(
+            f"selections rank ({len(selections)}) does not match dataset rank ({len(dataset_shape)})"
+        )
+    per_axis: list[list[int]] = []
+    for ax, ((is_slice, start, stop, step), dim_len, cdim, gdim) in enumerate(
+        zip(selections, dataset_shape, chunk_shape, chunk_grid_shape, strict=True)
+    ):
+        if dim_len == 0 or cdim <= 0 or gdim <= 0:
+            return []
+        if not is_slice:
+            if start < 0 or start >= dim_len:
+                raise IndexError(f"index {start} out of bounds for axis {ax} with size {dim_len}")
+            per_axis.append([int(start // cdim)])
+            continue
+        if step <= 0:
+            raise ValueError(f"selection step must be positive, got {step}")
+        lo = max(0, int(start))
+        hi = min(int(dim_len), int(stop))
+        if lo >= hi:
+            return []
+        c_start = lo // cdim
+        last_idx = lo + ((hi - 1 - lo) // step) * step
+        c_end = min(gdim - 1, last_idx // cdim)
+        if step <= cdim:
+            per_axis.append(list(range(int(c_start), int(c_end) + 1)))
+        else:
+            coords_set = sorted({int(pos // cdim) for pos in range(lo, hi, step)})
+            per_axis.append(coords_set)
+
+    out: list[list[int]] = [[]]
+    for axis_coords in per_axis:
+        out = [prefix + [c] for prefix in out for c in axis_coords]
+    return out
+
+
+def read_raw_chunks(
+    source: Any,
+    var_name: str,
+    *,
+    group: str | None = None,
+    chunk_coords: Sequence[Sequence[int]] | None = None,
+    selections: list[tuple[bool, int, int, int]] | None = None,
+    include_bytes: bool = True,
+) -> RawChunkBatch:
+    """Read batched raw on-disk chunk metadata and optional compressed payloads.
+
+    Zero CPU decompression is performed and the decoded chunk cache is not touched,
+    making this the direct entry point for GPUDirect Storage (``kvikio``) and
+    GPU codec runtimes (``nvcomp`` / ``cupy``).
+    """
+    handle, eff_group = _resolve_handle_and_group(
+        source, group, required_attrs=("read_raw_chunks", "variable_manifest")
+    )
+    source_path = _resolve_source_path(source)
+    eff_coords: list[list[int]] | None = None
+    if chunk_coords is not None:
+        eff_coords = [[int(c) for c in coord] for coord in chunk_coords]
+    elif selections is not None:
+        manifest = handle.variable_manifest(var_name, group_path=eff_group)
+        ds_shape = tuple(int(d) for d in manifest.get("dataset_shape", ()))
+        ch_shape = tuple(int(c) for c in manifest.get("chunk_shape", ()))
+        cg_shape = tuple(int(g) for g in manifest.get("chunk_grid_shape", ()))
+        if not _is_full_selection(selections, ds_shape):
+            eff_coords = _intersecting_chunk_coords(selections, ds_shape, ch_shape, cg_shape)
+
+    raw = handle.read_raw_chunks(
+        var_name,
+        group_path=eff_group,
+        chunk_coords=eff_coords,
+        include_bytes=bool(include_bytes),
+    )
+    offsets = [int(x) for x in raw.get("offsets", ())]
+    lengths = [int(x) for x in raw.get("lengths", ())]
+    filter_masks = [int(x) for x in raw.get("filter_masks", ())]
+    coords_list = raw.get("chunk_coords", ())
+    elem_offs_list = raw.get("element_offsets", ())
+    data_list = raw.get("data")
+
+    records: list[RawChunkRecord] = []
+    total_bytes = 0
+    for idx, (off, length) in enumerate(zip(offsets, lengths, strict=True)):
+        fmask = filter_masks[idx] if idx < len(filter_masks) else 0
+        ccoord = tuple(int(c) for c in coords_list[idx]) if idx < len(coords_list) else ()
+        eoff = tuple(int(e) for e in elem_offs_list[idx]) if idx < len(elem_offs_list) else ()
+        payload = data_list[idx] if (data_list is not None and idx < len(data_list)) else None
+        records.append(
+            RawChunkRecord(
+                chunk_coords=ccoord,
+                element_offsets=eoff,
+                file_offset=off,
+                byte_length=length,
+                filter_mask=fmask,
+                data=payload,
+            )
+        )
+        total_bytes += length
+
+    return RawChunkBatch(
+        variable_name=str(raw.get("variable_name", var_name)),
+        source_path=source_path,
+        layout=str(raw.get("layout", "")),
+        dtype=str(raw.get("dtype", "")),
+        byte_order=raw.get("byte_order"),
+        element_size=int(raw.get("element_size", 0)),
+        dataset_shape=tuple(int(d) for d in raw.get("dataset_shape", ())),
+        chunk_shape=tuple(int(c) for c in raw.get("chunk_shape", ())),
+        chunk_grid_shape=tuple(int(g) for g in raw.get("chunk_grid_shape", ())),
+        fill_value=raw.get("fill_value"),
+        filters=tuple(dict(f) for f in (raw.get("filters") or ())),
+        chunks=tuple(records),
+        total_bytes=total_bytes,
+    )
+
+
+def _decode_fill_scalar(
+    xp: Any,
+    dtype_str: str,
+    fill_value: bytes | None,
+) -> Any:
+    dt = xp.dtype(dtype_str)
+    if fill_value is not None and len(fill_value) == dt.itemsize:
+        return xp.frombuffer(fill_value, dtype=dt)[0]
+    return xp.zeros((), dtype=dt)[()]
+
+
+def _apply_selections_array(
+    arr: Any,
+    selections: list[tuple[bool, int, int, int]] | None,
+    dataset_shape: tuple[int, ...],
+) -> Any:
+    if selections is None or _is_full_selection(selections, dataset_shape):
+        return arr
+    key = tuple(
+        slice(int(start), int(stop), int(step)) if is_slice else int(start)
+        for is_slice, start, stop, step in selections
+    )
+    return arr[key]
+
+
+def scatter_decompressed_chunks(
+    xp: Any,
+    raw_batch: RawChunkBatch,
+    chunk_byte_buffers: Sequence[Any],
+    *,
+    selections: list[tuple[bool, int, int, int]] | None = None,
+    order: MemoryOrder = "C",
+) -> Any:
+    """Scatter decompressed 1D–4D chunk byte buffers into a dense array on ``xp`` (CuPy or NumPy).
+
+    Handles trailing edge chunks (clamped to ``dataset_shape``), sparse missing
+    chunks (initialized from ``raw_batch.fill_value``), HDF5 byte-order, optional
+    hyperslab ``selections``, and ``C``/``F`` memory layout without host bounce
+    copies when ``xp`` is a device array module such as ``cupy``.
+    """
+    dtype_str = "u1" if raw_batch.dtype == "S1" else f"{raw_batch.byte_order or '<'}{raw_batch.dtype}"
+    fill_scalar = _decode_fill_scalar(xp, dtype_str, raw_batch.fill_value)
+    out = xp.full(raw_batch.dataset_shape, fill_scalar, dtype=dtype_str)
+    if math.prod(raw_batch.dataset_shape) == 0:
+        sliced = _apply_selections_array(out, selections, raw_batch.dataset_shape)
+        return xp.asfortranarray(sliced) if (order == "F" and sliced.ndim > 1) else sliced
+
+    chunk_shape = raw_batch.chunk_shape
+    dataset_shape = raw_batch.dataset_shape
+    elem_size = max(1, raw_batch.element_size)
+    expected_chunk_bytes = math.prod(chunk_shape) * elem_size
+
+    for rec, raw_u8 in zip(raw_batch.chunks, chunk_byte_buffers, strict=True):
+        if int(raw_u8.nbytes) < expected_chunk_bytes:
+            raise ValueError(
+                f"decompressed chunk {rec.chunk_coords} has {int(raw_u8.nbytes)} bytes, "
+                f"expected at least {expected_chunk_bytes}"
+            )
+        chunk_view = raw_u8[:expected_chunk_bytes].view(dtype_str).reshape(chunk_shape)
+        dst_slices: list[slice] = []
+        src_slices: list[slice] = []
+        for origin, cdim, ddim in zip(rec.element_offsets, chunk_shape, dataset_shape, strict=True):
+            valid = min(int(cdim), max(0, int(ddim) - int(origin)))
+            dst_slices.append(slice(int(origin), int(origin) + valid))
+            src_slices.append(slice(0, valid))
+        out[tuple(dst_slices)] = chunk_view[tuple(src_slices)]
+
+    result = _apply_selections_array(out, selections, dataset_shape)
+    if order == "F" and result.ndim > 1:
+        return xp.asfortranarray(result)
+    return result
+
+
+class KvikioNvcompBackend:
+    """Optional GPU backend combining ``kvikio.CuFile``, ``nvcomp``, and ``cupy``.
+
+    All GPU libraries are imported lazily inside ``dma_and_decompress_chunks`` so
+    CPU wheels incur zero CUDA/C dependencies.
+    """
+
+    def supports_filters(
+        self,
+        filters: Sequence[Mapping[str, Any]],
+        dtype: str,
+        byte_order: str | None,
+    ) -> bool:
+        if dtype not in _DLPACK_NUMERIC_DTYPES:
+            return False
+        if byte_order == ">" and dtype not in {"i1", "u1", "S1"}:
+            return False
+        compressor_count = 0
+        for flt in filters:
+            fid = int(flt.get("id", -1))
+            if fid not in _GPU_SUPPORTED_FILTER_IDS:
+                return False
+            if fid in _GPU_COMPRESSOR_FILTER_IDS:
+                compressor_count += 1
+        return compressor_count <= 1
+
+    @staticmethod
+    def _import_nvcomp() -> Any:
+        import importlib
+
+        try:
+            return importlib.import_module("nvidia.nvcomp")
+        except ImportError:
+            return importlib.import_module("nvcomp")
+
+    @staticmethod
+    def _reverse_device_filters(
+        cupy: Any,
+        nvcomp: Any,
+        dev_u8: Any,
+        filters: Sequence[Mapping[str, Any]],
+        filter_mask: int,
+        element_size: int,
+        uncompressed_bytes: int,
+    ) -> Any:
+        cur = dev_u8
+        # HDF5 filter pipelines decode in reverse order of encoding.
+        for idx in range(len(filters) - 1, -1, -1):
+            if filter_mask & (1 << idx):
+                continue
+            flt = filters[idx]
+            fid = int(flt.get("id", -1))
+            if fid == _HDF5_FILTER_FLETCHER32:
+                if int(cur.nbytes) < 4:
+                    raise ValueError("fletcher32 chunk payload shorter than 4-byte checksum")
+                cur = cur[:-4]
+            elif fid in _GPU_COMPRESSOR_FILTER_IDS:
+                algo = _GPU_COMPRESSOR_FILTER_IDS[fid]
+                codec = nvcomp.Codec(algorithm=algo)
+                decoded = codec.decode(cur)
+                cur = cupy.asarray(decoded, dtype=cupy.uint8).ravel()
+            elif fid == _HDF5_FILTER_SHUFFLE:
+                cd = flt.get("client_data") or ()
+                width = int(cd[0]) if (cd and int(cd[0]) > 0) else element_size
+                if width > 1:
+                    n_elems = int(cur.nbytes) // width
+                    complete = n_elems * width
+                    if complete > 0:
+                        unshuffled = cur[:complete].reshape(width, n_elems).T.ravel()
+                        if complete < int(cur.nbytes):
+                            cur = cupy.concatenate([unshuffled, cur[complete:]])
+                        else:
+                            cur = unshuffled
+            else:
+                raise UnsupportedFilterError(f"GPU backend does not support HDF5 filter id {fid}")
+        if int(cur.nbytes) < uncompressed_bytes:
+            raise ValueError(
+                f"GPU-decoded chunk has {int(cur.nbytes)} bytes, expected {uncompressed_bytes}"
+            )
+        return cur
+
+    def dma_and_decompress_chunks(
+        self,
+        plan: ChunkDmaPlan,
+        raw_batch: RawChunkBatch,
+        *,
+        dev_id: int,
+        selections: list[tuple[bool, int, int, int]] | None = None,
+        order: MemoryOrder = "C",
+    ) -> Any:
+        import importlib
+
+        cupy = importlib.import_module("cupy")
+        needs_nvcomp = any(
+            int(f.get("id", -1)) in _GPU_COMPRESSOR_FILTER_IDS for f in raw_batch.filters
+        )
+        nvcomp = self._import_nvcomp() if needs_nvcomp else None
+        use_cufile = (
+            plan.config.prefer_gpudirect_cufile
+            and raw_batch.source_path is not None
+            and raw_batch.layout == "chunked"
+        )
+        kvikio = importlib.import_module("kvikio") if use_cufile else None
+
+        uncompressed_bytes = math.prod(raw_batch.chunk_shape) * max(1, raw_batch.element_size)
+        decoded_chunks: list[Any] = []
+
+        with cupy.cuda.Device(dev_id):
+            if kvikio is not None and raw_batch.source_path is not None:
+                with kvikio.CuFile(raw_batch.source_path, "r") as cf:
+                    for rec in raw_batch.chunks:
+                        dev_raw = cupy.empty((rec.byte_length,), dtype=cupy.uint8)
+                        cf.pread(dev_raw, size=rec.byte_length, file_offset=rec.file_offset)
+                        decoded = self._reverse_device_filters(
+                            cupy,
+                            nvcomp,
+                            dev_raw,
+                            raw_batch.filters,
+                            rec.filter_mask,
+                            raw_batch.element_size,
+                            uncompressed_bytes,
+                        )
+                        decoded_chunks.append(decoded)
+            else:
+                for rec in raw_batch.chunks:
+                    if rec.data is None:
+                        raise RuntimeError(
+                            "RawChunkBatch has no payload bytes and CuFile direct DMA is unavailable"
+                        )
+                    dev_raw = cupy.asarray(memoryview(rec.data), dtype=cupy.uint8)
+                    decoded = self._reverse_device_filters(
+                        cupy,
+                        nvcomp,
+                        dev_raw,
+                        raw_batch.filters,
+                        rec.filter_mask,
+                        raw_batch.element_size,
+                        uncompressed_bytes,
+                    )
+                    decoded_chunks.append(decoded)
+
+            return scatter_decompressed_chunks(
+                cupy,
+                raw_batch,
+                decoded_chunks,
+                selections=selections,
+                order=order,
+            )
+
+
+def _auto_detect_gpu_decompression_backend(rt: CudaRuntimeInfo) -> GpuDecompressionBackend | None:
+    if not rt.available or rt.provider not in {"kvikio+cupy", "cupy"}:
+        return None
+    import importlib
+
+    for mod_name in ("nvidia.nvcomp", "nvcomp"):
+        try:
+            importlib.import_module(mod_name)
+            return KvikioNvcompBackend()
+        except Exception:
+            continue
+    return None
 
 
 def _check_direct_dma_eligibility(
@@ -432,6 +939,7 @@ def plan_chunk_dma(
     filters = tuple(dict(f) for f in (manifest.get("filters") or ()))
     element_size = int(manifest.get("element_size", 0))
     direct_eligible, reason = _check_direct_dma_eligibility(manifest, selections=selections)
+    gpu_decompress_eligible = _check_gpu_decompress_eligibility(manifest)
 
     offsets = [int(x) for x in manifest.get("offsets", ())]
     lengths = [int(x) for x in manifest.get("lengths", ())]
@@ -474,6 +982,7 @@ def plan_chunk_dma(
         total_chunks=len(extents),
         total_bytes=total_bytes,
         config=eff_cfg,
+        gpu_decompress_eligible=gpu_decompress_eligible,
     )
     if eff_cfg.require_direct_dma and not plan.direct_dma_eligible and math.prod(dataset_shape) > 0:
         _raise_for_ineligible_direct_dma(plan)
@@ -540,27 +1049,91 @@ def cuda_runtime_info() -> CudaRuntimeInfo:
 
 
 def _execute_cuda_transfer(
+    source: Any,
     handle: Any,
     eff_group: str | None,
     var_name: str,
     plan: ChunkDmaPlan,
     *,
+    group: str | None,
     selections: list[tuple[bool, int, int, int]] | None,
     order: MemoryOrder,
     read_only: bool,
     dev_id: int,
+    gpu_backend: GpuDecompressionBackend | None = None,
 ) -> Any:
     cfg = plan.config
     if plan.dtype not in _DLPACK_NUMERIC_DTYPES:
         raise TypeError(f"DLPack export does not support NetCDF dtype {plan.dtype!r}")
     is_empty = math.prod(plan.dataset_shape) == 0
+
+    explicit_or_reg_backend = (
+        gpu_backend if gpu_backend is not None else get_gpu_decompression_backend()
+    )
+    can_use_explicit_backend = (
+        cfg.allow_gpu_decompression
+        and explicit_or_reg_backend is not None
+        and plan.layout == "chunked"
+        and explicit_or_reg_backend.supports_filters(plan.filters, plan.dtype, plan.byte_order)
+    )
+    if can_use_explicit_backend:
+        assert explicit_or_reg_backend is not None
+        include_bytes = not (
+            cfg.prefer_gpudirect_cufile and plan.source_path is not None
+        )
+        raw_batch = read_raw_chunks(
+            source,
+            var_name,
+            group=group,
+            selections=selections,
+            include_bytes=include_bytes,
+        )
+        return explicit_or_reg_backend.dma_and_decompress_chunks(
+            plan,
+            raw_batch,
+            dev_id=dev_id,
+            selections=selections,
+            order=order,
+        )
+
+    rt = cuda_runtime_info()
+    auto_backend = (
+        _auto_detect_gpu_decompression_backend(rt)
+        if (cfg.allow_gpu_decompression and plan.gpu_decompress_eligible and plan.layout == "chunked")
+        else None
+    )
+    if (
+        auto_backend is not None
+        and auto_backend.supports_filters(plan.filters, plan.dtype, plan.byte_order)
+    ):
+        if dev_id >= rt.device_count:
+            raise ValueError(
+                f"CUDA device index {dev_id} out of range (detected {rt.device_count} CUDA device(s))"
+            )
+        include_bytes = not (
+            cfg.prefer_gpudirect_cufile and rt.gpudirect_cufile and plan.source_path is not None
+        )
+        raw_batch = read_raw_chunks(
+            source,
+            var_name,
+            group=group,
+            selections=selections,
+            include_bytes=include_bytes,
+        )
+        return auto_backend.dma_and_decompress_chunks(
+            plan,
+            raw_batch,
+            dev_id=dev_id,
+            selections=selections,
+            order=order,
+        )
+
     if not plan.direct_dma_eligible and not is_empty:
         if cfg.require_direct_dma or not cfg.allow_host_staging_fallback or (
             plan.ineligible_reason == "compressed_or_filtered" and not cfg.fallback_on_unsupported_codec
         ):
             _raise_for_ineligible_direct_dma(plan)
 
-    rt = cuda_runtime_info()
     if not rt.available:
         raise CudaRuntimeUnavailableError(
             f"Cannot stage variable {var_name!r} to DLPack device 'cuda:{dev_id}': {rt.reason} "
@@ -629,6 +1202,29 @@ def _execute_cuda_transfer(
                             file_offset=ext.file_offset,
                         )
             return dev_arr
+    if (
+        can_linear_cufile
+        and plan.layout == "chunked"
+        and len(plan.dataset_shape) >= 2
+        and plan.chunk_shape
+        and not plan.filters
+    ):
+        cupy = importlib.import_module("cupy")
+        if hasattr(cupy, "full"):
+            raw_batch = read_raw_chunks(
+                source,
+                var_name,
+                group=group,
+                selections=selections,
+                include_bytes=False,
+            )
+            return KvikioNvcompBackend().dma_and_decompress_chunks(
+                plan,
+                raw_batch,
+                dev_id=dev_id,
+                selections=selections,
+                order=order,
+            )
 
     cpu_tensor = handle.read_tensor(
         var_name,
@@ -675,6 +1271,7 @@ def read_tensor(
     read_only: bool = False,
     device: str | tuple[int, int] | None = None,
     staging_config: CudaDeviceStagingConfig | None = None,
+    gpu_backend: GpuDecompressionBackend | None = None,
 ) -> Any:
     """Read a numeric NetCDF variable into a zero-copy ``DlpackTensor`` or CUDA device tensor."""
     eff_device, handle, eff_group = _resolve_device_and_handle(
@@ -694,22 +1291,36 @@ def read_tensor(
         if staging_config is not None
         else CudaDeviceStagingConfig(device=eff_device)
     )
+    has_gpu_hook = (
+        eff_cfg.allow_gpu_decompression
+        and (gpu_backend is not None or get_gpu_decompression_backend() is not None)
+    )
+    plan_cfg = (
+        eff_cfg.replace(require_direct_dma=False)
+        if (has_gpu_hook and eff_cfg.require_direct_dma)
+        else eff_cfg
+    )
     plan = plan_chunk_dma(
         source,
         var_name,
         group=group,
         selections=selections,
-        config=eff_cfg,
+        config=plan_cfg,
     )
+    if eff_cfg.require_direct_dma and not plan.direct_dma_eligible and not has_gpu_hook and math.prod(plan.dataset_shape) > 0:
+        _raise_for_ineligible_direct_dma(plan)
     return _execute_cuda_transfer(
+        source,
         handle,
         eff_group,
         var_name,
         plan,
+        group=group,
         selections=selections,
         order=order,
         read_only=read_only,
         dev_id=eff_device[1],
+        gpu_backend=gpu_backend,
     )
 
 
@@ -725,6 +1336,7 @@ def read_dlpack(
     copy: bool | None = None,
     device: str | tuple[int, int] | None = None,
     staging_config: CudaDeviceStagingConfig | None = None,
+    gpu_backend: GpuDecompressionBackend | None = None,
 ) -> Any:
     """Read a numeric NetCDF variable directly into a DLPack ``PyCapsule``."""
     eff_device, handle, eff_group = _resolve_device_and_handle(
@@ -750,6 +1362,7 @@ def read_dlpack(
         read_only=read_only,
         device=eff_device,
         staging_config=staging_config,
+        gpu_backend=gpu_backend,
     )
     if max_version is not None or copy is not None:
         return dev_tensor.__dlpack__(max_version=max_version, copy=copy)
@@ -781,15 +1394,24 @@ __all__ = [
     "CudaRuntimeInfo",
     "CudaRuntimeUnavailableError",
     "DlpackTensor",
+    "GpuDecompressionBackend",
     "K_DL_CPU",
     "K_DL_CUDA",
+    "KvikioNvcompBackend",
     "MemoryOrder",
+    "RawChunkBatch",
+    "RawChunkRecord",
     "cuda_runtime_info",
     "dlpack_abi_version",
     "dlpack_live_buffer_count",
+    "get_gpu_decompression_backend",
     "parse_dlpack_device",
     "plan_chunk_dma",
     "read_dlpack",
+    "read_raw_chunks",
     "read_tensor",
+    "register_gpu_decompression_backend",
+    "scatter_decompressed_chunks",
     "to_dlpack_capsule",
+    "unregister_gpu_decompression_backend",
 ]

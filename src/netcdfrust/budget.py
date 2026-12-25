@@ -335,6 +335,7 @@ class ResourceBudget:
     prefetch_buffers: int | None = None
     io_concurrency: int | None = None
     io_prefetch_bytes: int | None = None
+    shared_chunk_cache_bytes: int | None = None
     cooperative_ledger: bool | str | os.PathLike[str] | None = None
     policy: PlannerPolicy | None = None
 
@@ -379,6 +380,14 @@ class ResourceBudget:
                 "io_prefetch_bytes",
                 parse_memory_size_bytes(self.io_prefetch_bytes, name="io_prefetch_bytes"),
             )
+        if self.shared_chunk_cache_bytes is not None:
+            val = self.shared_chunk_cache_bytes
+            parsed_sc = (
+                0
+                if (isinstance(val, numbers.Integral) and not isinstance(val, bool) and int(val) == 0)
+                else parse_memory_size_bytes(val, name="shared_chunk_cache_bytes")
+            )
+            object.__setattr__(self, "shared_chunk_cache_bytes", parsed_sc)
 
 
 def get_active_resource_budget() -> ResourceBudget | None:
@@ -439,6 +448,17 @@ def _extract_budget_mapping(obj: Any) -> dict[str, Any]:
         out["io_prefetch_bytes"] = parse_memory_size_bytes(
             raw_io_prefetch, name="io_prefetch_bytes"
         )
+    raw_shared_cache = getter("shared_chunk_cache_bytes")
+    if raw_shared_cache is not None:
+        out["shared_chunk_cache_bytes"] = (
+            0
+            if (
+                isinstance(raw_shared_cache, numbers.Integral)
+                and not isinstance(raw_shared_cache, bool)
+                and int(raw_shared_cache) == 0
+            )
+            else parse_memory_size_bytes(raw_shared_cache, name="shared_chunk_cache_bytes")
+        )
     for nkey in ("shared_mmap_bytes", "extra_private_bytes"):
         nval = getter(nkey)
         if nval is not None:
@@ -479,6 +499,7 @@ class resource_budget:
         prefetch_buffers: int | None = None,
         io_concurrency: int | None = None,
         io_prefetch_bytes: int | float | str | None = None,
+        shared_chunk_cache_bytes: int | float | str | None = None,
         cooperative_ledger: bool | str | os.PathLike[str] | None = None,
         policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
     ) -> None:
@@ -531,6 +552,19 @@ class resource_budget:
             )
             if io_prefetch_bytes is not None
             else None,
+            "shared_chunk_cache_bytes": (
+                0
+                if (
+                    isinstance(shared_chunk_cache_bytes, numbers.Integral)
+                    and not isinstance(shared_chunk_cache_bytes, bool)
+                    and int(shared_chunk_cache_bytes) == 0
+                )
+                else parse_memory_size_bytes(
+                    shared_chunk_cache_bytes, name="shared_chunk_cache_bytes"
+                )
+            )
+            if shared_chunk_cache_bytes is not None
+            else None,
             "cooperative_ledger": cooperative_ledger,
             "policy": coerce_planner_policy(policy) if policy is not None else None,
         }
@@ -539,35 +573,65 @@ class resource_budget:
                 merged[key] = val
 
         self.budget = ResourceBudget(**merged)
-        self._stack: list[tuple[contextvars.Token[ResourceBudget | None], bool, int | None]] = []
+        self._stack: list[
+            tuple[contextvars.Token[ResourceBudget | None], bool, int | None, int | None]
+        ] = []
+
+    def _effective_shared_cache_limit(self) -> int | None:
+        if self.budget.shared_chunk_cache_bytes is not None:
+            return self.budget.shared_chunk_cache_bytes
+        if self.budget.max_mem is not None:
+            pol = self.budget.policy if self.budget.policy is not None else _DEFAULT_PLANNER_POLICY
+            return min(self.budget.max_mem, max(0, int(self.budget.max_mem * pol.open_chunk_fraction)))
+        return None
 
     def __enter__(self) -> ResourceBudget:
         token = _ACTIVE_RESOURCE_BUDGET.set(self.budget)
         rust_touched = False
         rust_prev: int | None = None
-        if self.budget.num_threads is not None:
-            try:
+        shared_cache_token: int | None = None
+        try:
+            if self.budget.num_threads is not None:
                 from ._netcdfrust_rs import set_scoped_threads
 
                 rust_prev = set_scoped_threads(self.budget.num_threads)
                 rust_touched = True
-            except BaseException:
-                _ACTIVE_RESOURCE_BUDGET.reset(token)
-                raise
-        self._stack.append((token, rust_touched, rust_prev))
+            shared_limit = self._effective_shared_cache_limit()
+            if shared_limit is not None:
+                from ._netcdfrust_rs import push_shared_chunk_cache_budget
+
+                shared_cache_token = push_shared_chunk_cache_budget(shared_limit)
+        except BaseException:
+            if shared_cache_token is not None:
+                from ._netcdfrust_rs import pop_shared_chunk_cache_budget
+
+                pop_shared_chunk_cache_budget(shared_cache_token)
+            if rust_touched:
+                from ._netcdfrust_rs import set_scoped_threads
+
+                set_scoped_threads(rust_prev)
+            _ACTIVE_RESOURCE_BUDGET.reset(token)
+            raise
+        self._stack.append((token, rust_touched, rust_prev, shared_cache_token))
         return self.budget
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if not self._stack:
             return
-        token, rust_touched, rust_prev = self._stack.pop()
+        token, rust_touched, rust_prev, shared_cache_token = self._stack.pop()
         try:
-            if rust_touched:
-                from ._netcdfrust_rs import set_scoped_threads
+            if shared_cache_token is not None:
+                from ._netcdfrust_rs import pop_shared_chunk_cache_budget
 
-                set_scoped_threads(rust_prev)
+                pop_shared_chunk_cache_budget(shared_cache_token)
         finally:
-            _ACTIVE_RESOURCE_BUDGET.reset(token)
+            try:
+                if rust_touched:
+                    from ._netcdfrust_rs import set_scoped_threads
+
+                    set_scoped_threads(rust_prev)
+            finally:
+                _ACTIVE_RESOURCE_BUDGET.reset(token)
 
 
 class scoped_threads:
@@ -642,18 +706,130 @@ def active_auto_stream(auto_stream: AutoStreamLiteral | bool | None = None) -> A
     return parse_auto_stream(raw, name=_AUTO_STREAM_ENV_NAME)
 
 
+def shared_chunk_cache_stats() -> dict[str, Any]:
+    """Return hit/miss/eviction telemetry for the process-level ``SharedChunkCache``."""
+    from ._netcdfrust_rs import shared_chunk_cache_stats as _rs_stats
+
+    return _rs_stats()
+
+
+def shared_chunk_cache_config() -> dict[str, Any]:
+    """Return active configuration for the process-level ``SharedChunkCache``."""
+    from ._netcdfrust_rs import shared_chunk_cache_config as _rs_config
+
+    return _rs_config()
+
+
+def configure_shared_chunk_cache(
+    *,
+    max_bytes: int | float | str | None = None,
+    max_slots: int | None = None,
+    preemption: float | None = None,
+) -> dict[str, Any]:
+    """Configure capacity and preemption for the process-level ``SharedChunkCache``.
+
+    Pass ``max_bytes=0`` to disable cross-handle chunk caching. Accepts IEC byte
+    strings such as ``"128MiB"`` or integer byte counts.
+    """
+    eff_bytes: int | None
+    if max_bytes is None:
+        eff_bytes = None
+    elif (
+        isinstance(max_bytes, numbers.Integral)
+        and not isinstance(max_bytes, bool)
+        and int(max_bytes) == 0
+    ):
+        eff_bytes = 0
+    else:
+        eff_bytes = parse_memory_size_bytes(max_bytes, name="max_bytes")
+    eff_slots = _parse_positive_int(max_slots, "max_slots") if max_slots is not None else None
+    eff_w0: float | None = None
+    if preemption is not None:
+        if isinstance(preemption, bool) or not isinstance(preemption, numbers.Real):
+            raise ValueError(f"preemption must be a float in [0.0, 1.0], got {preemption!r}")
+        eff_w0 = float(preemption)
+        if not math.isfinite(eff_w0) or not (0.0 <= eff_w0 <= 1.0):
+            raise ValueError(f"preemption must be finite and in [0.0, 1.0], got {preemption!r}")
+    from ._netcdfrust_rs import configure_shared_chunk_cache as _rs_configure
+
+    return _rs_configure(max_bytes=eff_bytes, max_slots=eff_slots, preemption=eff_w0)
+
+
+def clear_shared_chunk_cache() -> None:
+    """Evict all entries from the process-level ``SharedChunkCache``."""
+    from ._netcdfrust_rs import clear_shared_chunk_cache as _rs_clear
+
+    _rs_clear()
+
+
+def invalidate_shared_chunk_cache(path: str | os.PathLike[str]) -> int:
+    """Evict all ``SharedChunkCache`` entries associated with ``path``."""
+    from ._netcdfrust_rs import invalidate_shared_chunk_cache as _rs_invalidate
+
+    return _rs_invalidate(os.fspath(path))
+
+
+class SharedChunkCache:
+    """Process-level, bounded, ``resource_budget``-aware cross-handle chunk cache facade."""
+
+    __slots__ = ()
+
+    @classmethod
+    def global_cache(cls) -> SharedChunkCache:
+        """Return a handle to the process-wide ``SharedChunkCache``."""
+        return cls()
+
+    @staticmethod
+    def stats() -> dict[str, Any]:
+        """Return hit/miss/eviction and memory-residency counters."""
+        return shared_chunk_cache_stats()
+
+    @staticmethod
+    def config() -> dict[str, Any]:
+        """Return configured and effective budget-clamped cache limits."""
+        return shared_chunk_cache_config()
+
+    @staticmethod
+    def configure(
+        *,
+        max_bytes: int | float | str | None = None,
+        max_slots: int | None = None,
+        preemption: float | None = None,
+    ) -> dict[str, Any]:
+        """Reconfigure cache bounds and preemption (``rdcc_w0``), evicting excess entries."""
+        return configure_shared_chunk_cache(
+            max_bytes=max_bytes,
+            max_slots=max_slots,
+            preemption=preemption,
+        )
+
+    @staticmethod
+    def clear() -> None:
+        """Evict all cached chunks from the shared cache."""
+        clear_shared_chunk_cache()
+
+    @staticmethod
+    def invalidate(path: str | os.PathLike[str]) -> int:
+        """Evict all cached chunks belonging to ``path``."""
+        return invalidate_shared_chunk_cache(path)
+
+
 __all__ = [
     "AutoStreamLiteral",
     "OfflineStorageLiteral",
     "PlannerPolicy",
     "ResourceBudget",
+    "SharedChunkCache",
     "active_auto_stream",
     "active_max_mem",
     "active_num_threads",
+    "clear_shared_chunk_cache",
     "coerce_planner_policy",
+    "configure_shared_chunk_cache",
     "get_active_resource_budget",
     "get_num_threads",
     "get_resource_budget",
+    "invalidate_shared_chunk_cache",
     "parse_auto_stream",
     "parse_memory_size_bytes",
     "parse_offline_storage_policy",
@@ -661,4 +837,6 @@ __all__ = [
     "resource_budget",
     "scoped_threads",
     "set_num_threads",
+    "shared_chunk_cache_config",
+    "shared_chunk_cache_stats",
 ]

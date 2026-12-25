@@ -71,12 +71,16 @@ use superblock::Superblock;
 // Re-exports
 pub use attribute_api::{Attribute, RawAttribute};
 pub use cache::{
-    ChunkCache, ChunkCacheAutoPolicy, ChunkCacheConfig, ChunkCacheStats,
-    DEFAULT_CACHE_SLOT_MULTIPLIER, DEFAULT_CHUNK_CACHE_PREEMPTION, DEFAULT_MIN_AUTO_CACHE_SLOTS,
+    global_shared_chunk_cache, ChunkCache, ChunkCacheAutoPolicy, ChunkCacheConfig, ChunkCacheStats,
+    SharedChunkCache, SharedChunkCacheConfig, SharedChunkCacheStats, SharedChunkKey,
+    SharedFileIdentity, DEFAULT_CACHE_SLOT_MULTIPLIER, DEFAULT_CHUNK_CACHE_PREEMPTION,
+    DEFAULT_MIN_AUTO_CACHE_SLOTS, DEFAULT_SHARED_CHUNK_CACHE_BYTES,
+    DEFAULT_SHARED_CHUNK_CACHE_SLOTS,
 };
 use dataset::DatasetTemplate;
 pub use dataset::{
-    Dataset, DatasetChunk, DatasetChunkIterator, RawChunk, SliceInfo, SliceInfoElem,
+    Dataset, DatasetChunk, DatasetChunkIterator, RawChunk, RawChunkBatch, RawChunkBatchItem,
+    SliceInfo, SliceInfoElem,
 };
 pub use datatype_api::{
     dtype_element_size, CompoundField, EnumMember, H5Type, ReferenceType, StringEncoding,
@@ -843,6 +847,7 @@ pub(crate) struct FileContext {
     pub(crate) storage: DynStorage,
     pub(crate) superblock: Superblock,
     pub(crate) driver_info: Option<DriverInfoBlock>,
+    pub(crate) shared_file_id: Option<SharedFileIdentity>,
     pub(crate) chunk_cache: Arc<ChunkCache>,
     pub(crate) var_chunk_caches: parking_lot::Mutex<HashMap<u64, Arc<ChunkCache>>>,
     pub(crate) header_cache: HeaderCache,
@@ -1224,6 +1229,7 @@ impl FileContext {
                 extension_address: None,
             },
             driver_info: None,
+            shared_file_id: None,
             chunk_cache: Arc::new(ChunkCache::new(1024, 8)),
             var_chunk_caches: parking_lot::Mutex::new(HashMap::new()),
             header_cache: HeaderCache::unbounded(),
@@ -1358,11 +1364,21 @@ impl Hdf5File {
             ChunkCache::with_config(parent.chunk_cache.config())
                 .unwrap_or_else(|_| ChunkCache::new(0, parent.chunk_cache.capacity_slots())),
         );
+        let shared_file_id = if !parent.file_open_policy.strict_snapshot
+            && !parent.filter_registry.has_custom_filters()
+        {
+            storage
+                .file_snapshot()
+                .and_then(|snap| SharedFileIdentity::from_snapshot(&snap))
+        } else {
+            None
+        };
         Ok(Hdf5File {
             context: Arc::new(FileContext {
                 storage,
                 superblock,
                 driver_info,
+                shared_file_id,
                 chunk_cache,
                 var_chunk_caches: parking_lot::Mutex::new(HashMap::new()),
                 header_cache: HeaderCache::new(
@@ -1520,11 +1536,21 @@ impl Hdf5File {
         let external_file_resolver = options.external_file_resolver;
         let external_link_resolver = options.external_link_resolver;
 
+        let shared_file_id = if !file_open_policy.strict_snapshot && !registry.has_custom_filters()
+        {
+            storage
+                .file_snapshot()
+                .and_then(|snap| SharedFileIdentity::from_snapshot(&snap))
+        } else {
+            None
+        };
+
         Ok(Hdf5File {
             context: Arc::new(FileContext {
                 storage,
                 superblock,
                 driver_info,
+                shared_file_id,
                 chunk_cache: cache,
                 var_chunk_caches: parking_lot::Mutex::new(HashMap::new()),
                 header_cache,
@@ -2048,6 +2074,19 @@ impl Hdf5File {
     /// Return statistics for the parsed object-header LRU cache.
     pub fn header_cache_stats(&self) -> HeaderCacheStats {
         self.context.header_cache.stats()
+    }
+
+    /// Read batched raw on-disk chunk metadata and optional compressed payload
+    /// bytes for dataset `path` without decoding filters or populating the
+    /// decoded chunk cache.
+    pub fn read_raw_chunks(
+        &self,
+        path: &str,
+        chunk_coords: Option<&[Vec<u64>]>,
+        include_bytes: bool,
+    ) -> Result<RawChunkBatch> {
+        self.dataset(path)?
+            .read_raw_chunks(chunk_coords, include_bytes)
     }
 
     /// Read multiple `(offset, dst)` ranges from the underlying storage backend,

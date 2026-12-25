@@ -1810,6 +1810,7 @@ impl Nc4Editor {
                 .lock()
                 .map_err(|_| PyRuntimeError::new_err("Nc4Editor lock poisoned"))?;
             guard.quantized.clear();
+            let path_to_invalidate = guard.path.clone();
             if let Some(backend) = guard.backend.take() {
                 match backend {
                     EditorBackend::Standard(app) => {
@@ -1820,6 +1821,8 @@ impl Nc4Editor {
                     }
                 }
             }
+            netcdf_reader::global_shared_chunk_cache()
+                .invalidate_path(std::path::Path::new(&path_to_invalidate));
             Ok(())
         })
     }

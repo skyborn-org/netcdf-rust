@@ -449,3 +449,249 @@ def test_gpu_dlpack_empty_and_fortran_order_direct_dma_contracts(
             np.array([-99.0, -99.0, -99.0, -99.0, 1.0, 2.0, 3.0, 4.0], dtype=np.float32),
         )
 
+
+def test_raw_chunk_dma_and_gpu_decompression_hook_parity_2d_to_4d(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import zlib
+
+    from netcdfrust.dlpack import (
+        KvikioNvcompBackend,
+        RawChunkBatch,
+        get_gpu_decompression_backend,
+        read_raw_chunks,
+        register_gpu_decompression_backend,
+        scatter_decompressed_chunks,
+        unregister_gpu_decompression_backend,
+    )
+
+    nc4_path = tmp_path / "compressed_multidim.nc"
+    data_2d = np.arange(35, dtype=np.float32).reshape(5, 7)
+    data_2d[0, 0] = np.nan
+    data_2d[4, 6] = np.nan
+
+    data_3d = (np.arange(3 * 5 * 7, dtype=np.float64).reshape(3, 5, 7) * 0.25) - 10.0
+    data_3d[1, 2, 3] = np.nan
+    data_3d[2, 4, 6] = np.nan
+
+    data_4d = np.arange(2 * 3 * 5 * 4, dtype=np.float32).reshape(2, 3, 5, 4)
+    data_4d[1, 2, 4, 3] = np.nan
+
+    with compat.Dataset(nc4_path, "w", format="NETCDF4") as ds:
+        ds.createDimension("t", 2)
+        ds.createDimension("z", 3)
+        ds.createDimension("y", 5)
+        ds.createDimension("x", 7)
+        ds.createDimension("w", 4)
+
+        v2 = ds.createVariable(
+            "temp_2d",
+            "f4",
+            ("y", "x"),
+            chunksizes=(3, 4),
+            zlib=True,
+            complevel=4,
+            shuffle=True,
+            fletcher32=True,
+            fill_value=np.float32(-999.0),
+        )
+        v2[:] = data_2d
+
+        v3 = ds.createVariable(
+            "temp_3d",
+            "f8",
+            ("z", "y", "x"),
+            chunksizes=(2, 3, 4),
+            zlib=True,
+            complevel=3,
+            shuffle=True,
+        )
+        v3[:] = data_3d
+
+        v4 = ds.createVariable(
+            "temp_4d",
+            "f4",
+            ("t", "z", "y", "x" if False else "w"),
+            chunksizes=(1, 2, 3, 3),
+            zlib=True,
+            complevel=3,
+            shuffle=True,
+        )
+        v4[:] = data_4d
+
+    # Exercise KvikioNvcompBackend with CPU-testable fake kvikio + nvcomp + cupy
+    # verifying direct file pread DMA, GPU codec decode, GPU unshuffle, fletcher32
+    # strip, 2D-4D edge-clamped scatter, and zero CPU host-bounce read_tensor calls.
+    dma_preads: list[tuple[int, int]] = []
+    nvcomp_decodes: list[str] = []
+
+    class _MockCuFile:
+        def __init__(self, path: str, mode: str) -> None:
+            self._path = path
+            self._mode = mode
+
+        def __enter__(self) -> _MockCuFile:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def pread(self, target: np.ndarray, *, size: int, file_offset: int) -> None:
+            dma_preads.append((int(size), int(file_offset)))
+            with open(self._path, "rb") as fh:
+                fh.seek(file_offset)
+                raw = fh.read(size)
+            target[...] = np.frombuffer(raw, dtype=np.uint8)
+
+    class _MockDeviceCtx:
+        def __init__(self, dev_id: int) -> None:
+            self._dev_id = dev_id
+
+        def __enter__(self) -> _MockDeviceCtx:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    class _MockNvcompCodec:
+        def __init__(self, *, algorithm: str) -> None:
+            self._algo = algorithm
+
+        def decode(self, dev_u8: np.ndarray) -> np.ndarray:
+            nvcomp_decodes.append(self._algo)
+            assert self._algo == "deflate"
+            raw = zlib.decompress(bytes(dev_u8.tobytes()))
+            return np.frombuffer(raw, dtype=np.uint8).copy()
+
+    fake_kvikio = types.SimpleNamespace(CuFile=_MockCuFile)
+    fake_nvcomp = types.SimpleNamespace(Codec=_MockNvcompCodec)
+    fake_cupy = types.SimpleNamespace(
+        uint8=np.uint8,
+        dtype=np.dtype,
+        empty=np.empty,
+        full=np.full,
+        zeros=np.zeros,
+        frombuffer=np.frombuffer,
+        asarray=np.asarray,
+        concatenate=np.concatenate,
+        asfortranarray=np.asfortranarray,
+        cuda=types.SimpleNamespace(Device=_MockDeviceCtx),
+    )
+    monkeypatch.setitem(sys.modules, "kvikio", fake_kvikio)
+    monkeypatch.setitem(sys.modules, "nvidia.nvcomp", fake_nvcomp)
+    monkeypatch.setitem(sys.modules, "cupy", fake_cupy)
+
+    with netcdfrust.open(nc4_path) as ds:
+        # 1. Verify raw chunk metadata & payload reader API directly.
+        meta_only = read_raw_chunks(ds, "temp_3d", include_bytes=False)
+        assert isinstance(meta_only, RawChunkBatch)
+        assert meta_only.layout == "chunked"
+        assert len(meta_only.chunks) == 2 * 2 * 2
+        assert all(c.data is None for c in meta_only.chunks)
+        assert meta_only.summary()["has_bytes"] is False
+
+        with_bytes = ds.read_raw_chunks("temp_3d", chunk_coords=[[0, 0, 0], [1, 1, 1]], include_bytes=True)
+        assert len(with_bytes.chunks) == 2
+        assert all(c.data is not None and len(c.data) == c.byte_length for c in with_bytes.chunks)
+
+        # Selection-filtered raw chunk read only fetches intersecting chunks.
+        sub_sel = [(True, 0, 1, 1), (True, 0, 2, 1), (True, 0, 3, 1)]
+        sub_raw = read_raw_chunks(ds, "temp_3d", selections=sub_sel, include_bytes=True)
+        assert [c.chunk_coords for c in sub_raw.chunks] == [(0, 0, 0)]
+
+        # 2. Verify plan marks compressed chunked datasets gpu_decompress_eligible.
+        plan_3d = plan_chunk_dma(ds, "temp_3d")
+        assert plan_3d.gpu_decompress_eligible is True
+        assert plan_3d.summary()["gpu_decompress_eligible"] is True
+
+        # 3. Spy on handle.read_tensor to guarantee ZERO CPU host bounce copies!
+        handle = ds._require_open_handle()
+        orig_read_tensor = handle.read_tensor
+
+        def _forbid_host_bounce(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("CPU host bounce read_tensor must not be called when GPU hook handles DMA")
+
+        backend = KvikioNvcompBackend()
+        register_gpu_decompression_backend(backend)
+        try:
+            assert get_gpu_decompression_backend() is backend
+            # Patch dataset handle wrapper to assert zero host fallback.
+            class _GuardedSource:
+                _source_path = str(nc4_path)
+                _group_path = None
+
+                def _require_open_handle(self) -> Any:
+                    return types.SimpleNamespace(
+                        variable_manifest=handle.variable_manifest,
+                        read_raw_chunks=handle.read_raw_chunks,
+                        read_tensor=_forbid_host_bounce,
+                        read_dlpack=_forbid_host_bounce,
+                    )
+
+            guarded = _GuardedSource()
+            for var_name, expected in (
+                ("temp_2d", data_2d),
+                ("temp_3d", data_3d),
+                ("temp_4d", data_4d),
+            ):
+                dma_preads.clear()
+                nvcomp_decodes.clear()
+                got = read_tensor(guarded, var_name, device="cuda:0")
+                assert len(dma_preads) > 0
+                assert len(nvcomp_decodes) == len(dma_preads)
+                np.testing.assert_array_equal(got, expected)
+
+            # Partial selection and Fortran order on 3D compressed chunked array.
+            dma_preads.clear()
+            nvcomp_decodes.clear()
+            got_sub = read_tensor(
+                guarded,
+                "temp_3d",
+                selections=[(True, 1, 3, 1), (True, 1, 5, 2), (True, 2, 7, 1)],
+                order="F",
+                device="cuda:0",
+            )
+            assert got_sub.flags.f_contiguous
+            np.testing.assert_array_equal(got_sub, data_3d[1:3, 1:5:2, 2:7])
+        finally:
+            unregister_gpu_decompression_backend()
+            assert get_gpu_decompression_backend() is None
+            _ = orig_read_tensor
+
+        # 4. Also verify custom GpuDecompressionBackend using raw payload bytes (no CuFile).
+        class _CustomBytesBackend:
+            def supports_filters(self, filters: Any, dtype: str, byte_order: str | None) -> bool:
+                return dtype in {"f4", "f8"} and byte_order != ">"
+
+            def dma_and_decompress_chunks(
+                self,
+                plan: ChunkDmaPlan,
+                raw_batch: RawChunkBatch,
+                *,
+                dev_id: int,
+                selections: list[tuple[bool, int, int, int]] | None = None,
+                order: str = "C",
+            ) -> np.ndarray:
+                decoded: list[np.ndarray] = []
+                for rec in raw_batch.chunks:
+                    assert rec.data is not None
+                    cur = np.frombuffer(zlib.decompress(rec.data), dtype=np.uint8)
+                    # Reverse shuffle (element_size bytes)
+                    w = raw_batch.element_size
+                    n_elems = cur.size // w
+                    cur = cur.reshape(w, n_elems).T.ravel()
+                    decoded.append(cur)
+                return scatter_decompressed_chunks(
+                    np, raw_batch, decoded, selections=selections, order=order  # type: ignore[arg-type]
+                )
+
+        got_custom = read_tensor(
+            ds,
+            "temp_4d",
+            device="cuda:0",
+            staging_config=CudaDeviceStagingConfig(prefer_gpudirect_cufile=False),
+            gpu_backend=_CustomBytesBackend(),
+        )
+        np.testing.assert_array_equal(got_custom, data_4d)
+
