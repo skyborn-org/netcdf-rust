@@ -740,4 +740,57 @@ fn sparse_range_avoids_infinite_loop_on_tight_budget_multi_block_exact_miss() {
     };
     assert_eq!(got_split.as_ref(), &payload[500..1040]);
     assert_eq!(split_reqs, vec![(500, 12), (1024, 16)]);
+
+    // 5. Scenario A: adjacent exact spans [500..600) + [600..700) coalesce and serve [500..700)
+    // as a 100% cache hit even when remaining_budget (50) < requested length (200).
+    let adj_cfg = WasmRangeConfig {
+        block_size: 512,
+        max_range_bytes: 512,
+        max_total_fetch_bytes: 250,
+        speculative_prefetch_bytes: 0,
+        ..WasmRangeConfig::default()
+    };
+    let adj = SparseRangeStorage::new(payload.len() as u64, adj_cfg).unwrap();
+    for (off, req_len) in [(500u64, 100usize), (600u64, 100usize)] {
+        assert!(adj.read_range(off, req_len).is_err());
+        let (miss_off, miss_len) = adj.take_pending_miss().expect("pending miss");
+        assert_eq!((miss_off, miss_len), (off, req_len));
+        adj.insert_fetched_range(
+            miss_off,
+            &payload[miss_off as usize..miss_off as usize + miss_len],
+        )
+        .unwrap();
+    }
+    assert_eq!(adj.stats().remaining_fetch_budget_bytes, 50);
+    let hit = adj
+        .read_range(500, 200)
+        .expect("adjacent cached exact spans must satisfy combined range");
+    assert_eq!(hit.as_ref(), &payload[500..700]);
+    assert!(adj.take_pending_miss().is_none());
+    assert_eq!(adj.stats().bytes_fetched, 200);
+
+    // 6. Scenario B: overlapping exact span [500..600) leaves only [600..650) uncached,
+    // so read_range(550, 100) with remaining_budget=50 fetches only (600, 50) and succeeds.
+    let ov_cfg = WasmRangeConfig {
+        block_size: 512,
+        max_range_bytes: 512,
+        max_total_fetch_bytes: 150,
+        speculative_prefetch_bytes: 0,
+        ..WasmRangeConfig::default()
+    };
+    let ov = SparseRangeStorage::new(payload.len() as u64, ov_cfg).unwrap();
+    assert!(ov.read_range(500, 100).is_err());
+    assert_eq!(ov.take_pending_miss(), Some((500, 100)));
+    ov.insert_fetched_range(500, &payload[500..600]).unwrap();
+    assert_eq!(ov.stats().remaining_fetch_budget_bytes, 50);
+
+    assert!(ov.read_range(550, 100).is_err());
+    assert!(ov.take_last_error().is_none());
+    assert_eq!(ov.take_pending_miss(), Some((600, 50)));
+    ov.insert_fetched_range(600, &payload[600..650]).unwrap();
+    let got_ov = ov
+        .read_range(550, 100)
+        .expect("overlapping exact span + newly fetched tail must succeed");
+    assert_eq!(got_ov.as_ref(), &payload[550..650]);
+    assert_eq!(ov.stats().bytes_fetched, 150);
 }

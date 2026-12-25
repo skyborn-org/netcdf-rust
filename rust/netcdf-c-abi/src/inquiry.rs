@@ -1258,14 +1258,20 @@ pub unsafe extern "C" fn nc_inq_grp_ncid(
     })
 }
 
-fn plan_nc4_var_chunking(
+fn plan_nc4_var_chunking<'a>(
     dtype: &NcType,
-    shape: &[u64],
-    is_unlimited: &[bool],
-    dim_names: &[&str],
+    dims: impl Iterator<Item = (&'a str, u64, bool)>,
     has_filters: bool,
     explicit_chunks: Option<&[u64]>,
 ) -> Result<(c_int, Option<Vec<u64>>), c_int> {
+    let mut shape = Vec::new();
+    let mut is_unlimited = Vec::new();
+    let mut dim_names = Vec::new();
+    for (name, size, unlim) in dims {
+        shape.push(size);
+        is_unlimited.push(unlim);
+        dim_names.push(name);
+    }
     let elem_size = match dtype {
         // HDF5 variable-length / string descriptor (`hvl_t`) occupies 16 bytes on disk,
         // matching `netcdf_writer::nc4_hdf5_element_size`.
@@ -1273,9 +1279,9 @@ fn plan_nc4_var_chunking(
         other => other.size().map_err(|_| NC_EBADTYPE)?,
     };
     let summary = netcdf_writer::chunking::plan_storage(
-        shape,
-        is_unlimited,
-        dim_names,
+        &shape,
+        &is_unlimited,
+        &dim_names,
         elem_size,
         has_filters,
         explicit_chunks,
@@ -1325,21 +1331,13 @@ pub unsafe extern "C" fn nc_inq_var_chunking(
                 if !guard.supports_nc4_storage() {
                     (NC_CONTIGUOUS, None)
                 } else {
-                    let mut shape = Vec::with_capacity(var.dim_ids.len());
-                    let mut is_unlimited = Vec::with_capacity(var.dim_ids.len());
-                    let mut dim_names = Vec::with_capacity(var.dim_ids.len());
-                    for &dim_id in &var.dim_ids {
-                        let dim = &guard.dims[dim_id];
-                        shape.push(dim.size);
-                        is_unlimited.push(dim.is_unlimited);
-                        dim_names.push(dim.name.as_str());
-                    }
                     let has_filters = var.shuffle || var.deflate_level.is_some();
                     plan_nc4_var_chunking(
                         &var.dtype,
-                        &shape,
-                        &is_unlimited,
-                        &dim_names,
+                        var.dim_ids.iter().map(|&dim_id| {
+                            let dim = &guard.dims[dim_id];
+                            (dim.name.as_str(), dim.size, dim.is_unlimited)
+                        }),
                         has_filters,
                         var.chunking.as_deref(),
                     )?
@@ -1355,21 +1353,13 @@ pub unsafe extern "C" fn nc_inq_var_chunking(
                 let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(pidx) = guard.pending_var_index(gid, varid)? {
                     let pv = &guard.pending_vars[pidx];
-                    let mut shape = Vec::with_capacity(pv.dim_ids.len());
-                    let mut is_unlimited = Vec::with_capacity(pv.dim_ids.len());
-                    let mut dim_names = Vec::with_capacity(pv.dim_ids.len());
-                    for &dim_id in &pv.dim_ids {
-                        let dim = &guard.dims[dim_id];
-                        shape.push(dim.size);
-                        is_unlimited.push(dim.is_unlimited);
-                        dim_names.push(dim.name.as_str());
-                    }
                     let has_filters = pv.shuffle || pv.deflate_level.is_some();
                     plan_nc4_var_chunking(
                         &pv.dtype,
-                        &shape,
-                        &is_unlimited,
-                        &dim_names,
+                        pv.dim_ids.iter().map(|&dim_id| {
+                            let dim = &guard.dims[dim_id];
+                            (dim.name.as_str(), dim.size, dim.is_unlimited)
+                        }),
                         has_filters,
                         pv.chunk_shape.as_deref(),
                     )?
