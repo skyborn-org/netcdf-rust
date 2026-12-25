@@ -604,7 +604,10 @@ pub fn encode_zarray(meta: &ArrayMetadata) -> Result<Value> {
     for codec in &meta.codecs {
         match codec {
             CodecSpec::Bytes { .. } => {}
-            CodecSpec::Shuffle { .. } | CodecSpec::Fletcher32 | CodecSpec::Custom { .. } => {
+            CodecSpec::Shuffle { .. }
+            | CodecSpec::Fletcher32
+            | CodecSpec::VLenUtf8
+            | CodecSpec::Custom { .. } => {
                 if !compressor.is_null() {
                     return Err(Error::UnsupportedCodec(format!(
                         "Zarr v2 .zarray cannot place filter {codec:?} after compressor"

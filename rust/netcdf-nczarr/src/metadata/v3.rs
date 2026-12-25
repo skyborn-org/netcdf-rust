@@ -395,10 +395,10 @@ pub fn encode_group_json(group: &GroupMetadata) -> Value {
 
 /// Encode a Zarr v3 array `zarr.json` document (supports optional `sharding_indexed`).
 pub fn encode_array_json(meta: &ArrayMetadata) -> Result<Value> {
-    let has_bytes = meta
+    let has_serializer = meta
         .codecs
         .iter()
-        .any(|c| matches!(c, CodecSpec::Bytes { .. }));
+        .any(|c| matches!(c, CodecSpec::Bytes { .. } | CodecSpec::VLenUtf8));
     let has_transpose = meta
         .codecs
         .iter()
@@ -414,13 +414,15 @@ pub fn encode_array_json(meta: &ArrayMetadata) -> Result<Value> {
             .transpose()?;
     let middle = if let Some(shard) = &meta.sharding {
         Some(shard.to_v3_json()?)
-    } else if !has_bytes {
-        Some(
+    } else if !has_serializer {
+        let default_serializer = if meta.dtype == ZarrDType::VLenString {
+            CodecSpec::VLenUtf8
+        } else {
             CodecSpec::Bytes {
                 endian: meta.endian,
             }
-            .to_v3_json()?,
-        )
+        };
+        Some(default_serializer.to_v3_json()?)
     } else {
         None
     };

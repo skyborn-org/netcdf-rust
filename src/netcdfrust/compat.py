@@ -3379,11 +3379,19 @@ class MFDataset(_AttrObject):
         max_object_header_bytes: int | None = None,
         max_metadata_cache_bytes: int | None = None,
         security: Any = None,
+        config: Any = None,
+        storage_options: Mapping[str, Any] | None = None,
     ) -> None:
         _ = (check, master_file)
         if isinstance(files, (str, os.PathLike)):
+            from .remote import is_remote_mf_url
+
             pat = os.fspath(files)
-            paths = sorted(_glob.glob(pat)) if _glob.has_magic(pat) else [pat]
+            paths = (
+                [pat]
+                if is_remote_mf_url(pat)
+                else (sorted(_glob.glob(pat)) if _glob.has_magic(pat) else [pat])
+            )
             if not paths:
                 raise OSError(f"no files matched pattern {pat!r}")
         else:
@@ -3410,6 +3418,8 @@ class MFDataset(_AttrObject):
             max_metadata_cache_bytes=max_metadata_cache_bytes,
             collect_manifests=False,
             security=security,
+            config=config,
+            storage_options=storage_options,
         )
         store = MfNcStore.open(
             paths,
@@ -3435,8 +3445,9 @@ class MFDataset(_AttrObject):
             for fidx, m in enumerate(metas):
                 found = next((int(sz) for dname, sz, _u in m[2] if dname == eff_aggdim), None)
                 if found is None:
+                    safe_path = paths[fidx].split("?", 1)[0].split("#", 1)[0]
                     raise ValueError(
-                        f"aggregation dimension {eff_aggdim!r} not found in file {paths[fidx]!r}"
+                        f"aggregation dimension {eff_aggdim!r} not found in file {safe_path!r}"
                     )
                 lengths.append(found)
             file_lengths = tuple(lengths)

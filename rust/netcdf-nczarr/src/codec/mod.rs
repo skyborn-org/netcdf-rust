@@ -109,6 +109,7 @@ pub enum CodecSpec {
     Bytes {
         endian: Endian,
     },
+    VLenUtf8,
     Transpose {
         order: Vec<usize>,
     },
@@ -174,6 +175,7 @@ impl CodecSpec {
                 Ok(Self::Shuffle { elementsize })
             }
             "fletcher32" => Ok(Self::Fletcher32),
+            "vlen-utf8" => Ok(Self::VLenUtf8),
             other if registry.get(other).is_some() => Ok(Self::Custom {
                 id: other.to_string(),
                 config: val.clone(),
@@ -208,6 +210,7 @@ impl CodecSpec {
                 Ok(json!({ "id": "shuffle", "elementsize": elementsize }))
             }
             Self::Fletcher32 => Ok(json!({ "id": "fletcher32" })),
+            Self::VLenUtf8 => Ok(json!({ "id": "vlen-utf8" })),
             Self::Custom { config, .. } => Ok(config.clone()),
             other => Err(Error::UnsupportedCodec(format!(
                 "codec {other:?} has no Zarr v2 representation"
@@ -314,6 +317,7 @@ impl CodecSpec {
                 })
             }
             "crc32c" => Ok(Self::Crc32c),
+            "vlen-utf8" => Ok(Self::VLenUtf8),
             other if registry.get(other).is_some() => Ok(Self::Custom {
                 id: other.to_string(),
                 config: cfg.clone(),
@@ -330,6 +334,10 @@ impl CodecSpec {
             Self::Bytes { endian } => Ok(json!({
                 "name": "bytes",
                 "configuration": { "endian": endian.as_v3_str() }
+            })),
+            Self::VLenUtf8 => Ok(json!({
+                "name": "vlen-utf8",
+                "configuration": {}
             })),
             Self::Transpose { order } => Ok(json!({
                 "name": "transpose",
@@ -514,6 +522,7 @@ fn encode_single(
             }
             Ok(data)
         }
+        CodecSpec::VLenUtf8 => Ok(data),
         CodecSpec::Transpose { order } => transpose_bytes(&data, chunk_shape, elem_size, order),
         CodecSpec::Crc32c => {
             let csum = crc32c(&data);
@@ -573,6 +582,7 @@ fn decode_single(
             }
             Ok(data)
         }
+        CodecSpec::VLenUtf8 => Ok(data),
         CodecSpec::Transpose { order } => {
             let inv = invert_permutation(order, chunk_shape.len())?;
             let transposed_shape: Vec<usize> = order.iter().map(|&ax| chunk_shape[ax]).collect();
@@ -607,7 +617,7 @@ fn verify_and_strip_trailer(data: &[u8], hasher: fn(&[u8]) -> u32, label: &str) 
     Ok(payload.to_vec())
 }
 
-fn validate_permutation(order: &[usize], ndim: usize) -> Result<()> {
+pub(crate) fn validate_permutation(order: &[usize], ndim: usize) -> Result<()> {
     if order.len() != ndim {
         return Err(Error::InvalidMetadata(format!(
             "transpose order length {} does not match ndim {ndim}",
@@ -626,7 +636,7 @@ fn validate_permutation(order: &[usize], ndim: usize) -> Result<()> {
     Ok(())
 }
 
-fn invert_permutation(order: &[usize], ndim: usize) -> Result<Vec<usize>> {
+pub(crate) fn invert_permutation(order: &[usize], ndim: usize) -> Result<Vec<usize>> {
     validate_permutation(order, ndim)?;
     let mut inv = vec![0usize; ndim];
     for (dst_ax, &src_ax) in order.iter().enumerate() {

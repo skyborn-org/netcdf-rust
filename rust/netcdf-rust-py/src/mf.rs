@@ -162,17 +162,20 @@ impl HandleCache {
         }
     }
 
-    fn clear(&mut self, n_files: usize) -> Vec<Arc<TrackedNcFile>> {
-        let mut dropped = Vec::with_capacity(self.lru.len());
-        self.lru.clear();
-        for slot in &mut self.slots {
-            if let Some(h) = slot.take() {
-                dropped.push(h);
-            }
+    fn permute(&mut self, order: &[usize]) {
+        let n = order.len();
+        let mut old_to_new = vec![0usize; n];
+        for (new_idx, &old_idx) in order.iter().enumerate() {
+            old_to_new[old_idx] = new_idx;
         }
-        self.slots.clear();
-        self.slots.resize_with(n_files, || None);
-        dropped
+        let mut old_slots = std::mem::take(&mut self.slots);
+        self.slots.reserve(n);
+        for &old_idx in order {
+            self.slots.push(old_slots[old_idx].take());
+        }
+        for slot_idx in &mut self.lru {
+            *slot_idx = old_to_new[*slot_idx];
+        }
     }
 
     fn touch(&mut self, idx: usize) {
@@ -396,7 +399,7 @@ fn validate_permutation(order: &[usize], expected: usize) -> PyResult<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct OpenSpec {
     chunk_cache_bytes: usize,
     chunk_cache_slots: usize,
@@ -409,16 +412,23 @@ struct OpenSpec {
     max_metadata_cache_bytes: Option<usize>,
     security: Option<crate::security::PySecurityLimits>,
     offline_storage_policy: netcdf_reader::OfflineStoragePolicy,
+    remote: Option<Arc<crate::remote::RemoteMfSpec>>,
 }
 
 impl OpenSpec {
-    fn open_file(self, path: &str) -> PyResult<NcFile> {
+    fn open_file(&self, path: &str) -> PyResult<NcFile> {
+        let is_remote = crate::remote::is_remote_mf_url(path);
+        let eff_mode = if is_remote {
+            NcStorageMode::BlockCache
+        } else {
+            self.storage_mode
+        };
         let mut opts = make_open_options(
             self.chunk_cache_bytes,
             self.chunk_cache_slots,
             self.lossy_metadata,
             self.max_read_bytes,
-            self.storage_mode,
+            eff_mode,
         );
         crate::security::apply_security_opt(
             &mut opts,
@@ -427,8 +437,12 @@ impl OpenSpec {
             self.max_object_header_bytes,
             self.max_metadata_cache_bytes,
         );
-        let file = NcFile::open_with_offline_policy(path, opts, self.offline_storage_policy)
-            .map_err(nc_err_to_py)?;
+        let file = if is_remote {
+            crate::remote::open_remote_ncfile(path, self.remote.as_deref(), opts)?
+        } else {
+            NcFile::open_with_offline_policy(path, opts, self.offline_storage_policy)
+                .map_err(nc_err_to_py)?
+        };
         apply_cache_preemption(
             &file,
             self.chunk_cache_bytes,
@@ -552,6 +566,17 @@ struct ConcatTypeOps {
     ) -> PyResult<()>,
 }
 
+fn fill_slice_zero(out_buf: SendOutPtr, byte_offset: usize, byte_len: usize) {
+    if byte_len == 0 {
+        return;
+    }
+    // SAFETY: `byte_offset + byte_len <= out_buf.byte_len`, disjoint from all other jobs in the wave,
+    // and every supported scalar (`i8..f64`) has all-zero-bits `Default`.
+    unsafe {
+        std::ptr::write_bytes(out_buf.ptr.add(byte_offset), 0, byte_len);
+    }
+}
+
 fn concat_type_ops<T>() -> ConcatTypeOps
 where
     T: NcReadable + ScatterScalar + Copy + Default + Send + Sync,
@@ -574,21 +599,6 @@ where
         };
         plan.fill_uninit_slice(dst, parallel)
             .map_err(|e| crate::exceptions::h5_err_to_limit_or_runtime(&e))
-    }
-
-    fn fill_slice_default<T: Copy + Default>(
-        out_buf: SendOutPtr,
-        elem_offset: usize,
-        elem_len: usize,
-    ) {
-        // SAFETY: same alignment, bounds, and disjointness guarantees as `fill_uninit_direct`.
-        let dst = unsafe {
-            std::slice::from_raw_parts_mut(
-                out_buf.ptr.cast::<MaybeUninit<T>>().add(elem_offset),
-                elem_len,
-            )
-        };
-        dst.fill(MaybeUninit::new(T::default()));
     }
 
     fn fill_mapped<T: NcReadable + Copy + Default>(
@@ -657,7 +667,7 @@ where
         elem_bytes: std::mem::size_of::<T>(),
         prepare_plan: NcFile::prepare_chunk_slice_plan::<T>,
         fill_uninit_direct: fill_uninit_direct::<T>,
-        fill_slice_default: fill_slice_default::<T>,
+        fill_slice_default: fill_slice_zero,
         fill_mapped: fill_mapped::<T>,
         read_fallback_direct: read_fallback_direct::<T>,
         read_fallback_scatter: read_fallback_scatter::<T>,
@@ -687,26 +697,77 @@ fn empty_typed_array_py<'py>(
     dtype: &NcType,
     out_shape: &[usize],
 ) -> PyResult<Py<PyAny>> {
-    macro_rules! empty_arr {
-        ($ty:ty) => {
-            Ok(ArrayD::<$ty>::default(IxDyn(out_shape))
-                .into_pyarray(py)
-                .into_any()
-                .unbind())
+    let Some(descr) = crate::scalar_nc_type_numpy_descr(dtype) else {
+        return empty_object_array_py(py, out_shape);
+    };
+    crate::bytes_to_numpy_array(
+        py,
+        &[],
+        descr.into_pyobject(py)?.into_any().unbind(),
+        out_shape,
+    )
+}
+
+struct WritablePyBuf {
+    view: pyo3::ffi::Py_buffer,
+}
+
+impl WritablePyBuf {
+    fn acquire(obj: &Bound<'_, PyAny>) -> PyResult<Self> {
+        // SAFETY: `Py_buffer` is a plain C struct safe to zero-initialize before `PyObject_GetBuffer`.
+        let mut view: pyo3::ffi::Py_buffer = unsafe { std::mem::zeroed() };
+        // SAFETY: `obj` is a live Python object and `view` is writable stack storage.
+        let rc = unsafe {
+            pyo3::ffi::PyObject_GetBuffer(
+                obj.as_ptr(),
+                &mut view,
+                pyo3::ffi::PyBUF_WRITABLE | pyo3::ffi::PyBUF_C_CONTIGUOUS,
+            )
         };
+        if rc != 0 {
+            return Err(PyErr::fetch(obj.py()));
+        }
+        Ok(Self { view })
     }
-    match dtype {
-        NcType::Byte => empty_arr!(i8),
-        NcType::UByte | NcType::Char => empty_arr!(u8),
-        NcType::Short => empty_arr!(i16),
-        NcType::UShort => empty_arr!(u16),
-        NcType::Int => empty_arr!(i32),
-        NcType::UInt => empty_arr!(u32),
-        NcType::Int64 => empty_arr!(i64),
-        NcType::UInt64 => empty_arr!(u64),
-        NcType::Float => empty_arr!(f32),
-        NcType::Double => empty_arr!(f64),
-        _ => empty_object_array_py(py, out_shape),
+
+    fn as_mut_ptr(&self) -> *mut u8 {
+        self.view.buf.cast::<u8>()
+    }
+
+    fn byte_len(&self) -> usize {
+        usize::try_from(self.view.len).unwrap_or(0)
+    }
+}
+
+impl Drop for WritablePyBuf {
+    fn drop(&mut self) {
+        // SAFETY: `self.view` was acquired via `PyObject_GetBuffer` and is always dropped while holding the GIL.
+        unsafe {
+            pyo3::ffi::PyBuffer_Release(&mut self.view);
+        }
+    }
+}
+
+fn reverse_axis_bytes_in_place(buf: &mut [u8], shape: &[usize], axis: usize, elem_bytes: usize) {
+    let axis_len = shape.get(axis).copied().unwrap_or(0);
+    if axis_len <= 1 || elem_bytes == 0 {
+        return;
+    }
+    let inner_bytes = shape[axis + 1..].iter().fold(elem_bytes, |acc, &d| acc * d);
+    if inner_bytes == 0 {
+        return;
+    }
+    let outer_count = shape[..axis].iter().fold(1usize, |acc, &d| acc * d);
+    let block_bytes = axis_len * inner_bytes;
+    for o in 0..outer_count {
+        let base = o * block_bytes;
+        for i in 0..(axis_len / 2) {
+            let j = axis_len - 1 - i;
+            let off_i = base + i * inner_bytes;
+            let off_j = base + j * inner_bytes;
+            let (left, right) = buf.split_at_mut(off_j);
+            left[off_i..off_i + inner_bytes].swap_with_slice(&mut right[..inner_bytes]);
+        }
     }
 }
 
@@ -922,7 +983,19 @@ impl MfNcStore {
             (guard.paths[idx].clone(), guard.generation)
         };
         let reservation = loop {
-            let epoch = lock_unpoisoned(&self.tracker.state).release_epoch;
+            let epoch = {
+                let mut st = lock_unpoisoned(&self.tracker.state);
+                if st.live < self.tracker.cap {
+                    st.live += 1;
+                    if st.live > st.peak {
+                        st.peak = st.live;
+                    }
+                    break FdReservation {
+                        tracker: Arc::clone(&self.tracker),
+                    };
+                }
+                st.release_epoch
+            };
             let evicted = {
                 let mut guard = lock_unpoisoned(&self.state);
                 if guard.generation == gen {
@@ -985,10 +1058,14 @@ impl MfNcStore {
     ) -> PyResult<Py<PyAny>> {
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
         let file = self.open_or_get_detached(py, file_idx)?;
-        let var = file.variable(&full_path).map_err(nc_err_to_py)?;
-        let shape = var.shape();
-        let dtype = var.dtype.clone();
-        let chunk_shape = var.chunk_shape().map(|c| c.to_vec());
+        let (shape, dtype, chunk_shape) = detach_serial(py, || -> PyResult<_> {
+            let var = file.variable(&full_path).map_err(nc_err_to_py)?;
+            Ok((
+                var.shape(),
+                var.dtype.clone(),
+                var.chunk_shape().map(|c| c.to_vec()),
+            ))
+        })?;
         let (parsed_axes, out_shape) = parse_outer_axes(axes, &shape, &full_path)?;
 
         macro_rules! dispatch_single {
@@ -1051,8 +1128,11 @@ impl MfNcStore {
         }
     }
 
-    #[inline(never)]
-    fn read_concat_mapped<'py, T>(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared char-array concat helper across root and explicit group paths"
+    )]
+    fn read_concat_char_mapped<'py>(
         &self,
         py: Python<'py>,
         full_path: &str,
@@ -1062,20 +1142,18 @@ impl MfNcStore {
         touched: &[(usize, Vec<(usize, usize)>)],
         out_c_ax: Option<usize>,
         file_indices: Option<&[usize]>,
-        read_fn: fn(&NcFile, &str, &NcSliceInfo) -> netcdf_reader::Result<ArrayD<T>>,
-    ) -> PyResult<Py<PyAny>>
-    where
-        T: ScatterScalar + Default + Send + Sync + numpy::Element,
-    {
-        let mut out = ArrayD::<T>::default(IxDyn(out_shape));
+    ) -> PyResult<Py<PyAny>> {
+        let mut out = ArrayD::<u8>::default(IxDyn(out_shape));
         for (pos, mapping) in touched {
             let f_idx = file_indices.map_or(*pos, |idxs| idxs[*pos]);
             let file = self.open_or_get_detached(py, f_idx)?;
             let local_vals: Vec<usize> = mapping.iter().map(|&(_, l)| l).collect();
             let (local_axes, local_shape) =
                 build_local_axes(parsed_axes, concat_axis, &local_vals, out_c_ax.is_none());
-            let var = file.variable(full_path).map_err(nc_err_to_py)?;
-            let cs = var.chunk_shape().map(|c| c.to_vec());
+            let cs = detach_serial(py, || -> PyResult<_> {
+                let var = file.variable(full_path).map_err(nc_err_to_py)?;
+                Ok(var.chunk_shape().map(|c| c.to_vec()))
+            })?;
             let piece = read_outer_with_reader(
                 py,
                 &local_axes,
@@ -1083,7 +1161,7 @@ impl MfNcStore {
                 cs.as_deref(),
                 Some(self.flat_threads.max(1)),
                 self.plan.io_concurrency,
-                |sl| read_fn(&file, full_path, sl),
+                |sl| file.read_char_slice(full_path, sl),
             )?;
             if let Some(c_ax) = out_c_ax {
                 for (p_i, &(o_i, _)) in mapping.iter().enumerate() {
@@ -1119,8 +1197,10 @@ impl MfNcStore {
         for (pos, mapping) in touched {
             let f_idx = file_indices.map_or(*pos, |idxs| idxs[*pos]);
             let file = self.open_or_get_detached(py, f_idx)?;
-            let var = file.variable(full_path).map_err(nc_err_to_py)?;
-            let lshape = var.shape();
+            let lshape = detach_serial(py, || -> PyResult<_> {
+                let var = file.variable(full_path).map_err(nc_err_to_py)?;
+                Ok(var.shape())
+            })?;
             let local_vals: Vec<usize> = mapping.iter().map(|&(_, l)| l).collect();
             let (local_axes, local_out_shape) =
                 build_local_axes(parsed_axes, concat_axis, &local_vals, out_c_ax.is_none());
@@ -1170,13 +1250,19 @@ impl MfNcStore {
         &self,
         concat_axis: usize,
         file_lens: &[usize],
+        file_indices: Option<&[usize]>,
         axes: &[AxisSelection],
         out_shape: &[usize],
         elem_bytes: usize,
     ) -> PyResult<ConcatContext> {
         let file_starts = prefix_starts(file_lens)?;
         let global_vals = axis_to_global_indices(&axes[concat_axis]);
-        let touched = map_file_range(&global_vals, &file_starts, file_lens);
+        let mut touched = map_file_range(&global_vals, &file_starts, file_lens);
+        if let Some(idxs) = file_indices {
+            for (f_idx, _) in &mut touched {
+                *f_idx = idxs[*f_idx];
+            }
+        }
         let out_c_ax = out_concat_position(axes, concat_axis);
         let drop_concat = out_c_ax.is_none();
         if drop_concat && touched.is_empty() {
@@ -1322,7 +1408,11 @@ impl MfNcStore {
                         elem_len,
                     } = reg.dest
                     {
-                        (ops.fill_slice_default)(out_ptr, elem_offset, elem_len);
+                        (ops.fill_slice_default)(
+                            out_ptr,
+                            elem_offset * ops.elem_bytes,
+                            elem_len * ops.elem_bytes,
+                        );
                         if let Some(cov) = covered_concat.as_mut() {
                             for &(out_pos, _) in mapping {
                                 cov[out_pos] = true;
@@ -1597,39 +1687,87 @@ impl MfNcStore {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single non-generic GIL-detached wave runner shared across all scalar dtypes"
+    )]
+    fn run_concat_waves_detached(
+        &self,
+        py: Python<'_>,
+        ctx: &mut ConcatContext,
+        full_path: &str,
+        concat_axis: usize,
+        axes: &[AxisSelection],
+        out_shape: &[usize],
+        out_ptr: SendOutPtr,
+        ops: &ConcatTypeOps,
+    ) -> PyResult<()> {
+        detach_scoped(py, None, || {
+            self.run_concat_waves(ctx, full_path, concat_axis, axes, out_shape, out_ptr, ops)
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single non-generic concat scalar reader shared across all 10 scalar dtypes"
+    )]
     #[inline(never)]
-    fn read_concat_typed<'py, T>(
+    fn read_concat_scalar<'py>(
         &self,
         py: Python<'py>,
         full_path: &str,
+        dtype: &NcType,
+        ops: ConcatTypeOps,
         concat_axis: usize,
         file_lens: &[usize],
+        file_indices: Option<&[usize]>,
         axes: &[AxisSelection],
         out_shape: &[usize],
-    ) -> PyResult<ArrayD<T>>
-    where
-        T: NcReadable + ScatterScalar + Copy + Default + Send + Sync,
-    {
+    ) -> PyResult<Py<PyAny>> {
         if out_shape.contains(&0) {
-            return Ok(ArrayD::<T>::default(IxDyn(out_shape)));
+            return empty_typed_array_py(py, dtype, out_shape);
         }
-        let ops = concat_type_ops::<T>();
-        let mut ctx =
-            self.prepare_concat_context(concat_axis, file_lens, axes, out_shape, ops.elem_bytes)?;
-        let out_arr = detach_scoped(py, None, || -> PyResult<ArrayD<T>> {
-            let mut out_uninit: Vec<MaybeUninit<T>> = Vec::new();
-            out_uninit
-                .try_reserve_exact(ctx.out_elems)
-                .map_err(|e| PyRuntimeError::new_err(format!("output allocation failed: {e}")))?;
-            // SAFETY: `MaybeUninit<T>` requires no initial bit pattern.
-            unsafe {
-                out_uninit.set_len(ctx.out_elems);
+        let descr = crate::scalar_nc_type_numpy_descr(dtype)
+            .ok_or_else(|| PyValueError::new_err("unsupported scalar dtype for concat read"))?;
+        let mut ctx = self.prepare_concat_context(
+            concat_axis,
+            file_lens,
+            file_indices,
+            axes,
+            out_shape,
+            ops.elem_bytes,
+        )?;
+        let np = py.import("numpy")?;
+        let py_shape = PyTuple::new(py, out_shape)?;
+        let py_arr = np.call_method1("empty", (py_shape, descr))?;
+        {
+            let py_buf = WritablePyBuf::acquire(&py_arr)?;
+            if py_buf.byte_len() != ctx.out_byte_len {
+                return Err(PyRuntimeError::new_err(
+                    "numpy.empty returned unexpected buffer byte length",
+                ));
             }
+            let np_ptr = py_buf.as_mut_ptr();
+            let mut aligned_backing: Option<Vec<u64>> = None;
+            let target_ptr = if (np_ptr as usize).is_multiple_of(ops.elem_bytes.max(1)) {
+                np_ptr
+            } else {
+                let words = ctx.out_byte_len.div_ceil(8);
+                let mut backing: Vec<u64> = Vec::new();
+                backing.try_reserve_exact(words).map_err(|e| {
+                    PyRuntimeError::new_err(format!("output allocation failed: {e}"))
+                })?;
+                backing.resize(words, 0);
+                let p = backing.as_mut_ptr().cast::<u8>();
+                aligned_backing = Some(backing);
+                p
+            };
             let out_ptr = SendOutPtr {
-                ptr: out_uninit.as_mut_ptr().cast::<u8>(),
+                ptr: target_ptr,
                 byte_len: ctx.out_byte_len,
             };
-            self.run_concat_waves(
+            self.run_concat_waves_detached(
+                py,
                 &mut ctx,
                 full_path,
                 concat_axis,
@@ -1638,22 +1776,41 @@ impl MfNcStore {
                 out_ptr,
                 &ops,
             )?;
-            let ptr = out_uninit.as_mut_ptr().cast::<T>();
-            let len = out_uninit.len();
-            let cap = out_uninit.capacity();
-            std::mem::forget(out_uninit);
-            // SAFETY: every element in `0..len` was initialized via dense chunk scatter,
-            // explicit fill-value initialization, or fallback reads; all error paths
-            // returned before this conversion.
-            let out_vec = unsafe { Vec::from_raw_parts(ptr, len, cap) };
-            let mut out = ArrayD::from_shape_vec(IxDyn(out_shape), out_vec)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-            for r in ctx.rev_non_concat {
-                reverse_axis_in_place(&mut out, r);
+            if !ctx.rev_non_concat.is_empty() {
+                // SAFETY: `target_ptr` is uniquely owned and initialized across `ctx.out_byte_len` bytes.
+                let buf = unsafe { std::slice::from_raw_parts_mut(target_ptr, ctx.out_byte_len) };
+                for r in ctx.rev_non_concat {
+                    reverse_axis_bytes_in_place(buf, out_shape, r, ops.elem_bytes);
+                }
             }
-            Ok(out)
-        })?;
-        Ok(out_arr)
+            if aligned_backing.is_some() {
+                // SAFETY: `py_buf` holds a uniquely owned writable NumPy buffer of `ctx.out_byte_len` bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(target_ptr, np_ptr, ctx.out_byte_len);
+                }
+            }
+        }
+        Ok(py_arr.unbind())
+    }
+
+    fn build_local_axis_plans(
+        file: &NcFile,
+        full_path: &str,
+        local_axes: &[AxisSelection],
+    ) -> PyResult<Vec<crate::indexing::AxisPlan>> {
+        let var = file.variable(full_path).map_err(nc_err_to_py)?;
+        let chunk_shape = var.chunk_shape().map(|c| c.to_vec());
+        local_axes
+            .iter()
+            .enumerate()
+            .map(|(i, sel)| {
+                let chunk_len = chunk_shape
+                    .as_deref()
+                    .and_then(|cs| cs.get(i))
+                    .and_then(|&c| usize::try_from(c).ok());
+                build_axis_plan(sel, chunk_len)
+            })
+            .collect()
     }
 
     #[inline(never)]
@@ -1672,24 +1829,30 @@ impl MfNcStore {
             }
             return Ok(arr);
         }
-        let var = file.variable(full_path).map_err(nc_err_to_py)?;
-        let chunk_shape = var.chunk_shape().map(|c| c.to_vec());
-        let plans = local_axes
-            .iter()
-            .enumerate()
-            .map(|(i, sel)| {
-                let chunk_len = chunk_shape
-                    .as_deref()
-                    .and_then(|cs| cs.get(i))
-                    .and_then(|&c| usize::try_from(c).ok());
-                build_axis_plan(sel, chunk_len)
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let plans = Self::build_local_axis_plans(file, full_path, local_axes)?;
         let mut local_out = ArrayD::<T>::default(IxDyn(local_shape));
         iterate_buckets_outer(&plans, &mut local_out, Some(1), &|sl| {
             file.read_variable_slice::<T>(full_path, sl)
         })?;
         Ok(local_out)
+    }
+
+    fn single_read_params(&self) -> (usize, Option<(usize, usize, usize)>) {
+        let threads = self.flat_threads.max(1);
+        let decoupled_cfg = self
+            .plan
+            .io_concurrency
+            .map(|c| c.max(1))
+            .filter(|&c| c < threads)
+            .map(|c| (c, threads, self.plan.io_prefetch_bytes));
+        (threads, decoupled_cfg)
+    }
+
+    fn record_decoupled_runs(&self, runs: u64) {
+        if runs > 0 {
+            let mut tel = lock_unpoisoned(&self.telemetry);
+            tel.decoupled_pipeline_runs = tel.decoupled_pipeline_runs.saturating_add(runs);
+        }
     }
 
     #[inline(never)]
@@ -1705,13 +1868,7 @@ impl MfNcStore {
     where
         T: NcReadable + ScatterScalar + Copy + Default + Send + Sync + numpy::Element,
     {
-        let threads = self.flat_threads.max(1);
-        let decoupled_cfg = self
-            .plan
-            .io_concurrency
-            .map(|c| c.max(1))
-            .filter(|&c| c < threads)
-            .map(|c| (c, threads, self.plan.io_prefetch_bytes));
+        let (threads, decoupled_cfg) = self.single_read_params();
         let single_runs = AtomicU64::new(0);
         let res = crate::indexing::read_outer_typed_with_io::<T>(
             py,
@@ -1724,12 +1881,89 @@ impl MfNcStore {
             decoupled_cfg,
             Some(&single_runs),
         )?;
-        let runs = single_runs.load(Ordering::Relaxed);
-        if runs > 0 {
-            let mut tel = lock_unpoisoned(&self.telemetry);
-            tel.decoupled_pipeline_runs = tel.decoupled_pipeline_runs.saturating_add(runs);
-        }
+        self.record_decoupled_runs(single_runs.load(Ordering::Relaxed));
         Ok(res)
+    }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared concat dispatcher across root and explicit group paths"
+    )]
+    fn dispatch_concat_slice<'py>(
+        &self,
+        py: Python<'py>,
+        full_path: &str,
+        dtype: &NcType,
+        concat_axis: usize,
+        file_lengths: &[usize],
+        file_indices: Option<&[usize]>,
+        parsed_axes: &[AxisSelection],
+        out_shape: &[usize],
+    ) -> PyResult<Py<PyAny>> {
+        if out_shape.contains(&0) {
+            return empty_typed_array_py(py, dtype, out_shape);
+        }
+        let ops = match dtype {
+            NcType::Byte => Some(concat_type_ops::<i8>()),
+            NcType::UByte => Some(concat_type_ops::<u8>()),
+            NcType::Short => Some(concat_type_ops::<i16>()),
+            NcType::UShort => Some(concat_type_ops::<u16>()),
+            NcType::Int => Some(concat_type_ops::<i32>()),
+            NcType::UInt => Some(concat_type_ops::<u32>()),
+            NcType::Int64 => Some(concat_type_ops::<i64>()),
+            NcType::UInt64 => Some(concat_type_ops::<u64>()),
+            NcType::Float => Some(concat_type_ops::<f32>()),
+            NcType::Double => Some(concat_type_ops::<f64>()),
+            _ => None,
+        };
+        if let Some(ops) = ops {
+            return self.read_concat_scalar(
+                py,
+                full_path,
+                dtype,
+                ops,
+                concat_axis,
+                file_lengths,
+                file_indices,
+                parsed_axes,
+                out_shape,
+            );
+        }
+
+        match dtype {
+            NcType::Char => {
+                let file_starts = prefix_starts(file_lengths)?;
+                let global_vals = axis_to_global_indices(&parsed_axes[concat_axis]);
+                let touched = map_file_range(&global_vals, &file_starts, file_lengths);
+                let out_c_ax = out_concat_position(parsed_axes, concat_axis);
+                self.read_concat_char_mapped(
+                    py,
+                    full_path,
+                    concat_axis,
+                    parsed_axes,
+                    out_shape,
+                    &touched,
+                    out_c_ax,
+                    file_indices,
+                )
+            }
+            _ => {
+                let file_starts = prefix_starts(file_lengths)?;
+                let global_vals = axis_to_global_indices(&parsed_axes[concat_axis]);
+                let touched = map_file_range(&global_vals, &file_starts, file_lengths);
+                let out_c_ax = out_concat_position(parsed_axes, concat_axis);
+                self.read_concat_object_mapped(
+                    py,
+                    full_path,
+                    dtype,
+                    concat_axis,
+                    parsed_axes,
+                    out_shape,
+                    &touched,
+                    out_c_ax,
+                    file_indices,
+                )
+            }
+        }
     }
 }
 
@@ -1761,6 +1995,8 @@ impl MfNcStore {
         max_object_header_bytes=None,
         max_metadata_cache_bytes=None,
         security=None,
+        remote_config=None,
+        storage_options=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
@@ -1792,6 +2028,8 @@ impl MfNcStore {
         max_object_header_bytes: Option<usize>,
         max_metadata_cache_bytes: Option<usize>,
         security: Option<&Bound<'_, PyAny>>,
+        remote_config: Option<&Bound<'_, PyAny>>,
+        storage_options: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         if paths.is_empty() {
             return Err(PyValueError::new_err("paths must be non-empty"));
@@ -1862,6 +2100,26 @@ impl MfNcStore {
             .or(resolved_session.budget().io_prefetch_bytes)
             .is_some();
 
+        let any_remote = paths.iter().any(|p| crate::remote::is_remote_mf_url(p));
+        let remote_spec = if any_remote || remote_config.is_some() || storage_options.is_some() {
+            let parsed_remote =
+                crate::remote::parse_http_and_object_store_config(remote_config, storage_options)?;
+            Some(Arc::new(crate::remote::RemoteMfSpec {
+                http: parsed_remote.http,
+                object_store: parsed_remote.object_store,
+                has_extra_py_opts: parsed_remote.has_extra_py_opts,
+                has_non_http_opts: parsed_remote.has_non_http_opts,
+                py_remote_config: remote_config
+                    .filter(|o| !o.is_none())
+                    .map(|o| o.clone().unbind()),
+                py_storage_options: storage_options
+                    .filter(|o| !o.is_none())
+                    .map(|o| o.clone().unbind()),
+            }))
+        } else {
+            None
+        };
+
         let open_spec = OpenSpec {
             chunk_cache_bytes: plan.per_file_chunk_cache_bytes,
             chunk_cache_slots: plan.per_file_chunk_cache_slots,
@@ -1874,6 +2132,7 @@ impl MfNcStore {
             max_metadata_cache_bytes,
             security: parsed_security,
             offline_storage_policy: active_policy.offline_storage_policy,
+            remote: remote_spec,
         };
         let mut scan_workers = plan.scan_workers;
 
@@ -1914,11 +2173,42 @@ impl MfNcStore {
             }
             extract_group_meta(file, grp_ref, collect_manifests)
         };
+        let files_scanned = paths.len();
+        let tracker = FdTracker::new(plan.max_open_files);
+        let cache = Mutex::new(HandleCache::new(files_scanned, plan.max_open_files));
+        let seed_remote_handle = |idx: usize, path: &str, file: NcFile| {
+            if !crate::remote::is_remote_mf_url(path) {
+                return;
+            }
+            let reservation = {
+                let mut st = lock_unpoisoned(&tracker.state);
+                if st.live < tracker.cap {
+                    st.live += 1;
+                    if st.live > st.peak {
+                        st.peak = st.live;
+                    }
+                    Some(FdReservation {
+                        tracker: Arc::clone(&tracker),
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some(slot) = reservation {
+                let tracked = Arc::new(TrackedNcFile {
+                    file: Arc::new(file),
+                    leases: AtomicUsize::new(0),
+                    _slot: slot,
+                });
+                let dropped = lock_unpoisoned(&cache).insert(idx, tracked);
+                drop(dropped);
+            }
+        };
         let metas = detach_scoped(py, None, || -> PyResult<_> {
             let grp_ref = group_path.as_deref();
-            let first_meta = open_spec
-                .open_file(&paths[0])
-                .and_then(|file| record_and_extract(&file, grp_ref))?;
+            let first_file = open_spec.open_file(&paths[0])?;
+            let first_meta = record_and_extract(&first_file, grp_ref)?;
+            seed_remote_handle(0, &paths[0], first_file);
             if any_tape.load(Ordering::Relaxed) {
                 scan_workers = 1;
             } else if any_rotational.load(Ordering::Relaxed)
@@ -1950,11 +2240,14 @@ impl MfNcStore {
                         if local_idx >= remaining {
                             break;
                         }
-                        let opened = open_spec
-                            .open_file(&paths[local_idx + 1])
-                            .and_then(|file| record_and_extract(&file, grp_ref));
+                        let file_idx = local_idx + 1;
+                        let opened = open_spec.open_file(&paths[file_idx]).and_then(|file| {
+                            let meta = record_and_extract(&file, grp_ref)?;
+                            Ok((file, meta))
+                        });
                         match opened {
-                            Ok(meta) => {
+                            Ok((file, meta)) => {
+                                seed_remote_handle(file_idx, &paths[file_idx], file);
                                 let mut mg = lock_unpoisoned(&meta_slots[local_idx]);
                                 *mg = Some(meta);
                             }
@@ -2038,9 +2331,7 @@ impl MfNcStore {
             );
         }
 
-        let files_scanned = paths.len();
-        let tracker = FdTracker::new(plan.max_open_files);
-        let cache = HandleCache::new(files_scanned, plan.max_open_files);
+        let cache = cache.into_inner().unwrap_or_else(|e| e.into_inner());
         let sess_tel = resolved_session.telemetry();
         let telemetry = MfTelemetry {
             files_scanned,
@@ -2154,31 +2445,27 @@ impl MfNcStore {
 
     /// Permute scanned files and metadata in memory without re-opening or re-statting.
     fn reorder(&self, order: Vec<usize>) -> PyResult<()> {
-        let dropped = {
-            let mut guard = lock_unpoisoned(&self.state);
-            let n = guard.paths.len();
-            validate_permutation(&order, n)?;
-            let old_paths = std::mem::take(&mut guard.paths);
-            let old_metas = std::mem::take(&mut guard.metas);
-            let mut path_opts: Vec<Option<String>> = old_paths.into_iter().map(Some).collect();
-            let mut meta_opts: Vec<Option<FileMetadata>> =
-                old_metas.into_iter().map(Some).collect();
-            guard.paths.reserve(n);
-            guard.metas.reserve(n);
-            for idx in order {
-                let p = path_opts[idx]
-                    .take()
-                    .ok_or_else(|| PyRuntimeError::new_err("internal reorder slot missing path"))?;
-                let m = meta_opts[idx]
-                    .take()
-                    .ok_or_else(|| PyRuntimeError::new_err("internal reorder slot missing meta"))?;
-                guard.paths.push(p);
-                guard.metas.push(m);
-            }
-            guard.generation = guard.generation.wrapping_add(1);
-            guard.cache.clear(n)
-        };
-        drop(dropped);
+        let mut guard = lock_unpoisoned(&self.state);
+        let n = guard.paths.len();
+        validate_permutation(&order, n)?;
+        let old_paths = std::mem::take(&mut guard.paths);
+        let old_metas = std::mem::take(&mut guard.metas);
+        let mut path_opts: Vec<Option<String>> = old_paths.into_iter().map(Some).collect();
+        let mut meta_opts: Vec<Option<FileMetadata>> = old_metas.into_iter().map(Some).collect();
+        guard.paths.reserve(n);
+        guard.metas.reserve(n);
+        for &idx in &order {
+            let p = path_opts[idx]
+                .take()
+                .ok_or_else(|| PyRuntimeError::new_err("internal reorder slot missing path"))?;
+            let m = meta_opts[idx]
+                .take()
+                .ok_or_else(|| PyRuntimeError::new_err("internal reorder slot missing meta"))?;
+            guard.paths.push(p);
+            guard.metas.push(m);
+        }
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.cache.permute(&order);
         Ok(())
     }
 
@@ -2365,7 +2652,7 @@ impl MfNcStore {
             )));
         }
         let paths = lock_unpoisoned(&self.state).paths.clone();
-        let open_spec = self.open_spec;
+        let open_spec = self.open_spec.clone();
         let window = self.plan.max_open_files.max(1);
         let workers_cap = self.plan.scan_workers.min(window).max(1);
         let filters: Option<Vec<String>> = group_filter.map(|items| {
@@ -2383,7 +2670,34 @@ impl MfNcStore {
         });
 
         let scanned: Vec<(String, BTreeMap<String, FileMetadata>)> =
-            detach_scoped(py, None, move || -> PyResult<_> {
+            detach_scoped(py, None, || -> PyResult<_> {
+                enum TreeFile {
+                    Leased(LeasedNcFile),
+                    Owned(Box<NcFile>),
+                }
+                impl std::ops::Deref for TreeFile {
+                    type Target = NcFile;
+                    fn deref(&self) -> &NcFile {
+                        match self {
+                            Self::Leased(l) => l,
+                            Self::Owned(f) => f,
+                        }
+                    }
+                }
+                let scan_one =
+                    |global_idx: usize,
+                     p: &str|
+                     -> PyResult<(String, BTreeMap<String, FileMetadata>)> {
+                        let file = if crate::remote::is_remote_mf_url(p) {
+                            TreeFile::Leased(self.open_or_get(global_idx)?)
+                        } else {
+                            TreeFile::Owned(Box::new(open_spec.open_file(p)?))
+                        };
+                        let root = file.group("/").map_err(nc_err_to_py)?;
+                        let mut tree = BTreeMap::new();
+                        collect_recursive(&file, root, "/", &filters, &mut tree);
+                        Ok((p.to_string(), tree))
+                    };
                 fn matches_group_filter(path: &str, filters: &Option<Vec<String>>) -> bool {
                     let Some(ref list) = filters else {
                         return true;
@@ -2430,7 +2744,8 @@ impl MfNcStore {
                 }
 
                 let mut all = Vec::with_capacity(paths.len());
-                for chunk in paths.chunks(window) {
+                for (chunk_idx, chunk) in paths.chunks(window).enumerate() {
+                    let base_idx = chunk_idx * window;
                     let workers = workers_cap.min(chunk.len()).max(1);
                     if workers > 1 && chunk.len() > 1 {
                         type TreeScanSlot =
@@ -2446,12 +2761,7 @@ impl MfNcStore {
                                         break;
                                     }
                                     let p = &chunk[i];
-                                    let res = open_spec.open_file(p).and_then(|file| {
-                                        let root = file.group("/").map_err(nc_err_to_py)?;
-                                        let mut tree = BTreeMap::new();
-                                        collect_recursive(&file, root, "/", &filters, &mut tree);
-                                        Ok((p.clone(), tree))
-                                    });
+                                    let res = scan_one(base_idx + i, p);
                                     lock_unpoisoned(&slots)[i] = Some(res);
                                 });
                             }
@@ -2461,12 +2771,8 @@ impl MfNcStore {
                             all.push(entry?);
                         }
                     } else {
-                        for p in chunk {
-                            let file = open_spec.open_file(p)?;
-                            let root = file.group("/").map_err(nc_err_to_py)?;
-                            let mut tree = BTreeMap::new();
-                            collect_recursive(&file, root, "/", &filters, &mut tree);
-                            all.push((p.clone(), tree));
+                        for (i, p) in chunk.iter().enumerate() {
+                            all.push(scan_one(base_idx + i, p)?);
                         }
                     }
                 }
@@ -2576,74 +2882,23 @@ impl MfNcStore {
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
         let (base_shape, dtype) = {
             let first_file = self.open_or_get_detached(py, file_indices[0])?;
-            let first_var = first_file.variable(&full_path).map_err(nc_err_to_py)?;
-            (first_var.shape(), first_var.dtype.clone())
+            detach_serial(py, || -> PyResult<_> {
+                let first_var = first_file.variable(&full_path).map_err(nc_err_to_py)?;
+                Ok((first_var.shape(), first_var.dtype.clone()))
+            })?
         };
         let (parsed_axes, out_shape) =
             parse_concat_selection(base_shape, concat_axis, &file_lengths, &full_path, axes)?;
-        if out_shape.contains(&0) {
-            return empty_typed_array_py(py, &dtype, &out_shape);
-        }
-        let file_starts = prefix_starts(&file_lengths)?;
-        let global_vals = axis_to_global_indices(&parsed_axes[concat_axis]);
-        let touched = map_file_range(&global_vals, &file_starts, &file_lengths);
-        let out_c_ax = out_concat_position(&parsed_axes, concat_axis);
-
-        macro_rules! concat_group_typed {
-            ($ty:ty) => {
-                self.read_concat_mapped(
-                    py,
-                    &full_path,
-                    concat_axis,
-                    &parsed_axes,
-                    &out_shape,
-                    &touched,
-                    out_c_ax,
-                    Some(&file_indices),
-                    NcFile::read_variable_slice::<$ty>,
-                )
-            };
-        }
-
-        match dtype {
-            NcType::Byte => concat_group_typed!(i8),
-            NcType::UByte => concat_group_typed!(u8),
-            NcType::Short => concat_group_typed!(i16),
-            NcType::UShort => concat_group_typed!(u16),
-            NcType::Int => concat_group_typed!(i32),
-            NcType::UInt => concat_group_typed!(u32),
-            NcType::Int64 => concat_group_typed!(i64),
-            NcType::UInt64 => concat_group_typed!(u64),
-            NcType::Float => concat_group_typed!(f32),
-            NcType::Double => concat_group_typed!(f64),
-            NcType::Char => self.read_concat_mapped(
-                py,
-                &full_path,
-                concat_axis,
-                &parsed_axes,
-                &out_shape,
-                &touched,
-                out_c_ax,
-                Some(&file_indices),
-                NcFile::read_char_slice,
-            ),
-            NcType::String
-            | NcType::Enum { .. }
-            | NcType::Compound { .. }
-            | NcType::Opaque { .. }
-            | NcType::Array { .. }
-            | NcType::VLen { .. } => self.read_concat_object_mapped(
-                py,
-                &full_path,
-                &dtype,
-                concat_axis,
-                &parsed_axes,
-                &out_shape,
-                &touched,
-                out_c_ax,
-                Some(&file_indices),
-            ),
-        }
+        self.dispatch_concat_slice(
+            py,
+            &full_path,
+            &dtype,
+            concat_axis,
+            &file_lengths,
+            Some(&file_indices),
+            &parsed_axes,
+            &out_shape,
+        )
     }
 
     /// Dispatch a cross-file outer/basic slice directly across overlapping files in Rust.
@@ -2673,78 +2928,16 @@ impl MfNcStore {
         let full_path = qualify_var_path(self.group_path.as_deref().unwrap_or(""), name);
         let (parsed_axes, out_shape) =
             parse_concat_selection(base_shape, concat_axis, &file_lengths, &full_path, axes)?;
-
-        macro_rules! dispatch {
-            ($ty:ty) => {{
-                let arr = self.read_concat_typed::<$ty>(
-                    py,
-                    &full_path,
-                    concat_axis,
-                    &file_lengths,
-                    &parsed_axes,
-                    &out_shape,
-                )?;
-                Ok(arr.into_pyarray(py).into_any().unbind())
-            }};
-        }
-
-        match dtype {
-            NcType::Byte => dispatch!(i8),
-            NcType::UByte => dispatch!(u8),
-            NcType::Short => dispatch!(i16),
-            NcType::UShort => dispatch!(u16),
-            NcType::Int => dispatch!(i32),
-            NcType::UInt => dispatch!(u32),
-            NcType::Int64 => dispatch!(i64),
-            NcType::UInt64 => dispatch!(u64),
-            NcType::Float => dispatch!(f32),
-            NcType::Double => dispatch!(f64),
-            NcType::Char => {
-                if out_shape.contains(&0) {
-                    return empty_typed_array_py(py, &dtype, &out_shape);
-                }
-                let file_starts = prefix_starts(&file_lengths)?;
-                let global_vals = axis_to_global_indices(&parsed_axes[concat_axis]);
-                let touched = map_file_range(&global_vals, &file_starts, &file_lengths);
-                let out_c_ax = out_concat_position(&parsed_axes, concat_axis);
-                self.read_concat_mapped(
-                    py,
-                    &full_path,
-                    concat_axis,
-                    &parsed_axes,
-                    &out_shape,
-                    &touched,
-                    out_c_ax,
-                    None,
-                    NcFile::read_char_slice,
-                )
-            }
-            NcType::String
-            | NcType::Enum { .. }
-            | NcType::Compound { .. }
-            | NcType::Opaque { .. }
-            | NcType::Array { .. }
-            | NcType::VLen { .. } => {
-                if out_shape.contains(&0) {
-                    return empty_object_array_py(py, &out_shape);
-                }
-                let file_starts = prefix_starts(&file_lengths)?;
-                let global_vals = axis_to_global_indices(&parsed_axes[concat_axis]);
-                let touched = map_file_range(&global_vals, &file_starts, &file_lengths);
-                let out_c_ax = out_concat_position(&parsed_axes, concat_axis);
-                self.read_concat_object_mapped(
-                    py,
-                    &full_path,
-                    &dtype,
-                    concat_axis,
-                    &parsed_axes,
-                    &out_shape,
-                    &touched,
-                    out_c_ax,
-                    None,
-                )
-            }
-        }
+        self.dispatch_concat_slice(
+            py,
+            &full_path,
+            &dtype,
+            concat_axis,
+            &file_lengths,
+            None,
+            &parsed_axes,
+            &out_shape,
+        )
     }
 }
 

@@ -652,28 +652,43 @@ pub(crate) fn validate_udt_modes(compound_mode: &str, enum_mode: &str) -> PyResu
     Ok(())
 }
 
+pub(crate) fn scalar_nc_type_numpy_descr(dtype: &NcType) -> Option<&'static str> {
+    match dtype {
+        NcType::Byte => Some("i1"),
+        NcType::UByte | NcType::Char => Some("u1"),
+        NcType::Short => Some("=i2"),
+        NcType::UShort => Some("=u2"),
+        NcType::Int => Some("=i4"),
+        NcType::UInt => Some("=u4"),
+        NcType::Int64 => Some("=i8"),
+        NcType::UInt64 => Some("=u8"),
+        NcType::Float => Some("=f4"),
+        NcType::Double => Some("=f8"),
+        _ => None,
+    }
+}
+
+fn enum_base_numpy_descr(base: &NcType) -> Option<&'static str> {
+    if matches!(base, NcType::Char | NcType::Float | NcType::Double) {
+        return None;
+    }
+    scalar_nc_type_numpy_descr(base)
+}
+
 pub(crate) fn empty_enum_array_py<'py>(
     py: Python<'py>,
     base: &NcType,
     out_shape: &[usize],
 ) -> PyResult<Py<PyAny>> {
-    macro_rules! empty_int {
-        ($ty:ty) => {{
-            let arr = ndarray::ArrayD::<$ty>::default(ndarray::IxDyn(out_shape));
-            Ok(arr.into_pyarray(py).into_any().unbind())
-        }};
-    }
-    match base {
-        NcType::Byte => empty_int!(i8),
-        NcType::UByte => empty_int!(u8),
-        NcType::Short => empty_int!(i16),
-        NcType::UShort => empty_int!(u16),
-        NcType::Int => empty_int!(i32),
-        NcType::UInt => empty_int!(u32),
-        NcType::Int64 => empty_int!(i64),
-        NcType::UInt64 => empty_int!(u64),
-        _ => empty_object_array_py(py, out_shape),
-    }
+    let Some(descr) = enum_base_numpy_descr(base) else {
+        return empty_object_array_py(py, out_shape);
+    };
+    bytes_to_numpy_array(
+        py,
+        &[],
+        descr.into_pyobject(py)?.into_any().unbind(),
+        out_shape,
+    )
 }
 
 pub(crate) fn empty_udt_array_py<'py>(
@@ -713,30 +728,16 @@ fn enum_native_bytes_to_py<'py>(
     raw: &[u8],
     out_shape: &[usize],
 ) -> PyResult<Option<Py<PyAny>>> {
-    macro_rules! from_ne {
-        ($ty:ty, $n:expr) => {{
-            let mut vals = Vec::with_capacity(raw.len() / $n);
-            for chunk in raw.chunks_exact($n) {
-                let mut buf = [0u8; $n];
-                buf.copy_from_slice(chunk);
-                vals.push(<$ty>::from_ne_bytes(buf));
-            }
-            let arr = ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(out_shape), vals)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-            Ok(Some(arr.into_pyarray(py).into_any().unbind()))
-        }};
-    }
-    match base {
-        NcType::Byte => from_ne!(i8, 1),
-        NcType::UByte => from_ne!(u8, 1),
-        NcType::Short => from_ne!(i16, 2),
-        NcType::UShort => from_ne!(u16, 2),
-        NcType::Int => from_ne!(i32, 4),
-        NcType::UInt => from_ne!(u32, 4),
-        NcType::Int64 => from_ne!(i64, 8),
-        NcType::UInt64 => from_ne!(u64, 8),
-        _ => Ok(None),
-    }
+    let Some(descr) = enum_base_numpy_descr(base) else {
+        return Ok(None);
+    };
+    let arr = bytes_to_numpy_array(
+        py,
+        raw,
+        descr.into_pyobject(py)?.into_any().unbind(),
+        out_shape,
+    )?;
+    Ok(Some(arr))
 }
 
 fn enum_nc_values_to_ndarray_py<'py>(

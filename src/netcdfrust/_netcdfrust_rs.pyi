@@ -828,6 +828,8 @@ class MfNcStore:
         max_object_header_bytes: int | None = None,
         max_metadata_cache_bytes: int | None = None,
         security: SecurityOption = None,
+        remote_config: Mapping[str, Any] | None = None,
+        storage_options: Mapping[str, Any] | None = None,
     ) -> MfNcStore: ...
     @property
     def paths(self) -> list[str]: ...
@@ -1614,6 +1616,7 @@ class NczarrDatasetHandle:
         num_threads: int | None = None,
         timeout_s: float = 30.0,
         security: SecurityOption = None,
+        storage_options: Mapping[str, Any] | None = None,
     ) -> NczarrDatasetHandle: ...
     @staticmethod
     def open_directory(
@@ -1698,6 +1701,8 @@ class NczarrWriterHandle:
         consolidate: bool = True,
         separator: str = ".",
         zip_compression: str = "store",
+        timeout_s: float = 30.0,
+        storage_options: Mapping[str, Any] | None = None,
     ) -> NczarrWriterHandle: ...
     def create_group(self, path: str) -> None: ...
     def define_dimension(
@@ -1725,6 +1730,7 @@ class NczarrWriterHandle:
         attrs: dict[str, Any] | None = None,
     ) -> str: ...
     def write_variable(self, var_path: str, data: bytes) -> None: ...
+    def write_variable_strings(self, var_path: str, data: list[str]) -> None: ...
     def finish(self) -> None: ...
 
 class DapDatasetHandle:

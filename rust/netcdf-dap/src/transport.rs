@@ -13,29 +13,34 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// HTTP method used by DAP and range-request operations.
+/// HTTP method used by DAP, range-request, and object-store operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpMethod {
     Get,
     Head,
+    Put,
+    Delete,
 }
 
 impl HttpMethod {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Get => "GET",
             Self::Head => "HEAD",
+            Self::Put => "PUT",
+            Self::Delete => "DELETE",
         }
     }
 }
 
-/// Outgoing DAP HTTP request.
+/// Outgoing DAP / object-store HTTP request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DapRequest {
     pub method: HttpMethod,
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub timeout: Duration,
+    pub body: Option<Vec<u8>>,
 }
 
 impl DapRequest {
@@ -45,6 +50,7 @@ impl DapRequest {
             url: url.into(),
             headers: Vec::new(),
             timeout,
+            body: None,
         }
     }
 
@@ -54,6 +60,27 @@ impl DapRequest {
             url: url.into(),
             headers: Vec::new(),
             timeout,
+            body: None,
+        }
+    }
+
+    pub fn put(url: impl Into<String>, body: Vec<u8>, timeout: Duration) -> Self {
+        Self {
+            method: HttpMethod::Put,
+            url: url.into(),
+            headers: Vec::new(),
+            timeout,
+            body: Some(body),
+        }
+    }
+
+    pub fn delete(url: impl Into<String>, timeout: Duration) -> Self {
+        Self {
+            method: HttpMethod::Delete,
+            url: url.into(),
+            headers: Vec::new(),
+            timeout,
+            body: None,
         }
     }
 
@@ -748,6 +775,10 @@ impl StdHttpTransport {
             }
         }
 
+        if let Some(body) = &request.body {
+            upsert_header(&mut headers, "Content-Length", &body.len().to_string());
+        }
+
         let mut raw_req = format!(
             "{} {} HTTP/1.1\r\n",
             request.method.as_str(),
@@ -761,7 +792,11 @@ impl StdHttpTransport {
             raw_req.push_str("\r\n");
         }
         raw_req.push_str("\r\n");
-        Ok((raw_req.into_bytes(), req_keep_alive))
+        let mut bytes = raw_req.into_bytes();
+        if let Some(body) = &request.body {
+            bytes.extend_from_slice(body);
+        }
+        Ok((bytes, req_keep_alive))
     }
 
     fn execute_once(

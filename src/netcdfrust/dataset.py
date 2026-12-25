@@ -299,6 +299,8 @@ def _resolve_mf_open_kwargs(
     max_metadata_cache_bytes: int | None = None,
     collect_manifests: bool = True,
     security: Any = None,
+    config: Any = None,
+    storage_options: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], Any, Any, int | None]:
     """Resolve picklable ``MfNcStore.open`` kwargs honoring session, budget, policy, and safety caps."""
     from .session import _detect_explicit_outer_dask_workers, get_active_session, probe_rlimit_nofile
@@ -360,6 +362,12 @@ def _resolve_mf_open_kwargs(
         "max_metadata_cache_bytes": eff_max_meta,
         "security": security,
     }
+    if config is not None:
+        from .remote import _serialize_remote_config
+
+        open_kwargs["remote_config"] = _serialize_remote_config(config)
+    if storage_options is not None:
+        open_kwargs["storage_options"] = dict(storage_options)
     return open_kwargs, active_sess, active_budget, eff_max_mem
 
 

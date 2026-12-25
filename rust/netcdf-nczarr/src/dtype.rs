@@ -304,12 +304,10 @@ impl ZarrDType {
                 Ok(out)
             }
             Self::VLenString => {
-                if !val.is_string() {
-                    return Err(Error::InvalidMetadata(format!(
-                        "invalid string fill_value: {val}"
-                    )));
-                }
-                Ok(Vec::new())
+                let s = val.as_str().ok_or_else(|| {
+                    Error::InvalidMetadata(format!("invalid string fill_value: {val}"))
+                })?;
+                Ok(s.as_bytes().to_vec())
             }
         }
     }
@@ -358,7 +356,7 @@ impl ZarrDType {
                     .collect();
                 Value::String(decoded.trim_end_matches('\0').to_string())
             }
-            Self::VLenString => Value::String(String::new()),
+            Self::VLenString => Value::String(String::from_utf8_lossy(raw).into_owned()),
         }
     }
 }

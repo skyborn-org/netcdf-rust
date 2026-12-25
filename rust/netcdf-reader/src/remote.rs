@@ -143,12 +143,17 @@ fn map_h5_err(err: hdf5_reader::error::Error) -> Error {
     Error::from(err)
 }
 
+fn redact_url(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or(url)
+}
+
 fn check_identity_encoding(resp: &netcdf_dap::transport::DapResponse, url: &str) -> Result<()> {
     if let Some(enc) = resp.header("content-encoding") {
         let trimmed = enc.trim();
         if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("identity") {
+            let safe_url = redact_url(url);
             return Err(Error::InvalidData(format!(
-                "unsupported Content-Encoding '{trimmed}' for byte-range resource '{url}'; expected 'identity'"
+                "unsupported Content-Encoding '{trimmed}' for byte-range resource '{safe_url}'; expected 'identity'"
             )));
         }
     }
@@ -163,6 +168,7 @@ fn validate_206_response(
     expected_total: Option<u64>,
 ) -> Result<Option<u64>> {
     check_identity_encoding(resp, url)?;
+    let safe_url = redact_url(url);
     let needed = u64::try_from(len).map_err(|_| Error::UnexpectedEof {
         offset,
         needed: u64::MAX,
@@ -171,20 +177,20 @@ fn validate_206_response(
     let end_inclusive = offset
         .checked_add(needed)
         .and_then(|end| end.checked_sub(1))
-        .ok_or_else(|| Error::InvalidData(format!("invalid byte range for '{url}'")))?;
+        .ok_or_else(|| Error::InvalidData(format!("invalid byte range for '{safe_url}'")))?;
     let cr = resp.header("content-range").ok_or_else(|| {
         Error::InvalidData(format!(
-            "HTTP 206 response for '{url}' is missing Content-Range header for requested {offset}-{end_inclusive}"
+            "HTTP 206 response for '{safe_url}' is missing Content-Range header for requested {offset}-{end_inclusive}"
         ))
     })?;
     let (span_opt, total_opt) = parse_content_range_header(cr).ok_or_else(|| {
         Error::InvalidData(format!(
-            "HTTP 206 response for '{url}' had invalid Content-Range '{cr}'"
+            "HTTP 206 response for '{safe_url}' had invalid Content-Range '{cr}'"
         ))
     })?;
     let (start, end) = span_opt.ok_or_else(|| {
         Error::InvalidData(format!(
-            "HTTP 206 response for '{url}' had unsatisfied Content-Range '{cr}'"
+            "HTTP 206 response for '{safe_url}' had unsatisfied Content-Range '{cr}'"
         ))
     })?;
     if start != offset || end != end_inclusive {
@@ -196,7 +202,7 @@ fn validate_206_response(
         if let Some(exp) = expected_total {
             if total != exp {
                 return Err(Error::InvalidData(format!(
-                    "remote resource length changed ({exp} -> {total}) for '{url}'"
+                    "remote resource length changed ({exp} -> {total}) for '{safe_url}'"
                 )));
             }
         } else if total <= end_inclusive {
@@ -227,6 +233,7 @@ fn probe_remote_len(
     let head_resp = transport
         .execute(&head_req, &config.limits)
         .map_err(map_dap_err)?;
+    let safe_url = redact_url(url);
     if head_resp.is_success() {
         check_identity_encoding(&head_resp, url)?;
         if let Some(len) = head_resp
@@ -237,7 +244,7 @@ fn probe_remote_len(
         }
     } else if !matches!(head_resp.status, 405 | 501 | 400 | 403) {
         return Err(Error::InvalidData(format!(
-            "HEAD '{url}' failed with HTTP {} {}",
+            "HEAD '{safe_url}' failed with HTTP {} {}",
             head_resp.status, head_resp.reason
         )));
     }
@@ -258,7 +265,7 @@ fn probe_remote_len(
             let total_opt = validate_206_response(&resp, url, 0, 1, None)?;
             total_opt.ok_or_else(|| {
                 Error::InvalidData(format!(
-                    "HTTP 206 probe for '{url}' omitted total length in Content-Range"
+                    "HTTP 206 probe for '{safe_url}' omitted total length in Content-Range"
                 ))
             })
         }
@@ -269,7 +276,7 @@ fn probe_remote_len(
                 }
             }
             Err(Error::InvalidData(format!(
-                "range probe for '{url}' returned HTTP 416 Range Not Satisfiable"
+                "range probe for '{safe_url}' returned HTTP 416 Range Not Satisfiable"
             )))
         }
         200 => {
@@ -278,13 +285,13 @@ fn probe_remote_len(
                 Ok(resp.body.len() as u64)
             } else {
                 Err(Error::InvalidData(format!(
-                    "remote server for '{url}' ignored Range: bytes=0-0 and returned HTTP 200 ({} bytes)",
+                    "remote server for '{safe_url}' ignored Range: bytes=0-0 and returned HTTP 200 ({} bytes)",
                     resp.body.len()
                 )))
             }
         }
         status => Err(Error::InvalidData(format!(
-            "range probe for '{url}' failed with HTTP {status} {}",
+            "range probe for '{safe_url}' failed with HTTP {status} {}",
             resp.reason
         ))),
     }
@@ -338,8 +345,9 @@ impl HttpRangeStorage {
     ) -> Result<Self> {
         let resolved = resolve_object_store_uri(uri, &store_config).map_err(map_dap_err)?;
         if resolved.parsed.scheme == "https" && config.http.tls_connector.is_none() {
+            let safe_uri = redact_url(uri);
             return Err(Error::UnsupportedFeature(format!(
-                "object-store URI '{uri}' resolved to https:// which requires HttpClientConfig::tls_connector (e.g. a rustls TlsConnector)"
+                "object-store URI '{safe_uri}' resolved to https:// which requires HttpClientConfig::tls_connector (e.g. a rustls TlsConnector)"
             )));
         }
         let http = StdHttpTransport::new(config.http.clone());
@@ -441,6 +449,7 @@ impl HttpRangeStorage {
             .bytes_fetched
             .fetch_add(resp.body.len() as u64, Ordering::Relaxed);
 
+        let safe_url = redact_url(&self.url);
         match resp.status {
             206 => {
                 let _ = validate_206_response(&resp, &self.url, offset, len, Some(self.len))?;
@@ -452,15 +461,14 @@ impl HttpRangeStorage {
                     Ok(resp.body)
                 } else {
                     Err(Error::InvalidData(format!(
-                        "remote server for '{}' returned HTTP 200 ({} bytes) instead of HTTP 206 for Range {offset}-{end_inclusive}",
-                        self.url,
+                        "remote server for '{safe_url}' returned HTTP 200 ({} bytes) instead of HTTP 206 for Range {offset}-{end_inclusive}",
                         resp.body.len()
                     )))
                 }
             }
             status => Err(Error::InvalidData(format!(
-                "HTTP range GET {offset}-{end_inclusive} for '{}' failed with HTTP {status} {}",
-                self.url, resp.reason
+                "HTTP range GET {offset}-{end_inclusive} for '{safe_url}' failed with HTTP {status} {}",
+                resp.reason
             ))),
         }
     }
@@ -582,10 +590,31 @@ impl Storage for HttpRangeStorage {
         self.len
     }
 
+    fn filesystem_kind(&self) -> hdf5_reader::FilesystemKind {
+        hdf5_reader::FilesystemKind::Network
+    }
+
     fn read_range(&self, offset: u64, len: usize) -> hdf5_reader::error::Result<StorageBuffer> {
         self.fetch_exact_range(offset, len)
             .map(StorageBuffer::from_vec)
             .map_err(to_h5_storage_err)
+    }
+
+    fn read_ranges_into(&self, ops: &mut [(u64, &mut [u8])]) -> hdf5_reader::error::Result<()> {
+        if ops.len() <= 1 {
+            for (offset, dst) in ops.iter_mut() {
+                self.read_range_into(*offset, dst)?;
+            }
+            return Ok(());
+        }
+        let ranges: Vec<(u64, usize)> = ops.iter().map(|(o, b)| (*o, b.len())).collect();
+        let bufs = self
+            .read_ranges_concurrent(&ranges)
+            .map_err(to_h5_storage_err)?;
+        for ((_, dst), buf) in ops.iter_mut().zip(bufs.iter()) {
+            dst.copy_from_slice(buf.as_ref());
+        }
+        Ok(())
     }
 
     fn storage_kind(&self) -> &'static str {
@@ -672,6 +701,27 @@ impl NcFile {
         ));
         let file = Self::from_storage_with_options(Arc::clone(&cache) as DynStorage, options)?;
         Ok((file, cache, http))
+    }
+
+    /// Open a cloud object-store URI (`s3://`, `gs://`, `gcs://`, `az://`, `abfs://`, `abfss://`)
+    /// with explicit [`HttpRangeConfig`] and [`ObjectStoreConfig`] request signing.
+    pub fn open_object_store_with_config(
+        uri: &str,
+        config: HttpRangeConfig,
+        store_config: ObjectStoreConfig,
+        options: NcOpenOptions,
+    ) -> Result<Self> {
+        let http = Arc::new(HttpRangeStorage::open_object_store(
+            uri,
+            config.clone(),
+            store_config,
+        )?);
+        let cache = Arc::new(BlockCacheStorage::new(
+            Arc::clone(&http) as DynStorage,
+            config.block_size,
+            config.max_blocks,
+        ));
+        Self::from_storage_with_options(cache as DynStorage, options)
     }
 
     /// Asynchronously open a NetCDF file over any [`AsyncStorage`] without
