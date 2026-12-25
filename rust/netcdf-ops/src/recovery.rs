@@ -40,11 +40,11 @@ use netcdf_writer::{NcWriteOptions, StreamingNcSchema, StreamingNetcdfWriter};
 
 use crate::common::{
     apply_classic_fill_attr, atomic_write_file, check_chunk_nonzero, checked_bytes_usize,
-    checked_product_u64, classic_write_slab_bytes, collect_groups, format_label, h5_path,
-    is_classic_format, is_hidden_dim_scale_attr, is_little_endian_datatype, join_path,
-    make_filled_buffer, nc_format_to_write, nc_type_to_h5, normalize_rel_path,
-    read_var_slab_bytes_le, recovery_fill_bytes_le, resolve_dim_path_in_ancestors,
-    schema_add_variable, slice_for_box,
+    checked_product_u64, classic_write_slab_bytes, collect_groups, format_label, is_classic_format,
+    is_hidden_dim_scale_attr, is_little_endian_datatype, join_path, make_filled_buffer,
+    nc_format_to_write, nc_type_to_h5, normalize_rel_path, read_var_slab_bytes_le,
+    recovery_fill_bytes_le, resolve_dim_path_in_ancestors, resolve_h5_dataset, schema_add_variable,
+    slice_for_box,
 };
 use crate::nc4_sink::{Nc4SinkBuilder, SinkVar};
 use crate::{OpsError, Result};
@@ -2567,7 +2567,7 @@ fn recover_hdf5(
                 let norm_gp = normalize_rel_path(gp);
                 for v in &grp.variables {
                     let rel_path = join_path(&norm_gp, &v.name);
-                    let ds = h5.dataset(&h5_path(&rel_path))?;
+                    let ds = resolve_h5_dataset(h5, &rel_path)?;
                     let ids: Vec<usize> = v
                         .dimensions()
                         .iter()
@@ -2621,7 +2621,7 @@ fn recover_hdf5(
             for (vidx, (rel_path, dtype, elem_sz, chunk_shape, filters, fill_pat, le_ok)) in
                 vars_meta.iter().enumerate()
             {
-                let ds = h5.dataset(&h5_path(rel_path))?;
+                let ds = resolve_h5_dataset(h5, rel_path)?;
                 if let Some(cs) = chunk_shape {
                     let manifest = ds.chunk_manifest()?;
                     let chunk_bytes = checked_bytes_usize(cs, *elem_sz)?;

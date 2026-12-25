@@ -20,12 +20,12 @@ use netcdf_writer::{NcWriteFormat, NcWriteOptions, StreamingNcSchema, StreamingN
 use crate::common::{
     apply_classic_fill_attr, atomic_write_file, build_canonical_filters, check_chunk_nonzero,
     checked_product_u64, classic_write_slab_bytes, collect_groups, default_fill_bytes_le,
-    extract_fill_bytes_le, for_each_box_row, format_label, h5_path, increment_coords,
-    is_classic_format, is_coord_var, is_little_endian_datatype, is_nc4_write_format, join_path,
+    extract_fill_bytes_le, for_each_box_row, format_label, increment_coords, is_classic_format,
+    is_coord_var, is_little_endian_datatype, is_nc4_write_format, join_path,
     maybe_append_history_attr, nc_format_to_write, nc_type_to_h5, normalize_rel_path,
     path_basename, read_var_all_bytes_le, read_var_slab_bytes_le, resolve_dim_path_in_ancestors,
-    schema_add_variable, slice_for_box, split_parent_leaf, validate_attr_for_format,
-    validate_dtype_for_format,
+    resolve_h5_dataset, resolve_target_nc_format, schema_add_variable, slice_for_box,
+    split_parent_leaf, validate_attr_for_format, validate_dtype_for_format, ClassicFormatVar,
 };
 use crate::nc4_sink::{Nc4SinkBuilder, SinkVar};
 use crate::telemetry::{log_message, LogLevel};
@@ -592,7 +592,7 @@ fn estimate_var_raw_bytes(h5: Option<&Hdf5File>, rel_path: &str, logical: u64) -
     let Some(file) = h5 else {
         return logical;
     };
-    file.dataset(&h5_path(rel_path))
+    resolve_h5_dataset(file, rel_path)
         .ok()
         .and_then(|ds| ds.chunk_manifest().ok())
         .map_or(logical, |m| {
@@ -693,7 +693,7 @@ fn concat_netcdf_inner(
             estimate_var_raw_bytes(first_h5, &lv.rel_path, log_b),
         );
         if let Some(h5) = first_h5 {
-            let ds = h5.dataset(&h5_path(&lv.rel_path))?;
+            let ds = resolve_h5_dataset(h5, &lv.rel_path)?;
             let cs = ds.chunk_shape().map(|c| c.to_vec());
             if let Some(ref c) = cs {
                 check_chunk_nonzero(c, &lv.rel_path)?;
@@ -805,8 +805,8 @@ fn concat_netcdf_inner(
                 *acc = acc.saturating_add(estimate_var_raw_bytes(h5, &lv.rel_path, log_b));
             }
             if let (Some(f_h5), Some(c_h5)) = (first_h5, h5) {
-                let ds = c_h5.dataset(&h5_path(&lv.rel_path))?;
-                let first_ds = f_h5.dataset(&h5_path(&lv.rel_path))?;
+                let ds = resolve_h5_dataset(c_h5, &lv.rel_path)?;
+                let first_ds = resolve_h5_dataset(f_h5, &lv.rel_path)?;
                 let cs = ds.chunk_shape().map(|c| c.to_vec());
                 if let Some(ref c) = cs {
                     check_chunk_nonzero(c, &lv.rel_path)?;
@@ -1170,7 +1170,7 @@ fn concat_nc4(
                 filters,
                 fill_value,
                 fill_time: first_h5
-                    .and_then(|h| h.dataset(&h5_path(&lv.rel_path)).ok())
+                    .and_then(|h| resolve_h5_dataset(h, &lv.rel_path).ok())
                     .map(|ds| ds.fill_time()),
                 attributes: lv.var.attributes.clone(),
             });
@@ -1202,7 +1202,7 @@ fn concat_nc4(
                 let raw_ok = var_raw_flags[vidx];
                 if raw_ok {
                     if let Some(h5_file) = h5 {
-                        let ds = h5_file.dataset(&h5_path(&lv.rel_path))?;
+                        let ds = resolve_h5_dataset(h5_file, &lv.rel_path)?;
                         let manifest = ds.chunk_manifest()?;
                         let out_cs = sink.chunk_shape(vidx).unwrap_or(&manifest.chunk_shape);
                         let chunk_dim0 = out_cs.first().copied().unwrap_or(1).max(1);
@@ -1450,7 +1450,7 @@ fn subset_netcdf_inner(
             .saturating_mul(elem_sz);
         let raw_b = estimate_var_raw_bytes(h5, &lv.rel_path, log_b);
         let can_raw = if let Some(h5_file) = h5 {
-            let ds = h5_file.dataset(&h5_path(&lv.rel_path))?;
+            let ds = resolve_h5_dataset(h5_file, &lv.rel_path)?;
             if let Some(cs) = ds.chunk_shape() {
                 check_chunk_nonzero(cs, &lv.rel_path)?;
                 is_little_endian_datatype(ds.dtype())
@@ -1743,7 +1743,7 @@ fn subset_write_nc4(
             let vdims = resolve_var_dim_paths(lv, known_dims);
             let ids: Vec<usize> = vdims.iter().map(|d| dim_ids[d]).collect();
             let shape: Vec<u64> = vdims.iter().map(|d| out_dim_map[d.as_str()]).collect();
-            let ds_opt = h5.and_then(|f| f.dataset(&h5_path(&lv.rel_path)).ok());
+            let ds_opt = h5.and_then(|f| resolve_h5_dataset(f, &lv.rel_path).ok());
             let chunk_shape = ds_opt
                 .as_ref()
                 .and_then(|ds| ds.chunk_shape().map(|c| c.to_vec()));
@@ -1775,7 +1775,7 @@ fn subset_write_nc4(
             let vdims = resolve_var_dim_paths(lv, known_dims);
             if var_raw_flags.get(vidx).copied().unwrap_or(false) {
                 if let Some(h5_file) = h5 {
-                    let ds = h5_file.dataset(&h5_path(&lv.rel_path))?;
+                    let ds = resolve_h5_dataset(h5_file, &lv.rel_path)?;
                     if let Some(chunk_shape) = ds.chunk_shape() {
                         let grid_extents: Vec<u64> = vdims
                             .iter()
@@ -1922,14 +1922,39 @@ fn convert_netcdf_inner(
         .collect();
     validate_schema_for_format(root, &schema_vars, &dims, opts.kind)?;
 
-    let effective_fmt = match opts.kind {
-        NcWriteFormat::AutoClassic => NcFormat::Cdf5,
-        NcWriteFormat::Classic => NcFormat::Classic,
-        NcWriteFormat::Offset64 => NcFormat::Offset64,
-        NcWriteFormat::Cdf5 => NcFormat::Cdf5,
-        NcWriteFormat::Nc4 => NcFormat::Nc4,
-        NcWriteFormat::Nc4Classic => NcFormat::Nc4Classic,
+    let var_dim_paths: Vec<Vec<String>> = vars
+        .iter()
+        .map(|lv| resolve_var_dim_paths(lv, &known_dims))
+        .collect();
+    let probe_root_attrs = if opts.kind == NcWriteFormat::AutoClassic && opts.append_history {
+        let mut attrs = root.attributes.clone();
+        maybe_append_history_attr(&mut attrs, true, opts.history_entry.as_deref(), || {
+            format!(
+                "netcdfrust convert -k {} {}",
+                format_label(NcFormat::Offset64),
+                path_basename(input)
+            )
+        });
+        Some(attrs)
+    } else {
+        None
     };
+    let classic_vars: Vec<ClassicFormatVar<'_>> = vars
+        .iter()
+        .zip(&var_dim_paths)
+        .map(|(lv, vdims)| ClassicFormatVar {
+            path: &lv.rel_path,
+            dtype: &lv.var.dtype,
+            dim_names: vdims,
+            attributes: &lv.var.attributes,
+        })
+        .collect();
+    let effective_fmt = resolve_target_nc_format(
+        opts.kind,
+        &dims,
+        probe_root_attrs.as_deref().unwrap_or(&root.attributes),
+        &classic_vars,
+    )?;
 
     let mut plan = OperationPlan {
         target_format: format_label(effective_fmt).to_string(),
@@ -1953,7 +1978,7 @@ fn convert_netcdf_inner(
         let raw_b = estimate_var_raw_bytes(h5, &lv.rel_path, log_b);
 
         let (src_cs, src_filters) = if let Some(h5_file) = h5 {
-            let ds = h5_file.dataset(&h5_path(&lv.rel_path))?;
+            let ds = resolve_h5_dataset(h5_file, &lv.rel_path)?;
             (ds.chunk_shape().map(|c| c.to_vec()), ds.filters().to_vec())
         } else {
             (None, Vec::new())
@@ -2002,7 +2027,7 @@ fn convert_netcdf_inner(
             out_cs = Some(var_shape.iter().map(|&s| s.clamp(1, 64)).collect());
         }
         let le_ok = h5
-            .and_then(|f| f.dataset(&h5_path(&lv.rel_path)).ok())
+            .and_then(|f| resolve_h5_dataset(f, &lv.rel_path).ok())
             .is_some_and(|ds| is_little_endian_datatype(ds.dtype()));
         let can_raw = is_nc4_write_format(opts.kind)
             && le_ok
@@ -2094,7 +2119,7 @@ fn convert_netcdf_inner(
                     filters: target_filters[vidx].clone(),
                     fill_value,
                     fill_time: h5
-                        .and_then(|f| f.dataset(&h5_path(&lv.rel_path)).ok())
+                        .and_then(|f| resolve_h5_dataset(f, &lv.rel_path).ok())
                         .map(|ds| ds.fill_time()),
                     attributes: lv.var.attributes.clone(),
                 });
@@ -2105,7 +2130,7 @@ fn convert_netcdf_inner(
             for (vidx, lv) in vars.iter().enumerate() {
                 if raw_flags[vidx] {
                     if let Some(h5_file) = h5 {
-                        let ds = h5_file.dataset(&h5_path(&lv.rel_path))?;
+                        let ds = resolve_h5_dataset(h5_file, &lv.rel_path)?;
                         let manifest = ds.chunk_manifest()?;
                         for chunk in &manifest.chunks {
                             if let Some(raw_chunk) = ds.read_raw_chunk(&chunk.chunk_coords)? {
@@ -2184,7 +2209,9 @@ fn convert_netcdf_inner(
             let mut sw = StreamingNetcdfWriter::create(
                 writer,
                 schema,
-                NcWriteOptions { format: opts.kind },
+                NcWriteOptions {
+                    format: nc_format_to_write(effective_fmt),
+                },
             )?;
             let mut rec = 0u64;
             for (vidx, lv) in vars.iter().enumerate() {

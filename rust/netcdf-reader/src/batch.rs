@@ -1392,8 +1392,7 @@ fn execute_nc4_batch(
             });
             continue;
         };
-        let norm_path = format!("/{}", leaf.variable.trim_matches('/'));
-        let ds = match nc4.hdf5.dataset(&norm_path) {
+        let ds = match nc4.dataset(&leaf.variable) {
             Ok(d) => d,
             Err(_) => {
                 leaf_plans.push(LeafPlan {

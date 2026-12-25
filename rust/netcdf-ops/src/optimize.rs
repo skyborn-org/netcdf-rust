@@ -765,7 +765,7 @@ fn current_layout(nc: &NcFile, rel_path: &str) -> (Option<Vec<u64>>, Vec<String>
     let Some(h5) = nc.hdf5_file() else {
         return (None, Vec::new(), None);
     };
-    let Ok(ds) = h5.dataset(&crate::common::h5_path(rel_path)) else {
+    let Ok(ds) = crate::common::resolve_h5_dataset(h5, rel_path) else {
         return (None, Vec::new(), None);
     };
     let chunks = ds.chunk_shape().map(<[u64]>::to_vec);

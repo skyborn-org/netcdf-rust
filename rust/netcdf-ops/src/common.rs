@@ -1,8 +1,8 @@
 //! Shared geometry, type-mapping, fill-value, and atomic-write helpers.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -15,7 +15,9 @@ use netcdf_core::{
     NC_FILL_DOUBLE, NC_FILL_FLOAT, NC_FILL_INT, NC_FILL_INT64, NC_FILL_SHORT, NC_FILL_UBYTE,
     NC_FILL_UINT, NC_FILL_UINT64, NC_FILL_USHORT,
 };
-use netcdf_writer::{NcWriteFormat, StreamingNcSchema, StreamingNetcdfWriter, VariableId};
+use netcdf_writer::{
+    NcWriteFormat, NcWriteOptions, StreamingNcSchema, StreamingNetcdfWriter, VariableId,
+};
 
 use crate::{OpsError, Result};
 
@@ -153,7 +155,7 @@ pub fn parse_write_format(raw: &str) -> Result<NcWriteFormat> {
 pub(crate) fn validate_dtype_for_format(dtype: &NcType, target: NcWriteFormat) -> Result<()> {
     let ok = match target {
         NcWriteFormat::Nc4 => true,
-        NcWriteFormat::Cdf5 => matches!(
+        NcWriteFormat::Cdf5 | NcWriteFormat::AutoClassic => matches!(
             dtype,
             NcType::Byte
                 | NcType::UByte
@@ -167,10 +169,7 @@ pub(crate) fn validate_dtype_for_format(dtype: &NcType, target: NcWriteFormat) -
                 | NcType::Float
                 | NcType::Double
         ),
-        NcWriteFormat::Classic
-        | NcWriteFormat::Offset64
-        | NcWriteFormat::AutoClassic
-        | NcWriteFormat::Nc4Classic => matches!(
+        NcWriteFormat::Classic | NcWriteFormat::Offset64 | NcWriteFormat::Nc4Classic => matches!(
             dtype,
             NcType::Byte
                 | NcType::Char
@@ -198,14 +197,11 @@ pub(crate) fn validate_attr_for_format(
 ) -> Result<()> {
     let ok = match target {
         NcWriteFormat::Nc4 => true,
-        NcWriteFormat::Cdf5 => !matches!(
+        NcWriteFormat::Cdf5 | NcWriteFormat::AutoClassic => !matches!(
             value,
             NcAttrValue::Strings(_) | NcAttrValue::UserDefined { .. }
         ),
-        NcWriteFormat::Classic
-        | NcWriteFormat::Offset64
-        | NcWriteFormat::AutoClassic
-        | NcWriteFormat::Nc4Classic => matches!(
+        NcWriteFormat::Classic | NcWriteFormat::Offset64 | NcWriteFormat::Nc4Classic => matches!(
             value,
             NcAttrValue::Chars(_)
                 | NcAttrValue::Bytes(_)
@@ -228,8 +224,137 @@ pub(crate) fn validate_attr_for_format(
 /// Return `true` when `name` looks like an HDF5 hidden NetCDF-4 dimension scale.
 pub(crate) fn is_hidden_dim_scale_attr(class_attr: Option<&str>, name_attr: Option<&str>) -> bool {
     class_attr == Some("DIMENSION_SCALE")
-        && name_attr
-            .is_some_and(|n| n.starts_with("This is a netCDF dimension but not a netCDF variable."))
+        && name_attr.is_some_and(netcdf_reader::nc4::is_dimension_without_variable_name)
+}
+
+/// Resolve a logical NetCDF variable path (`"lat"` or `"g/lat"`) to its
+/// backing HDF5 dataset, transparently mapping `_nc4_non_coord_` datasets and
+/// rejecting hidden dimension-only scales.
+pub(crate) fn resolve_h5_dataset(
+    h5: &hdf5_reader::Hdf5File,
+    rel_path: &str,
+) -> Result<hdf5_reader::Dataset> {
+    Ok(netcdf_reader::nc4::resolve_hdf5_dataset_in(h5, rel_path)?.1)
+}
+
+/// Variable schema descriptor used to resolve [`NcWriteFormat::AutoClassic`]
+/// against `netcdf-writer`'s exact classic layout rules without buffering data.
+pub(crate) struct ClassicFormatVar<'a> {
+    pub(crate) path: &'a str,
+    pub(crate) dtype: &'a NcType,
+    pub(crate) dim_names: &'a [String],
+    pub(crate) attributes: &'a [NcAttribute],
+}
+
+#[derive(Default)]
+struct NullSeekWriter {
+    pos: u64,
+    len: u64,
+}
+
+impl Write for NullSeekWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let len = u64::try_from(buf.len()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "write length overflow")
+        })?;
+        self.pos = self.pos.saturating_add(len);
+        self.len = self.len.max(self.pos);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Seek for NullSeekWriter {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let next = match pos {
+            SeekFrom::Start(p) => i128::from(p),
+            SeekFrom::Current(d) => i128::from(self.pos) + i128::from(d),
+            SeekFrom::End(d) => i128::from(self.len) + i128::from(d),
+        };
+        if next < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "seek before start",
+            ));
+        }
+        self.pos = u64::try_from(next).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek offset overflow")
+        })?;
+        Ok(self.pos)
+    }
+}
+
+/// Resolve a [`NcWriteFormat`] to the exact concrete [`NcFormat`] emitted by
+/// `netcdf-writer`.
+pub(crate) fn resolve_target_nc_format(
+    target: NcWriteFormat,
+    dims: &[(String, u64, bool)],
+    root_attrs: &[NcAttribute],
+    vars: &[ClassicFormatVar<'_>],
+) -> Result<NcFormat> {
+    match target {
+        NcWriteFormat::Classic => Ok(NcFormat::Classic),
+        NcWriteFormat::Offset64 => Ok(NcFormat::Offset64),
+        NcWriteFormat::Cdf5 => Ok(NcFormat::Cdf5),
+        NcWriteFormat::Nc4 => Ok(NcFormat::Nc4),
+        NcWriteFormat::Nc4Classic => Ok(NcFormat::Nc4Classic),
+        NcWriteFormat::AutoClassic => {
+            let mut schema = StreamingNcSchema::new();
+            let _ = schema.set_fill_off();
+            let mut dim_ids = BTreeMap::new();
+            for (name, size, is_unlim) in dims {
+                let id = if *is_unlim {
+                    schema.add_unlimited_dimension(name)?
+                } else {
+                    schema.add_dimension(name, *size)?
+                };
+                dim_ids.insert(name.as_str(), id);
+            }
+            for attr in root_attrs {
+                let _ = schema.add_attribute(&attr.name, attr.value.clone());
+            }
+            for v in vars {
+                let vdims: Vec<_> = v
+                    .dim_names
+                    .iter()
+                    .map(|d| {
+                        dim_ids.get(d.as_str()).copied().ok_or_else(|| {
+                            OpsError::SchemaMismatch(format!(
+                                "dimension '{d}' referenced by '{}' missing from output schema",
+                                v.path
+                            ))
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let vid = schema_add_variable(&mut schema, v.path, v.dtype, &vdims)?;
+                apply_classic_fill_attr(&mut schema, vid, v.attributes, v.dtype)?;
+                for attr in v.attributes {
+                    if attr.name != "_FillValue" {
+                        let _ = schema.add_variable_attribute(vid, &attr.name, attr.value.clone());
+                    }
+                }
+            }
+            let has_large_unlim_dim = dims
+                .iter()
+                .any(|(_, size, is_unlim)| *is_unlim && *size > u64::from(u32::MAX));
+            let probe_format = if has_large_unlim_dim {
+                NcWriteFormat::Cdf5
+            } else {
+                target
+            };
+            let writer = StreamingNetcdfWriter::create(
+                NullSeekWriter::default(),
+                schema,
+                NcWriteOptions {
+                    format: probe_format,
+                },
+            )?;
+            Ok(writer.format())
+        }
+    }
 }
 
 /// Convert a NetCDF datatype to its little-endian HDF5 representation (reusing `netcdf-writer`).
@@ -909,12 +1034,6 @@ pub(crate) fn split_parent_leaf(path: &str) -> (&str, &str) {
     }
 }
 
-/// Return the HDF5 dataset name (without leading slash, empty becomes `""`).
-pub(crate) fn h5_path(path: &str) -> String {
-    let p = path.trim_matches('/');
-    format!("/{p}")
-}
-
 /// Return the basename of `path` as a UTF-8 string slice (empty if unavailable).
 pub(crate) fn path_basename(path: &Path) -> &str {
     path.file_name().and_then(|s| s.to_str()).unwrap_or("")
@@ -1058,4 +1177,36 @@ pub(crate) fn make_filled_buffer(byte_len: usize, pattern: &[u8]) -> Vec<u8> {
         buf[start..].copy_from_slice(&pattern[..rem]);
     }
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_target_nc_format_promotes_unlimited_dim_exceeding_u32_to_cdf5() {
+        let big_unlim_dims = vec![
+            ("time".to_string(), u64::from(u32::MAX) + 1, true),
+            ("x".to_string(), 2, false),
+        ];
+        let small_unlim_dims = vec![("time".to_string(), 4, true), ("x".to_string(), 2, false)];
+        let dim_names = vec!["time".to_string(), "x".to_string()];
+        let vars = vec![ClassicFormatVar {
+            path: "v",
+            dtype: &NcType::Float,
+            dim_names: &dim_names,
+            attributes: &[],
+        }];
+
+        assert_eq!(
+            resolve_target_nc_format(NcWriteFormat::AutoClassic, &big_unlim_dims, &[], &vars)
+                .unwrap(),
+            NcFormat::Cdf5
+        );
+        assert_eq!(
+            resolve_target_nc_format(NcWriteFormat::AutoClassic, &small_unlim_dims, &[], &vars)
+                .unwrap(),
+            NcFormat::Classic
+        );
+    }
 }

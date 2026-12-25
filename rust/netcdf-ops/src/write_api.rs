@@ -947,9 +947,7 @@ pub fn write_dataset_refs_ext<'a>(
     }
 
     if options.mode == WriteDatasetMode::Append {
-        if !matches!(options.format, NcWriteFormat::AutoClassic)
-            && !is_nc4_write_format(options.format)
-        {
+        if !is_nc4_write_format(options.format) {
             return Err(OpsError::InvalidOption(format!(
                 "incremental mode='a' requires NetCDF-4 format, got {:?}",
                 options.format
@@ -1196,18 +1194,29 @@ fn write_region_update_h5_ext(
         validate_var_payload(var)?;
         let (expected_h5, byte_order) =
             resolve_extended_h5_dtype(var.name, var.dtype, ext_dtypes.get(var.name))?;
-        let key = var.name.trim_matches('/');
-        let info = appender
-            .dataset_info(key)
-            .ok_or_else(|| OpsError::SchemaMismatch(format!("variable '{key}' not found")))?
-            .clone();
+        let logical_key = var.name.trim_matches('/');
+        let (key, info) = match appender.dataset_info(logical_key) {
+            Some(info) if !info_is_hidden_dim_scale(info) => {
+                (logical_key.to_string(), info.clone())
+            }
+            _ => {
+                let nc_key = netcdf_reader::nc4::non_coord_h5_path(logical_key);
+                let info = appender
+                    .dataset_info(&nc_key)
+                    .ok_or_else(|| {
+                        OpsError::SchemaMismatch(format!("variable '{logical_key}' not found"))
+                    })?
+                    .clone();
+                (nc_key, info)
+            }
+        };
         let exp = match expected_h5 {
             Some(dt) => dt,
             None => nc_type_to_h5(var.dtype)?,
         };
         if info.datatype != exp {
             return Err(OpsError::SchemaMismatch(format!(
-                "variable '{key}' on-disk datatype {:?} does not match expected {exp:?}",
+                "variable '{logical_key}' on-disk datatype {:?} does not match expected {exp:?}",
                 info.datatype
             )));
         }
@@ -1216,7 +1225,7 @@ fn write_region_update_h5_ext(
         if byte_order == ByteOrder::BigEndian {
             swap_ext_bytes_in_place(var.dtype, payload.to_mut(), var.name)?;
         }
-        appender.write_slab(key, &origin, var.shape, &payload)?;
+        appender.write_slab(&key, &origin, var.shape, &payload)?;
     }
     appender.finish()?;
     Ok(WriteDatasetReport {
@@ -1428,6 +1437,18 @@ fn write_add_new_vars(
     })
 }
 
+fn info_is_hidden_dim_scale(info: &hdf5_writer::ExistingDatasetInfo) -> bool {
+    let class_attr = info
+        .attribute("CLASS")
+        .and_then(|a| std::str::from_utf8(&a.raw_data).ok())
+        .map(|s| s.trim_end_matches('\0'));
+    let name_attr = info
+        .attribute("NAME")
+        .and_then(|a| std::str::from_utf8(&a.raw_data).ok())
+        .map(|s| s.trim_end_matches('\0'));
+    is_hidden_dim_scale_attr(class_attr, name_attr)
+}
+
 fn write_add_new_vars_filtered(
     path: &Path,
     vars: &[WriteVarRef<'_>],
@@ -1448,7 +1469,6 @@ fn write_add_new_vars_filtered(
         let mut target_refs = Vec::with_capacity(raw_var.dim_names.len());
         let mut scale_addrs = BTreeMap::new();
         let mut scale_paths = Vec::with_capacity(raw_var.dim_names.len());
-        let mut hidden_collision = false;
         for dname in raw_var.dim_names {
             let dkey = dname.trim_matches('/');
             let info = appender
@@ -1456,19 +1476,6 @@ fn write_add_new_vars_filtered(
                 .ok_or_else(|| OpsError::SchemaMismatch(format!("dimension '{dkey}' not found")))?;
             if info.is_unlimited_dim(0) {
                 has_unlimited = true;
-            }
-            let class_attr = info
-                .attribute("CLASS")
-                .and_then(|a| std::str::from_utf8(&a.raw_data).ok())
-                .map(|s| s.trim_end_matches('\0'));
-            let name_attr = info
-                .attribute("NAME")
-                .and_then(|a| std::str::from_utf8(&a.raw_data).ok())
-                .map(|s| s.trim_end_matches('\0'));
-            if dkey == raw_var.name.trim_matches('/')
-                && is_hidden_dim_scale_attr(class_attr, name_attr)
-            {
-                hidden_collision = true;
             }
             target_refs.push(vec![info.path.clone()]);
             scale_addrs.insert(info.path.clone(), info.address);
@@ -1487,8 +1494,11 @@ fn write_add_new_vars_filtered(
             add_cf_quant_container_to_appender(&mut appender, container)?;
         }
         let var_key = prep.name.trim_matches('/');
+        let hidden_collision = appender
+            .dataset_info(var_key)
+            .is_some_and(info_is_hidden_dim_scale);
         let h5_path = if hidden_collision {
-            format!("_nc4_non_coord_{var_key}")
+            netcdf_reader::nc4::non_coord_h5_path(var_key)
         } else {
             var_key.to_string()
         };
@@ -1604,16 +1614,14 @@ pub fn write_dataset_bytes_refs_ext<'a>(
     options: &WriteDatasetOptions,
 ) -> Result<(String, Vec<u8>)> {
     options.file_space.validate()?;
-    let format = match options.format {
-        NcWriteFormat::AutoClassic => NcWriteFormat::Nc4,
-        other => other,
-    };
+    let format = options.format;
     let is_nc4 = is_nc4_write_format(format);
     if is_nc4 && has_extended_vars(vars, ext_dtypes) {
         let (prepared, session) = prepare_write_batch(vars, ext_dtypes, format, options)?;
         let mut cursor = std::io::Cursor::new(Vec::new());
-        let _ = write_nc4_sink_to_writer(&mut cursor, dims, &prepared, format, options, &session)?;
-        return Ok((format!("{format:?}"), cursor.into_inner()));
+        let (actual_fmt, _) =
+            write_nc4_sink_to_writer(&mut cursor, dims, &prepared, format, options, &session)?;
+        return Ok((format!("{actual_fmt:?}"), cursor.into_inner()));
     }
     let mut builder = NcFileBuilder::new();
     if let Some(ps) = options.file_space.page_size() {
@@ -1947,10 +1955,7 @@ fn write_new_streaming_file(
             std::fs::create_dir_all(parent)?;
         }
     }
-    let format = match options.format {
-        NcWriteFormat::AutoClassic => NcWriteFormat::Nc4,
-        other => other,
-    };
+    let format = options.format;
     let is_nc4 = is_nc4_write_format(format);
     let use_custom_nc4_sink = is_nc4
         && (has_custom_filter_or_quantize(raw_vars, options)
@@ -1988,7 +1993,7 @@ fn write_new_streaming_file(
         committed: false,
     };
 
-    let windows_written = if use_custom_nc4_sink {
+    let (actual_fmt, windows_written) = if use_custom_nc4_sink {
         write_nc4_sink_file(&target_path, dims, &prepared, format, options, &session)?
     } else {
         write_classic_or_default_nc4(&target_path, dims, &prepared, format, options, &session)?
@@ -2007,7 +2012,7 @@ fn write_new_streaming_file(
     guard.committed = true;
     Ok(WriteDatasetReport {
         output_path: path.to_path_buf(),
-        format: format!("{format:?}"),
+        format: format!("{actual_fmt:?}"),
         windows_written,
         file_space_page_size: options.file_space.page_size(),
         appended_dim: None,
@@ -2022,12 +2027,13 @@ fn write_nc4_sink_file(
     format: NcWriteFormat,
     options: &WriteDatasetOptions,
     session: &PlannedSession,
-) -> Result<usize> {
+) -> Result<(NcFormat, usize)> {
     let file = std::fs::File::create(target_path)?;
     let mut writer = std::io::BufWriter::new(file);
-    let windows = write_nc4_sink_to_writer(&mut writer, dims, prepared, format, options, session)?;
+    let (actual_fmt, windows) =
+        write_nc4_sink_to_writer(&mut writer, dims, prepared, format, options, session)?;
     std::io::Write::flush(&mut writer)?;
-    Ok(windows)
+    Ok((actual_fmt, windows))
 }
 
 fn write_nc4_sink_to_writer(
@@ -2037,7 +2043,7 @@ fn write_nc4_sink_to_writer(
     format: NcWriteFormat,
     options: &WriteDatasetOptions,
     session: &PlannedSession,
-) -> Result<usize> {
+) -> Result<(NcFormat, usize)> {
     let nc_fmt = match format {
         NcWriteFormat::Nc4Classic => NcFormat::Nc4Classic,
         _ => NcFormat::Nc4,
@@ -2133,7 +2139,7 @@ fn write_nc4_sink_to_writer(
         sink.write_contiguous_at(cidx, 0, &[0u8])?;
     }
     let _ = sink.finish()?;
-    Ok(windows_written)
+    Ok((nc_fmt, windows_written))
 }
 
 #[cfg(test)]
@@ -2689,7 +2695,7 @@ fn write_classic_or_default_nc4(
     format: NcWriteFormat,
     options: &WriteDatasetOptions,
     session: &PlannedSession,
-) -> Result<usize> {
+) -> Result<(NcFormat, usize)> {
     let mut schema = StreamingNcSchema::new();
     if let Some(ps) = options.file_space.page_size() {
         schema.set_file_space_page_size(ps)?;
@@ -2750,8 +2756,22 @@ fn write_classic_or_default_nc4(
         }
         var_ids.push(vid);
     }
-    let mut writer =
-        StreamingNetcdfWriter::create_path(target_path, schema, NcWriteOptions { format })?;
+    let mut effective_format = format;
+    if effective_format == NcWriteFormat::AutoClassic
+        && (dims.iter().any(|(_, dsize)| *dsize > u64::from(u32::MAX))
+            || prepared
+                .iter()
+                .any(|p| p.shape.first().copied().unwrap_or(0) > u64::from(u32::MAX)))
+    {
+        effective_format = NcWriteFormat::Cdf5;
+    }
+    let mut writer = StreamingNetcdfWriter::create_path(
+        target_path,
+        schema,
+        NcWriteOptions {
+            format: effective_format,
+        },
+    )?;
     let mut windows_written = 0usize;
     for (p, &vid) in prepared.iter().zip(&var_ids) {
         if p.data_le.is_empty() {
@@ -2777,6 +2797,7 @@ fn write_classic_or_default_nc4(
         classic_write_slab_bytes(&mut writer, vid, &p.dtype, &origin0, p.shape, &p.data_le)?;
         windows_written += 1;
     }
+    let actual_fmt = writer.format();
     writer.finish()?;
-    Ok(windows_written)
+    Ok((actual_fmt, windows_written))
 }

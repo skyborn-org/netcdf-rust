@@ -26,8 +26,9 @@ use netcdf_writer::{
 use crate::common::{
     apply_classic_fill_attr, atomic_write_file, build_canonical_filters, checked_product_u64,
     classic_write_slab_bytes, default_fill_bytes_le, extract_fill_bytes_le, for_each_box_row,
-    format_label, h5_path, is_coord_var, is_nc4_write_format, maybe_append_history_attr,
-    nc_format_to_write, nc_type_to_h5, path_basename, schema_add_variable, slice_for_box,
+    format_label, is_coord_var, is_nc4_write_format, maybe_append_history_attr, nc_format_to_write,
+    nc_type_to_h5, path_basename, resolve_h5_dataset, resolve_target_nc_format,
+    schema_add_variable, slice_for_box, ClassicFormatVar,
 };
 use crate::nc4_sink::{Nc4SinkBuilder, SinkVar};
 use crate::ops::{
@@ -255,17 +256,8 @@ fn is_numeric_nc_type(dtype: &NcType) -> bool {
 fn resolve_target_write_format(
     explicit: Option<NcWriteFormat>,
     first_fmt: NcFormat,
-) -> (NcWriteFormat, NcFormat) {
-    let write_fmt = explicit.unwrap_or_else(|| nc_format_to_write(first_fmt));
-    let eff_fmt = match write_fmt {
-        NcWriteFormat::AutoClassic => NcFormat::Cdf5,
-        NcWriteFormat::Classic => NcFormat::Classic,
-        NcWriteFormat::Offset64 => NcFormat::Offset64,
-        NcWriteFormat::Cdf5 => NcFormat::Cdf5,
-        NcWriteFormat::Nc4 => NcFormat::Nc4,
-        NcWriteFormat::Nc4Classic => NcFormat::Nc4Classic,
-    };
-    (write_fmt, eff_fmt)
+) -> NcWriteFormat {
+    explicit.unwrap_or_else(|| nc_format_to_write(first_fmt))
 }
 
 fn build_open_options_for_plan(
@@ -680,7 +672,7 @@ fn prepare_ensemble(
     }
 
     let first_fmt = first_nc.format();
-    let (write_fmt, eff_fmt) = resolve_target_write_format(opts.format, first_fmt);
+    let write_fmt = resolve_target_write_format(opts.format, first_fmt);
     let first_root = first_nc.root_group()?;
     let first_vars = discover_variables(first_root, None);
     let (all_dims, known_dims) = discover_dims_with_synthetic(first_root, &first_vars);
@@ -741,6 +733,29 @@ fn prepare_ensemble(
         default_history,
     );
 
+    let pass_dim_paths: Vec<Vec<String>> = passthrough
+        .iter()
+        .map(|lv| resolve_var_dim_paths(lv, &known_dims))
+        .collect();
+    let mut classic_vars = Vec::with_capacity(reduced.len().saturating_add(passthrough.len()));
+    for (pv, attrs) in reduced.iter().zip(&reduced_attrs_store) {
+        classic_vars.push(ClassicFormatVar {
+            path: &pv.lv.rel_path,
+            dtype: &NcType::Double,
+            dim_names: &pv.dim_paths,
+            attributes: attrs,
+        });
+    }
+    for (lv, vdims) in passthrough.iter().zip(&pass_dim_paths) {
+        classic_vars.push(ClassicFormatVar {
+            path: &lv.rel_path,
+            dtype: &lv.var.dtype,
+            dim_names: vdims,
+            attributes: &lv.var.attributes,
+        });
+    }
+    let eff_fmt = resolve_target_nc_format(write_fmt, &out_dims, &root_attrs, &classic_vars)?;
+
     let all_group_attrs = collect_group_attrs(first_root);
     let group_attrs = if opts.variables.is_some() {
         let mut kept = BTreeSet::new();
@@ -797,7 +812,7 @@ fn prepare_reduced_vars(
         let dim_paths = resolve_var_dim_paths(&lv, known_dims);
         let unlim_axis = lv.var.dimensions().iter().position(|d| d.is_unlimited);
         let (src_cs, src_filters) = if let Some(h5) = first_h5 {
-            if let Ok(ds) = h5.dataset(&h5_path(&lv.rel_path)) {
+            if let Ok(ds) = resolve_h5_dataset(h5, &lv.rel_path) {
                 (ds.chunk_shape().map(|c| c.to_vec()), ds.filters().to_vec())
             } else {
                 (None, Vec::new())
@@ -977,7 +992,7 @@ where
                 pool.with_file(0, |nc| {
                     Ok(nc
                         .hdf5_file()
-                        .and_then(|h5| h5.dataset(&h5_path(&lv.rel_path)).ok())
+                        .and_then(|h5| resolve_h5_dataset(h5, &lv.rel_path).ok())
                         .and_then(|ds| ds.chunk_shape().map(|c| c.to_vec())))
                 })?
             } else {

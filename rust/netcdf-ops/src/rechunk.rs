@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use hdf5_core::FilterDescription;
 use hdf5_writer::QuantizeConfig;
 use netcdf_core::json::JsonWriter;
-use netcdf_core::{NcAttrValue, NcAttribute, NcFormat, NcType, NcVariable};
+use netcdf_core::{NcAttrValue, NcAttribute, NcType, NcVariable};
 use netcdf_planner::chunk_plan::lcm_u128_capped;
 use netcdf_planner::{
     multistage_rechunking_plan, probe_system_memory, run_with_threads, MultiStageRechunkPlan,
@@ -22,10 +22,11 @@ use netcdf_writer::{NcWriteFormat, NcWriteOptions, StreamingNcSchema, StreamingN
 use crate::common::{
     apply_classic_fill_attr, atomic_write_file, build_canonical_filters, checked_bytes_usize,
     checked_product_u64, classic_write_slab_bytes, collect_groups, default_fill_bytes_le,
-    extract_fill_bytes_le, for_each_box_row, h5_path, increment_coords, is_nc4_write_format,
-    join_path, maybe_append_history_attr, nc_format_to_write, nc_type_to_h5, normalize_rel_path,
-    path_basename, read_var_slab_bytes_le, resolve_dim_path_in_ancestors, schema_add_variable,
-    slice_for_box, split_parent_leaf, transpose_bytes, unique_temp_path, validate_permutation,
+    extract_fill_bytes_le, for_each_box_row, increment_coords, is_nc4_write_format, join_path,
+    maybe_append_history_attr, nc_format_to_write, nc_type_to_h5, normalize_rel_path,
+    path_basename, read_var_slab_bytes_le, resolve_dim_path_in_ancestors, resolve_h5_dataset,
+    resolve_target_nc_format, schema_add_variable, slice_for_box, split_parent_leaf,
+    transpose_bytes, unique_temp_path, validate_permutation, ClassicFormatVar,
 };
 use crate::filters::{resolve_var_filters, VarFilterOptions};
 use crate::nc4_sink::{Nc4SinkBuilder, SinkVar};
@@ -708,7 +709,7 @@ fn rechunk_inner(
             let elem_sz = v.dtype.size().unwrap_or(1);
             let src_chunks = h5
                 .as_ref()
-                .and_then(|f| f.dataset(&h5_path(&rel_path)).ok())
+                .and_then(|f| resolve_h5_dataset(f, &rel_path).ok())
                 .and_then(|ds| ds.chunk_shape().map(|c| c.to_vec()))
                 .unwrap_or_else(|| shape.iter().map(|&s| s.max(1)).collect());
             let order = opts
@@ -793,14 +794,6 @@ fn rechunk_inner(
         })
         .collect();
     validate_schema_for_format(root, &schema_vars, &dims, target_fmt)?;
-    let effective_fmt = match target_fmt {
-        NcWriteFormat::AutoClassic => NcFormat::Cdf5,
-        NcWriteFormat::Classic => NcFormat::Classic,
-        NcWriteFormat::Offset64 => NcFormat::Offset64,
-        NcWriteFormat::Cdf5 => NcFormat::Cdf5,
-        NcWriteFormat::Nc4 => NcFormat::Nc4,
-        NcWriteFormat::Nc4Classic => NcFormat::Nc4Classic,
-    };
 
     let mut root_attrs = root.attributes.clone();
     maybe_append_history_attr(
@@ -809,6 +802,28 @@ fn rechunk_inner(
         opts.history_entry.as_deref(),
         || format!("netcdfrust rechunk {}", path_basename(input)),
     );
+
+    let rechunk_dim_paths: Vec<Vec<String>> = var_metas
+        .iter()
+        .map(|vm| {
+            vm.plan
+                .order
+                .iter()
+                .map(|&ax| vm.src_dim_paths[ax].clone())
+                .collect()
+        })
+        .collect();
+    let classic_vars: Vec<ClassicFormatVar<'_>> = var_metas
+        .iter()
+        .zip(&rechunk_dim_paths)
+        .map(|(vm, vdims)| ClassicFormatVar {
+            path: &vm.rel_path,
+            dtype: &vm.var.dtype,
+            dim_names: vdims,
+            attributes: &vm.var.attributes,
+        })
+        .collect();
+    let effective_fmt = resolve_target_nc_format(target_fmt, &dims, &root_attrs, &classic_vars)?;
 
     let mut spill_guard = TempSpillGuard::new();
     let var_quant: Vec<Option<QuantizeConfig>> = var_metas
@@ -869,7 +884,7 @@ fn rechunk_inner(
                     } else {
                         let src_filters = h5
                             .as_ref()
-                            .and_then(|f| f.dataset(&h5_path(&vm.rel_path)).ok())
+                            .and_then(|f| resolve_h5_dataset(f, &vm.rel_path).ok())
                             .map(|ds| ds.filters().to_vec())
                             .unwrap_or_default();
                         build_rechunk_filters(&src_filters, opts, elem_sz)?
@@ -987,8 +1002,13 @@ fn rechunk_inner(
             }
             var_ids.push(vid);
         }
-        let mut sw =
-            StreamingNetcdfWriter::create(writer, schema, NcWriteOptions { format: target_fmt })?;
+        let mut sw = StreamingNetcdfWriter::create(
+            writer,
+            schema,
+            NcWriteOptions {
+                format: nc_format_to_write(effective_fmt),
+            },
+        )?;
         for (vidx, vm) in var_metas.iter().enumerate() {
             execute_var_rechunk(
                 &nc,

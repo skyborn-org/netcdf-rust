@@ -15,7 +15,7 @@ use netcdf_writer::{
     NcWriteOptions, VirtualLayoutSpec, VirtualSourceSpec, VirtualVariableOptions,
 };
 
-use crate::common::{atomic_write_file, copy_user_attrs, h5_path, set_fill_value_from_le};
+use crate::common::{atomic_write_file, copy_user_attrs, set_fill_value_from_le};
 use crate::{OpsError, Result};
 
 /// Source variable reference passed to [`create_virtual_variable_file`].
@@ -61,6 +61,7 @@ pub struct VirtualAggReport {
 
 struct SourceVarMeta {
     name: String,
+    h5_dataset_path: String,
     dim_names: Vec<String>,
     dtype: NcType,
     shape: Vec<u64>,
@@ -73,8 +74,14 @@ struct SourceFileMeta {
     vars: BTreeMap<String, SourceVarMeta>,
 }
 
+fn format_vds_dataset_path(path: &str) -> String {
+    let trimmed = path.trim_matches('/');
+    format!("/{trimmed}")
+}
+
 fn inspect_source_metadata_only(path: &Path) -> Result<SourceFileMeta> {
     let nc = NcFile::open_with_options(path, NcOpenOptions::default())?;
+    let h5 = nc.hdf5_file();
     let dims: Vec<(String, u64)> = nc
         .dimensions()?
         .iter()
@@ -85,10 +92,18 @@ fn inspect_source_metadata_only(path: &Path) -> Result<SourceFileMeta> {
     for v in nc.variables()? {
         let shape: Vec<u64> = v.dimensions.iter().map(|d| d.size).collect();
         let dim_names: Vec<String> = v.dimensions.iter().map(|d| d.name.clone()).collect();
+        let h5_dataset_path = match h5 {
+            Some(file) => {
+                let (phys, _) = netcdf_reader::nc4::resolve_hdf5_dataset_in(file, &v.name)?;
+                format_vds_dataset_path(&phys)
+            }
+            None => format_vds_dataset_path(&v.name),
+        };
         vars.insert(
             v.name.clone(),
             SourceVarMeta {
                 name: v.name.clone(),
+                h5_dataset_path,
                 dim_names,
                 dtype: v.dtype.clone(),
                 shape,
@@ -222,9 +237,11 @@ pub fn create_virtual_variable_file(
     let mut first_meta: Option<SourceFileMeta> = None;
     let mut first_var: Option<SourceVarMeta> = None;
     let mut dtype_ref: Option<NcType> = None;
+    let mut resolved_h5_paths = Vec::with_capacity(sources.len());
     for src in sources {
         let p = Path::new(&src.path);
         if !p.exists() {
+            resolved_h5_paths.push(None);
             continue;
         }
         let meta = inspect_source_metadata_only(p)?;
@@ -240,6 +257,7 @@ pub fn create_virtual_variable_file(
                 src.path, src.var_name, src.shape, vmeta.shape
             )));
         }
+        resolved_h5_paths.push(Some(vmeta.h5_dataset_path.clone()));
         if let Some(expected_dt) = &dtype_ref {
             if &vmeta.dtype != expected_dt {
                 return Err(OpsError::SchemaMismatch(format!(
@@ -251,6 +269,7 @@ pub fn create_virtual_variable_file(
             dtype_ref = Some(vmeta.dtype.clone());
             first_var = Some(SourceVarMeta {
                 name: vmeta.name.clone(),
+                h5_dataset_path: vmeta.h5_dataset_path.clone(),
                 dim_names: vmeta.dim_names.clone(),
                 dtype: vmeta.dtype.clone(),
                 shape: vmeta.shape.clone(),
@@ -307,11 +326,13 @@ pub fn create_virtual_variable_file(
 
     let vds_sources: Vec<VirtualSourceSpec> = sources
         .iter()
-        .map(|s| {
+        .zip(resolved_h5_paths)
+        .map(|(s, resolved)| {
             let path_str = format_source_path(Path::new(&s.path), out_dir, options.relative_paths)?;
+            let src_ds_path = resolved.unwrap_or_else(|| first_var.h5_dataset_path.clone());
             Ok(VirtualSourceSpec::new(
                 path_str,
-                h5_path(&s.var_name),
+                src_ds_path,
                 s.shape.clone(),
             ))
         })
@@ -452,7 +473,7 @@ pub fn aggregate_netcdf_virtual(
             if let Some(list) = per_var_sources.get_mut(vname) {
                 list.push(VirtualSourceSpec::new(
                     src_path_str.clone(),
-                    h5_path(vname),
+                    cur_var.h5_dataset_path.clone(),
                     cur_var.shape.clone(),
                 ));
             }
@@ -498,7 +519,7 @@ pub fn aggregate_netcdf_virtual(
         } else {
             let spec = VirtualLayoutSpec::all(
                 formatted_first.clone(),
-                h5_path(vname),
+                vmeta.h5_dataset_path.clone(),
                 !options.relative_paths,
             )?;
             builder.add_virtual_variable_with_spec(vname, vmeta.dtype.clone(), &vdims, spec)?
