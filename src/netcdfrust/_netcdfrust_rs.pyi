@@ -1,5 +1,5 @@
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal, overload
 
 __version__: str
@@ -52,7 +52,7 @@ class Nc4Editor:
         dtype_spec: Any,
         origin: list[int],
         shape: list[int],
-        raw_le_bytes: bytes,
+        raw_le_bytes: bytes | bytearray | memoryview,
     ) -> None: ...
     def write_vlen_region(
         self,
@@ -92,6 +92,42 @@ def write_nc_dataset_spec(
     *,
     diskless_bytes: bool = False,
 ) -> Any: ...
+
+class StreamingNcWriter:
+    @staticmethod
+    def create(
+        path: str,
+        dims: Sequence[tuple[str, int, bool]],
+        vars: Sequence[Mapping[str, Any]],
+        *,
+        groups: Sequence[str] | None = None,
+        attrs: Sequence[tuple[str, str, str | None, Any]] | None = None,
+        global_attrs: Mapping[str, Any] | None = None,
+        format: str = "NETCDF4",
+        fill_mode: str = "fill",
+        cloud_optimized: bool = False,
+        file_space_page_size: int | None = None,
+        profile: str | None = None,
+        verify_on_close: bool | None = None,
+        atomic: bool = True,
+    ) -> StreamingNcWriter: ...
+    def write_slab_bytes(
+        self,
+        var_name: str,
+        origin: list[int],
+        shape: list[int],
+        dtype: str,
+        data: Any,
+    ) -> None: ...
+    def finish(self) -> dict[str, Any]: ...
+    def close(self) -> None: ...
+
+def compute_cf_packing_params(
+    vmin: float | None,
+    vmax: float | None,
+    target_dtype: str,
+    fill_value: int | None = None,
+) -> tuple[float, float, int]: ...
 
 class NetcdfError(Exception): ...
 class UnsupportedFilterError(NetcdfError): ...
