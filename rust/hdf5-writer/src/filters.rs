@@ -24,6 +24,84 @@ pub const DEFAULT_PARALLEL_WORKLOAD_THRESHOLD_BYTES: u64 = 64 * 1024;
 /// compression window.
 pub const DEFAULT_BATCH_CHUNKS_PER_THREAD: usize = 2;
 
+/// Exposed level-mapping table for [`DeflateProfile::Fast`] (`requested -> effective`).
+///
+/// Preserves raw `zlib-rs` compression levels `0..=9` unmodified.
+pub const DEFAULT_DEFLATE_FAST_LEVEL_MAP: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+
+/// Exposed level-mapping table for [`DeflateProfile::Balanced`] (`requested -> effective`).
+///
+/// Maps `1..=4 -> 4` so low-level DEFLATE requests (`complevel=1`) achieve
+/// higher density than C `libz` level 1 while maintaining fast parallel
+/// `zlib-rs` throughput and preserving the requested `complevel` in HDF5
+/// `FILTER_DEFLATE` metadata (`client_data[0]`).
+pub const DEFAULT_DEFLATE_BALANCED_LEVEL_MAP: [u8; 10] = [0, 4, 4, 4, 4, 5, 6, 7, 8, 9];
+
+/// Exposed level-mapping table for [`DeflateProfile::Compact`] (`requested -> effective`).
+///
+/// Favors smaller compressed output by mapping `1..=4 -> 6` and scaling up
+/// levels `5..=9` while preserving the requested `complevel` in HDF5 metadata.
+pub const DEFAULT_DEFLATE_COMPACT_LEVEL_MAP: [u8; 10] = [0, 6, 6, 6, 6, 7, 8, 9, 9, 9];
+
+/// Policy mapping user-requested HDF5 `FILTER_DEFLATE` levels (`0..=9`) to
+/// effective `zlib-rs` encoder effort without altering on-disk filter metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeflateProfile {
+    /// Default profile: maps `1..=4 -> 4` (`DEFAULT_DEFLATE_BALANCED_LEVEL_MAP`).
+    #[default]
+    Balanced,
+    /// Raw pass-through profile: maps `0..=9 -> 0..=9` (`DEFAULT_DEFLATE_FAST_LEVEL_MAP`).
+    Fast,
+    /// Density-first profile: maps `1..=4 -> 6`, `5 -> 7`, `6 -> 8`, `7..=9 -> 9`
+    /// (`DEFAULT_DEFLATE_COMPACT_LEVEL_MAP`).
+    Compact,
+}
+
+impl DeflateProfile {
+    /// All supported [`DeflateProfile`] variants in canonical order.
+    pub const ALL: [Self; 3] = [Self::Balanced, Self::Fast, Self::Compact];
+
+    /// Canonical lowercase name (`"balanced"`, `"fast"`, or `"compact"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::Fast => "fast",
+            Self::Compact => "compact",
+        }
+    }
+
+    /// Parse a case-insensitive profile name (`"balanced"`, `"fast"`, `"compact"`).
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "balanced" => Ok(Self::Balanced),
+            "fast" => Ok(Self::Fast),
+            "compact" => Ok(Self::Compact),
+            other => Err(Error::InvalidDefinition(format!(
+                "unsupported deflate_profile '{other}'; expected 'balanced', 'fast', or 'compact'"
+            ))),
+        }
+    }
+
+    /// Return the 10-entry `[requested_0..=9] -> effective_0..=9` level mapping table.
+    pub const fn level_map(self) -> &'static [u8; 10] {
+        match self {
+            Self::Balanced => &DEFAULT_DEFLATE_BALANCED_LEVEL_MAP,
+            Self::Fast => &DEFAULT_DEFLATE_FAST_LEVEL_MAP,
+            Self::Compact => &DEFAULT_DEFLATE_COMPACT_LEVEL_MAP,
+        }
+    }
+
+    /// Resolve the effective `zlib-rs` compression level for a requested `0..=9` level.
+    pub fn effective_level(self, requested: u32) -> Result<u32> {
+        if requested > 9 {
+            return Err(Error::InvalidDefinition(
+                "deflate filter requires compression level in 0..=9".into(),
+            ));
+        }
+        Ok(u32::from(self.level_map()[requested as usize]))
+    }
+}
+
 /// Configuration governing bounded-window parallel chunk compression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompressionBatchConfig {
@@ -39,6 +117,8 @@ pub struct CompressionBatchConfig {
     /// Minimum estimated uncompressed bytes in a batch window before using
     /// Rayon parallelism.
     pub parallel_workload_threshold_bytes: u64,
+    /// Deflate encoder effort mapping profile (`Balanced` by default).
+    pub deflate_profile: DeflateProfile,
 }
 
 impl Default for CompressionBatchConfig {
@@ -48,6 +128,7 @@ impl Default for CompressionBatchConfig {
             max_batch_bytes: None,
             chunks_per_thread: DEFAULT_BATCH_CHUNKS_PER_THREAD,
             parallel_workload_threshold_bytes: DEFAULT_PARALLEL_WORKLOAD_THRESHOLD_BYTES,
+            deflate_profile: DeflateProfile::Balanced,
         }
     }
 }
@@ -102,20 +183,26 @@ pub(crate) struct FilterScratch {
     ping: Vec<u8>,
     pong: Vec<u8>,
     encoders: [Option<ZlibEncoder<Vec<u8>>>; 10],
+    deflate_profile: DeflateProfile,
 }
 
 impl Default for FilterScratch {
     fn default() -> Self {
+        Self::with_deflate_profile(DeflateProfile::Balanced)
+    }
+}
+
+impl FilterScratch {
+    pub(crate) fn with_deflate_profile(deflate_profile: DeflateProfile) -> Self {
         Self {
             raw_chunk: Vec::new(),
             ping: Vec::new(),
             pong: Vec::new(),
             encoders: std::array::from_fn(|_| None),
+            deflate_profile,
         }
     }
-}
 
-impl FilterScratch {
     /// Apply `filters` in order to `self.raw_chunk`, leaving the encoded bytes
     /// in `out`.
     pub(crate) fn apply_raw_chunk_into(
@@ -131,6 +218,7 @@ impl FilterScratch {
             &mut self.ping,
             &mut self.pong,
             &mut self.encoders,
+            self.deflate_profile,
             out,
         )
     }
@@ -153,11 +241,16 @@ impl FilterScratch {
             &mut self.ping,
             &mut self.pong,
             &mut self.encoders,
+            self.deflate_profile,
             out,
         )
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "borrows split scratch buffers alongside deflate profile without wrapping self"
+)]
 fn apply_filters_with_scratch(
     input: &[u8],
     filters: &[FilterDescription],
@@ -165,6 +258,7 @@ fn apply_filters_with_scratch(
     ping: &mut Vec<u8>,
     pong: &mut Vec<u8>,
     encoders: &mut [Option<ZlibEncoder<Vec<u8>>>; 10],
+    deflate_profile: DeflateProfile,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     if filters.is_empty() {
@@ -187,16 +281,37 @@ fn apply_filters_with_scratch(
             } else {
                 pong.as_slice()
             };
-            apply_one_filter(filter, src_slice, element_size, out, encoders)?;
+            apply_one_filter(
+                filter,
+                src_slice,
+                element_size,
+                out,
+                encoders,
+                deflate_profile,
+            )?;
         } else if use_input {
-            apply_one_filter(filter, input, element_size, ping, encoders)?;
+            apply_one_filter(filter, input, element_size, ping, encoders, deflate_profile)?;
             src_is_ping = true;
             use_input = false;
         } else if src_is_ping {
-            apply_one_filter(filter, ping.as_slice(), element_size, pong, encoders)?;
+            apply_one_filter(
+                filter,
+                ping.as_slice(),
+                element_size,
+                pong,
+                encoders,
+                deflate_profile,
+            )?;
             src_is_ping = false;
         } else {
-            apply_one_filter(filter, pong.as_slice(), element_size, ping, encoders)?;
+            apply_one_filter(
+                filter,
+                pong.as_slice(),
+                element_size,
+                ping,
+                encoders,
+                deflate_profile,
+            )?;
             src_is_ping = true;
         }
     }
@@ -225,6 +340,7 @@ fn apply_one_filter(
     element_size: usize,
     dst: &mut Vec<u8>,
     encoders: &mut [Option<ZlibEncoder<Vec<u8>>>; 10],
+    deflate_profile: DeflateProfile,
 ) -> Result<()> {
     match filter.id {
         FILTER_SHUFFLE => {
@@ -236,7 +352,7 @@ fn apply_one_filter(
             let level = *filter.client_data.first().ok_or_else(|| {
                 Error::InvalidDefinition("deflate filter missing compression level".into())
             })?;
-            deflate_into(src, dst, level, encoders)
+            deflate_into(src, dst, level, deflate_profile, encoders)
         }
         FILTER_FLETCHER32 => {
             fletcher32_into(src, dst);
@@ -528,14 +644,11 @@ fn deflate_into(
     src: &[u8],
     dst: &mut Vec<u8>,
     level: u32,
+    deflate_profile: DeflateProfile,
     encoders: &mut [Option<ZlibEncoder<Vec<u8>>>; 10],
 ) -> Result<()> {
-    let level_idx = usize::try_from(level)
-        .ok()
-        .filter(|&v| v <= 9)
-        .ok_or_else(|| {
-            Error::InvalidDefinition("deflate filter requires compression level in 0..=9".into())
-        })?;
+    let effective = deflate_profile.effective_level(level)?;
+    let level_idx = usize::try_from(effective).unwrap_or(0);
     let slot = &mut encoders[level_idx];
     let mut buf = std::mem::take(dst);
     buf.clear();
@@ -547,7 +660,7 @@ fn deflate_into(
             let _ = existing.reset(buf);
             existing
         }
-        None => slot.insert(ZlibEncoder::new(buf, Compression::new(level))),
+        None => slot.insert(ZlibEncoder::new(buf, Compression::new(effective))),
     };
     let write_res = encoder.write_all(src).and_then(|()| encoder.try_finish());
     let finish_buf = encoder.reset(Vec::new());
@@ -580,6 +693,7 @@ fn encode_chunk_window<F>(
     end: usize,
     chunk_bytes: usize,
     parallel_threshold_bytes: u64,
+    deflate_profile: DeflateProfile,
     producer: &F,
 ) -> Result<Vec<Vec<u8>>>
 where
@@ -594,14 +708,15 @@ where
         use rayon::prelude::*;
         return (start..end)
             .into_par_iter()
-            .map_init(FilterScratch::default, |scratch, idx| {
-                producer(scratch, idx)
-            })
+            .map_init(
+                || FilterScratch::with_deflate_profile(deflate_profile),
+                |scratch, idx| producer(scratch, idx),
+            )
             .collect::<Result<Vec<_>>>();
     }
 
     let _ = (total_work, parallel_threshold_bytes);
-    let mut scratch = FilterScratch::default();
+    let mut scratch = FilterScratch::with_deflate_profile(deflate_profile);
     let mut results = Vec::with_capacity(count);
     for idx in start..end {
         results.push(producer(&mut scratch, idx)?);
@@ -641,6 +756,7 @@ where
             end,
             chunk_bytes,
             config.parallel_workload_threshold_bytes,
+            config.deflate_profile,
             &producer,
         )?;
         sink(start, encoded)?;
@@ -650,16 +766,13 @@ where
     Ok(batches)
 }
 
-/// Encode `count` independent chunks produced by `producer(scratch, index)`.
-///
-/// Runs across Rayon worker threads (each with its own reusable
-/// [`FilterScratch`]) when `rayon` is enabled, `count > 1`, and the total
-/// estimated byte workload exceeds [`DEFAULT_PARALLEL_WORKLOAD_THRESHOLD_BYTES`].
-/// Preserves exact input order deterministically.
+/// Encode `count` independent chunks produced by `producer(scratch, index)`
+/// using the specified [`DeflateProfile`].
 #[cfg(feature = "planner")]
-pub(crate) fn encode_chunks_indexed<F>(
+pub(crate) fn encode_chunks_indexed_with_profile<F>(
     count: usize,
     chunk_bytes: usize,
+    deflate_profile: DeflateProfile,
     producer: F,
 ) -> Result<Vec<Vec<u8>>>
 where
@@ -670,6 +783,7 @@ where
         count,
         chunk_bytes,
         DEFAULT_PARALLEL_WORKLOAD_THRESHOLD_BYTES,
+        deflate_profile,
         &producer,
     )
 }
@@ -836,6 +950,83 @@ mod tests {
         assert_eq!(
             reverse_write_filters(&enc9, &pipeline_l9, 0, 4, raw.len()).unwrap(),
             raw
+        );
+    }
+
+    #[test]
+    fn deflate_profile_mapping_and_metadata_preservation() {
+        assert_eq!(DeflateProfile::default(), DeflateProfile::Balanced);
+        assert_eq!(DeflateProfile::Fast.effective_level(1).unwrap(), 1);
+        assert_eq!(DeflateProfile::Balanced.effective_level(1).unwrap(), 4);
+        assert_eq!(DeflateProfile::Compact.effective_level(1).unwrap(), 6);
+        assert_eq!(DeflateProfile::Balanced.effective_level(7).unwrap(), 7);
+        assert_eq!(DeflateProfile::Compact.effective_level(5).unwrap(), 7);
+        assert_eq!(DeflateProfile::Balanced.effective_level(0).unwrap(), 0);
+        assert!(DeflateProfile::Balanced.effective_level(10).is_err());
+        assert_eq!(
+            DeflateProfile::parse("BALANCED").unwrap(),
+            DeflateProfile::Balanced
+        );
+        assert_eq!(DeflateProfile::parse("fast").unwrap(), DeflateProfile::Fast);
+        assert_eq!(
+            DeflateProfile::parse("Compact").unwrap(),
+            DeflateProfile::Compact
+        );
+        assert!(DeflateProfile::parse("ultra").is_err());
+
+        let mut raw = Vec::with_capacity(64 * 64 * 4);
+        for y in 0..64 {
+            for x in 0..64 {
+                let val = 280.0_f32 + ((x * 5 + y * 3) as f32) * 0.05;
+                raw.extend_from_slice(&val.to_le_bytes());
+            }
+        }
+        let pipeline = [
+            FilterDescription {
+                id: FILTER_SHUFFLE,
+                name: Some("shuffle".into()),
+                client_data: vec![4],
+            },
+            FilterDescription {
+                id: FILTER_DEFLATE,
+                name: Some("deflate".into()),
+                client_data: vec![1],
+            },
+        ];
+        let mut sizes = Vec::new();
+        for profile in [
+            DeflateProfile::Fast,
+            DeflateProfile::Balanced,
+            DeflateProfile::Compact,
+        ] {
+            let mut scratch = FilterScratch::with_deflate_profile(profile);
+            let mut encoded = Vec::new();
+            scratch
+                .apply_filters_into(&raw, &pipeline, 4, &mut encoded)
+                .unwrap();
+            assert_eq!(
+                reverse_write_filters(&encoded, &pipeline, 0, 4, raw.len()).unwrap(),
+                raw
+            );
+            sizes.push(encoded.len());
+        }
+        assert!(
+            sizes[2] <= sizes[1],
+            "compact ({}) <= balanced ({})",
+            sizes[2],
+            sizes[1]
+        );
+        assert!(
+            sizes[1] <= sizes[0],
+            "balanced ({}) <= fast ({})",
+            sizes[1],
+            sizes[0]
+        );
+        assert!(
+            sizes[1] < sizes[0],
+            "balanced ({}) < fast ({})",
+            sizes[1],
+            sizes[0]
         );
     }
 }

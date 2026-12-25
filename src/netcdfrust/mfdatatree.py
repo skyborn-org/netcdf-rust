@@ -836,6 +836,7 @@ def _extract_storage_spec(var_name: str, merged_enc: dict[str, Any]) -> dict[str
     return {
         "chunks": chunks,
         "deflate_level": comp["deflate_level"],
+        "deflate_profile": comp["deflate_profile"],
         "shuffle": shuffle,
         "fletcher32": comp["fletcher32"],
         "compression": comp["compression"],
@@ -1036,6 +1037,8 @@ def _write_datatree_append_mode(
                     kw["blosc_shuffle"] = storage["blosc_shuffle"]
                 if storage["blocksize"] is not None:
                     kw["blocksize"] = storage["blocksize"]
+                if storage["deflate_profile"] is not None:
+                    kw["deflate_profile"] = storage["deflate_profile"]
                 create_dtype: Any = str if dtype_spec == "string" else raw_dt
                 nvar = grp.createVariable(vn, create_dtype, out_dims, **kw)
                 # Variables returned by _encode_dt_variable_lazy are already CF-encoded/packed.
@@ -1153,6 +1156,7 @@ def _stream_datatree_to_netcdf(
                     "dtype": v["dtype_spec"],
                     "chunksizes": st["chunks"],
                     "deflate_level": st["deflate_level"],
+                    "deflate_profile": st["deflate_profile"],
                     "shuffle": st["shuffle"],
                     "fletcher32": st["fletcher32"],
                     "compression": st["compression"],
@@ -1212,6 +1216,7 @@ def _stream_datatree_to_netcdf(
                     blocksize=st["blocksize"],
                     endian=st["endian"],
                     attrs=v["attr_tuples"],
+                    deflate_profile=st["deflate_profile"],
                 )
             )
     parent = os.path.dirname(os.path.abspath(path_str)) or "."
@@ -1433,6 +1438,7 @@ def datatree_to_netcdf(
                         blocksize=storage["blocksize"],
                         endian=storage["endian"],
                         attrs=attr_tuples,
+                        deflate_profile=storage["deflate_profile"],
                     )
                 )
 

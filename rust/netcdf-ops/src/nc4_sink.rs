@@ -28,8 +28,8 @@ impl Seek for DynWriteSeek<'_> {
 
 use hdf5_core::{Datatype, FillTime, FilterDescription, UNLIMITED};
 use hdf5_writer::{
-    AttributeBuilder, FileSpaceStrategy, GroupAttributeBuilder, StreamingDatasetDef,
-    StreamingDatasetId, StreamingHdf5Writer, WriteOptions,
+    AttributeBuilder, DeflateProfile, FileSpaceStrategy, GroupAttributeBuilder,
+    StreamingDatasetDef, StreamingDatasetId, StreamingHdf5Writer, WriteOptions,
 };
 use netcdf_core::{NcAttribute, NcFormat};
 
@@ -67,6 +67,8 @@ pub(crate) struct Nc4SinkBuilder {
     pub(crate) groups: Vec<String>,
     pub(crate) group_attrs: Vec<(String, Vec<NcAttribute>)>,
     pub(crate) file_space: FileSpaceStrategy,
+    pub(crate) deflate_profile: DeflateProfile,
+    var_deflate_profiles: std::collections::BTreeMap<usize, DeflateProfile>,
     raw_var_attrs: std::collections::BTreeMap<usize, Vec<AttributeBuilder>>,
 }
 
@@ -80,12 +82,18 @@ impl Nc4SinkBuilder {
             groups: Vec::new(),
             group_attrs: Vec::new(),
             file_space: FileSpaceStrategy::Default,
+            deflate_profile: DeflateProfile::default(),
+            var_deflate_profiles: std::collections::BTreeMap::new(),
             raw_var_attrs: std::collections::BTreeMap::new(),
         }
     }
 
     pub(crate) fn add_var_raw_attr(&mut self, var_id: usize, attr: AttributeBuilder) {
         self.raw_var_attrs.entry(var_id).or_default().push(attr);
+    }
+
+    pub(crate) fn set_var_deflate_profile(&mut self, var_id: usize, profile: DeflateProfile) {
+        self.var_deflate_profiles.insert(var_id, profile);
     }
 
     pub(crate) fn with_file_space(mut self, file_space: FileSpaceStrategy) -> Self {
@@ -287,6 +295,9 @@ impl Nc4SinkBuilder {
             for filter in &var.filters {
                 def = def.filter(filter.clone());
             }
+            if let Some(&dp) = self.var_deflate_profiles.get(&vidx) {
+                def = def.deflate_profile(dp);
+            }
 
             if let Some(scale_dim) = var_is_scale[vidx] {
                 let (_, dleaf) = split_parent_leaf(&self.dims[scale_dim].path);
@@ -350,7 +361,9 @@ impl Nc4SinkBuilder {
             root_attrs,
             group_attrs,
             explicit_groups.into_iter().collect(),
-            WriteOptions::default().with_file_space(self.file_space),
+            WriteOptions::default()
+                .with_file_space(self.file_space)
+                .with_deflate_profile(self.deflate_profile),
         )?;
 
         let mut var_ids = Vec::with_capacity(var_names.len());

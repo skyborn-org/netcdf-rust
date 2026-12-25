@@ -73,8 +73,9 @@ pub use file_space::{
     MIN_FILE_SPACE_PAGE_SIZE,
 };
 pub use filters::{
-    supported_filters, CompressionBatchConfig, DEFAULT_BATCH_CHUNKS_PER_THREAD,
-    DEFAULT_PARALLEL_WORKLOAD_THRESHOLD_BYTES,
+    supported_filters, CompressionBatchConfig, DeflateProfile, DEFAULT_BATCH_CHUNKS_PER_THREAD,
+    DEFAULT_DEFLATE_BALANCED_LEVEL_MAP, DEFAULT_DEFLATE_COMPACT_LEVEL_MAP,
+    DEFAULT_DEFLATE_FAST_LEVEL_MAP, DEFAULT_PARALLEL_WORKLOAD_THRESHOLD_BYTES,
 };
 pub use free_space::{FreeSpaceConfig, DEFAULT_FREE_SPACE_ALIGNMENT, DEFAULT_MIN_FRAGMENT_BYTES};
 pub use hdf5_reader::storage::DynStorage;
@@ -211,6 +212,19 @@ macro_rules! impl_dataset_common_setters {
             self.attributes.push(attribute);
             self
         }
+
+        /// Override the [`DeflateProfile`] used when encoding `FILTER_DEFLATE` chunks
+        /// for this dataset (`None` inherits [`WriteOptions::deflate_profile`]).
+        pub fn deflate_profile(mut self, profile: DeflateProfile) -> Self {
+            self.deflate_profile = Some(profile);
+            self
+        }
+
+        /// Set or clear an optional per-dataset [`DeflateProfile`] override.
+        pub fn deflate_profile_opt(mut self, profile: Option<DeflateProfile>) -> Self {
+            self.deflate_profile = profile;
+            self
+        }
     };
 }
 pub(crate) use impl_dataset_common_setters;
@@ -278,6 +292,8 @@ pub struct WriteOptions {
     pub verify_on_close: bool,
     /// Optional HDF5 userblock byte size (`0`, or power of 2 `>= 512`).
     pub userblock_size: u64,
+    /// Default [`DeflateProfile`] governing `FILTER_DEFLATE` encoding effort.
+    pub deflate_profile: DeflateProfile,
 }
 
 impl Default for WriteOptions {
@@ -295,6 +311,7 @@ impl Default for WriteOptions {
             archival_profile: None,
             verify_on_close: false,
             userblock_size: 0,
+            deflate_profile: DeflateProfile::Balanced,
         }
     }
 }
@@ -352,6 +369,11 @@ impl WriteOptions {
 
     pub fn with_userblock_size(mut self, userblock_size: u64) -> Self {
         self.userblock_size = userblock_size;
+        self
+    }
+
+    pub fn with_deflate_profile(mut self, deflate_profile: DeflateProfile) -> Self {
+        self.deflate_profile = deflate_profile;
         self
     }
 
@@ -549,6 +571,7 @@ pub struct DatasetBuilder {
     layout: PlannedLayout,
     chunk_index_format: Option<ChunkIndexFormat>,
     filters: Vec<FilterDescription>,
+    deflate_profile: Option<DeflateProfile>,
     fill_value: Option<Vec<u8>>,
     fill_time: Option<FillTime>,
     alloc_time: Option<AllocTime>,
@@ -581,6 +604,7 @@ impl DatasetBuilder {
             layout: PlannedLayout::Contiguous,
             chunk_index_format: None,
             filters: Vec::new(),
+            deflate_profile: None,
             fill_value: None,
             fill_time: None,
             alloc_time: None,
@@ -677,6 +701,7 @@ impl DatasetBuilder {
             max_shape: None,
             layout: PlannedLayout::Contiguous,
             filters: Vec::new(),
+            deflate_profile: None,
             fill_value: None,
             fill_time: None,
             alloc_time: None,
@@ -733,6 +758,7 @@ impl DatasetBuilder {
             max_shape: None,
             layout: PlannedLayout::Contiguous,
             filters: Vec::new(),
+            deflate_profile: None,
             fill_value: None,
             fill_time: None,
             alloc_time: None,
@@ -802,6 +828,7 @@ impl DatasetBuilder {
             layout: PlannedLayout::Contiguous,
             chunk_index_format: None,
             filters: Vec::new(),
+            deflate_profile: None,
             fill_value: None,
             fill_time: None,
             alloc_time: None,
@@ -866,6 +893,7 @@ impl DatasetBuilder {
             layout: PlannedLayout::Contiguous,
             chunk_index_format: None,
             filters: Vec::new(),
+            deflate_profile: None,
             fill_value: None,
             fill_time: None,
             alloc_time: None,
@@ -911,6 +939,7 @@ impl DatasetBuilder {
             max_shape: None,
             layout: PlannedLayout::Contiguous,
             filters: Vec::new(),
+            deflate_profile: None,
             fill_value: None,
             fill_time: None,
             alloc_time: None,
@@ -958,6 +987,7 @@ impl DatasetBuilder {
             max_shape: None,
             layout: PlannedLayout::Contiguous,
             filters: Vec::new(),
+            deflate_profile: None,
             fill_value: None,
             fill_time: None,
             alloc_time: None,
@@ -3121,6 +3151,7 @@ fn write_hdf5_plan_body(
 struct PreparedDataset<'a> {
     dataset: &'a DatasetBuilder,
     filters: Vec<FilterDescription>,
+    deflate_profile: DeflateProfile,
     storage: PreparedStorage<'a>,
     data_size: u64,
     chunk_index: Option<PreparedChunkIndex>,
@@ -3164,13 +3195,14 @@ struct DataHeapLayout {
 
 fn prepare_datasets(
     plan: &Hdf5WritePlan,
-    _options: WriteOptions,
+    options: WriteOptions,
 ) -> Result<Vec<PreparedDataset<'_>>> {
     plan.validate()?;
     let mut prepared = Vec::with_capacity(plan.datasets.len());
     for dataset in &plan.datasets {
         let element_size = datatype_element_size(&dataset.datatype)?;
         let filters = validate_writer_filters(dataset, element_size)?;
+        let deflate_profile = dataset.deflate_profile.unwrap_or(options.deflate_profile);
         let fill_time = dataset.fill_time.unwrap_or(plan.default_fill_time);
         let alloc_time = dataset.alloc_time.unwrap_or(match dataset.layout {
             PlannedLayout::Compact => AllocTime::Early,
@@ -3197,6 +3229,7 @@ fn prepare_datasets(
                 &filters,
                 None,
                 element_size,
+                deflate_profile,
             )?
         } else if let Some(values) = &dataset.vlen_sequence_values {
             let Datatype::VarLen {
@@ -3228,6 +3261,7 @@ fn prepare_datasets(
                 &filters,
                 None,
                 element_size,
+                deflate_profile,
             )?
         } else if let Some(rows) = &dataset.vlen_nested_strings {
             let refs = nested_vlen_string_heap_references(&dataset.name, rows, None)?;
@@ -3239,6 +3273,7 @@ fn prepare_datasets(
                 &filters,
                 None,
                 element_size,
+                deflate_profile,
             )?
         } else if let Some(rows) = &dataset.vlen_nested_sequences {
             let Datatype::VarLen { base, .. } = &dataset.datatype else {
@@ -3266,6 +3301,7 @@ fn prepare_datasets(
                 &filters,
                 None,
                 element_size,
+                deflate_profile,
             )?
         } else if let Some(targets) = &dataset.object_reference_targets {
             if dataset.fill_value.is_some() {
@@ -3282,6 +3318,7 @@ fn prepare_datasets(
                 &filters,
                 None,
                 element_size,
+                deflate_profile,
             )?
         } else if let Some(targets) = &dataset.region_reference_targets {
             if dataset.fill_value.is_some() {
@@ -3298,6 +3335,7 @@ fn prepare_datasets(
                 &filters,
                 None,
                 element_size,
+                deflate_profile,
             )?
         } else if let Some(raw_data) = dataset.raw_data.as_deref() {
             if raw_data.len() != expected {
@@ -3314,6 +3352,7 @@ fn prepare_datasets(
                 &filters,
                 dataset.fill_value.as_deref(),
                 element_size,
+                deflate_profile,
             )?
         } else if dataset.fill_value.is_some() || fill_time == FillTime::Never {
             if matches!(dataset.layout, PlannedLayout::Compact)
@@ -3333,6 +3372,7 @@ fn prepare_datasets(
                     &filters,
                     dataset.fill_value.as_deref(),
                     element_size,
+                    deflate_profile,
                 )?
             } else {
                 (PreparedStorage::Buffered(Cow::Owned(Vec::new())), None)
@@ -3353,6 +3393,7 @@ fn prepare_datasets(
         prepared.push(PreparedDataset {
             dataset,
             filters,
+            deflate_profile,
             storage,
             data_size,
             chunk_index,
@@ -3370,6 +3411,7 @@ fn prepare_raw_dataset_storage<'a>(
     filters: &[FilterDescription],
     fill_value: Option<&[u8]>,
     element_size: usize,
+    deflate_profile: DeflateProfile,
 ) -> Result<(PreparedStorage<'a>, Option<PreparedChunkIndex>)> {
     match layout {
         PlannedLayout::Contiguous | PlannedLayout::Compact | PlannedLayout::Virtual(_) => {
@@ -3395,6 +3437,7 @@ fn prepare_raw_dataset_storage<'a>(
                     element_size,
                     filters,
                     fill_value,
+                    deflate_profile,
                 )?;
                 Ok((PreparedStorage::Buffered(Cow::Owned(storage)), index))
             }
@@ -3454,6 +3497,7 @@ fn stabilize_vlen_dataset_storage(
                     refs,
                     heap.layout(layout.heap_address),
                     &prepared_dataset.filters,
+                    prepared_dataset.deflate_profile,
                 )?
             } else if let Some(region_objs) = region_refs {
                 let raw = links::encode_region_reference_entries(
@@ -3468,6 +3512,7 @@ fn stabilize_vlen_dataset_storage(
                     &prepared_dataset.filters,
                     None,
                     element_size,
+                    prepared_dataset.deflate_profile,
                 )?
             } else {
                 continue;
@@ -3934,6 +3979,7 @@ fn resolve_object_reference_datasets(
             &prepared_dataset.filters,
             None,
             element_size,
+            prepared_dataset.deflate_profile,
         )?;
         prepared_dataset.data_size = u64::try_from(storage.len()).map_err(|_| {
             Error::InvalidDefinition(format!(
@@ -4805,6 +4851,7 @@ fn dataset_vlen_storage_data(
     refs: &[VLenHeapReference],
     heap: HeapLayout<'_>,
     filters: &[FilterDescription],
+    deflate_profile: DeflateProfile,
 ) -> Result<(PreparedStorage<'static>, Option<PreparedChunkIndex>)> {
     let element_size = datatype_element_size(&dataset.datatype)?;
     let raw_data = encode_vlen_heap_references(refs, heap);
@@ -4815,6 +4862,7 @@ fn dataset_vlen_storage_data(
         filters,
         None,
         element_size,
+        deflate_profile,
     )
 }
 
@@ -6958,6 +7006,7 @@ fn filtered_chunk_storage_data(
     element_size: usize,
     filters: &[FilterDescription],
     fill_value: Option<&[u8]>,
+    deflate_profile: DeflateProfile,
 ) -> Result<(Vec<u8>, Option<PreparedChunkIndex>)> {
     let (storage, abs_entries) = encode_chunked_raw_abs(
         raw_data,
@@ -6967,6 +7016,7 @@ fn filtered_chunk_storage_data(
         filters,
         fill_value,
         0,
+        deflate_profile,
     )?;
     if abs_entries.is_empty() {
         return Ok((storage, None));
@@ -6994,6 +7044,10 @@ fn filtered_chunk_storage_data(
 /// concatenated chunk bytes and B-tree entries anchored at `base_address`.
 pub(crate) type ChunkEntryList = Vec<(Vec<u64>, ChunkLocation)>;
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "packs and filters all chunks of a dataset in parallel batches"
+)]
 pub(crate) fn encode_chunked_raw_abs(
     raw_data: &[u8],
     shape: &[u64],
@@ -7002,6 +7056,7 @@ pub(crate) fn encode_chunked_raw_abs(
     filters: &[FilterDescription],
     fill_value: Option<&[u8]>,
     base_address: u64,
+    deflate_profile: DeflateProfile,
 ) -> Result<(Vec<u8>, ChunkEntryList)> {
     let (chunks_per_dim, chunk_bytes, total_chunks) =
         validate_chunk_grid(shape, chunk_shape, element_size)?;
@@ -7019,7 +7074,10 @@ pub(crate) fn encode_chunked_raw_abs(
     let mut storage = Vec::new();
     let mut entries = Vec::with_capacity(total_chunks_usize);
     let mut chunk_indices = vec![0u64; shape.len()];
-    let batch_config = filters::CompressionBatchConfig::default();
+    let batch_config = filters::CompressionBatchConfig {
+        deflate_profile,
+        ..filters::CompressionBatchConfig::default()
+    };
 
     let _ = filters::encode_chunks_batched(
         total_chunks_usize,

@@ -2718,3 +2718,71 @@ fn nc4_builder_into_vec_preserves_compact_storage_like_to_vec() {
         );
     }
 }
+
+#[test]
+fn nc4_builder_deflate_profile_preserves_metadata_and_orders_sizes() {
+    use netcdf_writer::DeflateProfile;
+
+    let nt = 16usize;
+    let ny = 48usize;
+    let nx = 48usize;
+    let mut vals = Vec::with_capacity(nt * ny * nx);
+    for t in 0..nt {
+        for y in 0..ny {
+            for x in 0..nx {
+                let lat = 288.0_f32 - 22.0_f32 * ((y as f32 - 24.0) / 24.0).powi(2);
+                let wave = 2.0_f32 * ((x as f32 * 0.2) + (t as f32 * 0.15)).sin();
+                vals.push(lat + wave);
+            }
+        }
+    }
+
+    let mut sizes = Vec::new();
+    for profile in [
+        DeflateProfile::Fast,
+        DeflateProfile::Balanced,
+        DeflateProfile::Compact,
+    ] {
+        let mut b = NcFileBuilder::new();
+        let td = b.add_dimension("time", nt as u64).unwrap();
+        let yd = b.add_dimension("lat", ny as u64).unwrap();
+        let xd = b.add_dimension("lon", nx as u64).unwrap();
+        let v = b.add_variable::<f32>("t2m", &[td, yd, xd]).unwrap();
+        b.set_variable_chunking(v, vec![8, ny as u64, nx as u64])
+            .unwrap();
+        b.set_variable_deflate(v, Some(1), true).unwrap();
+        b.set_variable_deflate_profile(v, profile).unwrap();
+        b.write_variable_native(v, &vals).unwrap();
+        let (_fmt, bytes) = b.into_vec(nc4_options()).unwrap();
+        let h5 = Hdf5File::from_bytes(&bytes).unwrap();
+        let ds = h5.dataset("t2m").unwrap();
+        let deflate_flt = ds
+            .filters()
+            .iter()
+            .find(|f| f.id == netcdf_writer::H5_FILTER_DEFLATE)
+            .unwrap();
+        assert_eq!(deflate_flt.client_data, vec![1]);
+        let nc = NcFile::from_bytes(&bytes).unwrap();
+        assert_eq!(
+            nc.read_variable::<f32>("t2m")
+                .unwrap()
+                .as_slice_memory_order()
+                .unwrap(),
+            vals.as_slice()
+        );
+        sizes.push(bytes.len());
+    }
+    assert!(
+        sizes[2] <= sizes[1] && sizes[1] <= sizes[0],
+        "expected compact ({}) <= balanced ({}) <= fast ({})",
+        sizes[2],
+        sizes[1],
+        sizes[0]
+    );
+    assert!(
+        sizes[1] < sizes[0],
+        "expected balanced ({}) < fast ({})",
+        sizes[1],
+        sizes[0]
+    );
+}

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use hdf5_writer::{
     AttributeBuilder as H5AttributeBuilder, ByteOrder as H5ByteOrder, Datatype as H5Datatype,
-    ExistingDatasetInfo, FileLockingMode, FillTime as H5FillTime,
+    DeflateProfile, ExistingDatasetInfo, FileLockingMode, FillTime as H5FillTime,
     FilterDescription as H5FilterDesc, Hdf5Appender, StreamingDatasetDef,
     StringSize as H5StringSize, VarLenKind as H5VarLenKind, UNLIMITED as H5_UNLIMITED,
 };
@@ -1144,6 +1144,49 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         extra_filters: &[H5FilterDesc],
         endianness: NcEndianness,
     ) -> Result<()> {
+        self.add_variable_raw_le_with_deflate_profile(
+            spec,
+            raw_le_bytes,
+            extra_filters,
+            endianness,
+            None,
+        )
+    }
+
+    /// Return the default [`DeflateProfile`] configured on this appender.
+    pub fn deflate_profile(&self) -> DeflateProfile {
+        self.h5.deflate_profile()
+    }
+
+    /// Set the default [`DeflateProfile`] used for subsequent chunk writes.
+    pub fn set_deflate_profile(&mut self, profile: DeflateProfile) {
+        self.h5.set_deflate_profile(profile);
+    }
+
+    /// Override the [`DeflateProfile`] used for an existing variable.
+    pub fn set_variable_deflate_profile(
+        &mut self,
+        name: &str,
+        profile: DeflateProfile,
+    ) -> Result<()> {
+        let var_key = validate_path_name(name.to_string(), "variable")?;
+        let h5_path = self.var_h5_paths.get(&var_key).ok_or_else(|| {
+            Error::InvalidDefinition(format!("variable '{var_key}' does not exist"))
+        })?;
+        self.h5.set_dataset_deflate_profile(h5_path, profile);
+        Ok(())
+    }
+
+    /// Add a brand-new variable with arbitrary HDF5 filters, explicit on-disk
+    /// byte order, and optional per-variable [`DeflateProfile`] override.
+    pub fn add_variable_raw_le_with_deflate_profile(
+        &mut self,
+        spec: &AppendVariableSpec,
+        raw_le_bytes: Option<&[u8]>,
+        extra_filters: &[H5FilterDesc],
+        endianness: NcEndianness,
+        deflate_profile: Option<DeflateProfile>,
+    ) -> Result<()> {
         let var_key = validate_path_name(spec.name.clone(), "variable")?;
         if self.var_dims.contains_key(&var_key) {
             return Err(Error::InvalidDefinition(format!(
@@ -1312,6 +1355,7 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         ) {
             def = def.filter(flt);
         }
+        def = def.deflate_profile_opt(deflate_profile);
 
         if resolved_dims.is_empty() {
             def = def.attribute(crate::empty_dimension_list_attribute());

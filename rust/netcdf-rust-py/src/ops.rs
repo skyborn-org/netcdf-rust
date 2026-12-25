@@ -303,6 +303,8 @@ fn write_netcdf_with_encoding(
             .filter(|o| !o.is_none())
             .map(|o| o.extract())
             .transpose()?;
+        let deflate_profile =
+            crate::filters::parse_deflate_profile_opt(vd.get_item("deflate_profile")?.as_ref())?;
         let v_attrs = match vd.get_item("attrs")? {
             Some(o) if !o.is_none() => extract_attrs(Some(o.cast::<PyDict>()?.clone()))?,
             _ => Vec::new(),
@@ -319,6 +321,7 @@ fn write_netcdf_with_encoding(
             blosc_shuffle,
             blocksize,
             fletcher32,
+            deflate_profile,
             attrs: v_attrs,
         });
     }
@@ -1751,10 +1754,13 @@ fn extract_write_vars(
         } else {
             None
         };
+        let deflate_profile =
+            crate::filters::parse_deflate_profile_opt(vd.get_item("deflate_profile")?.as_ref())?;
         if compression.is_some()
             || blosc_shuffle.is_some()
             || blocksize.is_some()
             || quantize.is_some()
+            || deflate_profile.is_some()
         {
             var_encodings.insert(
                 name.clone(),
@@ -1764,6 +1770,7 @@ fn extract_write_vars(
                     blosc_shuffle,
                     blocksize,
                     quantize,
+                    deflate_profile,
                 },
             );
         }
