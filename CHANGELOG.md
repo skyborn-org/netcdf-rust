@@ -2,6 +2,27 @@
 
 All notable changes to `netcdf-rust` are documented in this file.
 
+## [0.3.2] - 2026-12-26
+
+### Added
+
+- **Pure-Rust `FILTER_LZF` (`32000`) & `FILTER_FCIDECOMP` (`32011`) Codecs**: Added pure-Rust `h5py`-compatible `FILTER_LZF` read/write support and bounds-hardened `FILTER_FCIDECOMP` JPEG-LS decoding (`#401`).
+- **Bounded-Memory Chunked & Dask Streaming Writes**: Added `StreamingNcWriter`, `compute_cf_packing_params`, `NetcdfRustWritableDataStore`, and `open_writable_store`, streaming Dask arrays, `NC_STRING`/object/`cftime` arrays, and chunked iterables slab-by-slab within `resource_budget` / `max_mem_bytes` in `to_netcdf` and `datatree_to_netcdf` with `BitGroom` `element_offset` parity across `Nc4Editor` (`#402`).
+- **`compat.h5py`, C-ABI & WASM Expansion**: Added links/SWMR/userblock/shrink support in `compat.h5py`, UDT/filters/Fortran parity in `netcdf-c-abi`, and TypedArrays/CDL/manifest support in `netcdf-wasm` (`#380`, `#404`).
+- **Remote `open_mfdataset` / `open_mfdatatree` & Cloud Lakehouse**: Added remote URL support to `open_mfdataset` and `open_mfdatatree` and closed VirtualiZarr / Zarr v3 cloud integration gaps (`#405`).
+- **`SharedChunkCache`, Raw Chunk DMA & GPU Hook**: Added `SharedChunkCache`, raw chunk DMA with GPU decompression hook, and SIMD kernels (`#406`).
+- **Windows `PhysicalDrive` Seek-Penalty Fallback**: Added zero-privilege (`dw_desired_access = 0`) `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS` -> `\\.\PhysicalDrive{N}` fallback and cross-platform pure-Rust `parse_windows_volume_disk_extents` / `aggregate_windows_extent_media` helpers in `io-guard` so external USB HDDs are detected accurately on Windows (`#403`, `#412`).
+
+### Performance
+
+- **Pure-Rust `DeflateProfile` (`balanced` / `fast` / `compact`)**: Exposed `DeflateProfile` across `hdf5-writer`, `netcdf-writer`, `netcdf-ops`, `netcdf-rust-py`, and Python write/compat/DataTree/streaming APIs while preserving user-requested `complevel` in HDF5 `FILTER_DEFLATE` `client_data[0]` metadata. Default `balanced` maps `complevel=1` to `zlib-rs` level 4, beating C `libz` L1 density (`-3.10%` file size with `shuffle=True` at `8.0×` higher throughput on 3D `float32` benchmarks reported in `#413`: `29,114,584 B` / `592.9 ms` vs `30,044,858 B` / `4770.1 ms`) with zero C `libz-sys` dependency and `~5.84 MiB` stripped Linux `x86_64` CI wheel (`#407`, `#413`).
+- **`SharedChunkCache`, SIMD & O(1) DLPack Selection**: Added SIMD hot-path kernels and O(1) Rust signed selection normalization in DLPack/PyO3 without enumerating chunk manifests (`#406`, `#411`).
+
+### Fixed
+
+- **HDF5, NCZarr, WASM & C-ABI Hardening**: Resolved `rename_link`/`create_group` collision guards, chunk cache keys, and v1 hyperslab decoding (`#395`); chained `Transpose` shape tracking, sparse range loops, and C-ABI parity (`#396`); NC4 scale mutations, Classic/Nc4Classic contracts, and CDL edge cases (`#397`); `_nc4_non_coord_` resolution and unified `AutoClassic` (`#398`).
+- **Compat, UDT, Userblock & Python/DLPack Contracts**: Preserved `Nc4Editor` quantization and aligned UDT/indexing contracts (`#392`, `#393`, `#399`); resolved userblock verification/snapshot, shared dimension resize, filter geometry refresh, UDT fill, and Python/DLPack bugs (`#411`).
+
 ## [0.3.1] - 2026-12-24
 
 ### Added

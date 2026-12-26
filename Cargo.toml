@@ -19,7 +19,7 @@ members = [
 exclude = ["fuzz", "rust/netcdf-c-abi", "rust/netcdf-wasm"]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 rust-version = "1.95"
 license = "Apache-2.0"

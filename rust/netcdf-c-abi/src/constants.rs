@@ -125,7 +125,7 @@ pub const NC_EFILTER: c_int = -132;
 pub const NC_ENOFILTER: c_int = -136;
 
 /// Static NUL-terminated library version string returned by `nc_inq_libvers`.
-pub const LIBVERS_CSTR: &std::ffi::CStr = c"0.3.1 (netcdf-rust C-ABI)";
+pub const LIBVERS_CSTR: &std::ffi::CStr = c"0.3.2 (netcdf-rust C-ABI)";
 
 /// Map an atomic `<netcdf.h>` type code to its canonical NetCDF name and C byte size.
 pub fn atomic_type_name_and_size(xtype: c_int) -> Option<(&'static str, usize)> {
