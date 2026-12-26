@@ -4,8 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>netcdf-rust — Interactive Architecture &amp; Feature Atlas</title>
-  <meta name="description" content="Interactive Architecture &amp; Feature Atlas for netcdf-rust / netcdfx: all 15 Rust crates, 14 built-in codecs, NetCDF-3/4/NCZarr/DAP/CDL engines, StorageMedium probing, SecurityLimits, xarray/Arrow/DLPack bridges, and 25-command CLI." />
-  <link rel="icon" type="image/svg+xml" href="assets/netcdf-rust-logo.svg?v=0.3.1" />
+  <meta name="description" content="Interactive Architecture &amp; Feature Atlas for netcdf-rust / netcdfx: all 15 Rust crates, 16 built-in codecs, NetCDF-3/4/NCZarr/DAP/CDL engines, StorageMedium probing, SecurityLimits, xarray/Arrow/DLPack bridges, and 25-command CLI." />
+  <link rel="icon" type="image/svg+xml" href="assets/netcdf-rust-logo.svg?v=0.3.2" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,500..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
@@ -1669,7 +1669,7 @@
   <header class="topbar">
     <div class="topbar-left">
       <div class="brand-cell" id="brand-reset" title="Reset View">
-        <img class="brand-logo" src="assets/netcdf-rust-logo.svg?v=0.3.1" alt="netcdf-rust logo" width="26" height="26" />
+        <img class="brand-logo" src="assets/netcdf-rust-logo.svg?v=0.3.2" alt="netcdf-rust logo" width="26" height="26" />
         <div class="brand-title">
           <span>netcdf-<span class="accent">rust</span></span>
           <span class="brand-tag" data-i18n="brand.tag">ATLAS</span>
@@ -1857,7 +1857,7 @@
         'plate.downFlow': '下游流',
         'plate.plannedEdge': '规划通路',
         'plate.sealTitle': '零 C 依赖工程验真底座',
-        'plate.sealSub': '15 CRATES · 14 CODECS',
+        'plate.sealSub': '15 CRATES · 16 CODECS',
         'seal.oracles': 'C-Oracle 比特校验',
         'seal.speedup': '4D 实测最高加速比',
         'seal.codecs': '内置纯 Rust 编解码',
@@ -1915,7 +1915,7 @@
         'plate.downFlow': 'Downstream',
         'plate.plannedEdge': 'Planned',
         'plate.sealTitle': 'ZERO-C VERIFIED FOUNDATION',
-        'plate.sealSub': '15 CRATES · 14 CODECS',
+        'plate.sealSub': '15 CRATES · 16 CODECS',
         'seal.oracles': 'C-Oracle Checks PASS',
         'seal.speedup': 'Peak 4D Speedup',
         'seal.codecs': 'Pure-Rust Codecs',
@@ -1933,7 +1933,7 @@
 
     var ORIGIN_META = {
       rust_core: { zh: '内核与防护 Crate', en: 'Core & Guard Crates' },
-      formats_codecs: { zh: '格式与 14 编解码器', en: 'Formats & 14 Codecs' },
+      formats_codecs: { zh: '格式与 16 编解码器', en: 'Formats & 16 Codecs' },
       lakehouse_io: { zh: '运维、远程与湖仓', en: 'Ops, Remote & Lakehouse' },
       python_ecosystem: { zh: 'Python 与零拷贝生态', en: 'Python & Analytics' },
       cli_oracle: { zh: '25-CLI 与 C-Oracle', en: '25-CLI & C-Oracle' }
@@ -1941,7 +1941,7 @@
 
     var ZONES = [
       { id: 'z0', code: 'Z0', titleZh: '存储防护、资源规划与安全边界', titleEn: 'Storage Guards, Planner & Security', x: 40, y: 40, w: 296, h: 544, cols: 1, cardW: 256, cardH: 84 },
-      { id: 'z1', code: 'Z1', titleZh: '格式基础与 14 种纯 Rust 编解码器', titleEn: 'Core Models & 14 Built-In Codecs', x: 396, y: 40, w: 552, h: 448, cols: 2, cardW: 248, cardH: 84 },
+      { id: 'z1', code: 'Z1', titleZh: '格式基础与 16 种纯 Rust 编解码器', titleEn: 'Core Models & 16 Built-In Codecs', x: 396, y: 40, w: 552, h: 448, cols: 2, cardW: 248, cardH: 84 },
       { id: 'z2', code: 'Z2', titleZh: 'NetCDF-3/4 与 HDF5 读写引擎', titleEn: 'NetCDF-3/4 & HDF5 Read/Write Engines', x: 396, y: 548, w: 552, h: 544, cols: 2, cardW: 248, cardH: 84 },
       { id: 'z3', code: 'Z3', titleZh: '运维、CDL、NCZarr/DAP 与云湖仓', titleEn: 'Ops, CDL, NCZarr/DAP & Cloud Lakehouse', x: 1008, y: 40, w: 552, h: 736, cols: 2, cardW: 248, cardH: 84 },
       { id: 'z4', code: 'Z4', titleZh: '零拷贝分析与张量桥接 (Arrow / DLPack)', titleEn: 'Zero-Copy Analytics & Tensor Bridges', x: 1008, y: 836, w: 552, h: 256, cols: 2, cardW: 248, cardH: 84 },
@@ -2067,7 +2067,7 @@
         keywords: 'netcdf-c-abi crate FFI C ABI Fortran excluded standalone'
       },
 
-      // ===================== Z1: Core Models & 14 Built-In Codecs =====================
+      // ===================== Z1: Core Models & 16 Built-In Codecs =====================
       {
         id: 'crate_netcdf_core', zone: 'z1', r: 0, c: 0, span: 1,
         status: 'implemented', origin: 'formats_codecs',
@@ -2090,7 +2090,7 @@
         titleZh: 'hdf5-core 格式底座与 >4 GiB 64-bit 块',
         titleEn: 'hdf5-core Format & >4 GiB 64-bit Chunks',
         shortTag: 'rust/hdf5-core · v0–v3 · Checksums · >4 GiB',
-        whatZh: '实现纯 Rust HDF5 二进制格式底座：Superblock v0–v3、Object Header v1/v2、Jenkins lookup3 校验和、VDS 虚拟数据集模型、64-bit 超大块（>4 GiB chunk offsets/sizes）与 14 编解码器注册表。',
+        whatZh: '实现纯 Rust HDF5 二进制格式底座：Superblock v0–v3、Object Header v1/v2、Jenkins lookup3 校验和、VDS 虚拟数据集模型、64-bit 超大块（>4 GiB chunk offsets/sizes）与 16 编解码器注册表。',
         whatEn: 'Pure-Rust HDF5 binary primitives: superblocks v0–v3, object headers, lookup3 checksums, VDS layout v4, >4 GiB 64-bit chunk addressing, SecurityLimits, and codec registry.',
         mathZh: '所有长度与偏移解析均执行显式 checked_u64 与 SecurityLimits 校验，杜绝整数溢出与 32-bit 4 GiB 截断。',
         mathEn: 'All size/offset decoders enforce u64 64-bit addressing and checked_add/try_reserve bounds before memory allocation.',
@@ -2626,15 +2626,15 @@
         titleZh: 'netcdf-rust-py PyO3 & 3.14t 扩展 Crate',
         titleEn: 'netcdf-rust-py PyO3 (_netcdfrust_rs)',
         shortTag: 'rust/netcdf-rust-py · GIL-Free · Py 3.10–3.15 + 3.14t',
-        whatZh: '单一自包含 ~5.52 MiB 二进制扩展模块（_netcdfrust_rs），全面释放 Python GIL 执行繁重 I/O 与解压，并原生发布支持无 GIL 自由线程 Python 3.14t 的跨平台预编译 Wheel。',
-        whatEn: 'Single ~5.52 MiB PyO3 cdylib (_netcdfrust_rs) releasing the GIL for heavy I/O/decoding, shipping prebuilt wheels for Linux, macOS, and Windows across Python 3.10–3.15 & free-threaded 3.14t.',
+        whatZh: '单一自包含 ~5.84 MiB 二进制扩展模块（_netcdfrust_rs），全面释放 Python GIL 执行繁重 I/O 与解压，并原生发布支持无 GIL 自由线程 Python 3.14t 的跨平台预编译 Wheel。',
+        whatEn: 'Single ~5.84 MiB PyO3 cdylib (_netcdfrust_rs) releasing the GIL for heavy I/O/decoding, shipping prebuilt wheels for Linux, macOS, and Windows across Python 3.10–3.15 & free-threaded 3.14t.',
         mathZh: '冷端非核 crate 采用 opt-level="z" 与单态化提炼压缩体积，热路径计算与编码 crate 保持 opt-level=3 与 thin LTO。',
         mathEn: 'Cold glue crates compile at opt-level="z" while compute/codec crates stay at opt-level=3 under [profile.dist].',
         upstream: 'Workspace crate #13 (rust/netcdf-rust-py)',
         rust: 'rust/netcdf-rust-py/src/',
-        api: 'netcdfrust._netcdfrust_rs · [profile.dist] ~5.52 MiB wheel',
+        api: 'netcdfrust._netcdfrust_rs · [profile.dist] ~5.84 MiB wheel',
         code: 'import netcdfx as ncr\nprint(ncr.doctor()["python"])',
-        keywords: 'netcdf-rust-py crate PyO3 _netcdfrust_rs GIL-free 3.14t wheel 5.52 MiB'
+        keywords: 'netcdf-rust-py crate PyO3 _netcdfrust_rs GIL-free 3.14t wheel 5.84 MiB'
       },
       {
         id: 'py_lazy_netcdfx', zone: 'z5', r: 0, c: 1, span: 1,
@@ -2706,8 +2706,8 @@
         titleZh: '统一写出接口 (to_netcdf / to_bytes)',
         titleEn: 'Unified Write API (to_netcdf / to_bytes)',
         shortTag: 'xarray/DataTree/dict · cloud_optimized · ZFP/Zstd',
-        whatZh: '直接接收 xarray Dataset、DataTree 或纯 Python 字典写出 CDF-1/2/5、NETCDF4 与内存字节流，支持云优化 1 MiB 分页分配及全 14 种压缩编解码器。',
-        whatEn: 'Accepts xarray Dataset, DataTree, or dict payloads to write CDF-1/2/5, NETCDF4, and in-memory bytes with cloud_optimized=True and all 14 codecs.',
+        whatZh: '直接接收 xarray Dataset、DataTree 或纯 Python 字典写出 CDF-1/2/5、NETCDF4 与内存字节流，支持云优化 1 MiB 分页分配及全部 15 种可写压缩编解码器（读取支持 16 种）。',
+        whatEn: 'Accepts xarray Dataset, DataTree, or dict payloads to write CDF-1/2/5, NETCDF4, and in-memory bytes with cloud_optimized=True and all 15 writable codecs (16 readable).',
         mathZh: '自动提取变量 encoding 与坐标属性并委派 netcdf-writer 执行分块流式写入。',
         mathEn: 'Normalizes encoding dicts, CF attributes, and chunk layouts into streaming netcdf-writer pipelines.',
         upstream: 'src/netcdfrust/write.py',
@@ -2788,8 +2788,8 @@
         titleZh: '自检与能力 CLI (doctor / capabilities)',
         titleEn: 'Diagnostics CLI (doctor / capabilities)',
         shortTag: '2 Commands · ldd/otool Zero-C · NUMA/cgroup',
-        whatZh: '毫秒级运行环境审计：doctor 检查 _netcdfrust_rs 动态库零 libnetcdf/libhdf5 链接、CPU/NUMA/cgroup 与 GIL 状态；capabilities 列出所有 14 种滤镜与格式支持矩阵。',
-        whatEn: 'Zero-NumPy runtime diagnostics: doctor() audits zero-C linkage via ldd/otool, CPU/NUMA/cgroup RAM, and GIL state; capabilities reports all 14 filters.',
+        whatZh: '毫秒级运行环境审计：doctor 检查 _netcdfrust_rs 动态库零 libnetcdf/libhdf5 链接、CPU/NUMA/cgroup 与 GIL 状态；capabilities 列出所有 16 种滤镜与格式支持矩阵。',
+        whatEn: 'Zero-NumPy runtime diagnostics: doctor() audits zero-C linkage via ldd/otool, CPU/NUMA/cgroup RAM, and GIL state; capabilities reports all 16 filters.',
         mathZh: '在 Linux 调用 ldd、macOS 调用 otool -L 进行二进制级依赖白名单审计，确保零 C 污染。',
         mathEn: 'Inspects shared library linkage via ldd/otool and reports active ResourceBudget and registered codecs.',
         upstream: 'docs/doctor.md · 20-command CLI (group 5/5)',
@@ -3250,8 +3250,8 @@
         + '  <div class="seal-metrics">'
         + '    <div class="seal-cell"><span class="seal-val seal-val--teal">175/175</span><span class="seal-lbl">' + escapeHtml(t('seal.oracles')) + '</span></div>'
         + '    <div class="seal-cell"><span class="seal-val seal-val--accent">21.75×</span><span class="seal-lbl">' + escapeHtml(t('seal.speedup')) + '</span></div>'
-        + '    <div class="seal-cell"><span class="seal-val seal-val--teal">14</span><span class="seal-lbl">' + escapeHtml(t('seal.codecs')) + '</span></div>'
-        + '    <div class="seal-cell"><span class="seal-val">~5.52 MiB</span><span class="seal-lbl">' + escapeHtml(t('seal.wheel')) + '</span></div>'
+        + '    <div class="seal-cell"><span class="seal-val seal-val--teal">16</span><span class="seal-lbl">' + escapeHtml(t('seal.codecs')) + '</span></div>'
+        + '    <div class="seal-cell"><span class="seal-val">~5.84 MiB</span><span class="seal-lbl">' + escapeHtml(t('seal.wheel')) + '</span></div>'
         + '  </div>'
         + '</div>';
     }
