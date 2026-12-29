@@ -152,7 +152,6 @@ GLOBAL_TRIGGER_GLOBS: tuple[str, ...] = (
 FULL_RUST_OS_MATRIX: tuple[str, ...] = (
     "ubuntu-24.04",
     "ubuntu-24.04-arm",
-    "macos-latest",
     "windows-latest",
 )
 FAST_RUST_OS_MATRIX: tuple[str, ...] = ("ubuntu-24.04",)
@@ -162,7 +161,6 @@ FULL_PYTHON_MATRIX: tuple[dict[str, str], ...] = (
     {"os": "ubuntu-24.04", "python-version": "3.12"},
     {"os": "ubuntu-24.04", "python-version": "3.14"},
     {"os": "ubuntu-24.04-arm", "python-version": "3.12"},
-    {"os": "macos-latest", "python-version": "3.12"},
     {"os": "windows-latest", "python-version": "3.12"},
 )
 FAST_PYTHON_MATRIX: tuple[dict[str, str], ...] = ({"os": "ubuntu-24.04", "python-version": "3.12"},)

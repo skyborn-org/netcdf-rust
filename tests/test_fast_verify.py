@@ -173,6 +173,12 @@ def test_full_ci_triggers_on_label_push_and_schedule() -> None:
     assert labeled.standalone_wasm
     assert labeled.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
     assert labeled.python_matrix == fast_verify.FULL_PYTHON_MATRIX
+    assert labeled.rust_os_matrix == ("ubuntu-24.04", "ubuntu-24.04-arm", "windows-latest")
+    assert {entry["os"] for entry in labeled.python_matrix} == {
+        "ubuntu-24.04",
+        "ubuntu-24.04-arm",
+        "windows-latest",
+    }
 
     pushed = fast_verify.build_verification_plan(
         ["rust/netcdf-cdl/src/lib.rs"],
@@ -184,6 +190,8 @@ def test_full_ci_triggers_on_label_push_and_schedule() -> None:
     assert pushed.rust_crates == fast_verify.PURE_RUST_CRATES
     assert pushed.rust_test_args == "--workspace --exclude netcdf-rust-py"
     assert pushed.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
+    assert pushed.rust_os_matrix == ("ubuntu-24.04", "ubuntu-24.04-arm", "windows-latest")
+    assert pushed.python_matrix == fast_verify.FULL_PYTHON_MATRIX
 
     scheduled = fast_verify.build_verification_plan(
         [],
@@ -196,6 +204,8 @@ def test_full_ci_triggers_on_label_push_and_schedule() -> None:
     assert scheduled.standalone_c_abi
     assert scheduled.standalone_wasm
     assert scheduled.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
+    assert scheduled.rust_os_matrix == ("ubuntu-24.04", "ubuntu-24.04-arm", "windows-latest")
+    assert scheduled.python_matrix == fast_verify.FULL_PYTHON_MATRIX
 
 
 def test_ci_plan_writes_expected_github_outputs(
