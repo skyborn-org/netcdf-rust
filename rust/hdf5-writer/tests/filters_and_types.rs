@@ -191,7 +191,7 @@ fn roundtrip_szip_nbit_and_scaleoffset_int_and_float_dscale() {
         assert!((got - exp).abs() < 1e-2, "got={got}, exp={exp}");
     }
 
-    // ScaleOffset FLOAT_ESCALE remains unsupported, citing upstream HDFGroup/hdf5.
+    // ScaleOffset FLOAT_ESCALE remains unsupported with a plain message (no C source paths).
     let mut escale_cd = vec![1u32, 2, 16, 1, 8, 0, 0, 0];
     escale_cd.resize(20, 0);
     let err = Hdf5Builder::new()
@@ -207,7 +207,7 @@ fn roundtrip_szip_nbit_and_scaleoffset_int_and_float_dscale() {
         .unwrap_err();
     let msg = err.to_string();
     assert!(
-        msg.contains("H5Zscaleoffset.c:1207-1209"),
+        msg.contains("scaleoffset float E-scale") && !msg.contains("H5Zscaleoffset.c"),
         "unexpected FLOAT_ESCALE error: {msg}"
     );
 }

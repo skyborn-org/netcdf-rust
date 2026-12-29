@@ -495,7 +495,7 @@ fn legacy_fletcher32_option_wires_through_filter_registry_and_scaleoffset_report
             .legacy_fletcher32_fallback
     );
 
-    // Verify ScaleOffset float E-scale returns honest upstream UnsupportedFilter error.
+    // Verify ScaleOffset float E-scale returns a plain UnsupportedFilter error without C source paths.
     let mut params = [0u32; 20];
     params[0] = 1; // SCALE_FLOAT_ESCALE
     params[1] = 12;
@@ -504,7 +504,10 @@ fn legacy_fletcher32_option_wires_through_filter_registry_and_scaleoffset_report
     params[4] = 4; // f32
     let err = scaleoffset::decompress(&[0u8; 32], &params).unwrap_err();
     match err {
-        Error::UnsupportedFilter(msg) => assert!(msg.contains("H5Zscaleoffset.c"), "{msg}"),
+        Error::UnsupportedFilter(msg) => {
+            assert!(msg.contains("scaleoffset float E-scale"), "{msg}");
+            assert!(!msg.contains("H5Zscaleoffset.c"), "{msg}");
+        }
         other => panic!("expected UnsupportedFilter, got {other}"),
     }
 }
