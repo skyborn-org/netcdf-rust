@@ -3126,6 +3126,40 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         })
     }
 
+    /// Remove an existing dataset hard link from its parent group header by
+    /// overwriting the link message with `MSG_NIL` and dropping its cached entry.
+    pub fn remove_dataset_link(&mut self, path: &str) -> Result<()> {
+        self.ensure_writable()?;
+        let key = normalize_path(path);
+        if key.is_empty() {
+            return Err(Error::InvalidDefinition(
+                "cannot unlink root group '/'".into(),
+            ));
+        }
+        Self::validate_path_segments(&key, path)?;
+        if !self.datasets.contains_key(&key) {
+            return Err(Error::InvalidDefinition(format!(
+                "HDF5 dataset '{key}' not found"
+            )));
+        }
+        let parent_key = parent_path(&key).unwrap_or("").to_string();
+        let leaf = path_basename(&key).to_string();
+        let (parent_addr, parent_hdr) = {
+            let (addr, hdr) = self.editable_group_header(&parent_key)?;
+            (addr, hdr.clone())
+        };
+        let link_msg = find_hard_link_message(&parent_hdr, &leaf)?;
+        let nil_msg = encode_nil_header_message(link_msg.msg_total_len, parent_hdr.track_order)?;
+        self.with_mutation_guard(|this| {
+            this.file.seek(SeekFrom::Start(link_msg.msg_offset))?;
+            this.file.write_all(&nil_msg)?;
+            this.recompute_chunk_checksum(&parent_hdr.chunks[link_msg.chunk_index])?;
+            this.refresh_group(&parent_key, parent_addr)?;
+            this.datasets.remove(&key);
+            Ok(())
+        })
+    }
+
     /// Rename a hard link (dataset, group, or committed datatype) in place,
     /// keeping the target object header address and all raw data untouched.
     /// Supports both same-group renames and moves across existing groups.

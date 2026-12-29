@@ -326,11 +326,12 @@ def test_compat_dataset_mkdir_parents_policy(
         v[:] = np.array([1.0, 2.0], dtype=np.float32)
     assert missing_target.is_file()
 
-    # sync() and close() also verify parent directory when mkdir_parents=False.
+    # sync() and close() also verify parent directory when mkdir_parents=False
+    # on deferred-write datasets (Classic / diskless+persist).
     ephemeral_dir = tmp_path / "ephemeral"
     ephemeral_dir.mkdir()
     ephemeral_file = ephemeral_dir / "s.nc"
-    ds_sync = compat.Dataset(ephemeral_file, "w")
+    ds_sync = compat.Dataset(ephemeral_file, "w", format="NETCDF3_CLASSIC")
     try:
         ds_sync.createDimension("x", 1)
         ephemeral_dir.rmdir()
