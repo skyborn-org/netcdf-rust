@@ -820,14 +820,29 @@ def read_var_slice(
     dtype_tag: str,
     key: Any,
     group_path: str | None = None,
+    *,
+    decode_complex: bool = True,
 ) -> np.ndarray:
     """Read a basic or outer slice from ``NcFileHandle`` with Rust-native reversal/scatter."""
     if len(shape) == 0:
         _ = _expand_key_tuple(key, 0)
-        out = np.asarray(handle.read_variable(name, group_path=group_path))
+        out = np.asarray(
+            handle.read_variable(
+                name,
+                group_path=group_path,
+                decode_complex=decode_complex,
+            )
+        )
     else:
         axes = encode_outer_axes(key, shape)
-        out = np.asarray(handle.read_outer(name, axes, group_path=group_path))
+        out = np.asarray(
+            handle.read_outer(
+                name,
+                axes,
+                group_path=group_path,
+                decode_complex=decode_complex,
+            )
+        )
 
     if dtype_tag == "S1":
         out = out.view("S1")

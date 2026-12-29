@@ -15,6 +15,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
+    from . import compat_h5netcdf as h5netcdf
     from . import compat_h5py as h5py
 
 import numpy as np
@@ -3764,6 +3765,7 @@ __all__ = [
     "date2index",
     "date2num",
     "default_fillvals",
+    "h5netcdf",
     "h5py",
     "num2date",
     "stringtoarr",
@@ -3775,6 +3777,10 @@ def __getattr__(name: str) -> Any:
     if name == "h5py":
         mod = importlib.import_module(".compat_h5py", __package__)
         globals()["h5py"] = mod
+        return mod
+    if name == "h5netcdf":
+        mod = importlib.import_module(".compat_h5netcdf", __package__)
+        globals()["h5netcdf"] = mod
         return mod
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
