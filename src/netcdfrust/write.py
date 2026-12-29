@@ -1613,6 +1613,55 @@ def _detect_classic_magic(path_str: str) -> bool:
     return hdr in {b"CDF\x01", b"CDF\x02", b"CDF\x05"}
 
 
+def _detect_existing_nc4_classic(path_str: str) -> bool:
+    if not os.path.exists(path_str) or _detect_classic_magic(path_str):
+        return False
+    from ._netcdfrust_rs import NcFileHandle
+    from .dataset import data_model_from_format
+
+    try:
+        handle = NcFileHandle.open(path_str, chunk_cache_bytes=0, chunk_cache_slots=1)
+    except (OSError, ValueError):
+        return False
+    try:
+        return data_model_from_format(handle.format) == "NETCDF4_CLASSIC"
+    finally:
+        del handle
+
+
+def _validate_existing_append_target(
+    path_str: str,
+    *,
+    group: str | None,
+    norm_group: str,
+    has_nc_string: bool = False,
+) -> None:
+    if _detect_classic_magic(path_str):
+        if norm_group != "/":
+            raise ValueError(
+                f"subgroups (group={group!r}) require format='NETCDF4', got NetCDF-3 Classic/CDF-5"
+            )
+        if has_nc_string:
+            raise ValueError("variable-length string dtype requires NETCDF4, got NetCDF-3 Classic/CDF-5")
+        return
+    if (norm_group != "/" or has_nc_string) and _detect_existing_nc4_classic(path_str):
+        if norm_group != "/":
+            raise ValueError(
+                f"subgroups (group={group!r}) require format='NETCDF4', got existing NETCDF4_CLASSIC file"
+            )
+        raise ValueError("variable-length string dtype requires NETCDF4, got existing NETCDF4_CLASSIC file")
+
+
+def _resolve_unlimited_dims(obj: Any, unlimited_dims: Sequence[str] | None) -> list[str] | None:
+    if unlimited_dims is not None:
+        return [str(d) for d in unlimited_dims]
+    if hasattr(obj, "encoding") and isinstance(getattr(obj, "encoding", None), Mapping):
+        obj_unlim = obj.encoding.get("unlimited_dims")
+        if obj_unlim:
+            return [str(d) for d in obj_unlim]
+    return None
+
+
 def _bytes_payload_to_ndarray(vs: Mapping[str, Any], np_mod: Any) -> tuple[Any, Any]:
     src_dt = np_mod.dtype("S1") if vs["dtype"] == "S1" else np_mod.dtype(vs["dtype"]).newbyteorder("<")
     arr = np_mod.frombuffer(vs["data"], dtype=src_dt).reshape(tuple(vs["shape"]))
@@ -3065,6 +3114,10 @@ def _append_via_nc4_editor(
     from .compat import _qualify_path, _var_attr_tuples
 
     norm_group = _normalize_target_group(group)
+    has_nc_string = any(v["dtype"] == "string" for v in vars_out)
+    _validate_existing_append_target(
+        path_str, group=group, norm_group=norm_group, has_nc_string=has_nc_string
+    )
     region_bounds = _normalize_region(region)
     unlim_set = set(unlimited_dims or ())
     windows = 0
@@ -3197,6 +3250,7 @@ def _execute_streaming_append(
         raise ValueError(
             "incremental mode='a' / append_dim in to_netcdf requires NetCDF-4 format, got NetCDF-3 Classic/CDF-5"
         )
+    _validate_existing_append_target(path_str, group=group, norm_group=norm_group)
     np = importlib.import_module("numpy")
     dims_map, gattrs, prepared, unlim_list = _prepare_streaming_var_specs(
         obj,
@@ -3207,6 +3261,8 @@ def _execute_streaming_append(
         max_mem_bytes=max_mem_bytes,
         np_mod=np,
     )
+    if any(item["dtype"] == "string" for item in prepared):
+        _validate_existing_append_target(path_str, group=group, norm_group=norm_group, has_nc_string=True)
     region_bounds = _normalize_region(region)
     windows = 0
     appended_count = 0
@@ -3392,12 +3448,10 @@ def _execute_write_to_disk(
 ) -> dict[str, Any]:
     from ._netcdfrust_rs import write_netcdf_dataset
 
-    if mode_norm in {"a", "append"} and _detect_classic_magic(path_str):
-        if norm_group != "/":
-            raise ValueError(
-                f"subgroups (group={group!r}) require format='NETCDF4', got NetCDF-3 Classic/CDF-5"
-            )
-        eff_format = "NETCDF3_CLASSIC"
+    if mode_norm in {"a", "append"}:
+        _validate_existing_append_target(path_str, group=group, norm_group=norm_group)
+        if _detect_classic_magic(path_str):
+            eff_format = "NETCDF3_CLASSIC"
 
     if _has_streaming_inputs(obj):
         if mode_norm in {"a", "append"}:
@@ -3453,20 +3507,15 @@ def _execute_write_to_disk(
     history_entry = _resolve_append_history(append_history, "netcdfrust.to_netcdf")
     if history_entry is not None:
         _prepend_history_attr(global_attrs, history_entry)
-    if unlimited_dims is not None:
-        unlim: list[str] | None = [str(d) for d in unlimited_dims]
-    elif hasattr(obj, "encoding") and isinstance(getattr(obj, "encoding", None), Mapping):
-        obj_unlim = obj.encoding.get("unlimited_dims")
-        unlim = [str(d) for d in obj_unlim] if obj_unlim else None
-    else:
-        unlim = None
+    unlim = _resolve_unlimited_dims(obj, unlimited_dims)
 
     has_nc_string = any(v["dtype"] == "string" for v in vars_out)
     is_append = mode_norm in {"a", "append"}
     if is_append:
+        _validate_existing_append_target(
+            path_str, group=group, norm_group=norm_group, has_nc_string=has_nc_string
+        )
         if _detect_classic_magic(path_str):
-            if has_nc_string:
-                raise ValueError("variable-length string dtype requires NETCDF4, got NetCDF-3 Classic/CDF-5")
             return _append_classic_dataset(path_str, vars_out, append_dim=append_dim, region=region)
         if not os.path.exists(path_str) and region is None:
             if eff_format.strip().upper() in _CLASSIC_ALL_FORMATS or has_nc_string or norm_group != "/":
@@ -3531,6 +3580,64 @@ def _execute_write_to_disk(
     )
 
 
+def _execute_write_in_memory(
+    obj: Any,
+    *,
+    stream: Any | None,
+    eff_format: str,
+    eff_profile: str | None,
+    eff_verify: bool,
+    norm_group: str,
+    encoding: Mapping[str, Mapping[str, Any]] | None,
+    unlimited_dims: Sequence[str] | None,
+    cloud_optimized: bool,
+    file_space_page_size: int | None,
+    atomic: bool = True,
+    append_history: bool | str | None = None,
+) -> bytes | dict[str, Any]:
+    from ._netcdfrust_rs import write_netcdf_bytes
+
+    dims_out, vars_out, global_attrs = _collect_dataset_payload(
+        obj, encoding, format=eff_format, profile=eff_profile
+    )
+    history_entry = _resolve_append_history(append_history, "netcdfrust.to_netcdf")
+    if history_entry is not None:
+        _prepend_history_attr(global_attrs, history_entry)
+    unlim = _resolve_unlimited_dims(obj, unlimited_dims)
+    has_nc_string = any(v["dtype"] == "string" for v in vars_out)
+    use_compat_spec = has_nc_string or norm_group != "/" or eff_profile is not None or eff_verify
+    if use_compat_spec:
+        return _write_via_compat_spec(
+            dims_out,
+            vars_out,
+            global_attrs,
+            format=eff_format,
+            group=norm_group,
+            unlimited_dims=unlim,
+            path=None,
+            stream=stream,
+            profile=eff_profile,
+            verify_on_close=eff_verify,
+            atomic=atomic,
+            cloud_optimized=cloud_optimized,
+            file_space_page_size=file_space_page_size,
+            require_nc4_for_strings=has_nc_string,
+        )
+    actual_fmt, payload = write_netcdf_bytes(
+        dims_out,
+        vars_out,
+        format=eff_format,
+        unlimited_dims=unlim,
+        global_attrs=global_attrs or None,
+        cloud_optimized=cloud_optimized,
+        file_space_page_size=file_space_page_size,
+    )
+    if stream is not None:
+        stream.write(payload)
+        return {"bytes_written": len(payload), "format": actual_fmt}
+    return payload
+
+
 def _execute_write(
     obj: Any,
     path: Any,
@@ -3550,8 +3657,6 @@ def _execute_write(
     profile: str | None = None,
     verify_on_close: bool | None = None,
 ) -> bytes | dict[str, Any]:
-    from ._netcdfrust_rs import write_netcdf_bytes
-
     norm_group = _normalize_target_group(group)
     eff_profile, eff_format, eff_verify = _resolve_write_profile(
         profile,
@@ -3566,55 +3671,38 @@ def _execute_write(
     is_bytes = path is None
     is_stream = not is_bytes and _is_writable_stream(path)
     if is_bytes or is_stream:
-        dims_out, vars_out, global_attrs = _collect_dataset_payload(
-            obj, encoding, format=eff_format, profile=eff_profile
-        )
-        history_entry = _resolve_append_history(append_history, "netcdfrust.to_netcdf")
-        if history_entry is not None:
-            _prepend_history_attr(global_attrs, history_entry)
-        if unlimited_dims is not None:
-            unlim: list[str] | None = [str(d) for d in unlimited_dims]
-        elif hasattr(obj, "encoding") and isinstance(getattr(obj, "encoding", None), Mapping):
-            obj_unlim = obj.encoding.get("unlimited_dims")
-            unlim = [str(d) for d in obj_unlim] if obj_unlim else None
-        else:
-            unlim = None
-
-        has_nc_string = any(v["dtype"] == "string" for v in vars_out)
-        use_compat_spec = has_nc_string or norm_group != "/" or eff_profile is not None or eff_verify
-        if use_compat_spec:
-            return _write_via_compat_spec(
-                dims_out,
-                vars_out,
-                global_attrs,
-                format=eff_format,
-                group=norm_group,
-                unlimited_dims=unlim,
-                path=None,
-                stream=path if is_stream else None,
-                profile=eff_profile,
-                verify_on_close=eff_verify,
-                atomic=atomic,
-                cloud_optimized=cloud_optimized,
-                file_space_page_size=file_space_page_size,
-                require_nc4_for_strings=has_nc_string,
-            )
-        actual_fmt, payload = write_netcdf_bytes(
-            dims_out,
-            vars_out,
-            format=eff_format,
-            unlimited_dims=unlim,
-            global_attrs=global_attrs or None,
+        return _execute_write_in_memory(
+            obj,
+            stream=path if is_stream else None,
+            eff_format=eff_format,
+            eff_profile=eff_profile,
+            eff_verify=eff_verify,
+            norm_group=norm_group,
+            encoding=encoding,
+            unlimited_dims=unlimited_dims,
             cloud_optimized=cloud_optimized,
             file_space_page_size=file_space_page_size,
+            atomic=atomic,
+            append_history=append_history,
         )
-        if is_stream:
-            path.write(payload)
-            return {"bytes_written": len(payload), "format": actual_fmt}
-        return payload
 
     path_str = os.fspath(path)
     mode_norm = mode.strip().lower()
+    disk_kwargs: dict[str, Any] = {
+        "eff_format": eff_format,
+        "eff_profile": eff_profile,
+        "eff_verify": eff_verify,
+        "group": group,
+        "norm_group": norm_group,
+        "encoding": encoding,
+        "unlimited_dims": unlimited_dims,
+        "append_dim": append_dim,
+        "region": region,
+        "cloud_optimized": cloud_optimized,
+        "file_space_page_size": file_space_page_size,
+        "max_mem_bytes": max_mem_bytes,
+        "append_history": append_history,
+    }
     if mode_norm == "x":
         if os.path.exists(path_str):
             raise FileExistsError(f"File already exists: {path_str!r}")
@@ -3623,25 +3711,7 @@ def _execute_write(
         if atomic:
             tmp_path = _make_exclusive_temp_path(path_str)
             try:
-                rep = _execute_write_to_disk(
-                    obj,
-                    tmp_path,
-                    mode_norm="w",
-                    eff_format=eff_format,
-                    eff_profile=eff_profile,
-                    eff_verify=eff_verify,
-                    group=group,
-                    norm_group=norm_group,
-                    encoding=encoding,
-                    unlimited_dims=unlimited_dims,
-                    append_dim=append_dim,
-                    region=region,
-                    cloud_optimized=cloud_optimized,
-                    file_space_page_size=file_space_page_size,
-                    max_mem_bytes=max_mem_bytes,
-                    atomic=False,
-                    append_history=append_history,
-                )
+                rep = _execute_write_to_disk(obj, tmp_path, mode_norm="w", atomic=False, **disk_kwargs)
                 _publish_exclusive_atomic(tmp_path, path_str)
             except BaseException:
                 if os.path.exists(tmp_path):
@@ -3652,28 +3722,10 @@ def _execute_write(
                 raise
             rep["output_path"] = path_str
             return rep
-        fd = os.open(path_str, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        fd = os.open(path_str, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
         os.close(fd)
         try:
-            return _execute_write_to_disk(
-                obj,
-                path_str,
-                mode_norm="w",
-                eff_format=eff_format,
-                eff_profile=eff_profile,
-                eff_verify=eff_verify,
-                group=group,
-                norm_group=norm_group,
-                encoding=encoding,
-                unlimited_dims=unlimited_dims,
-                append_dim=append_dim,
-                region=region,
-                cloud_optimized=cloud_optimized,
-                file_space_page_size=file_space_page_size,
-                max_mem_bytes=max_mem_bytes,
-                atomic=False,
-                append_history=append_history,
-            )
+            return _execute_write_to_disk(obj, path_str, mode_norm="w", atomic=False, **disk_kwargs)
         except BaseException:
             if os.path.exists(path_str):
                 try:
@@ -3682,25 +3734,7 @@ def _execute_write(
                     pass
             raise
 
-    return _execute_write_to_disk(
-        obj,
-        path_str,
-        mode_norm=mode_norm,
-        eff_format=eff_format,
-        eff_profile=eff_profile,
-        eff_verify=eff_verify,
-        group=group,
-        norm_group=norm_group,
-        encoding=encoding,
-        unlimited_dims=unlimited_dims,
-        append_dim=append_dim,
-        region=region,
-        cloud_optimized=cloud_optimized,
-        file_space_page_size=file_space_page_size,
-        max_mem_bytes=max_mem_bytes,
-        atomic=atomic,
-        append_history=append_history,
-    )
+    return _execute_write_to_disk(obj, path_str, mode_norm=mode_norm, atomic=atomic, **disk_kwargs)
 
 
 def to_bytes(
@@ -3716,8 +3750,6 @@ def to_bytes(
     verify_on_close: bool | None = None,
 ) -> bytes:
     """Serialize a dataset directly to NetCDF bytes with zero temporary disk writes."""
-    from ._netcdfrust_rs import write_netcdf_bytes
-
     norm_group = _normalize_target_group(group)
     eff_profile, eff_format, eff_verify = _resolve_write_profile(
         profile,
@@ -3727,36 +3759,19 @@ def to_bytes(
         file_space_page_size=file_space_page_size,
     )
     _validate_group_format(norm_group, group, eff_format, eff_profile=eff_profile)
-    dims_out, vars_out, global_attrs = _collect_dataset_payload(
-        obj, encoding, format=eff_format, profile=eff_profile
-    )
-    unlim = [str(d) for d in unlimited_dims] if unlimited_dims is not None else None
-    has_nc_string = any(v["dtype"] == "string" for v in vars_out)
-    if has_nc_string or norm_group != "/" or eff_profile is not None or eff_verify:
-        raw = _write_via_compat_spec(
-            dims_out,
-            vars_out,
-            global_attrs,
-            format=eff_format,
-            group=norm_group,
-            unlimited_dims=unlim,
-            profile=eff_profile,
-            verify_on_close=eff_verify,
-            cloud_optimized=cloud_optimized,
-            file_space_page_size=file_space_page_size,
-            require_nc4_for_strings=has_nc_string,
-        )
-        assert isinstance(raw, bytes)
-        return raw
-    _actual_fmt, payload = write_netcdf_bytes(
-        dims_out,
-        vars_out,
-        format=eff_format,
-        unlimited_dims=unlim,
-        global_attrs=global_attrs or None,
+    payload = _execute_write_in_memory(
+        obj,
+        stream=None,
+        eff_format=eff_format,
+        eff_profile=eff_profile,
+        eff_verify=eff_verify,
+        norm_group=norm_group,
+        encoding=encoding,
+        unlimited_dims=unlimited_dims,
         cloud_optimized=cloud_optimized,
         file_space_page_size=file_space_page_size,
     )
+    assert isinstance(payload, bytes)
     return payload
 
 

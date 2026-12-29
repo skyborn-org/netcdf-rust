@@ -397,3 +397,63 @@ def test_stream_target_with_group() -> None:
     with _open_xr_dataset(buf, group="/buf/sub") as got:
         np.testing.assert_array_equal(got["a"].values, ds["a"].values)
         assert got.attrs["note"] == "stream_group"
+
+
+def test_append_subgroup_and_nc_string_rejected_for_existing_netcdf4_classic(tmp_path: Path) -> None:
+    xr = pytest.importorskip("xarray")
+    da = pytest.importorskip("dask.array")
+    netCDF4 = pytest.importorskip("netCDF4")
+
+    out = tmp_path / "existing_nc4_classic.nc"
+    base_payload = {"dims": {"x": 3}, "vars": {"v": (("x",), np.arange(3, dtype=np.float32))}}
+    ncr.to_netcdf(base_payload, out, format="NETCDF4_CLASSIC")
+
+    # Eager subgroup append into existing NETCDF4_CLASSIC must fail cleanly
+    with pytest.raises(ValueError, match="NETCDF4_CLASSIC"):
+        ncr.to_netcdf(base_payload, out, mode="a", group="/sub")
+
+    # Streaming Dask subgroup append into existing NETCDF4_CLASSIC must also fail cleanly
+    ds_stream = xr.Dataset({"w": (("x",), da.from_array(np.ones(3, dtype=np.float32), chunks=(2,)))})
+    with pytest.raises(ValueError, match="NETCDF4_CLASSIC"):
+        ncr.to_netcdf(ds_stream, out, mode="a", group="/sub")
+
+    # Appending NC_STRING variable into existing NETCDF4_CLASSIC must fail cleanly
+    str_payload = {
+        "dims": {"x": 3},
+        "vars": {"labels": (("x",), np.array(["a", "b", "c"], dtype=object))},
+    }
+    with pytest.raises(ValueError, match="NETCDF4_CLASSIC"):
+        ncr.to_netcdf(str_payload, out, mode="a")
+
+    # Original file remains valid NETCDF4_CLASSIC with zero hidden subgroups
+    with netCDF4.Dataset(out, "r") as nc:
+        assert nc.data_model == "NETCDF4_CLASSIC"
+        assert nc.groups == {}
+        np.testing.assert_array_equal(nc["v"][:], np.arange(3, dtype=np.float32))
+
+
+def test_exclusive_mode_non_atomic_permissions_not_executable(tmp_path: Path) -> None:
+    import os
+    import stat
+
+    payload = {"dims": {"x": 3}, "vars": {"v": (("x",), np.arange(3, dtype=np.float32))}}
+    out_non_atomic = tmp_path / "excl_non_atomic.nc"
+    out_atomic = tmp_path / "excl_atomic.nc"
+
+    ncr.to_netcdf(payload, out_non_atomic, mode="x", atomic=False)
+    ncr.to_netcdf(payload, out_atomic, mode="x", atomic=True)
+
+    mode_non_atomic = stat.S_IMODE(os.stat(out_non_atomic).st_mode)
+    mode_atomic = stat.S_IMODE(os.stat(out_atomic).st_mode)
+    assert mode_non_atomic & 0o111 == 0, f"expected non-executable mode, got {oct(mode_non_atomic)}"
+    assert mode_atomic & 0o111 == 0, f"expected non-executable mode, got {oct(mode_atomic)}"
+
+
+def test_to_bytes_honors_dataset_encoding_unlimited_dims() -> None:
+    xr = pytest.importorskip("xarray")
+    ds = xr.Dataset({"v": (("t", "x"), np.arange(6, dtype=np.float32).reshape(2, 3))})
+    ds.encoding["unlimited_dims"] = {"t"}
+    raw = ncr.to_bytes(ds)
+    with ncr.Dataset("inmem.nc", "r", memory=raw) as nc:
+        assert nc.dimensions["t"].isunlimited() is True
+        assert nc.dimensions["x"].isunlimited() is False
