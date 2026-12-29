@@ -619,3 +619,80 @@ fn recover_hdf5_propagates_security_resource_limit_without_fallback() {
     assert!(is_limit, "expected ResourceLimit error, got {err:?}");
     assert!(!rec_path.exists());
 }
+
+#[test]
+fn recover_hdf5_isolates_truncated_chunk_and_preserves_healthy_siblings() {
+    let dir = TempDir::new().unwrap();
+    let src_path = dir.path().join("multi_chunk_clean.nc");
+    let trunc_path = dir.path().join("multi_chunk_trunc.nc");
+    let rec_path = dir.path().join("multi_chunk_rec.nc");
+
+    let n_chunks = 6usize;
+    let chunk_elems = 8usize;
+    let total = n_chunks * chunk_elems;
+    let fill_val = -999.0_f32;
+    let values: Vec<f32> = (0..total).map(|i| (i + 1) as f32).collect();
+
+    {
+        let mut b = NcFileBuilder::new();
+        let x = b.add_unlimited_dimension("x").unwrap();
+        let v = b.add_variable::<f32>("signal", &[x]).unwrap();
+        b.set_variable_chunking(v, &[chunk_elems as u64]).unwrap();
+        b.set_variable_deflate(v, Some(1), false).unwrap();
+        b.set_variable_fill_value(v, fill_val).unwrap();
+        b.write_variable(v, &values).unwrap();
+        b.write(
+            fs::File::create(&src_path).unwrap(),
+            NcWriteOptions {
+                format: NcWriteFormat::Nc4,
+            },
+        )
+        .unwrap();
+    }
+
+    // Point one interior chunk's B-tree v1 address past EOF so all 5 sibling
+    // chunks remain intact on disk while the bad chunk is unreadable.
+    let h5 = Hdf5File::open(&src_path).unwrap();
+    let ds = h5.dataset("/signal").unwrap();
+    let manifest = ds.chunk_manifest().unwrap();
+    assert_eq!(manifest.chunks.len(), n_chunks);
+    let bad_chunk = manifest.chunks[2].clone();
+    drop(h5);
+
+    let mut raw_bytes = fs::read(&src_path).unwrap();
+    let needle = bad_chunk.offset.to_le_bytes();
+    let pos = raw_bytes
+        .windows(8)
+        .rposition(|w| w == needle)
+        .expect("chunk address in B-tree v1 node");
+    let past_eof = (raw_bytes.len() as u64) + 4096;
+    raw_bytes[pos..pos + 8].copy_from_slice(&past_eof.to_le_bytes());
+    fs::write(&trunc_path, &raw_bytes).unwrap();
+
+    let mut opts = RecoveryOptions::default();
+    opts.scan.verify_decompress = false;
+    let report = recover_file(&trunc_path, &rec_path, &opts).unwrap();
+    assert_eq!(
+        report.intact_chunks_copied_raw,
+        (n_chunks - 1) as u64,
+        "expected 5 healthy sibling chunks copied raw, got {report:?}"
+    );
+    assert_eq!(
+        report.filled_chunks, 1,
+        "expected exactly 1 unreadable chunk replaced with _FillValue, got {report:?}"
+    );
+
+    let rec_nc = NcFile::open(&rec_path).unwrap();
+    let got = rec_nc.read_variable::<f32>("signal").unwrap();
+    let got_slice = got.as_slice().unwrap();
+    let bad_chunk_idx = bad_chunk.chunk_coords[0] as usize;
+    for cid in 0..n_chunks {
+        let start = cid * chunk_elems;
+        let end = start + chunk_elems;
+        if cid == bad_chunk_idx {
+            assert_eq!(&got_slice[start..end], &vec![fill_val; chunk_elems]);
+        } else {
+            assert_eq!(&got_slice[start..end], &values[start..end]);
+        }
+    }
+}
