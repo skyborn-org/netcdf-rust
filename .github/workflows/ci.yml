@@ -522,7 +522,7 @@ jobs:
             fi
 
             printf '%-22s %-13s %-10s %s\n' "$job" "($policy)" "${result:-unknown}" "$status"
-            printf '| `%s` | %s | `%s` | %s |\n' "$job" "$policy" "${result:-unknown}" "$status" >> "$GITHUB_STEP_SUMMARY"
+            printf '| \x60%s\x60 | %s | \x60%s\x60 | %s |\n' "$job" "$policy" "${result:-unknown}" "$status" >> "$GITHUB_STEP_SUMMARY"
           }
 
           check_job "changes" "required" "$RESULT_CHANGES"
