@@ -144,6 +144,9 @@ jobs:
           create-args: >-
             hdf5=${{ matrix.hdf5 }}.*
             libnetcdf=${{ matrix.netcdf_c }}.*
+          cache-environment: true
+          cache-downloads: true
+          cache-downloads-key: oracle-clib-pkgs-hdf5-${{ matrix.hdf5 }}-netcdf-${{ matrix.netcdf_c }}
 
       - name: Record oracle C library bin directory
         shell: bash -el {0}
