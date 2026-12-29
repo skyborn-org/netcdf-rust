@@ -143,9 +143,7 @@ def test_ensemble_mean_and_diff_parity_against_f64_xarray(tmp_path: Path) -> Non
         np.testing.assert_allclose(
             got_mean["tas"].values, ref_tas_mean, rtol=1e-11, atol=1e-12, equal_nan=True
         )
-        np.testing.assert_allclose(
-            got_mean["pr"].values, ref_pr_mean, rtol=1e-11, atol=1e-12, equal_nan=True
-        )
+        np.testing.assert_allclose(got_mean["pr"].values, ref_pr_mean, rtol=1e-11, atol=1e-12, equal_nan=True)
         np.testing.assert_allclose(got_mean["lat"].values, ref_lat, rtol=0.0, atol=0.0)
         np.testing.assert_allclose(got_mean["lon"].values, ref_lon, rtol=0.0, atol=0.0)
 
@@ -160,9 +158,7 @@ def test_ensemble_mean_and_diff_parity_against_f64_xarray(tmp_path: Path) -> Non
         np.testing.assert_allclose(
             got_anom["tas"].values, ref_tas_anom, rtol=1e-11, atol=1e-12, equal_nan=True
         )
-        np.testing.assert_allclose(
-            got_anom["pr"].values, ref_pr_anom, rtol=1e-11, atol=1e-12, equal_nan=True
-        )
+        np.testing.assert_allclose(got_anom["pr"].values, ref_pr_anom, rtol=1e-11, atol=1e-12, equal_nan=True)
 
 
 def test_ensemble_binary_operators_and_classic_output(tmp_path: Path) -> None:
@@ -185,9 +181,7 @@ def test_ensemble_binary_operators_and_classic_output(tmp_path: Path) -> None:
         rep = ensemble_diff(left, right, out, op=op_name, format="classic")
         assert rep["target_format"] == "NETCDF3_CLASSIC"
         with xr.open_dataset(out, mask_and_scale=True) as ds:
-            np.testing.assert_allclose(
-                ds["val"].values, fn(a, b), rtol=1e-11, atol=1e-12, equal_nan=True
-            )
+            np.testing.assert_allclose(ds["val"].values, fn(a, b), rtol=1e-11, atol=1e-12, equal_nan=True)
 
 
 def test_ensemble_mismatched_shape_and_offline_policy(tmp_path: Path) -> None:
@@ -218,9 +212,7 @@ def test_ensemble_mismatched_shape_and_offline_policy(tmp_path: Path) -> None:
         )
 
 
-def test_cli_ensemble_mean_and_anomaly_history(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_cli_ensemble_mean_and_anomaly_history(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     secret = tmp_path / "private_dir"
     secret.mkdir()
     r0 = secret / "ens_0.nc"
@@ -264,6 +256,4 @@ def test_cli_ensemble_mean_and_anomaly_history(
     assert anom_rep["operation"] == "ensemble_diff_sub"
     with xr.open_dataset(anom, mask_and_scale=True) as ds:
         expected_anom = np.array([[-2.0, -2.0], [0.0, np.nan]], dtype=np.float64)
-        np.testing.assert_allclose(
-            ds["tas"].values, expected_anom, rtol=1e-11, atol=1e-12, equal_nan=True
-        )
+        np.testing.assert_allclose(ds["tas"].values, expected_anom, rtol=1e-11, atol=1e-12, equal_nan=True)

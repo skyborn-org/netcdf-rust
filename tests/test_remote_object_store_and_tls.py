@@ -195,9 +195,7 @@ def test_pooled_source_recovers_from_stale_server_disconnect() -> None:
             raw = self.rfile.read1(2048) if hasattr(self.rfile, "read1") else self.request.recv(2048)
             is_head = raw.startswith(b"HEAD ")
             if is_head:
-                self.wfile.write(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 128\r\nConnection: keep-alive\r\n\r\n"
-                )
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 128\r\nConnection: keep-alive\r\n\r\n")
                 self.wfile.flush()
                 # Close socket abruptly without sending Connection: close so client retries stale.
                 return
@@ -443,4 +441,3 @@ def test_pool_evicts_stale_settimeout_and_rejects_dual_framing_3xx_4xx() -> None
         finally:
             httpd.shutdown()
             t.join(timeout=5)
-

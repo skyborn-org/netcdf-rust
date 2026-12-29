@@ -29,9 +29,7 @@ _SARIF_LEVEL: dict[str, str] = {"info": "note", "warning": "warning", "error": "
 _INT_DTYPES = frozenset({"i1", "u1", "i2", "u2", "i4", "u4", "i8", "u8"})
 _FLOAT_DTYPES = frozenset({"f2", "f4", "f8"})
 _NUMERIC_DTYPES = _INT_DTYPES | _FLOAT_DTYPES
-_ISO_DATE_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$"
-)
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$")
 _EPOCH_YEAR_RE = re.compile(r"\bsince\s+(-?\d{1,6})-(\d{1,2})-(\d{1,2})", re.IGNORECASE)
 _NC_PROPS_RE = re.compile(r"^[A-Za-z0-9_.,=+\-/ ]+$")
 _SANITIZATION_REGEX = re.compile(
@@ -185,9 +183,7 @@ class CfLintConfig:
 
     def __post_init__(self) -> None:
         if self.max_coord_read_elements < 1:
-            raise ValueError(
-                f"max_coord_read_elements must be >= 1, got {self.max_coord_read_elements}"
-            )
+            raise ValueError(f"max_coord_read_elements must be >= 1, got {self.max_coord_read_elements}")
         if len(self.min_archival_cf_version) != 2 or len(self.max_cf_version) != 2:
             raise ValueError("CF version bounds must be 2-tuples (major, minor)")
         if self.min_archival_cf_version > self.max_cf_version:
@@ -215,39 +211,26 @@ class CfLintConfig:
             )
         else:
             cm_units = tuple(
-                (str(k), _normalize_str_tuple(v, f"cell_measures_units[{k!r}]"))
-                for k, v in cm_units_raw
+                (str(k), _normalize_str_tuple(v, f"cell_measures_units[{k!r}]")) for k, v in cm_units_raw
             )
         return cls(
             cf_version=mapping.get("cf_version", defaults.cf_version),
             min_archival_cf_version=(int(min_v[0]), int(min_v[1])),
             max_cf_version=(int(max_v[0]), int(max_v[1])),
             strict=bool(mapping.get("strict", defaults.strict)),
-            check_coord_monotonic=bool(
-                mapping.get("check_coord_monotonic", defaults.check_coord_monotonic)
-            ),
-            check_bounds_values=bool(
-                mapping.get("check_bounds_values", defaults.check_bounds_values)
-            ),
+            check_coord_monotonic=bool(mapping.get("check_coord_monotonic", defaults.check_coord_monotonic)),
+            check_bounds_values=bool(mapping.get("check_bounds_values", defaults.check_bounds_values)),
             check_recommended_metadata=bool(
                 mapping.get("check_recommended_metadata", defaults.check_recommended_metadata)
             ),
-            check_standard_names=bool(
-                mapping.get("check_standard_names", defaults.check_standard_names)
-            ),
-            standard_name_table_xml=mapping.get(
-                "standard_name_table_xml", defaults.standard_name_table_xml
-            ),
+            check_standard_names=bool(mapping.get("check_standard_names", defaults.check_standard_names)),
+            standard_name_table_xml=mapping.get("standard_name_table_xml", defaults.standard_name_table_xml),
             require_variable_description=bool(
                 mapping.get("require_variable_description", defaults.require_variable_description)
             ),
-            require_coord_no_fill=bool(
-                mapping.get("require_coord_no_fill", defaults.require_coord_no_fill)
-            ),
+            require_coord_no_fill=bool(mapping.get("require_coord_no_fill", defaults.require_coord_no_fill)),
             require_explicit_time_calendar=bool(
-                mapping.get(
-                    "require_explicit_time_calendar", defaults.require_explicit_time_calendar
-                )
+                mapping.get("require_explicit_time_calendar", defaults.require_explicit_time_calendar)
             ),
             allowed_axis_values=_normalize_str_tuple(
                 mapping.get("allowed_axis_values", defaults.allowed_axis_values),
@@ -317,9 +300,7 @@ class ArchivalValidationConfig:
         return cls(
             verify_decompress=bool(mapping.get("verify_decompress", defaults.verify_decompress)),
             max_chunk_bytes=int(max_cb) if max_cb is not None else None,
-            check_hdf5_structure=bool(
-                mapping.get("check_hdf5_structure", defaults.check_hdf5_structure)
-            ),
+            check_hdf5_structure=bool(mapping.get("check_hdf5_structure", defaults.check_hdf5_structure)),
             require_nc_properties_clean=bool(
                 mapping.get("require_nc_properties_clean", defaults.require_nc_properties_clean)
             ),
@@ -403,9 +384,7 @@ def _diagnostics_to_sarif(
     ]
     results = []
     for diag in diagnostics:
-        text = (
-            f"{diag.message} Suggestion: {diag.suggestion}" if diag.suggestion else diag.message
-        )
+        text = f"{diag.message} Suggestion: {diag.suggestion}" if diag.suggestion else diag.message
         loc_entry: dict[str, Any] = {
             "logicalLocations": [
                 {
@@ -1375,9 +1354,7 @@ def _check_bounds_enclosure(
                     cf_min_version="1.8",
                     severity="error",
                     location=_make_location(file_label, group_path, vname, b_attr),
-                    message=(
-                        f"coordinate '{vname}'[{idx}]={c} lies outside {b_attr} [{lo}, {hi}]"
-                    ),
+                    message=(f"coordinate '{vname}'[{idx}]={c} lies outside {b_attr} [{lo}, {hi}]"),
                 )
             )
             return
@@ -1463,9 +1440,7 @@ def _run_python_cf_archival_rules(
             vdtype = vinfo["dtype"]
             is_coord = len(vdims) == 1 and vname in dim_names
 
-            _check_axis_and_positive_semantics(
-                file_label, gpath, vname, vdims, vattrs, cfg, diags
-            )
+            _check_axis_and_positive_semantics(file_label, gpath, vname, vdims, vattrs, cfg, diags)
             axis_role = _infer_axis_role(vname, vdims, vattrs)
             if axis_role == "T" or (
                 _attr_str(vattrs, "units")
@@ -1686,9 +1661,7 @@ def _inspect_hdf5_archival_hygiene(
                 cf_min_version="1.8",
                 severity="error",
                 location=_make_location(file_label, "/", None, None),
-                message=(
-                    f"HDF5 superblock eof_address ({sb_info[1]}) != physical size ({physical_size})"
-                ),
+                message=(f"HDF5 superblock eof_address ({sb_info[1]}) != physical size ({physical_size})"),
                 source="structural",
             )
         )
@@ -1752,9 +1725,7 @@ def _verify_h5py_dimension_scales(
                     cf_min_version="1.8",
                     severity="error",
                     location=_make_location(file_label, "/", name, "DIMENSION_LIST"),
-                    message=(
-                        f"DIMENSION_LIST length ({len(dim_list)}) != dataset rank ({obj.ndim})"
-                    ),
+                    message=(f"DIMENSION_LIST length ({len(dim_list)}) != dataset rank ({obj.ndim})"),
                     source="structural",
                 )
             )
@@ -1769,9 +1740,7 @@ def _verify_h5py_dimension_scales(
                             cf_min_version="1.8",
                             severity="error",
                             location=_make_location(file_label, "/", name, "DIMENSION_LIST"),
-                            message=(
-                                f"null HDF5 object reference in DIMENSION_LIST on axis {axis_idx}"
-                            ),
+                            message=(f"null HDF5 object reference in DIMENSION_LIST on axis {axis_idx}"),
                             source="structural",
                         )
                     )
@@ -1786,9 +1755,7 @@ def _verify_h5py_dimension_scales(
                             cf_min_version="1.8",
                             severity="error",
                             location=_make_location(file_label, "/", name, "DIMENSION_LIST"),
-                            message=(
-                                f"unresolvable DIMENSION_LIST reference on axis {axis_idx}: {exc}"
-                            ),
+                            message=(f"unresolvable DIMENSION_LIST reference on axis {axis_idx}: {exc}"),
                             source="structural",
                         )
                     )
@@ -1801,9 +1768,7 @@ def _verify_h5py_dimension_scales(
                             cf_min_version="1.8",
                             severity="error",
                             location=_make_location(file_label, "/", name, "DIMENSION_LIST"),
-                            message=(
-                                f"broken DIMENSION_LIST <-> REFERENCE_LIST link on axis {axis_idx}"
-                            ),
+                            message=(f"broken DIMENSION_LIST <-> REFERENCE_LIST link on axis {axis_idx}"),
                             source="structural",
                         )
                     )
@@ -1928,9 +1893,7 @@ def validate_archival(
     struct_errors = any(d.severity == "error" for d in extra_diags)
     struct_warnings = any(d.severity == "warning" for d in extra_diags)
     structural["ok"] = (
-        integrity_exit == 0
-        and not struct_errors
-        and (not cfg.lint.strict or not struct_warnings)
+        integrity_exit == 0 and not struct_errors and (not cfg.lint.strict or not struct_warnings)
     )
     cf_ok = cf_report.exit_code(cfg.lint.strict) == 0
     valid = bool(structural["ok"] and cf_ok)

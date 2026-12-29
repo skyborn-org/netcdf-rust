@@ -49,9 +49,7 @@ def test_shared_chunk_cache_lazy_imports() -> None:
         "bad = [m for m in ('numpy', 'xarray', 'dask', 'cupy', 'kvikio') if m in sys.modules]\n"
         "assert not bad, bad\n"
     )
-    res = subprocess.run(
-        [sys.executable, "-B", "-c", code], capture_output=True, text=True, check=False
-    )
+    res = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
 
 

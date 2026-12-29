@@ -406,8 +406,7 @@ def _require_pyiceberg() -> Any:
         import pyiceberg  # type: ignore[import-not-found,unused-ignore]
     except ImportError as exc:
         raise ImportError(
-            "pyiceberg is required for Iceberg catalog export; "
-            "install with `pip install pyiceberg pyarrow`"
+            "pyiceberg is required for Iceberg catalog export; install with `pip install pyiceberg pyarrow`"
         ) from exc
     return pyiceberg
 
@@ -764,9 +763,7 @@ class NetcdfCatalog:
             skip_unchanged=(None if attrs_changed else existing),
             max_archive_bytes=max_archive_bytes,
         )
-        covers_all_existing = all(
-            any(_path_under_root(p, r) for r in root_list) for p in existing
-        )
+        covers_all_existing = all(any(_path_under_root(p, r) for r in root_list) for p in existing)
         update_attr_meta = (not attrs_changed) or (covers_all_existing and not scan["errors"])
         removed = 0
         with self._conn:
@@ -775,8 +772,7 @@ class NetcdfCatalog:
                 stale = [
                     p
                     for p in existing
-                    if p not in seen
-                    and (not scoped_prune or any(_path_under_root(p, r) for r in root_list))
+                    if p not in seen and (not scoped_prune or any(_path_under_root(p, r) for r in root_list))
                 ]
                 if stale:
                     self._conn.executemany("DELETE FROM files WHERE path = ?", [(p,) for p in stale])
@@ -814,9 +810,7 @@ class NetcdfCatalog:
         if variables is not None:
             var_list = [variables] if isinstance(variables, str) else list(variables)
             for vname in var_list:
-                clauses.append(
-                    "EXISTS (SELECT 1 FROM variables v WHERE v.file_id = f.id AND v.name = ?)"
-                )
+                clauses.append("EXISTS (SELECT 1 FROM variables v WHERE v.file_id = f.id AND v.name = ?)")
                 sql_params.append(vname)
         if standard_name is not None:
             clauses.append(
@@ -954,9 +948,7 @@ class NetcdfCatalog:
         fmt_rows = self._conn.execute(
             "SELECT format, COUNT(*) FROM files GROUP BY format ORDER BY format"
         ).fetchall()
-        var_rows = self._conn.execute(
-            "SELECT DISTINCT name FROM variables ORDER BY name"
-        ).fetchall()
+        var_rows = self._conn.execute("SELECT DISTINCT name FROM variables ORDER BY name").fetchall()
         attr_rows = self._conn.execute(
             "SELECT key, COUNT(DISTINCT value) FROM attrs GROUP BY key ORDER BY key"
         ).fetchall()
@@ -997,7 +989,9 @@ class NetcdfCatalog:
 
         return open_mfdataset(matched_paths, **open_mfdataset_kwargs)
 
-    def _resolve_record(self, record_or_path: Mapping[str, Any] | str | os.PathLike[str]) -> Mapping[str, Any]:
+    def _resolve_record(
+        self, record_or_path: Mapping[str, Any] | str | os.PathLike[str]
+    ) -> Mapping[str, Any]:
         if isinstance(record_or_path, Mapping):
             return record_or_path
         target = os.fspath(record_or_path)
@@ -1209,9 +1203,7 @@ class NetcdfCatalog:
         ]
 
         formats = sorted({str(r["format"]) for r in records if r.get("format")})
-        variables = sorted(
-            {str(v["name"]) for r in records for v in (r.get("variables") or ())}
-        )
+        variables = sorted({str(v["name"]) for r in records for v in (r.get("variables") or ())})
         std_names = sorted(
             {
                 str(v["standard_name"])

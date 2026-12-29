@@ -147,7 +147,7 @@ def test_xarray_open_mfdataset_oracle_parity(tmp_path: pathlib.Path) -> None:
             x = nc.createVariable("x", "f8", ("x",))
             x[:] = np.arange(4, dtype=np.float64)
             v = nc.createVariable("temp", "f4", ("time", "x"))
-            v[:] = (np.arange(8, dtype=np.float32).reshape(2, 4) + i * 10.0)
+            v[:] = np.arange(8, dtype=np.float32).reshape(2, 4) + i * 10.0
 
     for combine_mode, extra in [
         ("by_coords", {}),
@@ -636,6 +636,3 @@ def test_mfdataset_and_open_mfdatatree_close_releases_store_handles(
     with pytest.raises(ValueError, match="concat_dim"):
         ncr.open_mfdatatree(files, combine="nested", concat_dim="missing_dim")
     assert opened_stores[-1].open_file_count == 0
-
-
-

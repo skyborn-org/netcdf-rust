@@ -576,7 +576,9 @@ def test_pickle_nczarr_archive_and_fsspec_lazy_reopen(tmp_path: pathlib.Path) ->
         full_key = tuple(slice(None) for _ in expected.shape)
 
         for spec in (gz_path, f"{tar_path}::inner/sample.nc"):
-            with xr.open_dataset(spec, engine="netcdfrust", mask_and_scale=False, decode_times=False) as arc_ds:
+            with xr.open_dataset(
+                spec, engine="netcdfrust", mask_and_scale=False, decode_times=False
+            ) as arc_ds:
                 arc_arr = _unwrap_backend_array(arc_ds[vname].variable)
                 arc_restored = pickle.loads(pickle.dumps(arc_arr))
                 assert arc_restored.datastore._pinned_handle is None

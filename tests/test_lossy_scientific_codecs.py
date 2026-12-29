@@ -118,10 +118,7 @@ def test_sz3_modes_roundtrip_all_ranks_and_dtypes(shape, dtype, chunks):
     )
     with ncr.open(raw_rel) as ds:
         got_rel = ds["v"][:]
-    assert (
-        float(np.max(np.abs(got_rel.astype(np.float64) - arr.astype(np.float64))))
-        <= rel_eb * data_range
-    )
+    assert float(np.max(np.abs(got_rel.astype(np.float64) - arr.astype(np.float64)))) <= rel_eb * data_range
 
     raw_and = ncr.to_bytes(
         ds_in,
@@ -223,7 +220,13 @@ def test_zfp_and_sz3_compress_smooth_fields_and_reject_invalid_options():
         {"compression": "zfp:mode=rate,rate=8", "zfp_rate": 8.0, "chunksizes": (8,)},
         {"compression": "zfp", "zfp_mode": "reversible", "zfp_tolerance": 1e-3, "chunksizes": (8,)},
         {"compression": "zfp", "zfp_mode": "reversible", "complevel": 16, "chunksizes": (8,)},
-        {"compression": "zfp", "zfp_mode": "accuracy", "zfp_tolerance": 1e-3, "complevel": 16, "chunksizes": (8,)},
+        {
+            "compression": "zfp",
+            "zfp_mode": "accuracy",
+            "zfp_tolerance": 1e-3,
+            "complevel": 16,
+            "chunksizes": (8,),
+        },
         {"compression": "zfp", "zfp_tolerance": 1.0, "zfp_accuracy": True, "chunksizes": (8,)},
         {"compression": "zfp", "zfp_reversible": False, "zfp_mode": "reversible", "chunksizes": (8,)},
         {"compression": "sz3", "complevel": 4, "chunksizes": (8,)},

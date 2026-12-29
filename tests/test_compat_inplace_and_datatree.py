@@ -141,16 +141,16 @@ def test_inplace_renames_dimension_variable_group_and_validation(tmp_path: pathl
     after_bytes = path.read_bytes()
     np.testing.assert_array_equal(before_manifest["offsets"], after_manifest["offsets"])
     for off, length in zip(before_manifest["offsets"], before_manifest["lengths"], strict=True):
-        assert before_bytes[int(off) : int(off) + int(length)] == after_bytes[int(off) : int(off) + int(length)]
+        assert (
+            before_bytes[int(off) : int(off) + int(length)] == after_bytes[int(off) : int(off) + int(length)]
+        )
 
     with compat.Dataset(path, "r") as check_rs:
         assert "zeta" in check_rs.dimensions and check_rs.dimensions["zeta"].size == 3
         assert "z" not in check_rs.dimensions
         assert "z_coord_orig" in check_rs.variables
         assert check_rs.variables["z_coord_orig"].dimensions == ("zeta",)
-        np.testing.assert_array_equal(
-            check_rs.variables["z_coord_orig"][:], np.array([0.0, 1.0, 2.0])
-        )
+        np.testing.assert_array_equal(check_rs.variables["z_coord_orig"][:], np.array([0.0, 1.0, 2.0]))
 
     with netCDF4.Dataset(path, "r") as check:
         assert "temperature_2m_long" in check.variables
@@ -489,7 +489,17 @@ def test_datatree_to_netcdf_nested_shared_dims_encoding_and_modes(tmp_path: path
     )
     obs_ds = xr.Dataset(
         data_vars={
-            "temp": (("time", "x"), np.array([[280.0, np.nan, 282.0, 283.0], [284.0, 285.0, 286.0, 287.0], [288.0, 289.0, 290.0, 291.0]], dtype=np.float64)),
+            "temp": (
+                ("time", "x"),
+                np.array(
+                    [
+                        [280.0, np.nan, 282.0, 283.0],
+                        [284.0, 285.0, 286.0, 287.0],
+                        [288.0, 289.0, 290.0, 291.0],
+                    ],
+                    dtype=np.float64,
+                ),
+            ),
             "label": ("x", np.array(["a", "bb", "ccc", ""], dtype="U3")),
         },
         attrs={"sensor": "radiometer"},
@@ -568,7 +578,9 @@ def test_datatree_to_netcdf_nested_shared_dims_encoding_and_modes(tmp_path: path
     if h5netcdf is not None:
         try:
             with xr.open_datatree(out_path, engine="h5netcdf") as ref_h5:
-                np.testing.assert_allclose(ref_h5["obs"]["temp"].values, obs_ds["temp"].values, equal_nan=True)
+                np.testing.assert_allclose(
+                    ref_h5["obs"]["temp"].values, obs_ds["temp"].values, equal_nan=True
+                )
                 np.testing.assert_array_equal(ref_h5["obs/sub"]["val"].values, sub_ds["val"].values)
         except (OSError, RuntimeError, ValueError):
             pass
@@ -709,7 +721,9 @@ def test_inplace_quantize_reopen_sync_and_ncattrs(tmp_path: pathlib.Path) -> Non
         ds.sync()
         ds.variables["q_bg"][2, :] = raw1
         ds.variables["q_br"][:] = raw1
-        ds.groups["nested"].variables["q_gbr"][:] = np.array([1.234567890123, 9.876543210987], dtype=np.float64)
+        ds.groups["nested"].variables["q_gbr"][:] = np.array(
+            [1.234567890123, 9.876543210987], dtype=np.float64
+        )
 
         v_new = ds.createVariable("v_lsd", "f4", ("x",), chunksizes=(3,), least_significant_digit=2)
         assert "_QuantizeBitGroomNumberOfSignificantDigits" in v_new.ncattrs()
@@ -717,7 +731,12 @@ def test_inplace_quantize_reopen_sync_and_ncattrs(tmp_path: pathlib.Path) -> Non
         v_new[:] = raw1
 
         v_gbr = ds.createVariable(
-            "v_gbr_new", "f4", ("x",), chunksizes=(3,), significant_digits=2, quantize_mode="granular_bitround"
+            "v_gbr_new",
+            "f4",
+            ("x",),
+            chunksizes=(3,),
+            significant_digits=2,
+            quantize_mode="granular_bitround",
         )
         assert "_QuantizeGranularBitRoundNumberOfSignificantDigits" in v_gbr.ncattrs()
         v_gbr[:] = raw1

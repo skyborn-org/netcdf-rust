@@ -124,9 +124,7 @@ def test_compare_api_and_cli_classic(tmp_path: Path, capsys: pytest.CaptureFixtu
     assert payload["variable_diffs"][0]["n_differing"] == 1
     assert payload["variable_diffs"][0]["worst_index"] == [1]
 
-    rc_cmp = cli_main(
-        ["compare", str(left), str(right), "--ignore-attr", "history", "-t", "1e-2", "-q"]
-    )
+    rc_cmp = cli_main(["compare", str(left), str(right), "--ignore-attr", "history", "-t", "1e-2", "-q"])
     assert rc_cmp == 0
     assert "IDENTICAL" in capsys.readouterr().out
 
@@ -192,9 +190,7 @@ def test_cf_lint_api_and_cli_sarif(tmp_path: Path, capsys: pytest.CaptureFixture
             ),
         ],
     )
-    rc = cli_main(
-        ["cf-check", str(broken), "--format", "sarif", "--check-coord-monotonic"]
-    )
+    rc = cli_main(["cf-check", str(broken), "--format", "sarif", "--check-coord-monotonic"])
     assert rc == 1
     sarif = _strict_json_loads(capsys.readouterr().out)
     assert sarif["version"] == "2.1.0"

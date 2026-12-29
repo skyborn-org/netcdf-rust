@@ -46,20 +46,21 @@ def _build_dap4_response_f32_le(
 ) -> bytes:
     group_name, var_name = path_var.rsplit("/", 1) if "/" in path_var else ("", path_var)
     dims_xml = "".join(
-        f'<Dim size="{size}"/>' if name is None else f'<Dim name="{name}"/>'
-        for name, size in dims
+        f'<Dim size="{size}"/>' if name is None else f'<Dim name="{name}"/>' for name, size in dims
     )
     shared_dims = "".join(
-        f'<Dimension name="{name}" size="{size}"/>'
-        for name, size in dims
-        if name is not None
+        f'<Dimension name="{name}" size="{size}"/>' for name, size in dims if name is not None
     )
     attr_xml = "".join(
         f'<Attribute name="{k}" type="String"><Value>{v}</Value></Attribute>'
         for k, v in (attrs or {}).items()
     )
     var_xml = f'<Float32 name="{var_name}">{dims_xml}{attr_xml}</Float32>'
-    body = f'<Group name="{group_name}">{shared_dims}{var_xml}</Group>' if group_name else f"{shared_dims}{var_xml}"
+    body = (
+        f'<Group name="{group_name}">{shared_dims}{var_xml}</Group>'
+        if group_name
+        else f"{shared_dims}{var_xml}"
+    )
     dmr = f'<Dataset name="sub" dapVersion="4.0" dmrVersion="1.0">{body}</Dataset>\r\n\r\n'.encode()
     payload = np.ascontiguousarray(arr, dtype="<f4").tobytes()
     payload_with_crc = payload + struct.pack("<I", _crc32_dap4(payload))
@@ -167,7 +168,13 @@ class _MockDapAndZarrServer:
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
-            def _send(self, status: int, body: bytes, ctype: str = "application/octet-stream", extra: dict[str, str] | None = None) -> None:
+            def _send(
+                self,
+                status: int,
+                body: bytes,
+                ctype: str = "application/octet-stream",
+                extra: dict[str, str] | None = None,
+            ) -> None:
                 self.send_response(status)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(body)))
@@ -251,10 +258,10 @@ class _MockDapAndZarrServer:
                 if path.endswith(".das"):
                     das = (
                         b"Attributes {\n"
-                        b"  NC_GLOBAL { String title \"mock-dap2\"; }\n"
-                        b"  temp { String units \"degC\"; Float32 _FillValue -9999.0; }\n"
-                        b"  y { String units \"m\"; }\n"
-                        b"  x { String units \"m\"; }\n"
+                        b'  NC_GLOBAL { String title "mock-dap2"; }\n'
+                        b'  temp { String units "degC"; Float32 _FillValue -9999.0; }\n'
+                        b'  y { String units "m"; }\n'
+                        b'  x { String units "m"; }\n'
                         b"}\n"
                     )
                     parent._record(self.command, self.path, len(das), range_hdr)
@@ -343,10 +350,18 @@ class _MockDapAndZarrServer:
                             sub,
                         )
                     elif target_var == "y":
-                        sub = y_coord if not spec else np.asarray(y_coord[_parse_dap_slice_spec(spec, (rows,))[0]], dtype="<f4")
+                        sub = (
+                            y_coord
+                            if not spec
+                            else np.asarray(y_coord[_parse_dap_slice_spec(spec, (rows,))[0]], dtype="<f4")
+                        )
                         body = _build_dap4_response_f32_le("y", [(None, int(sub.size))], sub)
                     elif target_var == "x":
-                        sub = x_coord if not spec else np.asarray(x_coord[_parse_dap_slice_spec(spec, (cols,))[0]], dtype="<f4")
+                        sub = (
+                            x_coord
+                            if not spec
+                            else np.asarray(x_coord[_parse_dap_slice_spec(spec, (cols,))[0]], dtype="<f4")
+                        )
                         body = _build_dap4_response_f32_le("x", [(None, int(sub.size))], sub)
                     elif target_var == "label":
                         labels = [f"row-{i}" for i in range(rows)]
@@ -514,7 +529,9 @@ def test_local_directory_and_zip_stores_python_xarray_and_cli(
             assert ds.variables["temp"].attrs["units"] == "degC"
             assert ds.variables["temp"].attrs["_FillValue"] == pytest.approx(-999.0)
             np.testing.assert_array_equal(ds.variables["temp"][:], expected["temp"])
-            np.testing.assert_array_equal(ds.variables["temp"][1:7:2, 2:10:3], expected["temp"][1:7:2, 2:10:3])
+            np.testing.assert_array_equal(
+                ds.variables["temp"][1:7:2, 2:10:3], expected["temp"][1:7:2, 2:10:3]
+            )
             np.testing.assert_array_equal(ds.variables["temp"][::-1, ::-2], expected["temp"][::-1, ::-2])
             np.testing.assert_array_equal(ds.variables["mask"][:], expected["mask"])
             assert ds.variables["mask"].dtype == np.bool_
@@ -704,7 +721,9 @@ def test_dap2_and_dap4_constraint_pushdown_python_xarray_and_cli(
         dap4_sub_nc = tmp_path / "dap4_subset.nc"
         srv.clear_log()
         assert (
-            cli_main(["subset", dap4_url, "-o", str(dap4_sub_nc), "-v", "temp", "-d", "y,0,6,2", "-d", "x,2,9,2"])
+            cli_main(
+                ["subset", dap4_url, "-o", str(dap4_sub_nc), "-v", "temp", "-d", "y,0,6,2", "-d", "x,2,9,2"]
+            )
             == 0
         )
         _ = capsys.readouterr()

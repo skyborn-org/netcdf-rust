@@ -154,7 +154,9 @@ def test_descriptor_cap_and_amortized_cache_across_520_files(tmp_path: pathlib.P
         assert store.total_chunk_cache_bytes <= 4 * 1024 * 1024
 
         arr = np.asarray(
-            store.read_concat_slice("t2m", 0, [1] * n_files, [("s", 0, n_files, 1), ("s", None, None, 1), ("s", None, None, 1)])
+            store.read_concat_slice(
+                "t2m", 0, [1] * n_files, [("s", 0, n_files, 1), ("s", None, None, 1), ("s", None, None, 1)]
+            )
         )
         assert arr.shape == (n_files, 2, 3)
         assert arr[0, 0, 0] == 1.0

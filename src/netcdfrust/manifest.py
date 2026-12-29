@@ -73,9 +73,7 @@ def chunk_manifest(
     )
     result: dict[str, dict[str, dict[str, Any]]] = {}
     for file_path, per_var in raw:
-        result[file_path] = {
-            name: _to_structured_chunks(manifest) for name, manifest in per_var.items()
-        }
+        result[file_path] = {name: _to_structured_chunks(manifest) for name, manifest in per_var.items()}
     if is_single:
         return result[paths[0]] if paths else {}
     return result
@@ -133,17 +131,13 @@ def _extract_all_attrs_from_handle(
         norm_group = "" if not group_path else group_path.strip("/")
         prefix = "" if not norm_group else f"{norm_group}/"
         group_attrs[norm_group] = {
-            str(k): val
-            for k, raw in raw_group.items()
-            if (val := _json_safe_attr_value(raw)) is not None
+            str(k): val for k, raw in raw_group.items() if (val := _json_safe_attr_value(raw)) is not None
         }
         for entry in vars_meta:
             vname = f"{prefix}{entry[0]}"
             vraw = entry[4]
             var_attrs[vname] = {
-                str(k): val
-                for k, raw in vraw.items()
-                if (val := _json_safe_attr_value(raw)) is not None
+                str(k): val for k, raw in vraw.items() if (val := _json_safe_attr_value(raw)) is not None
             }
         for child_name in children or ():
             child_path = f"{prefix}{str(child_name).strip('/')}"
@@ -288,9 +282,7 @@ def to_kerchunk_refs(
             inline_data = m.get("inline_data")
             if inline_data is not None:
                 coord_key = "0" if not shape else ".".join("0" for _ in shape)
-                refs[f"{var_key}/{coord_key}"] = (
-                    "base64:" + base64.b64encode(inline_data).decode("ascii")
-                )
+                refs[f"{var_key}/{coord_key}"] = "base64:" + base64.b64encode(inline_data).decode("ascii")
                 continue
 
             coords = m["chunk_coords"]

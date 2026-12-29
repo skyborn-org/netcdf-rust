@@ -158,8 +158,18 @@ def test_group_metadata_schema_v2_and_xarray_encoding_parity(tmp_path: pathlib.P
                     if key in nc_enc:
                         assert rs_enc.get(key) == nc_enc[key], f"{fname}/{vname}/{key}: {rs_enc} != {nc_enc}"
                 if fmt == "NETCDF3_CLASSIC":
-                    for hdf_key in ("zlib", "shuffle", "fletcher32", "complevel", "contiguous", "chunksizes", "endian"):
-                        assert hdf_key not in rs_enc, f"{fname}/{vname} unexpectedly emitted {hdf_key}: {rs_enc}"
+                    for hdf_key in (
+                        "zlib",
+                        "shuffle",
+                        "fletcher32",
+                        "complevel",
+                        "contiguous",
+                        "chunksizes",
+                        "endian",
+                    ):
+                        assert hdf_key not in rs_enc, (
+                            f"{fname}/{vname} unexpectedly emitted {hdf_key}: {rs_enc}"
+                        )
             out_path = tmp_path / f"roundtrip_{fname}"
             ds_rs.to_netcdf(out_path, engine="netcdf4")
 
@@ -544,7 +554,9 @@ def test_compat_edge_validation_and_atomic_writes(
         netCDF4.Dataset(s1_path, "r") as ds_nc,
     ):
         assert ds_nc["flag"].getncattr("_FillValue") == b" "
-        np.testing.assert_array_equal(ds_rs["flag"]._read_raw(slice(None)), np.array([b"a", b" ", b"z"], dtype="S1"))
+        np.testing.assert_array_equal(
+            ds_rs["flag"]._read_raw(slice(None)), np.array([b"a", b" ", b"z"], dtype="S1")
+        )
 
     # 10. date2index rejects NaN time values and num2date raises ValueError when cftime is disabled
     nan_path = tmp_path / "nan_time.nc"
@@ -561,7 +573,9 @@ def test_compat_edge_validation_and_atomic_writes(
                 ds["time"],
             )
     with pytest.raises(ValueError, match="Python datetime"):
-        netcdfrust.num2date([0.0], "days since 2020-01-01", calendar="360_day", only_use_cftime_datetimes=False)
+        netcdfrust.num2date(
+            [0.0], "days since 2020-01-01", calendar="360_day", only_use_cftime_datetimes=False
+        )
 
     monkeypatch.setattr(compat_mod, "Nc4Editor", _BoomEditor)
     with pytest.raises(ZeroDivisionError, match="original"):

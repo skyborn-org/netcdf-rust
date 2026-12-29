@@ -127,9 +127,7 @@ def test_group_metadata_compat_and_variable_attrs_parity(tmp_path: Path) -> None
     handle = NcFileHandle.open(str(nc_path))
     for grp in (None, "sub"):
         dims_c, vars_c, gattrs_c, children_c = handle.group_metadata_compat(group_path=grp)
-        dims_2, vars_2, gattrs_2, children_2 = handle.group_metadata(
-            group_path=grp, schema_version=2
-        )
+        dims_2, vars_2, gattrs_2, children_2 = handle.group_metadata(group_path=grp, schema_version=2)
         assert dims_c == dims_2
         assert gattrs_c == gattrs_2
         assert children_c == children_2

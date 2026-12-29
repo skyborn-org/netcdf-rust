@@ -14,9 +14,7 @@ import netcdfrust
 from netcdfrust._netcdfrust_rs import NcFileHandle
 
 _FIXTURE_NC4 = Path(__file__).resolve().parent.parent / "testdata" / "netcdf4" / "nc4_basic.nc"
-_FIXTURE_CLASSIC = (
-    Path(__file__).resolve().parent.parent / "testdata" / "pnetcdf" / "pnetcdf_cdf1_fixed.nc"
-)
+_FIXTURE_CLASSIC = Path(__file__).resolve().parent.parent / "testdata" / "pnetcdf" / "pnetcdf_cdf1_fixed.nc"
 
 
 @pytest.mark.parametrize("fixture", [_FIXTURE_NC4, _FIXTURE_CLASSIC])

@@ -49,11 +49,7 @@ from netcdfrust.xarray_plugin import NetcdfRustDataStore, clear_file_cache
 
 
 def _write_simple_file(path: Path, values: np.ndarray | None = None, *, time_len: int = 2) -> Path:
-    data = (
-        values
-        if values is not None
-        else np.arange(time_len * 4, dtype="<f4").reshape(time_len, 4)
-    )
+    data = values if values is not None else np.arange(time_len * 4, dtype="<f4").reshape(time_len, 4)
     with compat.Dataset(path, "w") as ds:
         ds.createDimension("time", data.shape[0])
         ds.createDimension("x", data.shape[1])
@@ -171,12 +167,8 @@ class _SimpleDap2Server:
 
     def __enter__(self) -> _SimpleDap2Server:
         n = self.n
-        dds = (
-            "Dataset {\n"
-            f"  Float32 temp[x = {n}];\n"
-            "} simple;\n"
-        ).encode()
-        das = b"Attributes {\n  temp {\n    String units \"K\";\n  }\n}\n"
+        dds = (f"Dataset {{\n  Float32 temp[x = {n}];\n}} simple;\n").encode()
+        das = b'Attributes {\n  temp {\n    String units "K";\n  }\n}\n'
         arr = np.arange(n, dtype=">f4").tobytes()
         dods = dds + b"Data:\n" + np.array([n, n], dtype=">u4").tobytes() + arr
 

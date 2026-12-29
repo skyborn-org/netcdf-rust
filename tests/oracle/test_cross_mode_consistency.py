@@ -63,8 +63,7 @@ def test_storage_and_thread_modes_match_netcdf4_and_h5netcdf(
     num_threads: int,
 ) -> None:
     has_h5netcdf = (
-        importlib.util.find_spec("h5netcdf") is not None
-        and importlib.util.find_spec("h5py") is not None
+        importlib.util.find_spec("h5netcdf") is not None and importlib.util.find_spec("h5py") is not None
     )
     nc4 = tmp_path / "fixture.nc"
     _write_nc4_fixture(nc4)
@@ -80,7 +79,9 @@ def test_storage_and_thread_modes_match_netcdf4_and_h5netcdf(
         assert dict(got.sizes) == dict(ref_nc4.sizes)
         for name in ("time", "lat", "lon", "temp"):
             if ref_nc4[name].dtype.kind in {"f", "i", "u"}:
-                np.testing.assert_allclose(got[name].values, ref_nc4[name].values, rtol=0, atol=0, equal_nan=True)
+                np.testing.assert_allclose(
+                    got[name].values, ref_nc4[name].values, rtol=0, atol=0, equal_nan=True
+                )
             else:
                 np.testing.assert_array_equal(got[name].values, ref_nc4[name].values)
 
@@ -93,7 +94,9 @@ def test_storage_and_thread_modes_match_netcdf4_and_h5netcdf(
                 assert dict(got.sizes) == dict(ref_h5.sizes)
                 for name in ("time", "lat", "lon", "temp"):
                     if ref_h5[name].dtype.kind in {"f", "i", "u"}:
-                        np.testing.assert_allclose(got[name].values, ref_h5[name].values, rtol=0, atol=0, equal_nan=True)
+                        np.testing.assert_allclose(
+                            got[name].values, ref_h5[name].values, rtol=0, atol=0, equal_nan=True
+                        )
                     else:
                         np.testing.assert_array_equal(got[name].values, ref_h5[name].values)
                 sub_h5 = ref_h5["temp"].isel(time=slice(1, 7, 2), lat=slice(None, None, -1), lon=slice(2, 8))

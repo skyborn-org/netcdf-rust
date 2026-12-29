@@ -198,7 +198,9 @@ def test_h5py_incremental_writes_resize_and_in_memory_streams(tmp_path: pathlib.
     with h5py.File(path, "a") as fa:
         fa["stream"][1, 1] = np.float32(99.0)
         fa.attrs["updated"] = "yes"
-        fa.create_dataset("extra", data=np.array([7, 8, 9], dtype=np.int32), compression="zstd", compression_opts=3)
+        fa.create_dataset(
+            "extra", data=np.array([7, 8, 9], dtype=np.int32), compression="zstd", compression_opts=3
+        )
         fa["extra"].attrs["note"] = "appended"
 
     expected = np.array(
@@ -314,11 +316,15 @@ def test_h5py_upstream_parity_when_installed(tmp_path: pathlib.Path) -> None:
     with ref_h5py.File(ref_path, "w") as rf:
         rf.attrs["origin"] = "upstream_h5py"
         g = rf.create_group("l1b")
-        d = g.create_dataset("rad", data=arr, chunks=(2, 3), compression="gzip", compression_opts=3, shuffle=True)
+        d = g.create_dataset(
+            "rad", data=arr, chunks=(2, 3), compression="gzip", compression_opts=3, shuffle=True
+        )
         d.attrs["scale"] = np.float64(0.25)
         g.create_dataset("meta", data=recs)
         g.create_dataset("flags", data=np.array([True, False, True, False], dtype=bool))
-        g.create_dataset("names", data=np.array(["a", "b"], dtype=object), dtype=ref_h5py.string_dtype("utf-8"))
+        g.create_dataset(
+            "names", data=np.array(["a", "b"], dtype=object), dtype=ref_h5py.string_dtype("utf-8")
+        )
 
     # Read upstream-authored file (no NetCDF dimension scales!) with compat.h5py.
     with h5py.File(ref_path, "r") as cf, ref_h5py.File(ref_path, "r") as rf:
@@ -506,16 +512,32 @@ def test_h5py_compound_coercion_0d_bounds_unwritten_reads_and_compression_opts(
     # 1. Pre-flush compression / compression_opts parity with post-flush across codecs.
     comp_path = tmp_path / "comp_opts.h5"
     with h5py.File(comp_path, "w") as f:
-        dz = f.create_dataset("z", shape=(4,), dtype="f4", chunks=(2,), compression="zstd", compression_opts=3)
-        db = f.create_dataset("b", shape=(4,), dtype="f4", chunks=(2,), compression="bzip2", compression_opts=5)
+        dz = f.create_dataset(
+            "z", shape=(4,), dtype="f4", chunks=(2,), compression="zstd", compression_opts=3
+        )
+        db = f.create_dataset(
+            "b", shape=(4,), dtype="f4", chunks=(2,), compression="bzip2", compression_opts=5
+        )
         dz_def = f.create_dataset("z_def", shape=(4,), dtype="f4", chunks=(2,), compression="zstd")
         db_def = f.create_dataset("b_def", shape=(4,), dtype="f4", chunks=(2,), compression="bzip2")
         dsz = f.create_dataset("sz", shape=(16,), dtype="f4", chunks=(16,), compression="szip", shuffle=False)
-        dbl = f.create_dataset("bl", shape=(4,), dtype="f4", chunks=(2,), compression="blosc_zstd", compression_opts=4)
-        dbl2 = f.create_dataset("bl2", shape=(4,), dtype="f4", chunks=(2,), compression="blosc2_zstd", compression_opts=2)
+        dbl = f.create_dataset(
+            "bl", shape=(4,), dtype="f4", chunks=(2,), compression="blosc_zstd", compression_opts=4
+        )
+        dbl2 = f.create_dataset(
+            "bl2", shape=(4,), dtype="f4", chunks=(2,), compression="blosc2_zstd", compression_opts=2
+        )
         pre_meta = {
             name: (ds.compression, ds.compression_opts)
-            for name, ds in (("z", dz), ("b", db), ("z_def", dz_def), ("b_def", db_def), ("sz", dsz), ("bl", dbl), ("bl2", dbl2))
+            for name, ds in (
+                ("z", dz),
+                ("b", db),
+                ("z_def", dz_def),
+                ("b_def", db_def),
+                ("sz", dsz),
+                ("bl", dbl),
+                ("bl2", dbl2),
+            )
         }
         assert pre_meta["z"] == ("zstd", 3) and isinstance(pre_meta["z"][1], int)
         assert pre_meta["b"] == ("bzip2", 5) and isinstance(pre_meta["b"][1], int)
@@ -848,9 +870,7 @@ def test_h5py_zero_sized_fixed_dataset_write_and_netcdf_validation(
     h5_path = tmp_path / "zero_fixed.h5"
     with h5py.File(h5_path, "w") as f:
         d = f.create_dataset("empty", shape=(0, 4), dtype=np.float32)
-        d_chunk = f.create_dataset(
-            "empty_chunked", shape=(0, 4), chunks=(2, 4), dtype=np.int32
-        )
+        d_chunk = f.create_dataset("empty_chunked", shape=(0, 4), chunks=(2, 4), dtype=np.int32)
         assert d.shape == (0, 4)
         assert d.maxshape == (0, 4)
         assert d_chunk.shape == (0, 4)
@@ -896,9 +916,4 @@ def test_nc4_editor_resize_coordinate_backed_dimension(tmp_path: pathlib.Path) -
     with netcdfrust.Dataset(nc_path, "r") as ds:
         assert len(ds.dimensions["time"]) == 2
         np.testing.assert_array_equal(ds.variables["time"][:], np.array([0.0, 1.0]))
-        np.testing.assert_array_equal(
-            ds.variables["v"][:], np.array([10.0, 20.0], dtype=np.float32)
-        )
-
-
-
+        np.testing.assert_array_equal(ds.variables["v"][:], np.array([10.0, 20.0], dtype=np.float32))

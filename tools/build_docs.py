@@ -174,9 +174,7 @@ def _render_parser_section(parser: argparse.ArgumentParser, heading_level: int =
                 help_raw = f"{act.help or ''} (choices: {choices_str})".strip()
             else:
                 help_raw = act.help or ""
-            lines.append(
-                f"| {flags} | {_format_option_default(act)} | {_escape_md_cell(help_raw)} |"
-            )
+            lines.append(f"| {flags} | {_format_option_default(act)} | {_escape_md_cell(help_raw)} |")
         lines.append("")
 
     if nested_sub is not None:
@@ -292,9 +290,7 @@ def _generate_guides(docs_root: Path) -> list[tuple[str, str]]:
     for svg_path in (DOCS_DIR / "assets").glob("*.svg"):
         shutil.copy2(svg_path, assets_dst / svg_path.name)
 
-    known_slugs: dict[str, str] = {
-        src_path.name: slug for slug, _title, src_path in GUIDES
-    }
+    known_slugs: dict[str, str] = {src_path.name: slug for slug, _title, src_path in GUIDES}
     known_slugs["ARCHITECTURE.md"] = "crates-architecture"
     known_slugs["writer_maturity_matrix.md"] = "writer-maturity-matrix"
 

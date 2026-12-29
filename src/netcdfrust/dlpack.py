@@ -29,9 +29,7 @@ MemoryOrder = Literal["C", "F"]
 K_DL_CPU = 1
 K_DL_CUDA = 2
 
-_DLPACK_NUMERIC_DTYPES = frozenset(
-    {"i1", "u1", "S1", "i2", "u2", "i4", "u4", "i8", "u8", "f4", "f8"}
-)
+_DLPACK_NUMERIC_DTYPES = frozenset({"i1", "u1", "S1", "i2", "u2", "i4", "u4", "i8", "u8", "f4", "f8"})
 _DTYPE_STRUCT_FMT: dict[str, str] = {
     "i1": "b",
     "u1": "B",
@@ -329,8 +327,7 @@ def register_gpu_decompression_backend(backend: GpuDecompressionBackend) -> None
     """Register a process-level optional GPU decompression backend hook."""
     if not isinstance(backend, GpuDecompressionBackend):
         raise TypeError(
-            "backend must implement GpuDecompressionBackend "
-            "(supports_filters and dma_and_decompress_chunks)"
+            "backend must implement GpuDecompressionBackend (supports_filters and dma_and_decompress_chunks)"
         )
     global _REGISTERED_GPU_BACKEND
     with _GPU_BACKEND_LOCK:
@@ -726,14 +723,10 @@ class KvikioNvcompBackend:
     def _strip_zlib_frame_device(cls, cur: Any) -> Any:
         nbytes = int(cur.nbytes)
         if nbytes < 6:
-            raise ValueError(
-                f"HDF5 deflate chunk shorter than 6-byte zlib frame ({nbytes} bytes)"
-            )
+            raise ValueError(f"HDF5 deflate chunk shorter than 6-byte zlib frame ({nbytes} bytes)")
         cmf, flg = cls._read_u8_slice(cur, 0, 2)
         if (cmf & 0x0F) != 8 or (cmf >> 4) > 7 or (((cmf << 8) | flg) % 31) != 0:
-            raise ValueError(
-                f"invalid RFC 1950 zlib header in HDF5 deflate chunk: 0x{cmf:02x}{flg:02x}"
-            )
+            raise ValueError(f"invalid RFC 1950 zlib header in HDF5 deflate chunk: 0x{cmf:02x}{flg:02x}")
         hdr_len = 6 if (flg & 0x20) else 2
         if nbytes < hdr_len + 4:
             raise ValueError(f"HDF5 deflate chunk truncated ({nbytes} bytes)")
@@ -775,9 +768,7 @@ class KvikioNvcompBackend:
                 blocks.append(dec)
             decoded_total += orig_block_size
         if decoded_total != orig_size:
-            raise ValueError(
-                f"HDF5 LZ4 decoded {decoded_total} bytes, expected declared {orig_size}"
-            )
+            raise ValueError(f"HDF5 LZ4 decoded {decoded_total} bytes, expected declared {orig_size}")
         return blocks[0] if len(blocks) == 1 else cupy.concatenate(blocks)
 
     @classmethod
@@ -824,9 +815,7 @@ class KvikioNvcompBackend:
             else:
                 raise UnsupportedFilterError(f"GPU backend does not support HDF5 filter id {fid}")
         if int(cur.nbytes) < uncompressed_bytes:
-            raise ValueError(
-                f"GPU-decoded chunk has {int(cur.nbytes)} bytes, expected {uncompressed_bytes}"
-            )
+            raise ValueError(f"GPU-decoded chunk has {int(cur.nbytes)} bytes, expected {uncompressed_bytes}")
         return cur
 
     def dma_and_decompress_chunks(
@@ -841,9 +830,7 @@ class KvikioNvcompBackend:
         from contextlib import nullcontext
 
         cupy = importlib.import_module("cupy")
-        needs_nvcomp = any(
-            int(f.get("id", -1)) in _GPU_COMPRESSOR_FILTER_IDS for f in raw_batch.filters
-        )
+        needs_nvcomp = any(int(f.get("id", -1)) in _GPU_COMPRESSOR_FILTER_IDS for f in raw_batch.filters)
         nvcomp = self._import_nvcomp() if needs_nvcomp else None
         use_cufile = (
             plan.config.prefer_gpudirect_cufile
@@ -917,9 +904,7 @@ def _check_direct_dma_eligibility(
         return False, "unsupported_dtype"
     filters = manifest.get("filters") or []
     filter_masks = manifest.get("filter_masks")
-    has_active_filter = bool(filters) or (
-        filter_masks is not None and any(int(m) != 0 for m in filter_masks)
-    )
+    has_active_filter = bool(filters) or (filter_masks is not None and any(int(m) != 0 for m in filter_masks))
     if has_active_filter:
         return False, "compressed_or_filtered"
     byte_order = manifest.get("byte_order")
@@ -1054,9 +1039,7 @@ def plan_chunk_dma(
 ) -> ChunkDmaPlan:
     """Build an offset-sorted, gap-coalesced DMA transfer plan from a variable's chunk manifest."""
     eff_cfg = config if config is not None else CudaDeviceStagingConfig()
-    handle, eff_group = _resolve_handle_and_group(
-        source, group, required_attrs=("variable_manifest",)
-    )
+    handle, eff_group = _resolve_handle_and_group(source, group, required_attrs=("variable_manifest",))
     manifest = handle.variable_manifest(var_name, group_path=eff_group)
     source_path = _resolve_source_path(source)
     dataset_shape = tuple(int(d) for d in manifest.get("dataset_shape", ()))
@@ -1192,9 +1175,7 @@ def _execute_cuda_transfer(
         raise TypeError(f"DLPack export does not support NetCDF dtype {plan.dtype!r}")
     is_empty = math.prod(plan.dataset_shape) == 0
 
-    explicit_or_reg_backend = (
-        gpu_backend if gpu_backend is not None else get_gpu_decompression_backend()
-    )
+    explicit_or_reg_backend = gpu_backend if gpu_backend is not None else get_gpu_decompression_backend()
     rt: CudaRuntimeInfo | None = None
     active_backend: GpuDecompressionBackend | None = None
     if cfg.allow_gpu_decompression and plan.layout == "chunked":
@@ -1235,8 +1216,10 @@ def _execute_cuda_transfer(
         )
 
     if not plan.direct_dma_eligible and not is_empty:
-        if cfg.require_direct_dma or not cfg.allow_host_staging_fallback or (
-            plan.ineligible_reason == "compressed_or_filtered" and not cfg.fallback_on_unsupported_codec
+        if (
+            cfg.require_direct_dma
+            or not cfg.allow_host_staging_fallback
+            or (plan.ineligible_reason == "compressed_or_filtered" and not cfg.fallback_on_unsupported_codec)
         ):
             _raise_for_ineligible_direct_dma(plan)
 
@@ -1384,9 +1367,7 @@ def read_tensor(
     gpu_backend: GpuDecompressionBackend | None = None,
 ) -> Any:
     """Read a numeric NetCDF variable into a zero-copy ``DlpackTensor`` or CUDA device tensor."""
-    eff_device, handle, eff_group = _resolve_device_and_handle(
-        source, group, device, staging_config
-    )
+    eff_device, handle, eff_group = _resolve_device_and_handle(source, group, device, staging_config)
     if eff_device == (K_DL_CPU, 0):
         return handle.read_tensor(
             var_name,
@@ -1445,9 +1426,7 @@ def read_dlpack(
     gpu_backend: GpuDecompressionBackend | None = None,
 ) -> Any:
     """Read a numeric NetCDF variable directly into a DLPack ``PyCapsule``."""
-    eff_device, handle, eff_group = _resolve_device_and_handle(
-        source, group, device, staging_config
-    )
+    eff_device, handle, eff_group = _resolve_device_and_handle(source, group, device, staging_config)
     if eff_device == (K_DL_CPU, 0):
         return handle.read_dlpack(
             var_name,

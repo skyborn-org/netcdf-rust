@@ -309,9 +309,7 @@ def _normalize_storage_options(storage_options: Mapping[str, Any] | None) -> dic
     if storage_options is None:
         return None
     if not isinstance(storage_options, Mapping):
-        raise TypeError(
-            f"storage_options must be a mapping or None, got {type(storage_options).__name__!r}"
-        )
+        raise TypeError(f"storage_options must be a mapping or None, got {type(storage_options).__name__!r}")
     return dict(storage_options)
 
 
@@ -331,7 +329,9 @@ def _extract_fsspec_file(value: Any) -> tuple[Any, str, int | None] | None:
     if not callable(getattr(fs, "cat_file", None)):
         return None
     raw_size = getattr(value, "size", None)
-    known_size = raw_size if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0 else None
+    known_size = (
+        raw_size if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0 else None
+    )
     return fs, path, known_size
 
 
@@ -453,8 +453,7 @@ def _is_obstore_sync(obj: Any) -> bool:
 
 def _is_obstore_async(obj: Any) -> bool:
     return _is_real_obstore(obj) or (
-        callable(getattr(obj, "head_async", None))
-        and callable(getattr(obj, "get_range_async", None))
+        callable(getattr(obj, "head_async", None)) and callable(getattr(obj, "get_range_async", None))
     )
 
 
@@ -555,23 +554,15 @@ def _validate_206_content_range(
         raise OSError(f"invalid Content-Range header {content_range!r} for {url!r}")
     span, total = parsed
     if span is None:
-        raise OSError(
-            f"unsatisfied or missing byte range in Content-Range {content_range!r} for {url!r}"
-        )
+        raise OSError(f"unsatisfied or missing byte range in Content-Range {content_range!r} for {url!r}")
     end_incl = offset + length - 1
     if span != (offset, end_incl):
-        raise OSError(
-            f"Content-Range mismatch for {url!r}: expected {offset}-{end_incl}, got {span}"
-        )
+        raise OSError(f"Content-Range mismatch for {url!r}: expected {offset}-{end_incl}, got {span}")
     if total is not None:
         if expected_total is not None and total != expected_total:
-            raise OSError(
-                f"remote length changed for {url!r}: expected {expected_total}, got {total}"
-            )
+            raise OSError(f"remote length changed for {url!r}: expected {expected_total}, got {total}")
         if expected_total is None and total <= end_incl:
-            raise OSError(
-                f"Content-Range total {total} does not cover {offset}-{end_incl} for {url!r}"
-            )
+            raise OSError(f"Content-Range total {total} does not cover {offset}-{end_incl} for {url!r}")
     _validate_exact_length(body, offset, length)
     return total
 
@@ -781,9 +772,7 @@ class _UrllibRangeSource:
         same_origin: bool,
         extra_headers: Mapping[str, str] | None,
     ) -> tuple[dict[str, str], bool]:
-        by_low: dict[str, tuple[str, str]] = {
-            "accept-encoding": ("Accept-Encoding", "identity")
-        }
+        by_low: dict[str, tuple[str, str]] = {"accept-encoding": ("Accept-Encoding", "identity")}
         req_keep_alive = self._pool.active
         sources: list[Mapping[str, str]] = []
         if self.config.headers:
@@ -835,10 +824,7 @@ class _UrllibRangeSource:
                     if not resp.chunked and cl is not None and cl <= _MAX_ERROR_BODY_BYTES:
                         body = resp.read(cl)
                         reusable = (
-                            not resp.will_close
-                            and not resp.chunked
-                            and len(body) == cl
-                            and resp.length == 0
+                            not resp.will_close and not resp.chunked and len(body) == cl and resp.length == 0
                         )
                     else:
                         body = b""
@@ -848,10 +834,7 @@ class _UrllibRangeSource:
                     if not resp.chunked and cl is not None and cl <= max_body_bytes:
                         body = resp.read(cl)
                         reusable = (
-                            not resp.will_close
-                            and not resp.chunked
-                            and len(body) == cl
-                            and resp.length == 0
+                            not resp.will_close and not resp.chunked and len(body) == cl and resp.length == 0
                         )
                     else:
                         body = resp.read(max_body_bytes)
@@ -861,10 +844,7 @@ class _UrllibRangeSource:
                     if not resp.chunked and cl is not None and cl <= _MAX_ERROR_BODY_BYTES:
                         body = resp.read(cl)
                         reusable = (
-                            not resp.will_close
-                            and not resp.chunked
-                            and len(body) == cl
-                            and resp.length == 0
+                            not resp.will_close and not resp.chunked and len(body) == cl and resp.length == 0
                         )
                     else:
                         body = resp.read(_MAX_ERROR_BODY_BYTES)
@@ -913,9 +893,7 @@ class _UrllibRangeSource:
         current_url = self.url
         for hop in range(self.config.max_redirects + 1):
             same_origin = _url_origin(current_url) == initial_origin
-            hdrs, keep_alive = self._headers_for_hop(
-                same_origin=same_origin, extra_headers=extra_headers
-            )
+            hdrs, keep_alive = self._headers_for_hop(same_origin=same_origin, extra_headers=extra_headers)
             status, resp_headers, body = self._exchange_once(
                 current_url,
                 method,
@@ -1056,9 +1034,7 @@ def _prepare_http_storage_options(
     opt_headers = extra.pop("headers", None)
     if opt_headers is not None:
         if not isinstance(opt_headers, Mapping):
-            raise TypeError(
-                "storage_options['headers'] must be a mapping of header names to values"
-            )
+            raise TypeError("storage_options['headers'] must be a mapping of header names to values")
         merged = dict(cfg.headers or {})
         merged.update({str(k): str(v) for k, v in opt_headers.items()})
         cfg = dataclasses.replace(cfg, headers=merged)
@@ -1158,9 +1134,7 @@ def _custom_range_size(obj: Any) -> int:
             return int(val() if callable(val) else val)
     if hasattr(obj, "__len__"):
         return int(len(obj))
-    raise TypeError(
-        "Custom range reader must expose 'total_len', 'size', 'length', or '__len__'"
-    )
+    raise TypeError("Custom range reader must expose 'total_len', 'size', 'length', or '__len__'")
 
 
 def _plan_coalesced_groups(
@@ -1465,9 +1439,7 @@ class AsyncRangeAdapter:
                 except BaseException:
                     urllib_src.close()
                     raise
-            backend, store_obj, obj_path = _resolve_object_store_or_fsspec(
-                source, storage_options, scheme
-            )
+            backend, store_obj, obj_path = _resolve_object_store_or_fsspec(source, storage_options, scheme)
             if backend == "obstore":
                 return await cls._from_obstore(store_obj, obj_path, cfg)
             return await cls._from_fsspec(store_obj, obj_path, cfg)
@@ -1509,6 +1481,7 @@ class AsyncRangeAdapter:
 
         has_batch = callable(getattr(store, "get_ranges_async", None)) or _is_real_obstore(store)
         if has_batch:
+
             async def _get_many(spans: Sequence[tuple[int, int]]) -> list[bytes]:
                 starts = [off for off, _ln in spans]
                 lengths = [ln for _off, ln in spans]
@@ -1517,9 +1490,7 @@ class AsyncRangeAdapter:
                 else:
                     import obstore
 
-                    raw_list = await obstore.get_ranges_async(
-                        store, obj_path, starts=starts, lengths=lengths
-                    )
+                    raw_list = await obstore.get_ranges_async(store, obj_path, starts=starts, lengths=lengths)
                 return [
                     _validate_exact_length(buf, off, ln)
                     for (off, ln), buf in zip(spans, raw_list, strict=True)
@@ -1558,8 +1529,7 @@ class AsyncRangeAdapter:
             else:
                 raw_list = await asyncio.to_thread(fs.cat_ranges, paths, starts, ends)
             return [
-                _validate_exact_length(buf, off, ln)
-                for (off, ln), buf in zip(spans, raw_list, strict=True)
+                _validate_exact_length(buf, off, ln) for (off, ln), buf in zip(spans, raw_list, strict=True)
             ]
 
         return cls(size, fetch_range=_get_one, fetch_ranges=_get_many, config=cfg)
@@ -1929,9 +1899,7 @@ async def open_async(
             num_threads=num_threads,
             security=security,
         )
-        return await asyncio.to_thread(
-            NetcdfDataset._from_handle, handle, source_path=None, group=group
-        )
+        return await asyncio.to_thread(NetcdfDataset._from_handle, handle, source_path=None, group=group)
     if isinstance(source, str) and is_dap_url(source):
         handle = await asyncio.to_thread(
             open_dap,
@@ -1941,9 +1909,7 @@ async def open_async(
             max_read_bytes=max_read_bytes,
             security=security,
         )
-        return await asyncio.to_thread(
-            NetcdfDataset._from_handle, handle, source_path=None, group=group
-        )
+        return await asyncio.to_thread(NetcdfDataset._from_handle, handle, source_path=None, group=group)
     if isinstance(source, str) and _url_scheme(source) == "http":
         eff_cfg, extra_opts = _prepare_http_storage_options(cfg, storage_options)
         if extra_opts is None:
@@ -1963,9 +1929,7 @@ async def open_async(
                 max_archive_bytes=max_archive_bytes,
                 **safety_kwargs,
             )
-            return await asyncio.to_thread(
-                NetcdfDataset._from_handle, handle, source_path=None, group=group
-            )
+            return await asyncio.to_thread(NetcdfDataset._from_handle, handle, source_path=None, group=group)
 
     loop = asyncio.get_running_loop()
     owns_adapter = not isinstance(source, AsyncRangeAdapter)
@@ -2006,9 +1970,7 @@ async def open_async(
             max_archive_bytes=max_archive_bytes,
             **safety_kwargs,
         )
-        ds = await asyncio.to_thread(
-            NetcdfDataset._from_handle, handle, source_path=None, group=group
-        )
+        ds = await asyncio.to_thread(NetcdfDataset._from_handle, handle, source_path=None, group=group)
     except BaseException:
         if owns_adapter:
             adapter.close()

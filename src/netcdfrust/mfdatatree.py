@@ -26,10 +26,7 @@ def _execute_fused_chunks(
 ) -> tuple[Any, ...]:
     """Top-level picklable worker executing one GIL-free Rust ``read_batch_chunks`` call."""
     store = _get_worker_store(paths, open_kwargs)
-    py_reqs = [
-        (var_name, sel_tuples, flip_axes, None)
-        for var_name, sel_tuples, flip_axes in requests
-    ]
+    py_reqs = [(var_name, sel_tuples, flip_axes, None) for var_name, sel_tuples, flip_axes in requests]
     results = store.read_batch_chunks(file_idx, py_reqs, group_path=group_path)
     return tuple(results)
 
@@ -504,9 +501,7 @@ def _build_group_backend_array_class() -> type[Any]:
             grp = None if self.group_path == "/" else self.group_path.lstrip("/")
             if self.concat_axis is None:
                 out = np.asarray(
-                    self._store.read_group_file_slice(
-                        self.file_indices[0], grp, self.var_name, axes
-                    )
+                    self._store.read_group_file_slice(self.file_indices[0], grp, self.var_name, axes)
                 )
             else:
                 out = np.asarray(
@@ -696,9 +691,7 @@ def open_mfdatatree(
                     vars_dict[vname] = xr.Variable(vdims, dask_arr, dict(vattrs))
                 elif resolved_dim is not None and resolved_dim in vdims:
                     c_axis = list(vdims).index(resolved_dim)
-                    v_shape = tuple(
-                        total_concat if i == c_axis else int(s) for i, s in enumerate(vshape)
-                    )
+                    v_shape = tuple(total_concat if i == c_axis else int(s) for i, s in enumerate(vshape))
                     backend_arr = arr_cls(
                         store,
                         gpath,
@@ -747,11 +740,7 @@ def open_mfdatatree(
             if chunks is not None and dask_fusion and len(file_indices) == 1:
                 for vname, var in list(decoded_vars.items()):
                     if var.chunks is None:
-                        c_tuple = (
-                            ()
-                            if var.ndim == 0
-                            else _resolve_fusion_chunks(var.dims, var.shape, chunks)
-                        )
+                        c_tuple = () if var.ndim == 0 else _resolve_fusion_chunks(var.dims, var.shape, chunks)
                         decoded_vars[vname] = var.chunk(c_tuple)
             ds = xr.Dataset(decoded_vars, attrs=decoded_attrs)
             ds = ds.set_coords(coord_names.intersection(decoded_vars))
@@ -763,9 +752,7 @@ def open_mfdatatree(
         dt = xr.DataTree.from_dict(groups_dict)
         dt.set_close(store.close)
         if tree["missing_groups"]:
-            dt.encoding["missing_groups"] = {
-                k: list(v) for k, v in tree["missing_groups"].items()
-            }
+            dt.encoding["missing_groups"] = {k: list(v) for k, v in tree["missing_groups"].items()}
         return dt
     except BaseException:
         store.close()
@@ -877,7 +864,17 @@ def _encode_dt_variable_lazy(
     *,
     allow_streaming: bool = True,
     supports_nc_string: bool = True,
-) -> tuple[tuple[str, ...], str | dict[str, Any], Any, dict[str, Any], bytes | None, list[tuple[str, str | None, Any]], Any, dict[str, Any], bool]:
+) -> tuple[
+    tuple[str, ...],
+    str | dict[str, Any],
+    Any,
+    dict[str, Any],
+    bytes | None,
+    list[tuple[str, str | None, Any]],
+    Any,
+    dict[str, Any],
+    bool,
+]:
     from .compat import _encode_udt_payload, _normalize_write_dtype, _var_attr_tuples
     from .write import (
         _encode_cf_var_lazy,
@@ -918,7 +915,17 @@ def _encode_dt_variable_lazy(
             dtype_spec, np_dtype = _normalize_write_dtype(dt)
             fill_le = _encode_scalar_fill_le(out_attrs.get("_FillValue"), dtype_spec, np_dtype, np_mod)
             var_attr_tuples = _var_attr_tuples(out_attrs, dtype_spec, fill_le)
-            return out_dims, dtype_spec, data_out, storage, fill_le, var_attr_tuples, data_out, out_attrs, True
+            return (
+                out_dims,
+                dtype_spec,
+                data_out,
+                storage,
+                fill_le,
+                var_attr_tuples,
+                data_out,
+                out_attrs,
+                True,
+            )
     elif _is_streaming_data_obj(data_out):
         arr = _materialize_array(data_out, np_mod)
     else:
@@ -929,7 +936,10 @@ def _encode_dt_variable_lazy(
     if (
         arr.dtype.kind == "U"
         or (arr.dtype.kind == "S" and arr.dtype.itemsize > 1)
-        or (arr.dtype == object and (arr.size == 0 or all(x is None or isinstance(x, str) for x in arr.ravel())))
+        or (
+            arr.dtype == object
+            and (arr.size == 0 or all(x is None or isinstance(x, str) for x in arr.ravel()))
+        )
     ):
         dtype_spec = "string"
         np_dtype = np_mod.dtype(object)
@@ -953,11 +963,18 @@ def _encode_dt_variable(
     merged_enc: dict[str, Any],
     np_mod: Any,
     xr_mod: Any,
-) -> tuple[tuple[str, ...], str | dict[str, Any], Any, dict[str, Any], bytes | None, list[tuple[str, str | None, Any]], Any, dict[str, Any]]:
+) -> tuple[
+    tuple[str, ...],
+    str | dict[str, Any],
+    Any,
+    dict[str, Any],
+    bytes | None,
+    list[tuple[str, str | None, Any]],
+    Any,
+    dict[str, Any],
+]:
     out_dims, dtype_spec, payload, storage, fill_le, var_attr_tuples, arr, out_attrs, _is_stream = (
-        _encode_dt_variable_lazy(
-            name, var, merged_enc, np_mod, xr_mod, allow_streaming=False
-        )
+        _encode_dt_variable_lazy(name, var, merged_enc, np_mod, xr_mod, allow_streaming=False)
     )
     return out_dims, dtype_spec, payload, storage, fill_le, var_attr_tuples, arr, out_attrs
 
@@ -985,9 +1002,7 @@ def _write_datatree_append_mode(
             grp = nc if full_gpath == "/" else nc.createGroup(full_gpath)
             ds = node.to_dataset(inherit=False) if hasattr(node, "to_dataset") else node.ds
             if isinstance(unlimited_dims, dict):
-                node_unlim = set(
-                    unlimited_dims.get(rel_gpath) or unlimited_dims.get(full_gpath) or ()
-                )
+                node_unlim = set(unlimited_dims.get(rel_gpath) or unlimited_dims.get(full_gpath) or ())
             else:
                 node_unlim = set(unlimited_dims or ())
             node_unlim.update(ds.encoding.get("unlimited_dims", ()))
@@ -1013,7 +1028,17 @@ def _write_datatree_append_mode(
                 merged_enc = _resolve_node_var_encoding(
                     rel_gpath, full_gpath, vn, dict(ds[vn].encoding), encoding
                 )
-                out_dims, dtype_spec, payload, storage, fill_le, _attr_tuples, raw_arr, out_attrs, is_stream = _encode_dt_variable_lazy(
+                (
+                    out_dims,
+                    dtype_spec,
+                    payload,
+                    storage,
+                    fill_le,
+                    _attr_tuples,
+                    raw_arr,
+                    out_attrs,
+                    is_stream,
+                ) = _encode_dt_variable_lazy(
                     vn, ds[vn].variable, merged_enc, np_mod, xr_mod, allow_streaming=True
                 )
                 if vn in grp.variables:
@@ -1029,7 +1054,9 @@ def _write_datatree_append_mode(
                     fv_arg = np_mod.frombuffer(fill_le, dtype=raw_dt.newbyteorder("<")).item()
                 kw: dict[str, Any] = {
                     "zlib": storage["deflate_level"] is not None,
-                    "complevel": storage["deflate_level"] if storage["deflate_level"] is not None else (storage["complevel"] if storage["complevel"] is not None else 4),
+                    "complevel": storage["deflate_level"]
+                    if storage["deflate_level"] is not None
+                    else (storage["complevel"] if storage["complevel"] is not None else 4),
                     "shuffle": storage["shuffle"],
                     "fletcher32": storage["fletcher32"],
                     "chunksizes": storage["chunks"],
@@ -1056,7 +1083,9 @@ def _write_datatree_append_mode(
                 if is_stream:
                     vshape = tuple(int(s) for s in raw_arr.shape)
 
-                    def _write_compat_slab(orig: tuple[int, ...], slab_sh: tuple[int, ...], raw_slab: Any) -> None:
+                    def _write_compat_slab(
+                        orig: tuple[int, ...], slab_sh: tuple[int, ...], raw_slab: Any
+                    ) -> None:
                         sel = tuple(slice(o, o + s) for o, s in zip(orig, slab_sh, strict=True))
                         if dtype_spec == "string":
                             nvar[sel] = np_mod.asarray(
@@ -1300,8 +1329,10 @@ def datatree_to_netcdf(
 
     if mode not in {"w", "x", "a"}:
         raise ValueError(f"unsupported write mode {mode!r}; expected 'w', 'x', or 'a'")
-    is_stream = path is not None and not isinstance(path, (str, bytes, os.PathLike)) and callable(
-        getattr(path, "write", None)
+    is_stream = (
+        path is not None
+        and not isinstance(path, (str, bytes, os.PathLike))
+        and callable(getattr(path, "write", None))
     )
     path_str = os.fspath(path) if isinstance(path, (str, os.PathLike)) else None
     if mode == "x" and path_str is not None and os.path.exists(path_str):
@@ -1338,9 +1369,7 @@ def datatree_to_netcdf(
         local_dims = defined_dims.setdefault(full_gpath, {})
         ds = node.to_dataset(inherit=False) if hasattr(node, "to_dataset") else node.ds
         if isinstance(unlimited_dims, dict):
-            node_unlim = set(
-                unlimited_dims.get(rel_gpath) or unlimited_dims.get(full_gpath) or ()
-            )
+            node_unlim = set(unlimited_dims.get(rel_gpath) or unlimited_dims.get(full_gpath) or ())
         else:
             node_unlim = set(unlimited_dims or ())
         node_unlim.update(ds.encoding.get("unlimited_dims", ()))
@@ -1378,7 +1407,17 @@ def datatree_to_netcdf(
                 rel_gpath, full_gpath, vn, dict(ds[vn].encoding), encoding
             )
             if use_streaming:
-                out_dims, dtype_spec, payload, storage, fill_le, attr_tuples, raw_arr, _out_attrs, is_stream_var = _encode_dt_variable_lazy(
+                (
+                    out_dims,
+                    dtype_spec,
+                    payload,
+                    storage,
+                    fill_le,
+                    attr_tuples,
+                    raw_arr,
+                    _out_attrs,
+                    is_stream_var,
+                ) = _encode_dt_variable_lazy(
                     vn,
                     ds[vn].variable,
                     merged_enc,
@@ -1388,8 +1427,8 @@ def datatree_to_netcdf(
                     supports_nc_string=format.strip().upper() in {"NETCDF4", "NC4"},
                 )
             else:
-                out_dims, dtype_spec, payload, storage, fill_le, attr_tuples, raw_arr, _out_attrs = _encode_dt_variable(
-                    vn, ds[vn].variable, merged_enc, np, xr
+                out_dims, dtype_spec, payload, storage, fill_le, attr_tuples, raw_arr, _out_attrs = (
+                    _encode_dt_variable(vn, ds[vn].variable, merged_enc, np, xr)
                 )
                 is_stream_var = False
             resolved_dim_paths: list[str] = []

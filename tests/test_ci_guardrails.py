@@ -36,9 +36,7 @@ def test_standalone_manifest_coverage_flags_missing_entries(tmp_path: pathlib.Pa
     (tmp_path / "fuzz").mkdir()
     (tmp_path / "fuzz" / "Cargo.toml").write_text('[package]\nname = "f"\n', encoding="utf-8")
     (tmp_path / "rust" / "extra").mkdir(parents=True)
-    (tmp_path / "rust" / "extra" / "Cargo.toml").write_text(
-        '[package]\nname = "extra"\n', encoding="utf-8"
-    )
+    (tmp_path / "rust" / "extra" / "Cargo.toml").write_text('[package]\nname = "extra"\n', encoding="utf-8")
     (tmp_path / "docs-only").mkdir()
 
     wf_dir = tmp_path / ".github" / "workflows"

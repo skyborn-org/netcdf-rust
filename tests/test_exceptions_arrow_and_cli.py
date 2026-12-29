@@ -195,9 +195,7 @@ def test_exception_recovery_hints(tmp_path: Path) -> None:
         cur += 4
     chunk0_sz = int.from_bytes(so_base[cur : cur + sz_len], "little")
     cksum_pos = cur + sz_len + chunk0_sz
-    assert struct.unpack_from("<I", so_base, cksum_pos)[0] == _hdf5_jenkins_lookup3(
-        so_base[ohdr:cksum_pos]
-    )
+    assert struct.unpack_from("<I", so_base, cksum_pos)[0] == _hdf5_jenkins_lookup3(so_base[ohdr:cksum_pos])
 
     escale_raw = bytearray(so_base)
     struct.pack_into("<I", escale_raw, pos, 1)  # SCALE_FLOAT_ESCALE
@@ -284,7 +282,18 @@ def test_cli_json_stats_validate_copy_and_errors(tmp_path: Path) -> None:
 
     info_out = tmp_path / "info.json"
     res = subprocess.run(
-        [sys.executable, "-B", "-m", "netcdfrust.cli", "info", str(sample), "--values", "--json", "-o", str(info_out)],
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "netcdfrust.cli",
+            "info",
+            str(sample),
+            "--values",
+            "--json",
+            "-o",
+            str(info_out),
+        ],
         capture_output=True,
         text=True,
         check=True,
@@ -315,7 +324,20 @@ def test_cli_json_stats_validate_copy_and_errors(tmp_path: Path) -> None:
 
     copied = tmp_path / "copied.nc"
     copy_res = subprocess.run(
-        [sys.executable, "-B", "-m", "netcdfrust.cli", "copy", str(sample), "-o", str(copied), "-k", "netcdf4", "-d", "2"],
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "netcdfrust.cli",
+            "copy",
+            str(sample),
+            "-o",
+            str(copied),
+            "-k",
+            "netcdf4",
+            "-d",
+            "2",
+        ],
         capture_output=True,
         text=True,
         check=True,

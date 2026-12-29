@@ -56,9 +56,7 @@ _ZIP_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
 
 
 def _is_netcdf_magic(head: bytes) -> bool:
-    return (len(head) >= 4 and head[:4] in _CDF_MAGICS) or (
-        len(head) >= 8 and head[:8] == _HDF5_MAGIC
-    )
+    return (len(head) >= 4 and head[:4] in _CDF_MAGICS) or (len(head) >= 8 and head[:8] == _HDF5_MAGIC)
 
 
 def _is_archive_magic(head: bytes) -> bool:
@@ -345,9 +343,7 @@ class FileHandlePool:
                                 owner._handle_key or key,
                             )
                 # Drop only unowned stale entries for the same path so active stores remain pinned.
-                for stale_key in [
-                    k for k, ent in self._handles.items() if k[0] == path and not ent.owners
-                ]:
+                for stale_key in [k for k, ent in self._handles.items() if k[0] == path and not ent.owners]:
                     self._handles.pop(stale_key, None)
                 self._evict_locked(max(0, self._max - 1))
                 entry = _PoolEntry(key, identity, handle)
@@ -422,9 +418,7 @@ class FileHandlePool:
         norm = os.path.normcase(os.path.normpath(path))
         with self._lock:
             for key in [
-                k
-                for k in self._handles
-                if k[0] == path or os.path.normcase(os.path.normpath(k[0])) == norm
+                k for k in self._handles if k[0] == path or os.path.normcase(os.path.normpath(k[0])) == norm
             ]:
                 entry = self._handles.pop(key)
                 self._unpin_entry_locked(entry)
@@ -527,9 +521,7 @@ _StoreParams = tuple[
     Any,
     Any,
 ]
-_LAZY_STORES: weakref.WeakValueDictionary[_StoreParams, NetcdfRustDataStore] = (
-    weakref.WeakValueDictionary()
-)
+_LAZY_STORES: weakref.WeakValueDictionary[_StoreParams, NetcdfRustDataStore] = weakref.WeakValueDictionary()
 _LAZY_STORES_LOCK = threading.Lock()
 
 
@@ -791,9 +783,7 @@ class NetcdfRustBackendArray(BackendArray):
                 key.tuple,
                 group_path=self.group_path,
             )
-        if isinstance(key, xr.core.indexing.VectorizedIndexer) and hasattr(
-            handle, "read_vectorized"
-        ):
+        if isinstance(key, xr.core.indexing.VectorizedIndexer) and hasattr(handle, "read_vectorized"):
             return read_var_vectorized(
                 handle,
                 self.var_name,
@@ -881,7 +871,9 @@ class NetcdfRustDataStore(AbstractDataStore):
             eff_max_chunk = lim_chunk if eff_max_chunk is None else min(eff_max_chunk, lim_chunk)
         if lim_hdr is not None:
             eff_max_hdr = lim_hdr if eff_max_hdr is None else min(eff_max_hdr, lim_hdr)
-        eff_max_meta = _validate_optional_non_negative_int(max_metadata_cache_bytes, "max_metadata_cache_bytes")
+        eff_max_meta = _validate_optional_non_negative_int(
+            max_metadata_cache_bytes, "max_metadata_cache_bytes"
+        )
         eff_ext_dir = os.fspath(external_base_dir) if external_base_dir is not None else None
         eff_io_conc, eff_io_prefetch, eff_policy = _resolve_io_and_policy(
             io_concurrency,
@@ -904,21 +896,14 @@ class NetcdfRustDataStore(AbstractDataStore):
 
             path_cand = os.fspath(filename_or_obj)
             is_remote = isinstance(path_cand, str) and is_remote_url(path_cand)
-            is_nczarr = (
-                not is_remote
-                and isinstance(path_cand, str)
-                and is_nczarr_uri_or_path(path_cand)
-            )
+            is_nczarr = not is_remote and isinstance(path_cand, str) and is_nczarr_uri_or_path(path_cand)
             lower_cand = path_cand.lower()
-            is_archive_spec = (
-                not is_nczarr
-                and (
-                    member is not None
-                    or max_archive_bytes is not None
-                    or lower_cand.endswith(_COMPRESSED_NETCDF_SUFFIXES)
-                    or lower_cand.endswith(_ARCHIVE_SUFFIXES)
-                    or ("::" in path_cand and "://" not in path_cand and not os.path.exists(path_cand))
-                )
+            is_archive_spec = not is_nczarr and (
+                member is not None
+                or max_archive_bytes is not None
+                or lower_cand.endswith(_COMPRESSED_NETCDF_SUFFIXES)
+                or lower_cand.endswith(_ARCHIVE_SUFFIXES)
+                or ("::" in path_cand and "://" not in path_cand and not os.path.exists(path_cand))
             )
         if (
             isinstance(filename_or_obj, (str, os.PathLike))
@@ -1579,9 +1564,7 @@ class NetcdfRustDataStore(AbstractDataStore):
                 name, dims, shape, dtype_tag, attrs, *extra = entry
                 if name in dropped:
                     continue
-                result.append(
-                    (name, self.open_store_variable(name, dims, shape, dtype_tag, attrs, *extra))
-                )
+                result.append((name, self.open_store_variable(name, dims, shape, dtype_tag, attrs, *extra)))
         return xr.core.utils.FrozenDict(result)
 
     def load_filtered(
@@ -1902,35 +1885,70 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         self,
         filename_or_obj: Any,
         *,
-        mask_and_scale: bool = True, decode_times: bool = True, concat_characters: bool = True,
-        decode_coords: bool = True, drop_variables: str | Iterable[str] | None = None,
-        use_cftime: bool | None = None, decode_timedelta: bool | None = None, group: str | None = None,
-        lock: Any = None, chunk_cache_bytes: int = DEFAULT_CHUNK_CACHE_BYTES, chunk_cache_slots: int = 521,
-        lossy_metadata: bool = False, max_open_files: int | None = None, max_read_bytes: int | None = None,
-        num_threads: int | None = None, member: str | None = None, max_archive_bytes: int | None = None,
-        storage_mode: str = "auto", chunk_cache_preemption: float | None = None,
-        max_chunk_bytes: int | None = None, max_object_header_bytes: int | None = None,
-        max_metadata_cache_bytes: int | None = None, evict_on_close: bool = False,
-        allow_external_files: bool = False, allow_external_links: bool = False,
-        external_base_dir: str | os.PathLike[str] | None = None, phony_dims: str | None = None,
-        security: Any = None, io_concurrency: int | None = None,
-        io_prefetch_bytes: int | float | str | None = None, policy: Any = None,
-        storage_options: Mapping[str, Any] | None = None, config: Any = None,
+        mask_and_scale: bool = True,
+        decode_times: bool = True,
+        concat_characters: bool = True,
+        decode_coords: bool = True,
+        drop_variables: str | Iterable[str] | None = None,
+        use_cftime: bool | None = None,
+        decode_timedelta: bool | None = None,
+        group: str | None = None,
+        lock: Any = None,
+        chunk_cache_bytes: int = DEFAULT_CHUNK_CACHE_BYTES,
+        chunk_cache_slots: int = 521,
+        lossy_metadata: bool = False,
+        max_open_files: int | None = None,
+        max_read_bytes: int | None = None,
+        num_threads: int | None = None,
+        member: str | None = None,
+        max_archive_bytes: int | None = None,
+        storage_mode: str = "auto",
+        chunk_cache_preemption: float | None = None,
+        max_chunk_bytes: int | None = None,
+        max_object_header_bytes: int | None = None,
+        max_metadata_cache_bytes: int | None = None,
+        evict_on_close: bool = False,
+        allow_external_files: bool = False,
+        allow_external_links: bool = False,
+        external_base_dir: str | os.PathLike[str] | None = None,
+        phony_dims: str | None = None,
+        security: Any = None,
+        io_concurrency: int | None = None,
+        io_prefetch_bytes: int | float | str | None = None,
+        policy: Any = None,
+        storage_options: Mapping[str, Any] | None = None,
+        config: Any = None,
     ) -> dict[str, xr.Dataset]:
         from xarray.core.treenode import NodePath
 
         root_store = NetcdfRustDataStore(
-            filename_or_obj, group=group, lock=lock, chunk_cache_bytes=chunk_cache_bytes,
-            chunk_cache_slots=chunk_cache_slots, lossy_metadata=lossy_metadata,
-            max_open_files=max_open_files, max_read_bytes=max_read_bytes, num_threads=num_threads,
-            member=member, max_archive_bytes=max_archive_bytes, storage_mode=storage_mode,
-            chunk_cache_preemption=chunk_cache_preemption, max_chunk_bytes=max_chunk_bytes,
+            filename_or_obj,
+            group=group,
+            lock=lock,
+            chunk_cache_bytes=chunk_cache_bytes,
+            chunk_cache_slots=chunk_cache_slots,
+            lossy_metadata=lossy_metadata,
+            max_open_files=max_open_files,
+            max_read_bytes=max_read_bytes,
+            num_threads=num_threads,
+            member=member,
+            max_archive_bytes=max_archive_bytes,
+            storage_mode=storage_mode,
+            chunk_cache_preemption=chunk_cache_preemption,
+            max_chunk_bytes=max_chunk_bytes,
             max_object_header_bytes=max_object_header_bytes,
-            max_metadata_cache_bytes=max_metadata_cache_bytes, evict_on_close=evict_on_close,
-            allow_external_files=allow_external_files, allow_external_links=allow_external_links,
-            external_base_dir=external_base_dir, phony_dims=phony_dims, security=security,
-            io_concurrency=io_concurrency, io_prefetch_bytes=io_prefetch_bytes, policy=policy,
-            storage_options=storage_options, config=config,
+            max_metadata_cache_bytes=max_metadata_cache_bytes,
+            evict_on_close=evict_on_close,
+            allow_external_files=allow_external_files,
+            allow_external_links=allow_external_links,
+            external_base_dir=external_base_dir,
+            phony_dims=phony_dims,
+            security=security,
+            io_concurrency=io_concurrency,
+            io_prefetch_bytes=io_prefetch_bytes,
+            policy=policy,
+            storage_options=storage_options,
+            config=config,
         )
         parent = NodePath("/") / NodePath(group) if group else NodePath("/")
         groups_dict: dict[str, xr.Dataset] = {}
@@ -1994,38 +2012,77 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         self,
         filename_or_obj: Any,
         *,
-        mask_and_scale: bool = True, decode_times: bool = True, concat_characters: bool = True,
-        decode_coords: bool = True, drop_variables: str | Iterable[str] | None = None,
-        use_cftime: bool | None = None, decode_timedelta: bool | None = None, group: str | None = None,
-        lock: Any = None, chunk_cache_bytes: int = DEFAULT_CHUNK_CACHE_BYTES, chunk_cache_slots: int = 521,
-        lossy_metadata: bool = False, max_open_files: int | None = None, max_read_bytes: int | None = None,
-        num_threads: int | None = None, member: str | None = None, max_archive_bytes: int | None = None,
-        storage_mode: str = "auto", chunk_cache_preemption: float | None = None,
-        max_chunk_bytes: int | None = None, max_object_header_bytes: int | None = None,
-        max_metadata_cache_bytes: int | None = None, evict_on_close: bool = False,
-        allow_external_files: bool = False, allow_external_links: bool = False,
-        external_base_dir: str | os.PathLike[str] | None = None, phony_dims: str | None = None,
-        security: Any = None, io_concurrency: int | None = None,
-        io_prefetch_bytes: int | float | str | None = None, policy: Any = None,
-        storage_options: Mapping[str, Any] | None = None, config: Any = None,
+        mask_and_scale: bool = True,
+        decode_times: bool = True,
+        concat_characters: bool = True,
+        decode_coords: bool = True,
+        drop_variables: str | Iterable[str] | None = None,
+        use_cftime: bool | None = None,
+        decode_timedelta: bool | None = None,
+        group: str | None = None,
+        lock: Any = None,
+        chunk_cache_bytes: int = DEFAULT_CHUNK_CACHE_BYTES,
+        chunk_cache_slots: int = 521,
+        lossy_metadata: bool = False,
+        max_open_files: int | None = None,
+        max_read_bytes: int | None = None,
+        num_threads: int | None = None,
+        member: str | None = None,
+        max_archive_bytes: int | None = None,
+        storage_mode: str = "auto",
+        chunk_cache_preemption: float | None = None,
+        max_chunk_bytes: int | None = None,
+        max_object_header_bytes: int | None = None,
+        max_metadata_cache_bytes: int | None = None,
+        evict_on_close: bool = False,
+        allow_external_files: bool = False,
+        allow_external_links: bool = False,
+        external_base_dir: str | os.PathLike[str] | None = None,
+        phony_dims: str | None = None,
+        security: Any = None,
+        io_concurrency: int | None = None,
+        io_prefetch_bytes: int | float | str | None = None,
+        policy: Any = None,
+        storage_options: Mapping[str, Any] | None = None,
+        config: Any = None,
     ) -> Any:
         from xarray.backends.common import datatree_from_dict_with_io_cleanup
 
         groups_dict = self.open_groups_as_dict(
-            filename_or_obj, mask_and_scale=mask_and_scale, decode_times=decode_times,
-            concat_characters=concat_characters, decode_coords=decode_coords,
-            drop_variables=drop_variables, use_cftime=use_cftime, decode_timedelta=decode_timedelta,
-            group=group, lock=lock, chunk_cache_bytes=chunk_cache_bytes,
-            chunk_cache_slots=chunk_cache_slots, lossy_metadata=lossy_metadata,
-            max_open_files=max_open_files, max_read_bytes=max_read_bytes, num_threads=num_threads,
-            member=member, max_archive_bytes=max_archive_bytes, storage_mode=storage_mode,
-            chunk_cache_preemption=chunk_cache_preemption, max_chunk_bytes=max_chunk_bytes,
+            filename_or_obj,
+            mask_and_scale=mask_and_scale,
+            decode_times=decode_times,
+            concat_characters=concat_characters,
+            decode_coords=decode_coords,
+            drop_variables=drop_variables,
+            use_cftime=use_cftime,
+            decode_timedelta=decode_timedelta,
+            group=group,
+            lock=lock,
+            chunk_cache_bytes=chunk_cache_bytes,
+            chunk_cache_slots=chunk_cache_slots,
+            lossy_metadata=lossy_metadata,
+            max_open_files=max_open_files,
+            max_read_bytes=max_read_bytes,
+            num_threads=num_threads,
+            member=member,
+            max_archive_bytes=max_archive_bytes,
+            storage_mode=storage_mode,
+            chunk_cache_preemption=chunk_cache_preemption,
+            max_chunk_bytes=max_chunk_bytes,
             max_object_header_bytes=max_object_header_bytes,
-            max_metadata_cache_bytes=max_metadata_cache_bytes, evict_on_close=evict_on_close,
-            allow_external_files=allow_external_files, allow_external_links=allow_external_links,
-            external_base_dir=external_base_dir, phony_dims=phony_dims, security=security,
-            io_concurrency=io_concurrency, io_prefetch_bytes=io_prefetch_bytes, policy=policy,
-            storage_options=storage_options, config=config,
+            max_metadata_cache_bytes=max_metadata_cache_bytes,
+            evict_on_close=evict_on_close,
+            allow_external_files=allow_external_files,
+            allow_external_links=allow_external_links,
+            external_base_dir=external_base_dir,
+            phony_dims=phony_dims,
+            security=security,
+            io_concurrency=io_concurrency,
+            io_prefetch_bytes=io_prefetch_bytes,
+            policy=policy,
+            storage_options=storage_options,
+            config=config,
         )
         return datatree_from_dict_with_io_cleanup(groups_dict)
 
@@ -2106,7 +2163,9 @@ class _NetcdfRustWritableArray:
         self.dtype = np_dtype
         self._fixed_s1_strlen = fixed_s1_strlen
 
-    def _normalize_key(self, key: Any, cur_shape: tuple[int, ...]) -> tuple[list[int], list[int], tuple[int, ...]]:
+    def _normalize_key(
+        self, key: Any, cur_shape: tuple[int, ...]
+    ) -> tuple[list[int], list[int], tuple[int, ...]]:
         if not isinstance(key, tuple):
             key = (key,)
         expanded: list[Any] = []
@@ -2162,9 +2221,7 @@ class _NetcdfRustWritableArray:
             if self._dtype_spec == "string":
                 arr_obj = np.broadcast_to(np.asarray(value, dtype=object), bcast_shape).reshape(slab_shape)
                 flat = _flatten_string_payload(arr_obj, np)
-                self._state.editor.write_vlen_region(
-                    self._qual_name, "string", origin, slab_shape, flat
-                )
+                self._state.editor.write_vlen_region(self._qual_name, "string", origin, slab_shape, flat)
                 return
             if self._fixed_s1_strlen is not None:
                 arr_str = np.broadcast_to(np.asarray(value), bcast_shape).reshape(slab_shape)
@@ -2187,9 +2244,7 @@ class _NetcdfRustWritableArray:
                 return
             arr = np.broadcast_to(np.asarray(value, dtype=self._np_dtype), bcast_shape).reshape(slab_shape)
             payload, _ref = _array_to_le_bytes(arr, np)
-            self._state.editor.write_region(
-                self._qual_name, self._dtype_spec, origin, slab_shape, payload
-            )
+            self._state.editor.write_region(self._qual_name, self._dtype_spec, origin, slab_shape, payload)
 
 
 class NetcdfRustWritableDataStore(WritableCFDataStore):
@@ -2222,9 +2277,7 @@ class NetcdfRustWritableDataStore(WritableCFDataStore):
             raise ValueError(f"unsupported write mode {mode!r}; expected 'w', 'x', 'a', or 'r+'")
         eff_fmt = "NETCDF4" if format is None else format.strip().upper()
         if eff_fmt not in {"NETCDF4", "NETCDF4_CLASSIC"}:
-            raise ValueError(
-                f"NetcdfRustWritableDataStore supports NETCDF4/NETCDF4_CLASSIC, got {format!r}"
-            )
+            raise ValueError(f"NetcdfRustWritableDataStore supports NETCDF4/NETCDF4_CLASSIC, got {format!r}")
         if eff_mode == "x" and os.path.exists(path_str):
             raise FileExistsError(f"File already exists: {path_str!r}")
         if eff_mode == "r+" and not os.path.exists(path_str):
@@ -2256,9 +2309,7 @@ class NetcdfRustWritableDataStore(WritableCFDataStore):
             try:
                 for gpath, gdims, _gvars, _gattrs, _sub in fh.walk_groups_metadata():
                     norm_g = "/" if not gpath or gpath == "/" else "/" + gpath.strip("/")
-                    state.dims_by_group[norm_g] = {
-                        str(dn): int(dsz) for dn, dsz, _u in gdims
-                    }
+                    state.dims_by_group[norm_g] = {str(dn): int(dsz) for dn, dsz, _u in gdims}
             finally:
                 del fh
         root = cls(state, group="/")
@@ -2640,17 +2691,13 @@ def _detect_concat_dim(
                 continue
             axes_spec = [("s", 0, coord_len, 1)]
             if rel_group:
-                ref_vals = np.asarray(
-                    store.read_group_file_slice(f_indices[0], rel_group, vname, axes_spec)
-                )
+                ref_vals = np.asarray(store.read_group_file_slice(f_indices[0], rel_group, vname, axes_spec))
             else:
                 ref_vals = np.asarray(store.read_file_slice(f_indices[0], vname, axes_spec))
             differs = False
             for fidx in f_indices[1:]:
                 if rel_group:
-                    cur_vals = np.asarray(
-                        store.read_group_file_slice(fidx, rel_group, vname, axes_spec)
-                    )
+                    cur_vals = np.asarray(store.read_group_file_slice(fidx, rel_group, vname, axes_spec))
                 else:
                     cur_vals = np.asarray(store.read_file_slice(fidx, vname, axes_spec))
                 if not np.array_equal(cur_vals, ref_vals, equal_nan=(ref_vals.dtype.kind == "f")):
@@ -2663,17 +2710,13 @@ def _detect_concat_dim(
         if len(varying_coords) == 1:
             return varying_coords[0]
         if len(varying_coords) > 1:
-            raise ValueError(
-                "could not infer a unique concat_dim across files; pass concat_dim explicitly"
-            )
+            raise ValueError("could not infer a unique concat_dim across files; pass concat_dim explicitly")
 
     unlim = [dname for dname, _dsize, is_unlim in metas[0][2] if is_unlim]
     if len(unlim) == 1:
         return unlim[0]
 
-    raise ValueError(
-        "could not infer a unique concat_dim across files; pass concat_dim explicitly"
-    )
+    raise ValueError("could not infer a unique concat_dim across files; pass concat_dim explicitly")
 
 
 class MfNcFileBackendArray(BackendArray):
@@ -2771,9 +2814,7 @@ def _sort_files_by_coord(
         vname, vdims, vshape, _vdtype, vattrs, *_extra = vars_map[concat_dim]
         if list(vdims) != [concat_dim] or len(vshape) != 1 or int(vshape[0]) == 0:
             return None
-        raw_arr = np.asarray(
-            store.read_concat_slice(vname, 0, file_lengths, [("i", offset)])
-        )
+        raw_arr = np.asarray(store.read_concat_slice(vname, 0, file_lengths, [("i", offset)]))
         if str(vattrs.get("_Unsigned", "")).strip().lower() == "true" and raw_arr.dtype.kind == "i":
             raw_arr = raw_arr.view(np.dtype(f"u{raw_arr.dtype.itemsize}"))
         coord_val = float(raw_arr.item())
@@ -3035,9 +3076,7 @@ def open_mfdataset(
 
         vars_dict: dict[Any, xr.Variable] = {}
         raw_attrs = dict(metas[0][4])
-        uniform_file_len = (
-            file_lengths[0] if len(set(file_lengths)) == 1 and file_lengths[0] > 0 else 1
-        )
+        uniform_file_len = file_lengths[0] if len(set(file_lengths)) == 1 and file_lengths[0] > 0 else 1
         for vname, vdims, vshape, vdtype, vattrs, *vextra in metas[0][3]:
             if vname in dropped:
                 continue
@@ -3072,15 +3111,12 @@ def open_mfdataset(
                                 concat_axis,
                                 max_chunk_bytes=target_chunk_bytes,
                             )
-                            encoding["preferred_chunks"] = dict(
-                                zip(vdims, planned_chunks, strict=True)
-                            )
+                            encoding["preferred_chunks"] = dict(zip(vdims, planned_chunks, strict=True))
                         else:
                             encoding["preferred_chunks"] = dict(zip(vdims, chunks_t, strict=True))
                 elif chunk_planner is not None and all(d > 0 for d in virtual_shape):
                     base_c = tuple(
-                        uniform_file_len if i == concat_axis else int(s)
-                        for i, s in enumerate(vshape)
+                        uniform_file_len if i == concat_axis else int(s) for i, s in enumerate(vshape)
                     )
                     planned_chunks = chunk_planner.plan_mf_chunks(
                         virtual_shape,

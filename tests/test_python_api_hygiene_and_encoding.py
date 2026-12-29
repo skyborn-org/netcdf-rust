@@ -58,9 +58,7 @@ def test_compat_and_write_masked_array_materialization(tmp_path: Path) -> None:
         )
         assert np.isclose(float(ds["vs"][()]), float(compat.default_fillvals["f4"]))
         np.testing.assert_array_equal(ds["vc"][:], np.array([b"a", b"?", b"c", b"d"], dtype="S1"))
-        np.testing.assert_array_equal(
-            ds["voff"][:], np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float32)
-        )
+        np.testing.assert_array_equal(ds["voff"][:], np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float32))
 
     # In-place RMW, contiguous fast-path, and scalar writes in r+ mode
     p_rmw = tmp_path / "masked_rmw.nc"
@@ -129,7 +127,7 @@ def test_compat_unsigned_valid_min_max_range(tmp_path: Path) -> None:
         v_mm._Unsigned = "true"
         v_mm[:] = np.array([100, 150, 240, 255], dtype=np.uint8).view(np.int8)
         v_mm.valid_min = np.int8(-106)  # 150 unsigned
-        v_mm.valid_max = np.int8(-16)   # 240 unsigned
+        v_mm.valid_max = np.int8(-16)  # 240 unsigned
 
     with compat.Dataset(p, "r") as ds:
         got_vr = ds["vr"][:]
@@ -159,20 +157,44 @@ def test_filters_complevel_and_blosc2_xarray_encoding(tmp_path: Path) -> None:
             v[:] = np.arange(16, dtype=np.float32)
 
         assert vz.filters() == {
-            "zlib": False, "szip": False, "zstd": True, "bzip2": False,
-            "blosc": False, "shuffle": True, "complevel": 7, "fletcher32": False,
+            "zlib": False,
+            "szip": False,
+            "zstd": True,
+            "bzip2": False,
+            "blosc": False,
+            "shuffle": True,
+            "complevel": 7,
+            "fletcher32": False,
         }
         assert vbz.filters() == {
-            "zlib": False, "szip": False, "zstd": False, "bzip2": True,
-            "blosc": False, "shuffle": True, "complevel": 6, "fletcher32": False,
+            "zlib": False,
+            "szip": False,
+            "zstd": False,
+            "bzip2": True,
+            "blosc": False,
+            "shuffle": True,
+            "complevel": 6,
+            "fletcher32": False,
         }
         assert vbl.filters() == {
-            "zlib": False, "szip": False, "zstd": False, "bzip2": False,
-            "blosc": True, "shuffle": False, "complevel": 5, "fletcher32": False,
+            "zlib": False,
+            "szip": False,
+            "zstd": False,
+            "bzip2": False,
+            "blosc": True,
+            "shuffle": False,
+            "complevel": 5,
+            "fletcher32": False,
         }
         assert vb2.filters() == {
-            "zlib": False, "szip": False, "zstd": False, "bzip2": False,
-            "blosc": True, "shuffle": False, "complevel": 4, "fletcher32": False,
+            "zlib": False,
+            "szip": False,
+            "zstd": False,
+            "bzip2": False,
+            "blosc": True,
+            "shuffle": False,
+            "complevel": 4,
+            "fletcher32": False,
         }
 
     with compat.Dataset(p, "r") as ds:
@@ -459,7 +481,9 @@ def test_remote_adapter_close_and_leak_prevention(monkeypatch: pytest.MonkeyPatc
             self.reader = reader
 
     closed_calls.clear()
-    monkeypatch.setattr(remote, "_open_from_callable_reader", lambda total, reader, **kw: SlottedHandle(reader))
+    monkeypatch.setattr(
+        remote, "_open_from_callable_reader", lambda total, reader, **kw: SlottedHandle(reader)
+    )
     h = remote.open_remote("https://example.invalid/d.nc")
     assert closed_calls == []
     del h
@@ -480,7 +504,9 @@ def test_remote_adapter_close_and_leak_prevention(monkeypatch: pytest.MonkeyPatc
 
     # NetcdfDataset.close() closes and clears _remote_adapter
     closed_calls.clear()
-    adapter = remote.AsyncRangeAdapter(16, fetch_range=lambda off, ln: b"", on_close=lambda: closed_calls.append("ds_closed"))
+    adapter = remote.AsyncRangeAdapter(
+        16, fetch_range=lambda off, ln: b"", on_close=lambda: closed_calls.append("ds_closed")
+    )
     ds = dataset.NetcdfDataset.__new__(dataset.NetcdfDataset)
     ds.groups = {}
     ds._handle = None
@@ -613,7 +639,13 @@ def test_stubs_and_signature_mirror_and_benchmark_cleanup() -> None:
                     "count": 1,
                     "io_concurrency": 1,
                     "threads": 2,
-                    "result": {"wall_s": 2.0, "throughput_mib_s": 10.0, "peak_rss_mib": 10.0, "decoupled_pipeline_runs": 1, "parity": {"bit_exact": True}},
+                    "result": {
+                        "wall_s": 2.0,
+                        "throughput_mib_s": 10.0,
+                        "peak_rss_mib": 10.0,
+                        "decoupled_pipeline_runs": 1,
+                        "parity": {"bit_exact": True},
+                    },
                 }
             ],
         }
@@ -654,7 +686,9 @@ def test_dataframe_deterministic_stream_close_and_duckdb_rollback(
             events.append("closed")
             self._inner.close()
 
-    monkeypatch.setattr(dataframe, "to_arrow_stream", lambda path, **kw: SpyStream(real_to_stream(path, **kw)))
+    monkeypatch.setattr(
+        dataframe, "to_arrow_stream", lambda path, **kw: SpyStream(real_to_stream(path, **kw))
+    )
 
     # to_arrow_table closes stream on success and error (using fake pyarrow if absent)
     import sys
@@ -767,7 +801,11 @@ def test_open_async_routes_nczarr_and_dap_preserving_https_range(
     monkeypatch.setattr(remote, "open_nczarr", fake_open_nczarr)
     monkeypatch.setattr(remote, "open_dap", fake_open_dap)
     monkeypatch.setattr(ncr.dataset.NetcdfDataset, "_from_handle", staticmethod(fake_from_handle))
-    monkeypatch.setattr(remote.AsyncRangeAdapter, "from_source", classmethod(lambda cls, src, **kw: boom_from_source(src, **kw)))
+    monkeypatch.setattr(
+        remote.AsyncRangeAdapter,
+        "from_source",
+        classmethod(lambda cls, src, **kw: boom_from_source(src, **kw)),
+    )
 
     async def _run() -> None:
         assert await remote.open_async("https://example.invalid/store.zarr#mode=nczarr") == "opened_ds"
@@ -841,7 +879,9 @@ def test_dataframe_pyarrow_version_fallback_and_optional_deps(
             events.append("closed")
             self._inner.close()
 
-    monkeypatch.setattr(dataframe, "to_arrow_stream", lambda path, **kw: SpyStream(real_to_stream(path, **kw)))
+    monkeypatch.setattr(
+        dataframe, "to_arrow_stream", lambda path, **kw: SpyStream(real_to_stream(path, **kw))
+    )
 
     class FakeBatch:
         num_rows = 3

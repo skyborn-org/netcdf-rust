@@ -176,10 +176,9 @@ def _create_hierarchical_nc4_parts(tmp_path: pathlib.Path, n_files: int = 3) -> 
     for idx in range(n_files):
         p = tmp_path / f"part_{idx}.nc"
         t_vals = np.arange(idx * 4, (idx + 1) * 4, dtype=np.float64)
-        temp_vals = (
-            np.arange(idx * 4 * 6 * 8, (idx + 1) * 4 * 6 * 8, dtype=np.float32).reshape(4, 6, 8)
-            * np.float32(0.25)
-        )
+        temp_vals = np.arange(idx * 4 * 6 * 8, (idx + 1) * 4 * 6 * 8, dtype=np.float32).reshape(
+            4, 6, 8
+        ) * np.float32(0.25)
         atm_vals = np.arange(idx * 4 * 6, (idx + 1) * 4 * 6, dtype=np.float32).reshape(4, 6)
         with netCDF4.Dataset(p, "w", format="NETCDF4") as ds:
             ds.title = "remote-mf-part"
@@ -270,9 +269,7 @@ def test_remote_http_and_signed_s3_open_mfdataset_mfdatatree_and_compat(
             config=RemoteRangeConfig(block_size=64 * 1024, max_blocks=16),
         )
         np.testing.assert_array_equal(remote_dt["/"]["temp"].values, local_dt["/"]["temp"].values)
-        np.testing.assert_array_equal(
-            remote_dt["/atmos"]["wind"].values, local_dt["/atmos"]["wind"].values
-        )
+        np.testing.assert_array_equal(remote_dt["/atmos"]["wind"].values, local_dt["/atmos"]["wind"].values)
         dt_gets = [r for r in srv.requests if r["method"] == "GET"]
         assert dt_gets and all(r["range"] is not None for r in dt_gets)
 
@@ -294,10 +291,7 @@ def test_remote_http_and_signed_s3_open_mfdataset_mfdatatree_and_compat(
         s3_ds = ncr.open_mfdataset(s3_urls, decode_times=False, storage_options=s3_opts)
         np.testing.assert_array_equal(s3_ds["temp"].values, local_ds["temp"].values)
         assert srv.requests
-        assert all(
-            (r["authorization"] or "").startswith("AWS4-HMAC-SHA256 ")
-            for r in srv.requests
-        )
+        assert all((r["authorization"] or "").startswith("AWS4-HMAC-SHA256 ") for r in srv.requests)
 
 
 def test_remote_mf_large_files_bounded_head_and_selective_range_bytes(
@@ -314,9 +308,8 @@ def test_remote_mf_large_files_bounded_head_and_selective_range_bytes(
     for idx in range(n_files):
         p = tmp_path / f"large_{idx}.nc"
         t_vals = np.arange(idx * 4, (idx + 1) * 4, dtype="<f8")
-        temp_vals = (
-            np.arange(4 * 64 * 64, dtype="<f4").reshape(4, 64, 64) * np.float32(0.01)
-            + np.float32(idx * 100.0)
+        temp_vals = np.arange(4 * 64 * 64, dtype="<f4").reshape(4, 64, 64) * np.float32(0.01) + np.float32(
+            idx * 100.0
         )
         temp_vals[0, 0, 0] = np.float32(np.nan)
         pres_vals = temp_vals + np.float32(1000.0)
@@ -329,9 +322,7 @@ def test_remote_mf_large_files_bounded_head_and_selective_range_bytes(
             vt[:] = t_vals
             vtemp = ds_w.createVariable("temp", "f4", ("time", "y", "x"), chunksizes=(2, 16, 16))
             vtemp[:] = temp_vals
-            vpres = ds_w.createVariable(
-                "pressure", "f4", ("time", "y", "x"), chunksizes=(2, 16, 16)
-            )
+            vpres = ds_w.createVariable("pressure", "f4", ("time", "y", "x"), chunksizes=(2, 16, 16))
             vpres[:] = pres_vals
             grp = ds_w.createGroup("atmos")
             grp.createDimension("time", 4)
@@ -471,10 +462,30 @@ def test_virtualizarr_compact_inline_and_nonzero_filter_mask(
                 "filter_masks": [0, 0b100, 0b110, 0b111],
                 "dimension_names": ["t", "y", "x"],
                 "entries": {
-                    (0, 0, 0): {"path": str(raw_file), "offset": offsets[0], "length": len(blob00), "filter_mask": 0},
-                    (0, 1, 0): {"path": str(raw_file), "offset": offsets[1], "length": len(blob01), "filter_mask": 0b100},
-                    (1, 0, 0): {"path": str(raw_file), "offset": offsets[2], "length": len(blob10), "filter_mask": 0b110},
-                    (1, 1, 0): {"path": str(raw_file), "offset": offsets[3], "length": len(blob11), "filter_mask": 0b111},
+                    (0, 0, 0): {
+                        "path": str(raw_file),
+                        "offset": offsets[0],
+                        "length": len(blob00),
+                        "filter_mask": 0,
+                    },
+                    (0, 1, 0): {
+                        "path": str(raw_file),
+                        "offset": offsets[1],
+                        "length": len(blob01),
+                        "filter_mask": 0b100,
+                    },
+                    (1, 0, 0): {
+                        "path": str(raw_file),
+                        "offset": offsets[2],
+                        "length": len(blob10),
+                        "filter_mask": 0b110,
+                    },
+                    (1, 1, 0): {
+                        "path": str(raw_file),
+                        "offset": offsets[3],
+                        "length": len(blob11),
+                        "filter_mask": 0b111,
+                    },
                 },
                 "inline_data": None,
                 "layout": "chunked",

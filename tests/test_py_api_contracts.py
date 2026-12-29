@@ -19,7 +19,16 @@ import numpy as np
 import pytest
 
 import netcdfrust
-from netcdfrust import NetcdfCatalog, catalog as _catalog_mod, dataset as nc_dataset, dlpack, remote, session as nc_session, time_decode, write as nc_write
+from netcdfrust import (
+    NetcdfCatalog,
+    catalog as _catalog_mod,
+    dataset as nc_dataset,
+    dlpack,
+    remote,
+    session as nc_session,
+    time_decode,
+    write as nc_write,
+)
 from netcdfrust._netcdfrust_rs import MfNcStore, NcFileHandle
 from netcdfrust.budget import resource_budget
 from netcdfrust.remote import AsyncRangeAdapter, RemoteRangeConfig, open_async, open_remote

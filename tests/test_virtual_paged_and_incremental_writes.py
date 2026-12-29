@@ -90,7 +90,7 @@ def test_virtual_aggregation_and_missing_source_match_netcdf4(tmp_path: Path) ->
     expected_parts = []
     for m in range(10):
         src = tmp_path / f"month_{m:02d}.nc"
-        arr = (np.arange(6, dtype=np.float32).reshape(1, 6) + m * 100.0)
+        arr = np.arange(6, dtype=np.float32).reshape(1, 6) + m * 100.0
         expected_parts.append(arr)
         netcdfrust.to_netcdf(
             {

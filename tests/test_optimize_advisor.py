@@ -113,9 +113,7 @@ def test_access_pattern_drives_recommendation(tmp_path: Path) -> None:
     assert ts_best["timeseries_amplification"] <= sp_best["timeseries_amplification"]
     assert sp_best["spatial_amplification"] <= ts_best["spatial_amplification"]
     assert ts_best["chunk_shape"][0] > sp_best["chunk_shape"][0]
-    assert all(
-        c["chunk_bytes"] <= 64 * 1024 for c in ts["candidates"] if c["layout"] != "current"
-    )
+    assert all(c["chunk_bytes"] <= 64 * 1024 for c in ts["candidates"] if c["layout"] != "current")
 
 
 def test_latency_is_measured_when_requested_but_never_ranks(tmp_path: Path) -> None:
@@ -244,15 +242,25 @@ def _run_cli(argv: list[str]) -> int:
     return cli_main(["optimize", *argv])
 
 
-def test_cli_json_report_shape_and_repack(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_cli_json_report_shape_and_repack(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     src = tmp_path / "in.nc"
     dst = tmp_path / "cli_out.nc"
     _write_fixture(src)
     rc = _run_cli(
-        [str(src), "--access", "timeseries", "--target-chunk-mb", "0.0625", "--no-latency",
-         "--min-variable-bytes", "1", "--json", "-o", str(dst), "--no-history"]
+        [
+            str(src),
+            "--access",
+            "timeseries",
+            "--target-chunk-mb",
+            "0.0625",
+            "--no-latency",
+            "--min-variable-bytes",
+            "1",
+            "--json",
+            "-o",
+            str(dst),
+            "--no-history",
+        ]
     )
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
@@ -265,14 +273,21 @@ def test_cli_json_report_shape_and_repack(
     assert dst.exists()
 
 
-def test_cli_terminal_summary_and_error_exit(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_cli_terminal_summary_and_error_exit(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     src = tmp_path / "in.nc"
     _write_fixture(src)
     rc = _run_cli(
-        [str(src), "--plain", "--width", "140", "--no-latency", "--min-variable-bytes", "1",
-         "--target-chunk-mb", "0.0625"]
+        [
+            str(src),
+            "--plain",
+            "--width",
+            "140",
+            "--no-latency",
+            "--min-variable-bytes",
+            "1",
+            "--target-chunk-mb",
+            "0.0625",
+        ]
     )
     assert rc == 0
     text = capsys.readouterr().out
