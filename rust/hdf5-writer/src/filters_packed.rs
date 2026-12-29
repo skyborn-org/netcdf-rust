@@ -272,7 +272,7 @@ pub(crate) fn validate_scaleoffset(client_data: &[u32]) -> Result<()> {
     let size = client_data[4] as usize;
     if class == CLASS_FLOAT && scale_type == SCALE_FLOAT_ESCALE {
         return Err(Error::UnsupportedFeature(
-            "scaleoffset float E-scale (explicitly unimplemented in upstream HDFGroup/hdf5 src/H5Zscaleoffset.c:1207-1209)".into(),
+            "scaleoffset float E-scale encoding is not supported".into(),
         ));
     }
     match class {

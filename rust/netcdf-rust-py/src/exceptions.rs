@@ -107,21 +107,67 @@ pub(crate) fn io_err_to_py(io_err: &std::io::Error, msg: String) -> PyErr {
     }
 }
 
+fn enrich_corruption(msg: &str) -> String {
+    if msg.contains("scan_file") && msg.contains("recover_file") {
+        return msg.to_string();
+    }
+    format!(
+        "File structure or metadata appears damaged or truncated. \
+         Inspect the file with scan_file() or attempt recovery with recover_file(). \
+         Details: {msg}"
+    )
+}
+
+fn enrich_checksum(msg: &str) -> String {
+    if msg.contains("scan_file") && msg.contains("recover_file") {
+        return msg.to_string();
+    }
+    format!(
+        "File integrity check failed because a checksum did not match (data or metadata may be corrupted). \
+         Inspect the file with scan_file() or attempt recovery with recover_file(). \
+         Details: {msg}"
+    )
+}
+
+fn enrich_unsupported_filter(msg: &str) -> String {
+    if msg.contains("supported_filters") && msg.contains("FilterRegistry") {
+        return msg.to_string();
+    }
+    format!(
+        "Dataset uses an HDF5 compression or filter that is not built in. \
+         Call supported_filters() to inspect built-in filters, or register a custom decoder with FilterRegistry. \
+         Details: {msg}"
+    )
+}
+
+pub(crate) fn enrich_resource_limit(msg: &str) -> String {
+    if msg.contains("SecurityLimits") {
+        return msg.to_string();
+    }
+    format!(
+        "File operation exceeded a configured safety limit. \
+         Pass a customized SecurityLimits(...) via security=... to raise the limit if you trust this file. \
+         Details: {msg}"
+    )
+}
+
 fn hdf5_err_to_py(err: &netcdf_reader::hdf5_error::Error, full_msg: String) -> PyErr {
     use netcdf_reader::hdf5_error::Error as H5Error;
     match err {
         H5Error::Context { source, .. } => hdf5_err_to_py(source, full_msg),
         H5Error::Io(io_err) => io_err_to_py(io_err, full_msg),
-        H5Error::UnexpectedEof { .. } => PyOSError::new_err(full_msg),
+        H5Error::UnexpectedEof { .. } => PyOSError::new_err(enrich_corruption(&full_msg)),
         H5Error::Guard(guard) => guard_err_to_py(guard, full_msg),
         H5Error::DatasetNotFound(_) => DatasetNotFoundError::new_err(full_msg),
         H5Error::GroupNotFound(_) => GroupNotFoundError::new_err(full_msg),
         H5Error::AttributeNotFound(_) => AttributeNotFoundError::new_err(full_msg),
         H5Error::TypeMismatch { .. } => PyTypeError::new_err(full_msg),
-        H5Error::UnsupportedFilter(_) => UnsupportedFilterError::new_err(full_msg),
+        H5Error::UnsupportedFilter(_) => {
+            UnsupportedFilterError::new_err(enrich_unsupported_filter(&full_msg))
+        }
         H5Error::UnsupportedEncoding(_) => UnsupportedEncodingError::new_err(full_msg),
-        H5Error::ChecksumMismatch { .. } => ChecksumError::new_err(full_msg),
-        H5Error::ResourceLimit(_) => ResourceLimitError::new_err(full_msg),
+        H5Error::ChecksumMismatch { .. } => ChecksumError::new_err(enrich_checksum(&full_msg)),
+        H5Error::ResourceLimit(_) => ResourceLimitError::new_err(enrich_resource_limit(&full_msg)),
         H5Error::SliceOutOfBounds { .. } => SliceOutOfBoundsError::new_err(full_msg),
         H5Error::InvalidMagic
         | H5Error::InvalidBTreeSignature
@@ -135,8 +181,8 @@ fn hdf5_err_to_py(err: &netcdf_reader::hdf5_error::Error, full_msg: String) -> P
         | H5Error::InvalidExtensibleArraySignature { .. }
         | H5Error::InvalidData(_)
         | H5Error::OffsetOutOfBounds(_)
-        | H5Error::UndefinedAddress
-        | H5Error::UnsupportedSuperblockVersion(_)
+        | H5Error::UndefinedAddress => PyValueError::new_err(enrich_corruption(&full_msg)),
+        H5Error::UnsupportedSuperblockVersion(_)
         | H5Error::UnsupportedObjectHeaderVersion(_)
         | H5Error::UnsupportedBTreeVersion(_)
         | H5Error::UnsupportedSymbolTableNodeVersion(_)
@@ -172,18 +218,43 @@ pub(crate) fn guard_err_to_py(guard: &GuardError, msg: String) -> PyErr {
     }
 }
 
+fn enrich_hdf5_msg(err: &netcdf_reader::hdf5_error::Error, msg: &str) -> String {
+    use netcdf_reader::hdf5_error::Error as H5Error;
+    match err {
+        H5Error::Context { source, .. } => enrich_hdf5_msg(source, msg),
+        H5Error::ResourceLimit(_) => enrich_resource_limit(msg),
+        H5Error::ChecksumMismatch { .. } => enrich_checksum(msg),
+        H5Error::UnsupportedFilter(_) => enrich_unsupported_filter(msg),
+        H5Error::UnexpectedEof { .. }
+        | H5Error::InvalidMagic
+        | H5Error::InvalidBTreeSignature
+        | H5Error::InvalidSymbolTableNodeSignature
+        | H5Error::InvalidLocalHeapSignature
+        | H5Error::InvalidGlobalHeapSignature
+        | H5Error::InvalidFractalHeapSignature
+        | H5Error::InvalidObjectHeaderSignature
+        | H5Error::InvalidBTreeV2Signature { .. }
+        | H5Error::InvalidFixedArraySignature { .. }
+        | H5Error::InvalidExtensibleArraySignature { .. }
+        | H5Error::InvalidData(_)
+        | H5Error::OffsetOutOfBounds(_)
+        | H5Error::UndefinedAddress => enrich_corruption(msg),
+        _ => msg.to_string(),
+    }
+}
+
 pub(crate) fn h5_err_to_limit_or_runtime(err: &netcdf_reader::hdf5_error::Error) -> PyErr {
     let msg = err.to_string();
     if err.is_resource_limit() {
-        ResourceLimitError::new_err(msg)
+        ResourceLimitError::new_err(enrich_resource_limit(&msg))
     } else {
-        PyRuntimeError::new_err(msg)
+        PyRuntimeError::new_err(enrich_hdf5_msg(err, &msg))
     }
 }
 
 pub(crate) fn resource_limit_override(err: &NcError, msg: &str) -> Option<PyErr> {
     if err.is_resource_limit() {
-        Some(ResourceLimitError::new_err(msg.to_string()))
+        Some(ResourceLimitError::new_err(enrich_resource_limit(msg)))
     } else {
         None
     }
@@ -194,16 +265,18 @@ pub(crate) fn nc_err_to_py(err: NcError) -> PyErr {
     let msg = err.to_string();
     match &err {
         NcError::Io(io_err) => io_err_to_py(io_err, msg),
-        NcError::UnexpectedEof { .. } => PyOSError::new_err(msg),
+        NcError::UnexpectedEof { .. } => PyOSError::new_err(enrich_corruption(&msg)),
         NcError::VariableNotFound(_) => DatasetNotFoundError::new_err(msg),
         NcError::GroupNotFound(_) => GroupNotFoundError::new_err(msg),
         NcError::DimensionNotFound(_) => PyKeyError::new_err(msg),
         NcError::AttributeNotFound(_) => AttributeNotFoundError::new_err(msg),
         NcError::TypeMismatch { .. } => PyTypeError::new_err(msg),
-        NcError::InvalidData(_)
-        | NcError::InvalidMagic
-        | NcError::UnsupportedVersion(_)
-        | NcError::UnsupportedFeature(_) => PyValueError::new_err(msg),
+        NcError::InvalidData(_) | NcError::InvalidMagic => {
+            PyValueError::new_err(enrich_corruption(&msg))
+        }
+        NcError::UnsupportedVersion(_) | NcError::UnsupportedFeature(_) => {
+            PyValueError::new_err(msg)
+        }
         NcError::Guard(guard) => guard_err_to_py(guard, msg),
         NcError::Nc4NotEnabled => UnsupportedEncodingError::new_err(msg),
         NcError::Hdf5(h5_err) => hdf5_err_to_py(h5_err, msg),
