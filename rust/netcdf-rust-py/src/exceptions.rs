@@ -8,8 +8,8 @@ use std::sync::Mutex;
 use netcdf_reader::{Error as NcError, GuardError};
 use pyo3::create_exception;
 use pyo3::exceptions::{
-    PyException, PyFileNotFoundError, PyIndexError, PyKeyError, PyOSError, PyPermissionError,
-    PyRuntimeError, PyTypeError, PyValueError,
+    PyException, PyFileExistsError, PyFileNotFoundError, PyIndexError, PyKeyError, PyOSError,
+    PyPermissionError, PyRuntimeError, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
 
@@ -101,6 +101,7 @@ pub(crate) fn io_err_to_py(io_err: &std::io::Error, msg: String) -> PyErr {
     }
     match io_err.kind() {
         ErrorKind::NotFound => PyFileNotFoundError::new_err(msg),
+        ErrorKind::AlreadyExists => PyFileExistsError::new_err(msg),
         ErrorKind::PermissionDenied => PyPermissionError::new_err(msg),
         _ => PyOSError::new_err(msg),
     }

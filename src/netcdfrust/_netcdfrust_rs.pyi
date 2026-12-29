@@ -34,6 +34,14 @@ class DeflateProfile:
 
 class Nc4Editor:
     @staticmethod
+    def create(
+        path: str,
+        *,
+        format: str = "NETCDF4",
+        clobber: bool = True,
+        swmr: bool = False,
+    ) -> Nc4Editor: ...
+    @staticmethod
     def open(path: str, *, swmr: bool = False) -> Nc4Editor: ...
     def create_group(self, path: str) -> None: ...
     def add_dimension(self, name: str, size: int, is_unlimited: bool = False) -> None: ...

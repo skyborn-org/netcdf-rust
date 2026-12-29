@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
+use std::io::Write;
 use std::sync::Mutex;
 
 use crate::ffi_detach::detach_scoped;
@@ -1043,22 +1044,7 @@ fn write_nc_dataset_spec<'py>(
             .and_then(|s| s.to_str())
             .unwrap_or("output");
         let tmp_path = unique_temp_path(parent, stem, ".tmp");
-
-        struct CleanupGuard<'a> {
-            path: &'a std::path::Path,
-            committed: bool,
-        }
-        impl Drop for CleanupGuard<'_> {
-            fn drop(&mut self) {
-                if !self.committed {
-                    let _ = std::fs::remove_file(self.path);
-                }
-            }
-        }
-        let mut guard = CleanupGuard {
-            path: &tmp_path,
-            committed: false,
-        };
+        let mut guard = FileCleanupGuard::new(&tmp_path);
 
         let file = File::create(&tmp_path)?;
         let _written = builder.write_seek(file, opts)?;
@@ -1402,8 +1388,133 @@ fn open_swmr_writer(path: &str) -> PyResult<Nc4SwmrWriter> {
     Ok(swmr_writer)
 }
 
+struct FileCleanupGuard<'a> {
+    path: &'a std::path::Path,
+    committed: bool,
+}
+
+impl<'a> FileCleanupGuard<'a> {
+    fn new(path: &'a std::path::Path) -> Self {
+        Self {
+            path,
+            committed: false,
+        }
+    }
+}
+
+impl Drop for FileCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(self.path);
+        }
+    }
+}
+
+fn initialize_empty_nc4_file(
+    target: &std::path::Path,
+    fmt: NcWriteFormat,
+    clobber: bool,
+) -> PyResult<()> {
+    let builder = NcFileBuilder::new();
+    let (_written_fmt, bytes) = builder
+        .to_vec(NcWriteOptions { format: fmt })
+        .map_err(writer_err_to_py)?;
+    if !clobber {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(target)
+            .map_err(|e| {
+                io_err_to_py(&e, format!("failed to create '{}': {e}", target.display()))
+            })?;
+        let mut guard = FileCleanupGuard::new(target);
+        file.write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| {
+                io_err_to_py(
+                    &e,
+                    format!("failed to initialize '{}': {e}", target.display()),
+                )
+            })?;
+        drop(file);
+        crate::batch_manifest::invalidate_shared_cache_path(target);
+        guard.committed = true;
+        return Ok(());
+    }
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let stem = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let tmp_path = unique_temp_path(parent, stem, ".tmp");
+    let mut guard = FileCleanupGuard::new(&tmp_path);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| {
+            io_err_to_py(
+                &e,
+                format!("failed to create temp file '{}': {e}", tmp_path.display()),
+            )
+        })?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| {
+            io_err_to_py(
+                &e,
+                format!("failed to initialize '{}': {e}", target.display()),
+            )
+        })?;
+    drop(file);
+    crate::batch_manifest::invalidate_shared_cache_path(target);
+    replace_file_with_retry(&tmp_path, target, AtomicReplacePolicy::default())
+        .map_err(|e| io_err_to_py(&e, format!("failed to replace '{}': {e}", target.display())))?;
+    crate::batch_manifest::invalidate_shared_cache_path(target);
+    guard.committed = true;
+    Ok(())
+}
+
 #[pymethods]
 impl Nc4Editor {
+    #[staticmethod]
+    #[pyo3(signature = (path, *, format="NETCDF4", clobber=true, swmr=false))]
+    fn create(
+        py: Python<'_>,
+        path: &str,
+        format: &str,
+        clobber: bool,
+        swmr: bool,
+    ) -> PyResult<Self> {
+        let fmt = parse_write_format(format)?;
+        if !matches!(fmt, NcWriteFormat::Nc4 | NcWriteFormat::Nc4Classic) {
+            return Err(PyValueError::new_err(format!(
+                "Nc4Editor.create requires NETCDF4 or NETCDF4_CLASSIC, got '{format}'"
+            )));
+        }
+        let path_owned = path.to_string();
+        let backend = crate::ffi_detach::detach_serial(py, || {
+            let target = std::path::Path::new(path);
+            initialize_empty_nc4_file(target, fmt, clobber)?;
+            let backend = if swmr {
+                EditorBackend::Swmr(open_swmr_writer(path)?)
+            } else {
+                EditorBackend::Standard(Nc4Appender::open_path(path).map_err(writer_err_to_py)?)
+            };
+            Ok::<_, PyErr>(backend)
+        })?;
+        Ok(Self {
+            inner: Mutex::new(EditorInner {
+                path: path_owned,
+                backend: Some(backend),
+                quantized: BTreeMap::new(),
+            }),
+        })
+    }
+
     #[staticmethod]
     #[pyo3(signature = (path, *, swmr=false))]
     fn open(py: Python<'_>, path: &str, swmr: bool) -> PyResult<Self> {

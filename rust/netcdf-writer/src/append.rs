@@ -1307,7 +1307,22 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
             None
         };
         let ordered_raw_ref = ordered_raw.as_deref();
-        let h5_path = self.resolve_non_coord_h5_path(&var_key);
+        let promote_coord_dim_id = if resolved_dims.len() == 1 && resolved_dims[0] == var_key {
+            self.dims.get(&var_key).and_then(|dim| {
+                let is_referenced = self
+                    .var_dims
+                    .values()
+                    .any(|ds| ds.iter().any(|d| d == &var_key));
+                (!dim.is_coordinate_var && !is_referenced).then_some(dim.dim_id)
+            })
+        } else {
+            None
+        };
+        let h5_path = if promote_coord_dim_id.is_some() {
+            var_key.clone()
+        } else {
+            self.resolve_non_coord_h5_path(&var_key)
+        };
         let h5_dtype = nc_type_to_hdf5_with_order(&spec.dtype, target_order)?;
         let mut def =
             StreamingDatasetDef::new(&h5_path, h5_dtype, shape.clone()).fill_time(fill_time);
@@ -1357,7 +1372,22 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         }
         def = def.deflate_profile_opt(deflate_profile);
 
-        if resolved_dims.is_empty() {
+        if let Some(dim_id) = promote_coord_dim_id {
+            let dim_id_i32 = i32::try_from(dim_id).map_err(|_| {
+                Error::InvalidDefinition("dimension id exceeds signed 32-bit range".into())
+            })?;
+            def = def
+                .attribute(H5AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
+                .attribute(H5AttributeBuilder::fixed_string(
+                    "NAME",
+                    path_leaf_name(&var_key),
+                ))
+                .attribute(
+                    H5AttributeBuilder::scalar("_Netcdf4Dimid", dim_id_i32)
+                        .map_err(hdf5_error_to_unsupported)?,
+                );
+            scale_addrs.clear();
+        } else if resolved_dims.is_empty() {
             def = def.attribute(crate::empty_dimension_list_attribute());
         } else {
             def = def.attribute(self.dimension_list_attribute(&resolved_dims));
@@ -1369,21 +1399,34 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
             def = def.attribute(nc_attr_to_hdf5(attr)?);
         }
 
+        if promote_coord_dim_id.is_some() {
+            self.h5
+                .remove_dataset_link(&var_key)
+                .map_err(hdf5_error_to_unsupported)?;
+        }
         let var_addr = self
             .h5
             .add_dataset(&def, ordered_raw_ref, &scale_addrs)
             .map_err(hdf5_error_to_unsupported)?;
-        for (dim_idx, dkey) in resolved_dims.iter().enumerate() {
-            let scale_path = self.dims[dkey].scale_path.clone();
-            if h5_path == scale_path {
-                continue;
+        if promote_coord_dim_id.is_some() {
+            if let Some(dim) = self.dims.get_mut(&var_key) {
+                dim.scale_path = var_key.clone();
+                dim.scale_address = var_addr;
+                dim.is_coordinate_var = true;
             }
-            let dim_index_u32 = u32::try_from(dim_idx).map_err(|_| {
-                Error::InvalidDefinition("dimension index exceeds u32 capacity".into())
-            })?;
-            self.h5
-                .append_reference_list_entry(&scale_path, var_addr, dim_index_u32)
-                .map_err(hdf5_error_to_unsupported)?;
+        } else {
+            for (dim_idx, dkey) in resolved_dims.iter().enumerate() {
+                let scale_path = self.dims[dkey].scale_path.clone();
+                if h5_path == scale_path {
+                    continue;
+                }
+                let dim_index_u32 = u32::try_from(dim_idx).map_err(|_| {
+                    Error::InvalidDefinition("dimension index exceeds u32 capacity".into())
+                })?;
+                self.h5
+                    .append_reference_list_entry(&scale_path, var_addr, dim_index_u32)
+                    .map_err(hdf5_error_to_unsupported)?;
+            }
         }
         self.var_h5_paths.insert(var_key.clone(), h5_path);
         self.var_dims.insert(var_key.clone(), resolved_dims);
