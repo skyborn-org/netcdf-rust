@@ -1,0 +1,45 @@
+WEBVTT
+
+00:00:00.000 --> 00:00:01.875
+[Instrumental electronic music begins — 128 BPM E-minor intro pulse and ignition chime]
+netcdf-rust overview film: cobalt data-cube ignition, pure-Rust NetCDF-3 and NetCDF-4 engine.
+
+00:00:01.875 --> 00:00:03.750
+[Bright chime and full beat drop — riser swells at 00:03]
+netcdf-rust / import netcdfx: self-contained wheel, zero libnetcdf/libhdf5 C dependencies, Python 3.10–3.15 and 3.14t.
+
+00:00:03.750 --> 00:00:06.250
+[Tense synth chord — three heavy stamp impacts: "C DEPS", "HDF5 LOCK", "246.98 s"]
+Legacy C-stack bottlenecks: external libnetcdf and libhdf5 builds, global HDF5 mutex lock contention, and 246.98-second reads.
+
+00:00:06.250 --> 00:00:07.500
+[Sharp diagonal cobalt-cyan slash sweeps across stereo field]
+Slicing past global lock contention.
+
+00:00:07.500 --> 00:00:11.250
+[Driving bassline and 16th-note hi-hats — riser swells into next section]
+Lock-free Rayon parallel chunk decoding and cross-platform StorageMedium probing: SolidState fast path vs Rotational HDD and TapeOrOffline/HSM protection.
+
+00:00:11.250 --> 00:00:15.000
+[Bright codec chime over uplifting A-major synth chord]
+Built-in pure-Rust codecs and bit-exact transforms: FILTER_ZFP 32013, FILTER_SZ3 32024, Zstd, zlib-rs, LZ4, Blosc1/2, SZIP, float16 and bfloat16.
+
+00:00:15.000 --> 00:00:18.750
+[Steady electronic synth groove — tension riser builds at 00:18]
+Unified streaming to_netcdf, HDF5 v3 SWMR, Onion VFD revision layers, DataTree, and SecurityLimits.untrusted() sandbox guards.
+
+00:00:18.750 --> 00:00:20.625
+[High-energy percussion and bass build]
+6,480 MiB wall-clock benchmark: 246.98 s legacy C stack vs 21.10 s netcdf-rust.
+
+00:00:20.625 --> 00:00:22.500
+[High chime impact and E-power chord climax]
+11.7x to 21.8x speedup with 175/175 bit-exact C-oracle parity (max_abs = 0.0, nan = 0).
+
+00:00:22.500 --> 00:00:24.375
+[Brief kick drop into rapid 4-beat electronic montage]
+Cloud range reads over http/s3/gs/az, VirtualiZarr v2 / Kerchunk / Icechunk / NCZarr / OPeNDAP, zero-copy Arrow / Parquet / DuckDB / DLPack, and pure-Rust CLI.
+
+00:00:24.375 --> 00:00:26.250
+[High-speed rewind zip followed by soft settling chime — music fades out]
+pip install netcdf-rust — import netcdfx.

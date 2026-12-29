@@ -210,7 +210,17 @@
       'pill.py': 'Python 3.10–3.15 · 3.14t',
       'promo.label': 'OVERVIEW FILM · 1080P60 ARCHITECTURE WALKTHROUGH',
       'promo.meta': '1080P · 60 FPS · 00:26 · SOUNDTRACK',
+      'promo.videoLabel': 'netcdf-rust overview film: pure-Rust NetCDF-3 and NetCDF-4 architecture walkthrough',
       'promo.cap': '16 pure-Rust codecs (including FILTER_LZF 32000, FILTER_FCIDECOMP 32011, FILTER_ZFP 32013 &amp; FILTER_SZ3 32024), dynamic StorageMedium probing &amp; Linux io_uring prefetch, archival_nc4_classic + SWMR + Onion VFD + DataTree, SecurityLimits.untrusted(), cloud range reads, Arrow/Parquet/DuckDB/DLPack, and 25-command CLI.',
+      'promo.transcriptSummary': 'VIDEO TRANSCRIPT &amp; AUDIO CUES',
+      'promo.transcriptBody':
+        '<p><span class="promo-transcript__time">00:00–00:03</span>[Instrumental 128 BPM electronic soundtrack, ignition chimes, and riser] netcdf-rust / import netcdfx overview film: cobalt data-cube ignition, self-contained wheel with zero libnetcdf/libhdf5 C dependencies, and Python 3.10–3.15 / 3.14t support.</p>' +
+        '<p><span class="promo-transcript__time">00:03–00:07</span>[Tense synth chord, three heavy stamp impacts, and cobalt-cyan slash] Legacy C-stack bottlenecks: external libnetcdf/libhdf5 builds ("C DEPS"), global HDF5 mutex lock contention ("HDF5 LOCK"), and 246.98-second reads.</p>' +
+        '<p><span class="promo-transcript__time">00:07–00:11</span>[Driving bassline, 16th-note hi-hats, and riser] Lock-free Rayon parallel chunk decoding and cross-platform StorageMedium probing (SolidState fast path vs Rotational HDD and TapeOrOffline/HSM protection).</p>' +
+        '<p><span class="promo-transcript__time">00:11–00:15</span>[Bright codec chime and uplifting A-major synth chord] Built-in pure-Rust codecs and bit-exact transforms: FILTER_ZFP 32013, FILTER_SZ3 32024, Zstd, zlib-rs, LZ4, Blosc1/2, SZIP, and float16/bfloat16.</p>' +
+        '<p><span class="promo-transcript__time">00:15–00:18</span>[Steady electronic groove and tension riser] Unified streaming to_netcdf, HDF5 v3 SWMR, Onion VFD revision layers, DataTree, and SecurityLimits.untrusted() sandbox guards.</p>' +
+        '<p><span class="promo-transcript__time">00:18–00:22</span>[High-energy percussion build, chime impact, and E-power chord climax] 6,480 MiB benchmark: 246.98 s legacy vs 21.10 s netcdf-rust — 11.7×–21.8× speedup and 175/175 bit-exact C-oracle parity (max_abs = 0.0, nan = 0).</p>' +
+        '<p><span class="promo-transcript__time">00:22–00:26</span>[4-beat rapid montage, rewind zip, and soft settling chime fade-out] Cloud range reads (http/s3/gs/az), VirtualiZarr v2 / Kerchunk / Icechunk / NCZarr / OPeNDAP, zero-copy Arrow / Parquet / DuckDB / DLPack, pure-Rust CLI, and pip install netcdf-rust.</p>',
       'eye.highlights': '02 / HIGHLIGHTS',
       'eye.highlightsMeta': 'ZERO C LIBS · 16 CODECS · 25 CLI COMMANDS',
       'hl.title': 'Engineered for <span class="accent">zero friction.</span>',
@@ -311,7 +321,17 @@
       'pill.py': 'Python 3.10–3.15 · 3.14t',
       'promo.label': '宣传演示片 · 1080P60 全景架构导览',
       'promo.meta': '1080P · 60 FPS · 00:26 · 原创音轨',
+      'promo.videoLabel': 'netcdf-rust 宣传演示片：纯 Rust NetCDF-3 与 NetCDF-4 全景架构导览',
       'promo.cap': '内置 16 种纯 Rust 编解码器（含 FILTER_LZF 32000、FILTER_FCIDECOMP 32011、FILTER_ZFP 32013 与 FILTER_SZ3 32024）、动态 StorageMedium 介质探测与 Linux io_uring 预取、archival_nc4_classic + SWMR + Onion VFD + DataTree、SecurityLimits.untrusted()、云端 Range 读取、Arrow/Parquet/DuckDB/DLPack 及 25 条 CLI 命令。',
+      'promo.transcriptSummary': '视频文字稿与音效提示',
+      'promo.transcriptBody':
+        '<p><span class="promo-transcript__time">00:00–00:03</span>[128 BPM 纯电子器乐开场、启动钟声与上升音效] netcdf-rust / import netcdfx 宣传演示片：钴蓝数据立方体点亮，零 libnetcdf/libhdf5 C 依赖，支持 Python 3.10–3.15 与 3.14t。</p>' +
+        '<p><span class="promo-transcript__time">00:03–00:07</span>[紧张感和弦、三声沉重盖章撞击与钴青斜向斩击音效] 传统 C 栈瓶颈：外部 libnetcdf/libhdf5 编译（“C DEPS”）、HDF5 全局互斥锁争用（“HDF5 LOCK”）与 246.98 秒读取耗时。</p>' +
+        '<p><span class="promo-transcript__time">00:07–00:11</span>[动感低音、十六分音符踩镲与上升音效] Rayon 无锁并行块解码与跨平台 StorageMedium 介质探测（SolidState 并发快路径与 Rotational 机械盘 / TapeOrOffline 顺序保护）。</p>' +
+        '<p><span class="promo-transcript__time">00:11–00:15</span>[明亮编解码钟声与上扬 A 大调和弦] 内置纯 Rust 编解码器与比特精确变换管线：FILTER_ZFP 32013、FILTER_SZ3 32024、Zstd、zlib-rs、LZ4、Blosc1/2、SZIP 与 float16/bfloat16。</p>' +
+        '<p><span class="promo-transcript__time">00:15–00:18</span>[稳定电子律动与上升音效蓄力] 统一流式 to_netcdf、HDF5 v3 SWMR、Onion VFD 版本增量层、DataTree 与 SecurityLimits.untrusted() 沙箱防护。</p>' +
+        '<p><span class="promo-transcript__time">00:18–00:22</span>[高能鼓点攀升、高音钟声重击与 E 强力和弦高潮] 6,480 MiB 墙钟基准：传统 C 栈 246.98 秒 vs netcdf-rust 21.10 秒——11.7×–21.8× 加速与 175/175 比特级对拍（max_abs = 0.0、nan = 0）。</p>' +
+        '<p><span class="promo-transcript__time">00:22–00:26</span>[四拍快速剪辑、高速倒带拉链与柔和收尾钟声淡出] http/s3/gs/az 云端范围读取、VirtualiZarr v2 / Kerchunk / Icechunk / NCZarr / OPeNDAP、零拷贝 Arrow / Parquet / DuckDB / DLPack、纯 Rust CLI 与 pip install netcdf-rust。</p>',
       'eye.highlights': '02 / 核心特性',
       'eye.highlightsMeta': '零 C 库依赖 · 16 种编解码器 · 25 条 CLI 命令',
       'hl.title': '为<span class="accent">零摩擦</span>科学计算而生。',
@@ -506,6 +526,41 @@
     }).join('');
   }
 
+  function syncPromoVideoLanguage(lang) {
+    var targetLang = lang === 'zh' ? 'zh-CN' : 'en';
+    var dict = I18N[lang === 'zh' ? 'zh' : 'en'];
+    var videos = document.querySelectorAll('video.promo-video');
+    for (var v = 0; v < videos.length; v++) {
+      var video = videos[v];
+      if (dict && dict['promo.videoLabel']) {
+        video.setAttribute('aria-label', dict['promo.videoLabel']);
+      }
+      var trackEls = video.querySelectorAll('track[kind="captions"]');
+      for (var t = 0; t < trackEls.length; t++) {
+        trackEls[t].default = trackEls[t].srclang === targetLang;
+      }
+      var textTracks = video.textTracks;
+      if (!textTracks || !textTracks.length) {
+        continue;
+      }
+      var hasShowing = false;
+      for (var i = 0; i < textTracks.length; i++) {
+        if ((textTracks[i].kind === 'captions' || textTracks[i].kind === 'subtitles') && textTracks[i].mode === 'showing') {
+          hasShowing = true;
+          break;
+        }
+      }
+      if (hasShowing) {
+        for (var j = 0; j < textTracks.length; j++) {
+          var tr = textTracks[j];
+          if (tr.kind === 'captions' || tr.kind === 'subtitles') {
+            tr.mode = tr.language === targetLang ? 'showing' : 'disabled';
+          }
+        }
+      }
+    }
+  }
+
   function applyLanguage(lang) {
     state.lang = lang === 'zh' ? 'zh' : 'en';
     document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
@@ -529,6 +584,7 @@
       zhBtn.classList.toggle('is-active', state.lang === 'zh');
     }
 
+    syncPromoVideoLanguage(state.lang);
     renderCodeTab(state.tab);
     updateRulerLabelsLanguage();
     updateSectionMarks();
@@ -1248,6 +1304,14 @@
       copyInstallBtn.addEventListener('click', function () {
         var cmd = document.getElementById('install-cmd');
         copyWithFeedback(copyInstallBtn, cmd ? cmd.textContent : 'pip install netcdf-rust');
+      });
+    }
+
+    var transcripts = document.querySelectorAll('.promo-transcript');
+    for (var td = 0; td < transcripts.length; td++) {
+      transcripts[td].addEventListener('toggle', function () {
+        updateSectionMarks();
+        updateRuler();
       });
     }
 

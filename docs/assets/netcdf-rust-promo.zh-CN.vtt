@@ -1,0 +1,45 @@
+WEBVTT
+
+00:00:00.000 --> 00:00:01.875
+[纯电子器乐开场 — 128 BPM E 小调脉冲节拍与启动钟声]
+netcdf-rust 宣传演示片：钴蓝数据立方体点亮，纯 Rust NetCDF-3 与 NetCDF-4 引擎。
+
+00:00:01.875 --> 00:00:03.750
+[明亮钟声与完整节拍切入 — 00:03 处上升音效推进]
+netcdf-rust / import netcdfx：自包含预编译轮子、零 libnetcdf/libhdf5 C 依赖，支持 Python 3.10–3.15 与 3.14t。
+
+00:00:03.750 --> 00:00:06.250
+[紧张感和弦 — 三声沉重盖章撞击音效：“C DEPS”、“HDF5 LOCK”、“246.98 s”]
+传统 C 技术栈瓶颈：外部 libnetcdf 与 libhdf5 编译、HDF5 全局互斥锁争用与 246.98 秒读取耗时。
+
+00:00:06.250 --> 00:00:07.500
+[清脆的立体声钴青斜向斩击音效]
+突破全局互斥锁限制。
+
+00:00:07.500 --> 00:00:11.250
+[动感电子低音与十六分音符踩镲 — 尾声上升音效过渡]
+Rayon 无锁并行块解码与跨平台 StorageMedium 介质探测：SolidState 并发快路径与 Rotational 机械盘 / TapeOrOffline 顺序保护。
+
+00:00:11.250 --> 00:00:15.000
+[明亮编解码切换钟声与上扬 A 大调和弦]
+内置纯 Rust 编解码器与比特精确变换管线：FILTER_ZFP 32013、FILTER_SZ3 32024、Zstd、zlib-rs、LZ4、Blosc1/2、SZIP 与 float16/bfloat16。
+
+00:00:15.000 --> 00:00:18.750
+[稳定电子律动推进 — 00:18 处上升音效蓄力]
+统一流式 to_netcdf、HDF5 v3 SWMR、Onion VFD 版本增量层、DataTree 与 SecurityLimits.untrusted() 沙箱防护。
+
+00:00:18.750 --> 00:00:20.625
+[高能鼓点与低音加速攀升]
+6,480 MiB 实测墙钟基准：传统 C 栈 246.98 秒 vs netcdf-rust 21.10 秒。
+
+00:00:20.625 --> 00:00:22.500
+[高音钟声重击与 E 强力和弦高潮]
+11.7× 至 21.8× 加速，175/175 比特级 C-oracle 对拍校验（max_abs = 0.0、nan = 0）。
+
+00:00:22.500 --> 00:00:24.375
+[底鼓短暂抽离后进入四拍快速电子剪辑]
+http/s3/gs/az 云端范围读取、VirtualiZarr v2 / Kerchunk / Icechunk / NCZarr / OPeNDAP、零拷贝 Arrow / Parquet / DuckDB / DLPack 与纯 Rust CLI。
+
+00:00:24.375 --> 00:00:26.250
+[高速倒带拉链音效接柔和收尾钟声 — 音乐渐弱结束]
+pip install netcdf-rust — import netcdfx。

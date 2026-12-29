@@ -581,6 +581,81 @@ pre {
   text-align: left;
 }
 
+.promo-transcript {
+  border-top: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--ink);
+  text-align: left;
+}
+
+.promo-transcript__summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  cursor: pointer;
+  list-style: none;
+  color: var(--ink);
+  background: var(--bg);
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.promo-transcript__summary::-webkit-details-marker {
+  display: none;
+}
+
+.promo-transcript__summary::after {
+  content: '+';
+  font-family: var(--font-mono);
+  font-size: 14px;
+  line-height: 1;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.promo-transcript[open] > .promo-transcript__summary::after {
+  content: '−';
+  color: var(--ink);
+}
+
+.promo-transcript__summary:hover {
+  background: var(--bg-raised);
+  color: var(--ink-strong);
+}
+
+.promo-transcript__summary:focus-visible {
+  outline: 2px solid var(--accent, var(--ink-strong));
+  outline-offset: -2px;
+  color: var(--ink-strong);
+}
+
+.promo-transcript__body {
+  padding: 12px 16px 16px;
+  border-top: 1px solid var(--line);
+  background: var(--bg-raised);
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.promo-transcript__body p {
+  margin: 0 0 8px;
+}
+
+.promo-transcript__body p:last-child {
+  margin-bottom: 0;
+}
+
+.promo-transcript__time {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink);
+  margin-right: 8px;
+  white-space: nowrap;
+}
+
 /* ==========================================================================
    Hairline Grids & Guide Links
    ========================================================================== */

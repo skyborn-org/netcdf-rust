@@ -117,12 +117,27 @@
               playsinline
               preload="none"
               poster="assets/netcdf-rust-promo-poster.jpg?v=0.3.2"
+              aria-label="netcdf-rust overview film: pure-Rust NetCDF-3 and NetCDF-4 architecture walkthrough"
             >
               <source src="assets/netcdf-rust-promo.mp4?v=0.3.2" type="video/mp4" />
+              <track kind="captions" src="assets/netcdf-rust-promo.en.vtt" srclang="en" label="English" default />
+              <track kind="captions" src="assets/netcdf-rust-promo.zh-CN.vtt" srclang="zh-CN" label="简体中文" />
             </video>
             <p class="promo-stage__cap" data-i18n="promo.cap">
               16 pure-Rust codecs (including FILTER_LZF 32000, FILTER_FCIDECOMP 32011, FILTER_ZFP 32013 &amp; FILTER_SZ3 32024), dynamic StorageMedium probing &amp; Linux io_uring prefetch, archival_nc4_classic + SWMR + Onion VFD + DataTree, SecurityLimits.untrusted(), cloud range reads, Arrow/Parquet/DuckDB/DLPack, and 25-command CLI.
             </p>
+            <details class="promo-transcript">
+              <summary class="promo-transcript__summary hud-label" data-i18n="promo.transcriptSummary">VIDEO TRANSCRIPT &amp; AUDIO CUES</summary>
+              <div class="promo-transcript__body" data-i18n="promo.transcriptBody">
+                <p><span class="promo-transcript__time">00:00–00:03</span>[Instrumental 128 BPM electronic soundtrack, ignition chimes, and riser] netcdf-rust / import netcdfx overview film: cobalt data-cube ignition, self-contained wheel with zero libnetcdf/libhdf5 C dependencies, and Python 3.10–3.15 / 3.14t support.</p>
+                <p><span class="promo-transcript__time">00:03–00:07</span>[Tense synth chord, three heavy stamp impacts, and cobalt-cyan slash] Legacy C-stack bottlenecks: external libnetcdf/libhdf5 builds ("C DEPS"), global HDF5 mutex lock contention ("HDF5 LOCK"), and 246.98-second reads.</p>
+                <p><span class="promo-transcript__time">00:07–00:11</span>[Driving bassline, 16th-note hi-hats, and riser] Lock-free Rayon parallel chunk decoding and cross-platform StorageMedium probing (SolidState fast path vs Rotational HDD and TapeOrOffline/HSM protection).</p>
+                <p><span class="promo-transcript__time">00:11–00:15</span>[Bright codec chime and uplifting A-major synth chord] Built-in pure-Rust codecs and bit-exact transforms: FILTER_ZFP 32013, FILTER_SZ3 32024, Zstd, zlib-rs, LZ4, Blosc1/2, SZIP, and float16/bfloat16.</p>
+                <p><span class="promo-transcript__time">00:15–00:18</span>[Steady electronic groove and tension riser] Unified streaming to_netcdf, HDF5 v3 SWMR, Onion VFD revision layers, DataTree, and SecurityLimits.untrusted() sandbox guards.</p>
+                <p><span class="promo-transcript__time">00:18–00:22</span>[High-energy percussion build, chime impact, and E-power chord climax] 6,480 MiB benchmark: 246.98 s legacy vs 21.10 s netcdf-rust — 11.7×–21.8× speedup and 175/175 bit-exact C-oracle parity (max_abs = 0.0, nan = 0).</p>
+                <p><span class="promo-transcript__time">00:22–00:26</span>[4-beat rapid montage, rewind zip, and soft settling chime fade-out] Cloud range reads (http/s3/gs/az), VirtualiZarr v2 / Kerchunk / Icechunk / NCZarr / OPeNDAP, zero-copy Arrow / Parquet / DuckDB / DLPack, pure-Rust CLI, and pip install netcdf-rust.</p>
+              </div>
+            </details>
           </div>
         </div>
       </div>
