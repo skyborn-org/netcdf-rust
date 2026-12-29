@@ -909,6 +909,85 @@ def run_jscpd_advisory(root: pathlib.Path, threshold: float, summary: str | None
         shutil.rmtree(out_dir, ignore_errors=True)
 
 
+WORKFLOW_USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)")
+FULL_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+IMAGE_DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}\b")
+LATEST_TAG_RE = re.compile(r"(?<!:):latest(?![A-Za-z0-9_.-])")
+UNVERIFIED_PIPE_SH_RE = re.compile(
+    r"\b(?:curl|wget)\b[^|\n]*\|\s*(?:env\s+)?(?:ba)?sh\b|https?://sh\.rustup\.rs\b"
+)
+GH_RELEASE_DOWNLOAD_RE = re.compile(r"\bgh\s+release\s+download\b(?P<args>.*)")
+
+
+def check_workflow_pinning_source(source: str, label: str) -> list[str]:
+    """Reject unpinned GitHub Actions, :latest container tags, and unverified downloads."""
+    errors: list[str] = []
+    non_comment_lines = [
+        line.split("#", 1)[0]
+        for line in source.splitlines()
+        if not line.lstrip().startswith("#")
+    ]
+    has_sha256_check = any("sha256sum" in line for line in non_comment_lines)
+    for lineno, raw_line in enumerate(source.splitlines(), 1):
+        if raw_line.lstrip().startswith("#"):
+            continue
+        code_part = raw_line.split("#", 1)[0]
+        uses_match = WORKFLOW_USES_RE.match(raw_line)
+        if uses_match:
+            ref = uses_match.group(1).strip("\"'")
+            if ref.startswith("./"):
+                continue
+            if ref.startswith("docker://"):
+                if LATEST_TAG_RE.search(ref) or not IMAGE_DIGEST_RE.search(ref):
+                    errors.append(
+                        f"{label}:{lineno}: docker action {ref!r} must be pinned by @sha256 digest"
+                    )
+                continue
+            if "@" not in ref or not FULL_COMMIT_SHA_RE.fullmatch(ref.rsplit("@", 1)[1]):
+                errors.append(
+                    f"{label}:{lineno}: unpinned GitHub Action {ref!r} — "
+                    "pin to a 40-character commit SHA with a trailing version comment"
+                )
+        if LATEST_TAG_RE.search(code_part):
+            errors.append(
+                f"{label}:{lineno}: mutable ':latest' container tag is forbidden — "
+                "pin an explicit tag and @sha256 digest"
+            )
+        if UNVERIFIED_PIPE_SH_RE.search(code_part):
+            errors.append(
+                f"{label}:{lineno}: unverified remote script execution is forbidden — "
+                "download a version-pinned binary and verify its SHA256 checksum"
+            )
+        gh_match = GH_RELEASE_DOWNLOAD_RE.search(code_part)
+        if gh_match:
+            args = gh_match.group("args").strip()
+            if not args or args.startswith("-"):
+                errors.append(
+                    f"{label}:{lineno}: 'gh release download' must pin an explicit release tag"
+                )
+            if not has_sha256_check:
+                errors.append(
+                    f"{label}:{lineno}: 'gh release download' must verify downloaded artifacts "
+                    "with sha256sum"
+                )
+    return errors
+
+
+def scan_workflow_pinning(root: pathlib.Path) -> list[str]:
+    """Fail if GitHub Actions workflows use floating refs, :latest images, or unverified downloads."""
+    errors: list[str] = []
+    for path in _iter_tracked_files(root, (".github/workflows",)):
+        if path.suffix not in {".yml", ".yaml"}:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        rel = path.relative_to(root).as_posix()
+        errors.extend(check_workflow_pinning_source(text, rel))
+    return errors
+
+
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     """Run all non-CPD guardrail checks and return diagnostic messages."""
     errors: list[str] = []
@@ -917,6 +996,7 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_dead_code_allows(root))
     errors.extend(scan_test_naming(root))
     errors.extend(scan_fuzz_coverage(root))
+    errors.extend(scan_workflow_pinning(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
     return errors
