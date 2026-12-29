@@ -20,9 +20,15 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
 
     parser.add_argument("files", nargs="+", help="Input NetCDF files (time concatenated in the given order).")
     parser.add_argument("-v", "--var", required=True, help="Variable to extract.")
-    parser.add_argument("--method", choices=("nearest", "bilinear"), default=None, help="Interpolation method.")
-    parser.add_argument("--x-dim", default=None, help="Longitude-like dimension (auto-detected from CF metadata).")
-    parser.add_argument("--y-dim", default=None, help="Latitude-like dimension (auto-detected from CF metadata).")
+    parser.add_argument(
+        "--method", choices=("nearest", "bilinear"), default=None, help="Interpolation method."
+    )
+    parser.add_argument(
+        "--x-dim", default=None, help="Longitude-like dimension (auto-detected from CF metadata)."
+    )
+    parser.add_argument(
+        "--y-dim", default=None, help="Latitude-like dimension (auto-detected from CF metadata)."
+    )
     parser.add_argument("--time-dim", default=None, help="Time dimension (auto-detected from CF metadata).")
     parser.add_argument(
         "--fix",
@@ -32,18 +38,30 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         help="Fix a non-spatial, non-time dimension at an index (repeatable).",
     )
     parser.add_argument("--no-wrap-lon", action="store_true", help="Disable longitude wrap-around.")
-    parser.add_argument("--lon-wrap-period", type=float, default=None, help="Longitude wrap period in degrees.")
+    parser.add_argument(
+        "--lon-wrap-period", type=float, default=None, help="Longitude wrap period in degrees."
+    )
     parser.add_argument(
         "--lon-wrap-max-gap-ratio",
         type=float,
         default=None,
         help="Maximum seam-gap to grid-step ratio for global longitude wrapping.",
     )
-    parser.add_argument("--nearest-tolerance", type=float, default=None, help="Maximum nearest-cell distance (axis units).")
-    parser.add_argument("--time-tolerance", type=float, default=None, help="Maximum nearest time-step distance (axis units).")
-    parser.add_argument("--out-of-bounds", choices=("nan", "error"), default=None, help="Out-of-grid query policy.")
-    parser.add_argument("--max-mem", default=None, help="Memory budget (bytes or IEC size string like 64MiB).")
-    parser.add_argument("--auto-stream", choices=("auto", "always", "never"), default=None, help="Wavefront streaming mode.")
+    parser.add_argument(
+        "--nearest-tolerance", type=float, default=None, help="Maximum nearest-cell distance (axis units)."
+    )
+    parser.add_argument(
+        "--time-tolerance", type=float, default=None, help="Maximum nearest time-step distance (axis units)."
+    )
+    parser.add_argument(
+        "--out-of-bounds", choices=("nan", "error"), default=None, help="Out-of-grid query policy."
+    )
+    parser.add_argument(
+        "--max-mem", default=None, help="Memory budget (bytes or IEC size string like 64MiB)."
+    )
+    parser.add_argument(
+        "--auto-stream", choices=("auto", "always", "never"), default=None, help="Wavefront streaming mode."
+    )
     parser.add_argument(
         "--offline-policy",
         choices=("sequential", "warn_sequential", "fail_fast"),
@@ -56,13 +74,23 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Override storage-medium detection.",
     )
-    parser.add_argument("--chunk-cache-bytes", type=int, default=None, help="Per-file chunk-cache byte budget.")
+    parser.add_argument(
+        "--chunk-cache-bytes", type=int, default=None, help="Per-file chunk-cache byte budget."
+    )
     parser.add_argument("--chunk-cache-slots", type=int, default=None, help="Per-file chunk-cache slot hint.")
-    parser.add_argument("--no-chunk-plan", action="store_true", help="Skip chunk-index accounting in the report.")
-    parser.add_argument("--profile-io", action="store_true", help="Attribute storage reads (payload/index/metadata bytes).")
-    parser.add_argument("--format", choices=_FORMATS, default=None, help="Output format (default: from -o suffix, else csv).")
+    parser.add_argument(
+        "--no-chunk-plan", action="store_true", help="Skip chunk-index accounting in the report."
+    )
+    parser.add_argument(
+        "--profile-io", action="store_true", help="Attribute storage reads (payload/index/metadata bytes)."
+    )
+    parser.add_argument(
+        "--format", choices=_FORMATS, default=None, help="Output format (default: from -o suffix, else csv)."
+    )
     parser.add_argument("-o", "--output", default=None, help="Output file (default: stdout for csv/json).")
-    parser.add_argument("--report", default=None, help="Write the per-file execution reports as JSON to this path.")
+    parser.add_argument(
+        "--report", default=None, help="Write the per-file execution reports as JSON to this path."
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON (shorthand for --format json).")
     _add_security_args(parser)
 
@@ -77,12 +105,16 @@ def add_extract_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser])
 
     pts = kinds.add_parser("points", help="Station time series at (lat, lon) points.")
     _add_common_args(pts)
-    pts.add_argument("--point", action="append", default=[], metavar="LAT,LON", help="Point location (repeatable).")
+    pts.add_argument(
+        "--point", action="append", default=[], metavar="LAT,LON", help="Point location (repeatable)."
+    )
     pts.add_argument("--points-csv", default=None, help="CSV with lat and lon columns.")
 
     trk = kinds.add_parser("trajectory", help="Values along a (time, lat, lon) track.")
     _add_common_args(trk)
-    trk.add_argument("--track-csv", required=True, help="CSV with time, lat and lon columns (file time-axis units).")
+    trk.add_argument(
+        "--track-csv", required=True, help="CSV with time, lat and lon columns (file time-axis units)."
+    )
 
     msk = kinds.add_parser("mask", help="Per-time reduction over a 2-D (y, x) mask.")
     _add_common_args(msk)
@@ -131,7 +163,9 @@ def _parse_points(args: argparse.Namespace) -> tuple[Any, Any]:
     lat = np.asarray(lats, dtype=np.float64)
     lon = np.asarray(lons, dtype=np.float64)
     if args.points_csv is not None:
-        c_lat, c_lon = _read_csv_columns(args.points_csv, (("lat", "latitude"), ("lon", "longitude")), ("lat", "lon"))
+        c_lat, c_lon = _read_csv_columns(
+            args.points_csv, (("lat", "latitude"), ("lon", "longitude")), ("lat", "lon")
+        )
         lat, lon = np.concatenate([lat, c_lat]), np.concatenate([lon, c_lon])
     if lat.size == 0:
         raise ValueError("provide at least one --point or --points-csv")

@@ -22,7 +22,7 @@ sys.dont_write_bytecode = True
 SAMPLE_RATE = 48_000
 BPM = 128.0
 BEAT = 60.0 / BPM  # 0.46875 s
-BAR = 4.0 * BEAT   # 1.875 s
+BAR = 4.0 * BEAT  # 1.875 s
 DURATION = 14.0 * BAR  # 26.25 s
 NUM_SAMPLES = int(round(DURATION * SAMPLE_RATE))
 
@@ -160,10 +160,14 @@ def _add_chime(left: array, right: array, t0: float, freq: float, gain: float = 
         dt = (i - s0) / SAMPLE_RATE
         env = (1.0 - math.exp(-dt * 900.0)) * math.exp(-dt * 4.2)
         sig = (
-            math.sin(2.0 * math.pi * freq * dt) * 0.65
-            + math.sin(2.0 * math.pi * freq * 2.0 * dt) * 0.25
-            + math.sin(2.0 * math.pi * freq * 3.01 * dt) * 0.10
-        ) * env * gain
+            (
+                math.sin(2.0 * math.pi * freq * dt) * 0.65
+                + math.sin(2.0 * math.pi * freq * 2.0 * dt) * 0.25
+                + math.sin(2.0 * math.pi * freq * 3.01 * dt) * 0.10
+            )
+            * env
+            * gain
+        )
         left[i] += sig * 0.94
         right[i] += sig * 1.06
 
@@ -181,7 +185,9 @@ def _add_stamp(left: array, right: array, rng: random.Random, t0: float, gain: f
         right[i] += sig
 
 
-def _add_riser(left: array, right: array, rng: random.Random, t_end: float, dur_s: float = 0.75, gain: float = 0.19) -> None:
+def _add_riser(
+    left: array, right: array, rng: random.Random, t_end: float, dur_s: float = 0.75, gain: float = 0.19
+) -> None:
     t0 = max(0.0, t_end - dur_s)
     s0 = int(t0 * SAMPLE_RATE)
     s1 = min(NUM_SAMPLES, int(t_end * SAMPLE_RATE))
@@ -199,7 +205,9 @@ def _add_riser(left: array, right: array, rng: random.Random, t_end: float, dur_
         right[i] += lp * env
 
 
-def _add_slash(left: array, right: array, rng: random.Random, t0: float, dur_s: float = 0.42, gain: float = 0.36) -> None:
+def _add_slash(
+    left: array, right: array, rng: random.Random, t0: float, dur_s: float = 0.42, gain: float = 0.36
+) -> None:
     s0 = int(t0 * SAMPLE_RATE)
     s1 = min(NUM_SAMPLES, int((t0 + dur_s) * SAMPLE_RATE))
     lp = 0.0
@@ -246,24 +254,24 @@ def render_soundtrack(out_path: Path) -> None:
         73.42,  # Bar 3 (D2)
         82.41,  # Bar 4 (E2) Rayon + StorageMedium probing
         98.00,  # Bar 5 (G2)
-        110.00, # Bar 6 (A2) 14 pure-Rust codecs & ZFP/SZ3
+        110.00,  # Bar 6 (A2) 14 pure-Rust codecs & ZFP/SZ3
         92.50,  # Bar 7 (F#2)
         82.41,  # Bar 8 (E2) Streaming + SWMR + Onion + SecurityLimits
         98.00,  # Bar 9 (G2)
         73.42,  # Bar 10 (D2) 11.7x-21.8x race
         82.41,  # Bar 11 (E2) 175/175 oracle climax
-        110.00, # Bar 12 (A2) 4-beat ecosystem montage
+        110.00,  # Bar 12 (A2) 4-beat ecosystem montage
         82.41,  # Bar 13 (E2) rewind + seamless bookend
     ]
     chords = {
         0: (164.81, 246.94, 293.66, 369.99),  # Em9
-        2: (155.56, 233.08, 293.66),          # tension
+        2: (155.56, 233.08, 293.66),  # tension
         4: (164.81, 246.94, 329.63, 392.00),  # Em7
         6: (220.00, 277.18, 329.63, 440.00),  # Amaj feel
         8: (164.81, 246.94, 293.66, 369.99),  # Em9
-        10: (146.83, 220.00, 293.66, 369.99), # Dmaj7
-        11: (164.81, 246.94, 329.63, 493.88), # E power climax
-        13: (164.81, 246.94, 293.66, 369.99), # Em9 resolution
+        10: (146.83, 220.00, 293.66, 369.99),  # Dmaj7
+        11: (164.81, 246.94, 329.63, 493.88),  # E power climax
+        13: (164.81, 246.94, 293.66, 369.99),  # Em9 resolution
     }
 
     for bar_idx, freqs in chords.items():
@@ -297,22 +305,24 @@ def render_soundtrack(out_path: Path) -> None:
             for half in range(2):
                 bt = t + half * (BEAT * 0.5)
                 note_f = root if half == 0 else (root * 2.0 if (beat_idx % 2 == 1) else root * 1.5)
-                _add_bass_note(left, right, bt, note_f, BEAT * 0.44, cutoff=cutoff, gain=0.23 if bar >= 4 else 0.17)
+                _add_bass_note(
+                    left, right, bt, note_f, BEAT * 0.44, cutoff=cutoff, gain=0.23 if bar >= 4 else 0.17
+                )
 
     # Signature beat-locked SFX events
-    _add_chime(left, right, 0.0, 659.25, gain=0.22)          # Ignition at t=0
-    _add_chime(left, right, 1.0 * BAR, 987.77, gain=0.26)    # Title drop at Bar 1
-    _add_riser(left, right, rng, 2.0 * BAR, dur_s=0.75)      # Into Bar 2 legacy audit
-    _add_stamp(left, right, rng, 10 * BEAT, gain=0.45)       # C DEPS stamp
-    _add_stamp(left, right, rng, 11 * BEAT, gain=0.45)       # HDF5 LOCK stamp
-    _add_stamp(left, right, rng, 12 * BEAT, gain=0.48)       # 246.98 s stamp
-    _add_slash(left, right, rng, 15 * BEAT, dur_s=0.45)      # Cobalt diagonal cut
-    _add_riser(left, right, rng, 6.0 * BAR, dur_s=0.65)      # Into Bar 6 14 codecs
-    _add_chime(left, right, 6.0 * BAR, 880.00, gain=0.22)    # Codec chime
-    _add_riser(left, right, rng, 10.0 * BAR, dur_s=0.75)     # Into Bar 10 benchmark race
+    _add_chime(left, right, 0.0, 659.25, gain=0.22)  # Ignition at t=0
+    _add_chime(left, right, 1.0 * BAR, 987.77, gain=0.26)  # Title drop at Bar 1
+    _add_riser(left, right, rng, 2.0 * BAR, dur_s=0.75)  # Into Bar 2 legacy audit
+    _add_stamp(left, right, rng, 10 * BEAT, gain=0.45)  # C DEPS stamp
+    _add_stamp(left, right, rng, 11 * BEAT, gain=0.45)  # HDF5 LOCK stamp
+    _add_stamp(left, right, rng, 12 * BEAT, gain=0.48)  # 246.98 s stamp
+    _add_slash(left, right, rng, 15 * BEAT, dur_s=0.45)  # Cobalt diagonal cut
+    _add_riser(left, right, rng, 6.0 * BAR, dur_s=0.65)  # Into Bar 6 14 codecs
+    _add_chime(left, right, 6.0 * BAR, 880.00, gain=0.22)  # Codec chime
+    _add_riser(left, right, rng, 10.0 * BAR, dur_s=0.75)  # Into Bar 10 benchmark race
     _add_chime(left, right, 11.0 * BAR, 1318.51, gain=0.28)  # 21.8x / 175/175 climax hit
     _add_rewind_zip(left, right, rng, 13.0 * BAR, dur_s=0.48)  # Rewind zip
-    _add_chime(left, right, 53 * BEAT, 659.25, gain=0.24)    # Final bookend settle
+    _add_chime(left, right, 53 * BEAT, 659.25, gain=0.24)  # Final bookend settle
 
     fade_in = int(0.015 * SAMPLE_RATE)
     fade_out = int(0.090 * SAMPLE_RATE)
@@ -343,7 +353,9 @@ def render_soundtrack(out_path: Path) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Generate 128 BPM soundtrack WAV for netcdf-rust promo film.")
+    parser = argparse.ArgumentParser(
+        description="Generate 128 BPM soundtrack WAV for netcdf-rust promo film."
+    )
     parser.add_argument("--out", required=True, help="Output WAV path")
     args = parser.parse_args()
     out_path = Path(args.out)

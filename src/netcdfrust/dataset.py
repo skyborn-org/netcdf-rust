@@ -55,15 +55,12 @@ def normalize_phony_dims(phony_dims: str | None) -> str | None:
     if phony_dims is None:
         return None
     if not isinstance(phony_dims, str):
-        raise ValueError(
-            f"phony_dims must be None, 'sort', or 'access'; got {type(phony_dims).__name__}"
-        )
+        raise ValueError(f"phony_dims must be None, 'sort', or 'access'; got {type(phony_dims).__name__}")
     norm = phony_dims.strip().lower()
     if norm not in _VALID_PHONY_DIMS:
-        raise ValueError(
-            f"phony_dims must be None, 'sort', or 'access'; got {phony_dims!r}"
-        )
+        raise ValueError(f"phony_dims must be None, 'sort', or 'access'; got {phony_dims!r}")
     return norm
+
 
 _SUPPORTED_NUMPY_DTYPES = frozenset(
     {"b1", "i1", "u1", "i2", "u2", "i4", "u4", "i8", "u8", "f4", "f8", "S1", "object"}
@@ -91,12 +88,9 @@ def dtype_from_tag(tag: str) -> np.dtype[Any]:
     cached = _DTYPE_CACHE.get(tag)
     if cached is not None:
         return cached
-    if (
-        len(tag) >= 2
-        and (
-            (tag.startswith(("|S", "<U", ">U")) and tag[2:].isdigit())
-            or (tag[0] in ("S", "U") and tag[1:].isdigit())
-        )
+    if len(tag) >= 2 and (
+        (tag.startswith(("|S", "<U", ">U")) and tag[2:].isdigit())
+        or (tag[0] in ("S", "U") and tag[1:].isdigit())
     ):
         dt = np.dtype(tag)
         _DTYPE_CACHE[tag] = dt
@@ -161,9 +155,7 @@ def _resolve_open_options_with_limits(
         )
         clamp_low_ram = bool(getattr(sess_budget, "clamp_low_ram", False))
         sess_max_mem = active_sess.max_mem_bytes
-        nested_tighter = eff_max_mem is not None and (
-            sess_max_mem is None or eff_max_mem < sess_max_mem
-        )
+        nested_tighter = eff_max_mem is not None and (sess_max_mem is None or eff_max_mem < sess_max_mem)
         low_ram_tight = clamp_low_ram and 0 < sess_avail <= ultra_ceiling and sess_budget_bytes > 0
         if ledger_reserved > 0 or low_ram_tight or nested_tighter:
             eff_avail = max(1, sess_avail - ledger_reserved) if sess_avail > 0 else 1
@@ -187,9 +179,7 @@ def _resolve_open_options_with_limits(
         lim_chunk = clamped_chunk
     elif eff_max_mem is not None:
         budget = get_resource_budget()
-        policy = (
-            budget.policy.to_dict() if (budget is not None and budget.policy is not None) else None
-        )
+        policy = budget.policy.to_dict() if (budget is not None and budget.policy is not None) else None
         avail = int(probe_system_memory()["available_bytes"])
         limits = clamp_open_limits(
             avail,
@@ -318,21 +308,15 @@ def _resolve_mf_open_kwargs(
     )
     eff_mode, eff_w0 = _normalize_storage_and_preemption(storage_mode, chunk_cache_preemption)
     eff_max_chunk = _validate_optional_non_negative_int(max_chunk_bytes, "max_chunk_bytes")
-    eff_max_hdr = _validate_optional_non_negative_int(
-        max_object_header_bytes, "max_object_header_bytes"
-    )
+    eff_max_hdr = _validate_optional_non_negative_int(max_object_header_bytes, "max_object_header_bytes")
     if lim_chunk is not None:
         eff_max_chunk = lim_chunk if eff_max_chunk is None else min(eff_max_chunk, lim_chunk)
     if lim_hdr is not None:
         eff_max_hdr = lim_hdr if eff_max_hdr is None else min(eff_max_hdr, lim_hdr)
-    eff_max_meta = _validate_optional_non_negative_int(
-        max_metadata_cache_bytes, "max_metadata_cache_bytes"
-    )
+    eff_max_meta = _validate_optional_non_negative_int(max_metadata_cache_bytes, "max_metadata_cache_bytes")
     active_budget = get_resource_budget()
     eff_max_mem = active_max_mem()
-    eff_outer = (
-        outer_workers if outer_workers is not None else _detect_explicit_outer_dask_workers()
-    )
+    eff_outer = outer_workers if outer_workers is not None else _detect_explicit_outer_dask_workers()
     eff_rlimit = rlimit_nofile if rlimit_nofile is not None else probe_rlimit_nofile()
     eff_io_conc, eff_io_prefetch, eff_policy = _resolve_io_and_policy(
         io_concurrency,
@@ -678,8 +662,7 @@ def normalize_basic_key(
         expanded.extend([slice(None)] * (len(shape) - len(expanded)))
     elif len(expanded) > len(shape):
         raise IndexError(
-            f"too many indices for array: array is {len(shape)}-dimensional, "
-            f"but {len(expanded)} were indexed"
+            f"too many indices for array: array is {len(shape)}-dimensional, but {len(expanded)} were indexed"
         )
 
     rust_selections: list[tuple[bool, int, int, int]] = []
@@ -702,9 +685,7 @@ def normalize_basic_key(
             if idx < 0:
                 idx += dim_len
             if idx < 0 or idx >= dim_len:
-                raise IndexError(
-                    f"index {elem} is out of bounds for axis {dim_idx} with size {dim_len}"
-                )
+                raise IndexError(f"index {elem} is out of bounds for axis {dim_idx} with size {dim_len}")
             rust_selections.append((False, idx, 0, 0))
         elif isinstance(elem, slice):
             start, stop, step = elem.indices(dim_len)
@@ -759,8 +740,7 @@ def _expand_key_tuple(key: Any, ndim: int) -> tuple[Any, ...]:
         expanded.extend([slice(None)] * (ndim - len(expanded)))
     elif len(expanded) > ndim:
         raise IndexError(
-            f"too many indices for array: array is {ndim}-dimensional, "
-            f"but {len(expanded)} were indexed"
+            f"too many indices for array: array is {ndim}-dimensional, but {len(expanded)} were indexed"
         )
     return tuple(expanded)
 
@@ -1134,9 +1114,7 @@ class NetcdfDataset:
         config: Any = None,
     ) -> None:
         if compound_mode not in {"dict", "structured"}:
-            raise ValueError(
-                f"compound_mode must be 'dict' or 'structured', got {compound_mode!r}"
-            )
+            raise ValueError(f"compound_mode must be 'dict' or 'structured', got {compound_mode!r}")
         handle, source_path = open_handle(
             filename_or_obj,
             chunk_cache_bytes=chunk_cache_bytes,
@@ -1216,9 +1194,7 @@ class NetcdfDataset:
         self.path = f"/{norm_group}" if norm_group else "/"
         self.parent: NetcdfDataset | None = parent
         self._remote_adapter: Any = None
-        dims_list, vars_list, attrs, child_groups = handle.group_metadata(
-            group_path=self._group_path
-        )
+        dims_list, vars_list, attrs, child_groups = handle.group_metadata(group_path=self._group_path)
         self.dimensions: dict[str, NetcdfDimension] = {
             name: NetcdfDimension(name, size, is_unlimited=bool(is_unlim), owner=self)
             for name, size, is_unlim in dims_list
@@ -1514,10 +1490,7 @@ class NetcdfDataset:
 
     def __repr__(self) -> str:
         fmt = self._handle.format if self._handle is not None else "CLOSED"
-        return (
-            f"<NetcdfDataset format={fmt!r} dims={len(self.dimensions)} "
-            f"vars={len(self._variables)}>"
-        )
+        return f"<NetcdfDataset format={fmt!r} dims={len(self.dimensions)} vars={len(self._variables)}>"
 
 
 if TYPE_CHECKING:

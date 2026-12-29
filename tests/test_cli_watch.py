@@ -186,9 +186,7 @@ def test_watch_broken_pipe_and_keyboard_interrupt_clean_exit(tmp_path: Path) -> 
     assert len(buf.getvalue().splitlines()) == 1
 
 
-def test_watch_skips_payload_trace_on_tape_medium(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_watch_skips_payload_trace_on_tape_medium(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     nc_path = tmp_path / "tape_stub.nc"
     _write_chunked_sample(nc_path, n_time=2)
 

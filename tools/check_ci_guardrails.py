@@ -41,9 +41,7 @@ PRIVACY_PATTERNS: tuple[str, ...] = (
     "qy" + "su",
     "/data" + "4/",
 )
-PRIVACY_REGEXES: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\b" + "comp" + r"ute\d+\b"),
-)
+PRIVACY_REGEXES: tuple[re.Pattern[str], ...] = (re.compile(r"\b" + "comp" + r"ute\d+\b"),)
 PRIVACY_ROOTS = ("rust", "src", "tests", "tools", "benchmarks", "fuzz", ".github", "docs")
 BINARY_SUFFIXES = frozenset(
     {
@@ -151,11 +149,7 @@ def _iter_tracked_files(root: pathlib.Path, roots: tuple[str, ...]) -> list[path
                 cwd=root,
                 stderr=subprocess.DEVNULL,
             )
-            paths = [
-                root / item.decode("utf-8", errors="ignore")
-                for item in out.split(b"\x00")
-                if item
-            ]
+            paths = [root / item.decode("utf-8", errors="ignore") for item in out.split(b"\x00") if item]
             return sorted(p for p in paths if p.is_file())
         except (OSError, subprocess.CalledProcessError):
             pass
@@ -204,9 +198,7 @@ def check_lazy_imports_source(source: str, label: str) -> list[str]:
             modules = [node.module]
         for mod in modules:
             if mod.split(".")[0] in HEAVY_LAZY_MODULES:
-                errors.append(
-                    f"{label}:{node.lineno}: eager top-level import of {mod!r} (must be lazy)"
-                )
+                errors.append(f"{label}:{node.lineno}: eager top-level import of {mod!r} (must be lazy)")
     return errors
 
 
@@ -262,9 +254,7 @@ def scan_test_naming(root: pathlib.Path) -> list[str]:
         rel_parts = path.relative_to(root).parts
         rel = path.relative_to(root).as_posix()
         is_py_test = rel_parts[0] == "tests" and path.suffix == ".py"
-        is_rs_integ = (
-            rel_parts[0] == "rust" and "tests" in rel_parts and path.suffix == ".rs"
-        )
+        is_rs_integ = rel_parts[0] == "rust" and "tests" in rel_parts and path.suffix == ".rs"
         is_rs_file = rel_parts[0] == "rust" and path.suffix == ".rs"
 
         if is_py_test or is_rs_integ:
@@ -273,9 +263,7 @@ def scan_test_naming(root: pathlib.Path) -> list[str]:
                 errors.append(f"{rel}: {msg}")
 
         if is_py_test:
-            for lineno, line in enumerate(
-                path.read_text(encoding="utf-8", errors="ignore").splitlines(), 1
-            ):
+            for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
                 m = PY_TEST_DEF_RE.match(line) or PY_TEST_CLASS_RE.match(line)
                 if m:
                     err = check_test_identifier(m.group(1))
@@ -283,9 +271,7 @@ def scan_test_naming(root: pathlib.Path) -> list[str]:
                         errors.append(f"{rel}:{lineno}: {err}")
         elif is_rs_file:
             saw_test_attr = False
-            for lineno, line in enumerate(
-                path.read_text(encoding="utf-8", errors="ignore").splitlines(), 1
-            ):
+            for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
                 stripped = line.strip()
                 if RS_TEST_ATTR_RE.match(line):
                     saw_test_attr = True
@@ -572,8 +558,7 @@ def _tokenize_parallel(
         step = max(1, len(tasks) // 4)
         with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
             future_to_idx = {
-                pool.submit(_tokenize_and_hash_worker, task): idx
-                for idx, task in enumerate(tasks)
+                pool.submit(_tokenize_and_hash_worker, task): idx for idx, task in enumerate(tasks)
             }
             done_count = 0
             for fut in concurrent.futures.as_completed(future_to_idx):
@@ -658,9 +643,7 @@ def _count_duplication_coverage(
     covered_tokens: dict[str, set[int]] = {}
     for m in matches:
         covered_lines.setdefault(m.file_b, set()).update(range(m.start_b, m.end_b + 1))
-        covered_tokens.setdefault(m.file_b, set()).update(
-            range(m.tok_start_b, m.tok_start_b + m.token_count)
-        )
+        covered_tokens.setdefault(m.file_b, set()).update(range(m.tok_start_b, m.tok_start_b + m.token_count))
     return covered_lines, covered_tokens
 
 
@@ -923,9 +906,7 @@ def check_workflow_pinning_source(source: str, label: str) -> list[str]:
     """Reject unpinned GitHub Actions, :latest container tags, and unverified downloads."""
     errors: list[str] = []
     non_comment_lines = [
-        line.split("#", 1)[0]
-        for line in source.splitlines()
-        if not line.lstrip().startswith("#")
+        line.split("#", 1)[0] for line in source.splitlines() if not line.lstrip().startswith("#")
     ]
     has_sha256_check = any("sha256sum" in line for line in non_comment_lines)
     for lineno, raw_line in enumerate(source.splitlines(), 1):
@@ -939,9 +920,7 @@ def check_workflow_pinning_source(source: str, label: str) -> list[str]:
                 continue
             if ref.startswith("docker://"):
                 if LATEST_TAG_RE.search(ref) or not IMAGE_DIGEST_RE.search(ref):
-                    errors.append(
-                        f"{label}:{lineno}: docker action {ref!r} must be pinned by @sha256 digest"
-                    )
+                    errors.append(f"{label}:{lineno}: docker action {ref!r} must be pinned by @sha256 digest")
                 continue
             if "@" not in ref or not FULL_COMMIT_SHA_RE.fullmatch(ref.rsplit("@", 1)[1]):
                 errors.append(
@@ -962,13 +941,10 @@ def check_workflow_pinning_source(source: str, label: str) -> list[str]:
         if gh_match:
             args = gh_match.group("args").strip()
             if not args or args.startswith("-"):
-                errors.append(
-                    f"{label}:{lineno}: 'gh release download' must pin an explicit release tag"
-                )
+                errors.append(f"{label}:{lineno}: 'gh release download' must pin an explicit release tag")
             if not has_sha256_check:
                 errors.append(
-                    f"{label}:{lineno}: 'gh release download' must verify downloaded artifacts "
-                    "with sha256sum"
+                    f"{label}:{lineno}: 'gh release download' must verify downloaded artifacts with sha256sum"
                 )
     return errors
 
@@ -1019,19 +995,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Run built-in pure-Python rolling-hash copy-paste detection on src/ and rust/.",
     )
-    parser.add_argument(
-        "--cpd-threshold", type=float, default=2.0, help="Max allowed duplication %%."
-    )
+    parser.add_argument("--cpd-threshold", type=float, default=2.0, help="Max allowed duplication %%.")
     parser.add_argument("--cpd-min-lines", type=int, default=30, help="Minimum lines per clone.")
-    parser.add_argument(
-        "--cpd-min-tokens", type=int, default=120, help="Minimum tokens per clone."
-    )
-    parser.add_argument(
-        "--cpd-workers", type=int, default=0, help="Worker processes (0 = auto)."
-    )
-    parser.add_argument(
-        "--cpd-summary", default=None, help="Optional Markdown summary output file."
-    )
+    parser.add_argument("--cpd-min-tokens", type=int, default=120, help="Minimum tokens per clone.")
+    parser.add_argument("--cpd-workers", type=int, default=0, help="Worker processes (0 = auto).")
+    parser.add_argument("--cpd-summary", default=None, help="Optional Markdown summary output file.")
     parser.add_argument(
         "--jscpd",
         action="store_true",

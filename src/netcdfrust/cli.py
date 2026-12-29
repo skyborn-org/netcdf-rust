@@ -191,15 +191,28 @@ def _add_security_args(parser: argparse.ArgumentParser) -> None:
 
 def _add_ensemble_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("-o", "--output", required=True, help="Output NetCDF file path.")
-    parser.add_argument("-v", "--vars", dest="variables", default=None, help="Comma-separated variable names.")
+    parser.add_argument(
+        "-v", "--vars", dest="variables", default=None, help="Comma-separated variable names."
+    )
     parser.add_argument("--no-coords", action="store_true", help="Do not copy coordinate variables.")
     parser.add_argument("-k", "--kind", dest="format", default=None, help="Target output format kind.")
     parser.add_argument("-d", "--deflate", type=int, default=None, help="Deflate compression level (0-9).")
     parser.add_argument("-s", "--shuffle", action="store_true", default=None, help="Enable shuffle filter.")
-    parser.add_argument("--fletcher32", action="store_true", default=None, help="Enable Fletcher-32 checksum filter.")
-    parser.add_argument("--max-mem", default=None, help="Memory budget (bytes or IEC size string like 64MiB).")
-    parser.add_argument("--auto-stream", choices=("auto", "always", "never"), default=None, help="Wavefront streaming mode.")
-    parser.add_argument("--offline-policy", choices=("sequential", "warn_sequential", "fail_fast"), default=None, help="Offline/tape storage policy.")
+    parser.add_argument(
+        "--fletcher32", action="store_true", default=None, help="Enable Fletcher-32 checksum filter."
+    )
+    parser.add_argument(
+        "--max-mem", default=None, help="Memory budget (bytes or IEC size string like 64MiB)."
+    )
+    parser.add_argument(
+        "--auto-stream", choices=("auto", "always", "never"), default=None, help="Wavefront streaming mode."
+    )
+    parser.add_argument(
+        "--offline-policy",
+        choices=("sequential", "warn_sequential", "fail_fast"),
+        default=None,
+        help="Offline/tape storage policy.",
+    )
     parser.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
     parser.add_argument("--no-history", action="store_true", help="Do not append a CF-1.12 history entry.")
     parser.add_argument("--dry-run", action="store_true", help="Print plan without writing output.")
@@ -234,6 +247,7 @@ def _parse_csv(raw: str | None) -> list[str] | None:
         return None
     items = [part.strip() for part in raw.split(",") if part.strip()]
     return items or None
+
 
 def _add_diff_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     diff_parser = sub.add_parser(
@@ -524,7 +538,9 @@ def _add_catalog_scan_args(parser: argparse.ArgumentParser, attr_help: str) -> N
     parser.add_argument("--attr", action="append", default=None, metavar="KEY", help=attr_help)
     parser.add_argument("--threads", type=int, default=None, help="Scanner worker thread count.")
     parser.add_argument("--no-archives", action="store_true", help="Skip compressed/archive containers.")
-    parser.add_argument("--ignore-errors", action="store_true", help="Collect unreadable files instead of aborting.")
+    parser.add_argument(
+        "--ignore-errors", action="store_true", help="Collect unreadable files instead of aborting."
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
 
 
@@ -535,7 +551,9 @@ def _add_catalog_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]
     b = cat_sub.add_parser("build", help="Scan paths in parallel and build a SQLite catalog.")
     b.add_argument("db", help="Explicit SQLite catalog database path.")
     b.add_argument("paths", nargs="+", help="Files, directories, or glob patterns to index.")
-    b.add_argument("--append", action="store_true", help="Keep existing rows instead of replacing the catalog.")
+    b.add_argument(
+        "--append", action="store_true", help="Keep existing rows instead of replacing the catalog."
+    )
     _add_catalog_scan_args(b, "Global attr to capture (repeatable; '*' for all).")
 
     u = cat_sub.add_parser("update", help="Incrementally update an existing SQLite catalog.")
@@ -546,16 +564,30 @@ def _add_catalog_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]
 
     q = cat_sub.add_parser("query", help="Query a SQLite catalog with SQL pushdown filters.")
     q.add_argument("db", help="Explicit SQLite catalog database path.")
-    q.add_argument("--var", action="append", default=None, metavar="NAME", help="Require variable name (repeatable).")
+    q.add_argument(
+        "--var", action="append", default=None, metavar="NAME", help="Require variable name (repeatable)."
+    )
     q.add_argument("--standard-name", default=None, help="Require CF standard_name.")
     q.add_argument("--format", default=None, help="Filter by NetCDF format (e.g. NETCDF4, CLASSIC).")
-    q.add_argument("--attr", action="append", default=[], metavar="KEY=VAL", help="Filter global attr equality (repeatable).")
+    q.add_argument(
+        "--attr",
+        action="append",
+        default=[],
+        metavar="KEY=VAL",
+        help="Filter global attr equality (repeatable).",
+    )
     q.add_argument("--time-start", default=None, help="Minimum ISO-8601 time bound overlap.")
     q.add_argument("--time-end", default=None, help="Maximum ISO-8601 time bound overlap.")
-    q.add_argument("--lat", nargs=2, type=float, default=None, metavar=("MIN", "MAX"), help="Latitude range overlap.")
-    q.add_argument("--lon", nargs=2, type=float, default=None, metavar=("MIN", "MAX"), help="Longitude range overlap.")
+    q.add_argument(
+        "--lat", nargs=2, type=float, default=None, metavar=("MIN", "MAX"), help="Latitude range overlap."
+    )
+    q.add_argument(
+        "--lon", nargs=2, type=float, default=None, metavar=("MIN", "MAX"), help="Longitude range overlap."
+    )
     q.add_argument("--where", default=None, help="Advanced SQL WHERE predicate over files alias 'f'.")
-    q.add_argument("--order-by", default="path", help="Sort column (path, time_start, time_end, size, mtime_ns, format).")
+    q.add_argument(
+        "--order-by", default="path", help="Sort column (path, time_start, time_end, size, mtime_ns, format)."
+    )
     q.add_argument("--limit", type=int, default=None, help="Maximum number of results.")
     q.add_argument("--records", action="store_true", help="Return full metadata records instead of paths.")
     q.add_argument("--json", action="store_true", help="Emit JSON output.")
@@ -673,8 +705,14 @@ def _build_parser() -> argparse.ArgumentParser:
     info_parser.add_argument("path", help="Path to the NetCDF file.")
     info_parser.add_argument("--group", default=None, help="Optional NetCDF-4 group path.")
     info_parser.add_argument("--values", action="store_true", help="Compute summary statistics per variable.")
-    info_parser.add_argument("--plain", action="store_true", help="Render plain ASCII output without ANSI color or Unicode box borders.")
-    info_parser.add_argument("--color", choices=("auto", "always", "never"), default="auto", help="Control ANSI color output.")
+    info_parser.add_argument(
+        "--plain",
+        action="store_true",
+        help="Render plain ASCII output without ANSI color or Unicode box borders.",
+    )
+    info_parser.add_argument(
+        "--color", choices=("auto", "always", "never"), default="auto", help="Control ANSI color output."
+    )
     info_parser.add_argument("--width", type=int, default=None, help="Override terminal width in columns.")
     info_parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     info_parser.add_argument("-o", "--output", dest="output", default=None, help="Atomic output file path.")
@@ -682,7 +720,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     stats_parser = sub.add_parser("stats", help="Compute per-variable summary statistics.")
     stats_parser.add_argument("path", help="Path to the NetCDF file.")
-    stats_parser.add_argument("-v", "--vars", dest="variables", default=None, help="Comma-separated variable names.")
+    stats_parser.add_argument(
+        "-v", "--vars", dest="variables", default=None, help="Comma-separated variable names."
+    )
     stats_parser.add_argument("--group", default=None, help="Optional NetCDF-4 group path.")
     stats_parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     stats_parser.add_argument("-o", "--output", dest="output", default=None, help="Atomic output file path.")
@@ -704,7 +744,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Report output format.",
     )
     val_parser.add_argument("--json", action="store_true", help="Emit JSON output.")
-    val_parser.add_argument("--check-coord-monotonic", action="store_true", help="Verify coordinate monotonicity.")
+    val_parser.add_argument(
+        "--check-coord-monotonic", action="store_true", help="Verify coordinate monotonicity."
+    )
     val_parser.add_argument(
         "--check-bounds-values",
         action="store_true",
@@ -735,7 +777,9 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Path to an offline CF Standard Name Table XML file (archival mode).",
     )
-    val_parser.add_argument("--no-verify-decompress", action="store_true", help="Skip decompression verification.")
+    val_parser.add_argument(
+        "--no-verify-decompress", action="store_true", help="Skip decompression verification."
+    )
     val_parser.add_argument("-o", "--output", dest="output", default=None, help="Atomic output file path.")
     _add_security_args(val_parser)
 
@@ -744,11 +788,19 @@ def _build_parser() -> argparse.ArgumentParser:
     copy_parser.add_argument("-o", "--output", required=True, help="Output NetCDF file path.")
     copy_parser.add_argument("-k", "--kind", default=None, help="Optional target format kind.")
     copy_parser.add_argument("-c", "--chunks", default=None, help="Comma-separated default chunk sizes.")
-    copy_parser.add_argument("-d", "--deflate", type=int, default=None, help="Deflate compression level (0-9).")
-    copy_parser.add_argument("-s", "--shuffle", action="store_true", default=None, help="Enable shuffle filter.")
-    copy_parser.add_argument("--fletcher32", action="store_true", default=None, help="Enable Fletcher-32 filter.")
+    copy_parser.add_argument(
+        "-d", "--deflate", type=int, default=None, help="Deflate compression level (0-9)."
+    )
+    copy_parser.add_argument(
+        "-s", "--shuffle", action="store_true", default=None, help="Enable shuffle filter."
+    )
+    copy_parser.add_argument(
+        "--fletcher32", action="store_true", default=None, help="Enable Fletcher-32 filter."
+    )
     copy_parser.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
-    copy_parser.add_argument("--no-history", action="store_true", help="Do not append a CF-1.12 history entry.")
+    copy_parser.add_argument(
+        "--no-history", action="store_true", help="Do not append a CF-1.12 history entry."
+    )
     copy_parser.add_argument("--dry-run", action="store_true", help="Print plan without writing.")
     copy_parser.add_argument("--json", action="store_true", help="Emit JSON summary.")
     _add_security_args(copy_parser)
@@ -757,17 +809,33 @@ def _build_parser() -> argparse.ArgumentParser:
     pq_parser.add_argument("input", help="Input NetCDF file.")
     pq_parser.add_argument("-o", "--output", required=True, help="Output Parquet file path.")
     pq_parser.add_argument("--group", default=None, help="Optional NetCDF-4 group path.")
-    pq_parser.add_argument("-v", "--vars", dest="variables", default=None, help="Comma-separated variable names.")
-    pq_parser.add_argument("--mode", choices=("auto", "grid", "dsg", "geometry"), default="auto", help="Export mode.")
-    pq_parser.add_argument("--row-group-rows", type=int, default=65536, help="Target rows per Parquet row group.")
+    pq_parser.add_argument(
+        "-v", "--vars", dest="variables", default=None, help="Comma-separated variable names."
+    )
+    pq_parser.add_argument(
+        "--mode", choices=("auto", "grid", "dsg", "geometry"), default="auto", help="Export mode."
+    )
+    pq_parser.add_argument(
+        "--row-group-rows", type=int, default=65536, help="Target rows per Parquet row group."
+    )
     pq_parser.add_argument("--max-mem", type=int, default=None, help="Memory budget in bytes.")
-    pq_parser.add_argument("--compression", default="zstd", help="Parquet compression codec (zstd, snappy, gzip, none).")
-    pq_parser.add_argument("--bbox", default=None, help="Bounding box filter: min_lon,min_lat,max_lon,max_lat.")
+    pq_parser.add_argument(
+        "--compression", default="zstd", help="Parquet compression codec (zstd, snappy, gzip, none)."
+    )
+    pq_parser.add_argument(
+        "--bbox", default=None, help="Bounding box filter: min_lon,min_lat,max_lon,max_lat."
+    )
     pq_parser.add_argument("--time-start", default=None, help="Minimum time bound (ISO-8601 or numeric).")
     pq_parser.add_argument("--time-end", default=None, help="Maximum time bound (ISO-8601 or numeric).")
-    pq_parser.add_argument("--filter", action="append", default=[], metavar="DIM=MIN:MAX", help="Coordinate range filter.")
-    pq_parser.add_argument("--nan-as-null", action="store_true", help="Encode IEEE NaN values as Arrow nulls.")
-    pq_parser.add_argument("--no-coords", action="store_true", help="Omit broadcast coordinate columns in grid mode.")
+    pq_parser.add_argument(
+        "--filter", action="append", default=[], metavar="DIM=MIN:MAX", help="Coordinate range filter."
+    )
+    pq_parser.add_argument(
+        "--nan-as-null", action="store_true", help="Encode IEEE NaN values as Arrow nulls."
+    )
+    pq_parser.add_argument(
+        "--no-coords", action="store_true", help="Omit broadcast coordinate columns in grid mode."
+    )
     pq_parser.add_argument("--json", action="store_true", help="Emit JSON summary.")
 
     cap_parser = sub.add_parser("capabilities", help="Show backend metadata and feature capabilities.")
@@ -885,14 +953,26 @@ def _build_parser() -> argparse.ArgumentParser:
     repack_parser.add_argument("-o", "--output", required=True, help="Output NetCDF file path.")
     repack_parser.add_argument("-k", "--kind", dest="format", default=None, help="Target format kind.")
     repack_parser.add_argument("-c", "--chunks", default=None, help="Comma-separated default chunk sizes.")
-    repack_parser.add_argument("-d", "--deflate", type=int, default=None, help="Deflate compression level (0-9).")
-    repack_parser.add_argument("-s", "--shuffle", action="store_true", default=None, help="Enable shuffle filter.")
-    repack_parser.add_argument("--fletcher32", action="store_true", default=None, help="Enable Fletcher-32 filter.")
-    repack_parser.add_argument("-u", "--fix-all-unlimited", action="store_true", help="Convert unlimited dims to fixed.")
+    repack_parser.add_argument(
+        "-d", "--deflate", type=int, default=None, help="Deflate compression level (0-9)."
+    )
+    repack_parser.add_argument(
+        "-s", "--shuffle", action="store_true", default=None, help="Enable shuffle filter."
+    )
+    repack_parser.add_argument(
+        "--fletcher32", action="store_true", default=None, help="Enable Fletcher-32 filter."
+    )
+    repack_parser.add_argument(
+        "-u", "--fix-all-unlimited", action="store_true", help="Convert unlimited dims to fixed."
+    )
     repack_parser.add_argument("--max-mem", type=int, default=None, help="Memory budget in bytes.")
-    repack_parser.add_argument("--temp-dir", default=None, help="Explicit staging directory for streaming rechunk.")
+    repack_parser.add_argument(
+        "--temp-dir", default=None, help="Explicit staging directory for streaming rechunk."
+    )
     repack_parser.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
-    repack_parser.add_argument("--no-history", action="store_true", help="Do not append a CF-1.12 history entry.")
+    repack_parser.add_argument(
+        "--no-history", action="store_true", help="Do not append a CF-1.12 history entry."
+    )
     repack_parser.add_argument("--dry-run", action="store_true", help="Print plan without writing output.")
     repack_parser.add_argument("--json", action="store_true", help="Emit JSON report.")
     _add_security_args(repack_parser)
@@ -906,7 +986,9 @@ def _parse_chunk_spec(raw: str | None) -> list[int] | None:
     return [int(p) for p in parts] if parts else None
 
 
-def _parse_hyperslab_args(items: list[str] | None) -> dict[str, tuple[int | None, int | None, int | None]] | None:
+def _parse_hyperslab_args(
+    items: list[str] | None,
+) -> dict[str, tuple[int | None, int | None, int | None]] | None:
     if not items:
         return None
     slabs: dict[str, tuple[int | None, int | None, int | None]] = {}
@@ -921,16 +1003,24 @@ def _parse_hyperslab_args(items: list[str] | None) -> dict[str, tuple[int | None
 
 
 def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    cat_p = sub.add_parser("cat", help="Concatenate NetCDF files along a record or new dimension (ncrcat/ncecat parity).")
+    cat_p = sub.add_parser(
+        "cat", help="Concatenate NetCDF files along a record or new dimension (ncrcat/ncecat parity)."
+    )
     cat_p.add_argument("inputs", nargs="+", help="Input NetCDF files.")
     cat_p.add_argument("-o", "--output", required=True, help="Output NetCDF file path.")
     cat_p.add_argument("--dim", default="time", help="Aggregation dimension name.")
     cat_p.add_argument("--mode", choices=("record", "new_dim"), default="record", help="Concatenation mode.")
-    cat_p.add_argument("--append-history", action="store_true", help="Append provenance to history attribute (enabled by default).")
+    cat_p.add_argument(
+        "--append-history",
+        action="store_true",
+        help="Append provenance to history attribute (enabled by default).",
+    )
     cat_p.add_argument("--no-history", action="store_true", help="Do not append a CF-1.12 history entry.")
     cat_p.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
     cat_p.add_argument("--max-mem", type=int, default=None, help="Memory budget in bytes.")
-    cat_p.add_argument("--dry-run", action="store_true", help="Print planned copy-vs-recode report without writing.")
+    cat_p.add_argument(
+        "--dry-run", action="store_true", help="Print planned copy-vs-recode report without writing."
+    )
     _add_security_args(cat_p)
 
     sub_p = sub.add_parser("subset", help="Subset variables, groups, or hyperslabs (ncks parity).")
@@ -938,27 +1028,53 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     sub_p.add_argument("-o", "--output", required=True, help="Output NetCDF file path.")
     sub_p.add_argument("-v", "--vars", dest="variables", default=None, help="Comma-separated variable names.")
     sub_p.add_argument("-g", "--groups", dest="groups", default=None, help="Comma-separated group names.")
-    sub_p.add_argument("-d", "--dim", dest="hyperslab", action="append", help="dim,start,stop,stride slice spec.")
-    sub_p.add_argument("--fix-rec-dmn", dest="fix_unlimited", action="append", default=[], help="Convert unlimited dim to fixed.")
-    sub_p.add_argument("--mk-rec-dmn", dest="make_unlimited", action="append", default=[], help="Convert fixed dim to unlimited.")
-    sub_p.add_argument("-u", "--fix-all-unlimited", action="store_true", help="Convert all unlimited dims to fixed.")
+    sub_p.add_argument(
+        "-d", "--dim", dest="hyperslab", action="append", help="dim,start,stop,stride slice spec."
+    )
+    sub_p.add_argument(
+        "--fix-rec-dmn",
+        dest="fix_unlimited",
+        action="append",
+        default=[],
+        help="Convert unlimited dim to fixed.",
+    )
+    sub_p.add_argument(
+        "--mk-rec-dmn",
+        dest="make_unlimited",
+        action="append",
+        default=[],
+        help="Convert fixed dim to unlimited.",
+    )
+    sub_p.add_argument(
+        "-u", "--fix-all-unlimited", action="store_true", help="Convert all unlimited dims to fixed."
+    )
     sub_p.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
     sub_p.add_argument("--no-history", action="store_true", help="Do not append a CF-1.12 history entry.")
     sub_p.add_argument("--dry-run", action="store_true", help="Print plan without writing.")
     _add_security_args(sub_p)
 
-    conv_p = sub.add_parser("convert", help="Convert NetCDF format kind and chunking/filters (nccopy parity).")
+    conv_p = sub.add_parser(
+        "convert", help="Convert NetCDF format kind and chunking/filters (nccopy parity)."
+    )
     conv_p.add_argument("input", help="Input NetCDF file.")
     conv_p.add_argument("-o", "--output", required=True, help="Output NetCDF file path.")
-    conv_p.add_argument("-k", "--kind", required=True, help="Target format kind (classic, offset64, cdf5, nc4, nc4_classic).")
-    conv_p.add_argument("-u", "--fix-all-unlimited", action="store_true", help="Convert unlimited dims to fixed.")
+    conv_p.add_argument(
+        "-k", "--kind", required=True, help="Target format kind (classic, offset64, cdf5, nc4, nc4_classic)."
+    )
+    conv_p.add_argument(
+        "-u", "--fix-all-unlimited", action="store_true", help="Convert unlimited dims to fixed."
+    )
     conv_p.add_argument("-c", "--chunks", default=None, help="Comma-separated default chunk sizes.")
     conv_p.add_argument("-d", "--deflate", type=int, default=None, help="Deflate compression level (0-9).")
     conv_p.add_argument("-s", "--shuffle", action="store_true", default=None, help="Enable shuffle filter.")
-    conv_p.add_argument("--fletcher32", action="store_true", default=None, help="Enable Fletcher-32 checksum filter.")
+    conv_p.add_argument(
+        "--fletcher32", action="store_true", default=None, help="Enable Fletcher-32 checksum filter."
+    )
     conv_p.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
     conv_p.add_argument("--no-history", action="store_true", help="Do not append a CF-1.12 history entry.")
-    conv_p.add_argument("--dry-run", action="store_true", help="Print plan and compression ratio without writing.")
+    conv_p.add_argument(
+        "--dry-run", action="store_true", help="Print plan and compression ratio without writing."
+    )
     _add_security_args(conv_p)
 
     rch_p = sub.add_parser("rechunk", help="Memory-bounded two-stage streaming rechunking and transposition.")
@@ -975,7 +1091,9 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     rch_p.add_argument("--dry-run", action="store_true", help="Print stage plan without writing.")
     _add_security_args(rch_p)
 
-    scan_p = sub.add_parser("scan", help="Audit a NetCDF file for corruption, truncation, and checksum errors.")
+    scan_p = sub.add_parser(
+        "scan", help="Audit a NetCDF file for corruption, truncation, and checksum errors."
+    )
     scan_p.add_argument("path", help="Input NetCDF file.")
     scan_p.add_argument("--json", action="store_true", help="Emit JSON health report.")
     scan_p.add_argument("--no-verify-decompress", action="store_true", help="Skip decompression validation.")
@@ -985,10 +1103,14 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     rec_p.add_argument("input", help="Damaged input NetCDF file.")
     rec_p.add_argument("-o", "--output", required=True, help="Clean recovered output NetCDF file.")
     rec_p.add_argument("--report", default=None, help="Optional JSON damage manifest output path.")
-    rec_p.add_argument("--truncate-records", action="store_true", help="Truncate Classic numrecs to intact records.")
+    rec_p.add_argument(
+        "--truncate-records", action="store_true", help="Truncate Classic numrecs to intact records."
+    )
     _add_security_args(rec_p)
 
-    tr_p = sub.add_parser("trace", help="Profile I/O, chunk amplification, and filter timing for a file read.")
+    tr_p = sub.add_parser(
+        "trace", help="Profile I/O, chunk amplification, and filter timing for a file read."
+    )
     tr_p.add_argument("path", help="Input NetCDF file.")
     tr_p.add_argument("-v", "--vars", dest="variables", default=None, help="Comma-separated variable names.")
     tr_p.add_argument("--level", choices=("summary", "detailed"), default="summary", help="Trace verbosity.")
@@ -1003,16 +1125,36 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     w_p.add_argument("path", help="Input NetCDF file.")
     w_p.add_argument("-n", "--interval", type=float, default=1.0, help="Polling interval in seconds.")
     w_p.add_argument("--once", action="store_true", help="Poll once and exit.")
-    w_p.add_argument("--max-iterations", "--count", dest="max_iterations", type=int, default=None, help="Maximum polling iterations.")
+    w_p.add_argument(
+        "--max-iterations",
+        "--count",
+        dest="max_iterations",
+        type=int,
+        default=None,
+        help="Maximum polling iterations.",
+    )
     w_p.add_argument("-v", "--vars", dest="variables", default=None, help="Comma-separated variable names.")
     w_p.add_argument("--group", default=None, help="Optional NetCDF-4 group path.")
-    w_p.add_argument("--plain", action="store_true", help="Render plain ASCII output without ANSI or Unicode boxes.")
-    w_p.add_argument("--color", choices=("auto", "always", "never"), default="auto", help="Control ANSI color output.")
+    w_p.add_argument(
+        "--plain", action="store_true", help="Render plain ASCII output without ANSI or Unicode boxes."
+    )
+    w_p.add_argument(
+        "--color", choices=("auto", "always", "never"), default="auto", help="Control ANSI color output."
+    )
     w_p.add_argument("--width", type=int, default=None, help="Override terminal width in columns.")
     w_p.add_argument("--no-clear", action="store_true", help="Do not clear screen between live updates.")
-    w_p.add_argument("--no-trace", action="store_true", help="Skip trace_io payload profiling (metadata-only polling).")
-    w_p.add_argument("--trace-level", choices=("summary", "detailed"), default="summary", help="trace_io profiling verbosity.")
-    w_p.add_argument("--history-window", type=int, default=8, help="Number of throughput samples kept for trend curve.")
+    w_p.add_argument(
+        "--no-trace", action="store_true", help="Skip trace_io payload profiling (metadata-only polling)."
+    )
+    w_p.add_argument(
+        "--trace-level",
+        choices=("summary", "detailed"),
+        default="summary",
+        help="trace_io profiling verbosity.",
+    )
+    w_p.add_argument(
+        "--history-window", type=int, default=8, help="Number of throughput samples kept for trend curve."
+    )
     w_p.add_argument("--json", action="store_true", help="Emit JSON snapshots.")
     _add_security_args(w_p)
 
@@ -1030,7 +1172,12 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     )
     ed_p.add_argument("left", help="Left/target NetCDF file.")
     ed_p.add_argument("right", help="Right/baseline NetCDF file.")
-    ed_p.add_argument("--op", choices=("sub", "add", "mul", "div"), default="sub", help="Binary arithmetic operator (default: sub).")
+    ed_p.add_argument(
+        "--op",
+        choices=("sub", "add", "mul", "div"),
+        default="sub",
+        help="Binary arithmetic operator (default: sub).",
+    )
     _add_ensemble_common_args(ed_p)
 
     from .cli_extract import add_extract_parser
@@ -1086,7 +1233,21 @@ _TRANSFORM_COMMANDS = frozenset(
     }
 )
 _NCDUMP_SHORTCUT_BOOL_FLAGS = frozenset(
-    {"-c", "--coords", "-k", "--kind", "-s", "--special", "-x", "--ncml", "-t", "--iso-times", "-tc", "-ct", "--full-data"}
+    {
+        "-c",
+        "--coords",
+        "-k",
+        "--kind",
+        "-s",
+        "--special",
+        "-x",
+        "--ncml",
+        "-t",
+        "--iso-times",
+        "-tc",
+        "-ct",
+        "--full-data",
+    }
 )
 _NCDUMP_SHORTCUT_VAL_FLAGS = frozenset(
     {
@@ -1468,12 +1629,9 @@ def _cmd_info(args: argparse.Namespace) -> int:
 
     with open_nc(args.path, group=args.group, security=_security_from_args(args)) as ds:
         dims_info = {
-            name: (None if dim.isunlimited() else int(dim.size))
-            for name, dim in ds.dimensions.items()
+            name: (None if dim.isunlimited() else int(dim.size)) for name, dim in ds.dimensions.items()
         }
-        unlim_sizes = {
-            name: int(dim.size) for name, dim in ds.dimensions.items() if dim.isunlimited()
-        }
+        unlim_sizes = {name: int(dim.size) for name, dim in ds.dimensions.items() if dim.isunlimited()}
         vars_info: dict[str, dict[str, Any]] = {}
         aux_coords: set[str] = set()
         for var in ds.variables.values():
@@ -1505,11 +1663,7 @@ def _cmd_info(args: argparse.Namespace) -> int:
             "format": file_format,
             "dimensions": dims_info,
             "variables": {
-                name: {
-                    k: v
-                    for k, v in entry.items()
-                    if k in ("dimensions", "dtype", "shape", "stats")
-                }
+                name: {k: v for k, v in entry.items() if k in ("dimensions", "dtype", "shape", "stats")}
                 for name, entry in vars_info.items()
             },
             "groups": groups_list,
@@ -1879,12 +2033,12 @@ def _write_virtual_dataset(
         for rec in var_records:
             arr = np.asarray(rec["array"])
             le_dt = arr.dtype.newbyteorder("<")
-            arr_le = arr.astype(le_dt, copy=False) if arr.ndim == 0 else np.ascontiguousarray(arr, dtype=le_dt)
+            arr_le = (
+                arr.astype(le_dt, copy=False) if arr.ndim == 0 else np.ascontiguousarray(arr, dtype=le_dt)
+            )
             codecs: list[dict[str, Any]] = []
             if deflate is not None and deflate > 0:
-                codec_name = (
-                    "gzip" if zfmt in ("zarr_v3", "zarrv3", "zarr3", "v3", "zarr") else "zlib"
-                )
+                codec_name = "gzip" if zfmt in ("zarr_v3", "zarrv3", "zarr3", "v3", "zarr") else "zlib"
                 codecs.append({"name": codec_name, "level": int(deflate)})
             var_chunks = None
             if chunks is not None and len(chunks) == arr.ndim:
@@ -1973,9 +2127,7 @@ def _transfer_virtual_dataset(
     from .dataset import open as open_nc
 
     if groups and len(groups) > 1:
-        raise ValueError(
-            f"multiple groups are not supported in a single transfer: {groups}"
-        )
+        raise ValueError(f"multiple groups are not supported in a single transfer: {groups}")
     group_arg = groups[0] if groups else None
     with open_nc(input_path, group=group_arg, security=security) as ds:
         if variables is not None:
@@ -2095,18 +2247,14 @@ def _count_dump_elements(
     while stack:
         gpath, include_data_here = stack.pop()
         rel_arg = gpath or None
-        _dims, vars_list, _attrs, children = handle.group_metadata(
-            group_path=rel_arg, schema_version=2
-        )
+        _dims, vars_list, _attrs, children = handle.group_metadata(group_path=rel_arg, schema_version=2)
         if include_data_here:
             for entry in vars_list:
                 vname = entry["name"]
                 vpath = f"{gpath}/{vname}" if gpath else vname
                 if var_sel is not None and vpath not in var_sel and vname not in var_sel:
                     continue
-                if coord_only and not (
-                    len(entry["dims"]) == 1 and entry["dims"][0] == vname
-                ):
+                if coord_only and not (len(entry["dims"]) == 1 and entry["dims"][0] == vname):
                     continue
                 total += _shape_numel(entry["shape"])
         for cname in children:
@@ -2173,9 +2321,7 @@ def _dump_virtual_dataset(args: argparse.Namespace) -> int:
     requested_groups = _parse_csv(args.groups)
     requested_vars = _parse_csv(args.variables)
     if requested_groups and len(requested_groups) > 1:
-        raise ValueError(
-            f"multiple groups are not supported in a single dump: {requested_groups}"
-        )
+        raise ValueError(f"multiple groups are not supported in a single dump: {requested_groups}")
     group_arg = requested_groups[0] if requested_groups else None
     header_only = bool(args.header_only)
     coord_only = bool(args.coord_data_only or args.iso_times_coords)
@@ -2249,17 +2395,17 @@ def _dump_virtual_dataset(args: argparse.Namespace) -> int:
         for dname, dsize in dims.items():
             lines.append(f'  <dimension name={quoteattr(dname)} length="{dsize}" />')
         for ak, av in global_attrs.items():
-            lines.append(f'  <attribute name={quoteattr(ak)} value={quoteattr(str(_json_safe(av)))} />')
+            lines.append(f"  <attribute name={quoteattr(ak)} value={quoteattr(str(_json_safe(av)))} />")
         for entry in vars_meta:
             shape_str = " ".join(entry["dimensions"])
             lines.append(
-                f'  <variable name={quoteattr(entry["name"])} shape={quoteattr(shape_str)} '
-                f'type={quoteattr(_cdl_dtype_name(entry["dtype"]))}>'
+                f"  <variable name={quoteattr(entry['name'])} shape={quoteattr(shape_str)} "
+                f"type={quoteattr(_cdl_dtype_name(entry['dtype']))}>"
             )
             for ak, av in entry["attrs"].items():
-                lines.append(f'    <attribute name={quoteattr(ak)} value={quoteattr(str(av))} />')
+                lines.append(f"    <attribute name={quoteattr(ak)} value={quoteattr(str(av))} />")
             if "data" in entry:
-                lines.append(f'    <values>{escape(_format_cdl_scalar(entry["data"]))}</values>')
+                lines.append(f"    <values>{escape(_format_cdl_scalar(entry['data']))}</values>")
             lines.append("  </variable>")
         lines.append("</netcdf>")
         _emit_dump_result(
@@ -2464,9 +2610,7 @@ def _cmd_dump(args: argparse.Namespace) -> int:
         security=sec,
     )
     if text is not None:
-        _emit_dump_result(
-            text, args, tty_guard_cfg, tty_guard_total, output_format, end=""
-        )
+        _emit_dump_result(text, args, tty_guard_cfg, tty_guard_total, output_format, end="")
     return 0
 
 

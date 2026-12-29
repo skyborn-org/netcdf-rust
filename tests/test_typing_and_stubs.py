@@ -68,7 +68,5 @@ def test_import_does_not_load_numpy_or_xarray() -> None:
         ") if m in sys.modules]\n"
         "assert not bad, bad\n"
     )
-    res = subprocess.run(
-        [sys.executable, "-B", "-c", code], capture_output=True, text=True, check=False
-    )
+    res = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr

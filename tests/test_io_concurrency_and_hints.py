@@ -22,10 +22,7 @@ def _write_chunked_mf_files(tmp_path: Path, n_files: int = 4) -> tuple[list[str]
     for f_idx in range(n_files):
         p = tmp_path / f"part_{f_idx:02d}.nc"
         t_vals = np.arange(f_idx * 4, (f_idx + 1) * 4, dtype=np.int32)
-        arr = (
-            np.arange(4 * 16 * 16, dtype=np.float32).reshape(4, 16, 16)
-            + np.float32(f_idx * 1000.0)
-        )
+        arr = np.arange(4 * 16 * 16, dtype=np.float32).reshape(4, 16, 16) + np.float32(f_idx * 1000.0)
         # Inject deterministic NaNs so parity also checks fill/NaN masks.
         arr[f_idx % 4, f_idx, 3] = np.nan
         with nc4.Dataset(p, "w", format="NETCDF4") as ds:
@@ -98,9 +95,7 @@ def test_mf_decoupled_pipeline_bit_exact_parity_and_pickle(tmp_path: Path) -> No
     )
     assert fast.io_concurrency is None
     fast_arr = np.asarray(
-        fast.read_concat_slice(
-            "temp", 0, [4, 4, 4, 4], [("s", 0, 16, 1), ("s", 0, 16, 1), ("s", 0, 16, 1)]
-        )
+        fast.read_concat_slice("temp", 0, [4, 4, 4, 4], [("s", 0, 16, 1), ("s", 0, 16, 1), ("s", 0, 16, 1)])
     )
     assert fast.plan_summary()["decoupled_pipeline_runs"] == 0
     np.testing.assert_array_equal(fast_arr, expected)
@@ -247,9 +242,7 @@ def test_single_file_decoupled_pipeline_storage_medium_and_doctor(tmp_path: Path
             y_idx = np.array([2, 3, 18, 19])
             dec_outer_2d = dec_ds["temp"][t_idx, y_idx, :]
             assert dec_ds.single_file_decoupled_runs == 14
-            np.testing.assert_array_equal(
-                dec_outer_2d, expected[np.ix_(t_idx, y_idx, np.arange(32))]
-            )
+            np.testing.assert_array_equal(dec_outer_2d, expected[np.ix_(t_idx, y_idx, np.arange(32))])
             # Multi-bucket vectorized selection (xarray path) must also honor io_concurrency=1.
             dec_vec = read_var_vectorized(
                 dec_ds._handle, "temp", (8, 32, 32), "f4", (t_idx, y_idx, slice(None))

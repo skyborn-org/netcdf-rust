@@ -180,9 +180,10 @@ def test_zarr_manifest_store_classic_and_nc4_read_parity(tmp_path: Path) -> None
                 zg["code"][:], np.frombuffer(ncds["code"].values.tobytes(), dtype="|S1")
             )
 
-        with xr.open_zarr(c_store, zarr_format=3, decode_times=False) as zds, netcdfrust.open_dataset(
-            classic, decode_times=False, mask_and_scale=False
-        ) as nds:
+        with (
+            xr.open_zarr(c_store, zarr_format=3, decode_times=False) as zds,
+            netcdfrust.open_dataset(classic, decode_times=False, mask_and_scale=False) as nds,
+        ):
             for vname in ("elev", "temp", "time"):
                 np.testing.assert_allclose(zds[vname].values, nds[vname].values, equal_nan=True)
                 assert zds[vname].dims == nds[vname].dims

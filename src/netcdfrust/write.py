@@ -39,6 +39,7 @@ def _prepend_history_attr(attrs: MutableMapping[str, Any], entry: str) -> None:
     else:
         attrs["history"] = entry
 
+
 _PACK_DTYPE_MAP: dict[str, str] = {
     "int8": "byte",
     "i1": "byte",
@@ -94,9 +95,7 @@ def _is_streaming_data_obj(obj: Any) -> bool:
 
 
 def _is_writable_stream(path: Any) -> bool:
-    return not isinstance(path, (str, bytes, os.PathLike)) and callable(
-        getattr(path, "write", None)
-    )
+    return not isinstance(path, (str, bytes, os.PathLike)) and callable(getattr(path, "write", None))
 
 
 def _normalize_raw_dtype(raw_dtype: Any, np_mod: Any) -> str:
@@ -117,9 +116,7 @@ def _is_floating_fill_scalar(fill_raw: Any) -> bool:
 def _f32_to_bf16_u16_bits(fill_raw: Any, np_mod: Any, var_name: str) -> Any:
     f32_arr = np_mod.asarray(fill_raw, dtype="<f4")
     if f32_arr.size != 1:
-        raise ValueError(
-            f"variable {var_name!r} _FillValue must be a scalar, got shape {f32_arr.shape}"
-        )
+        raise ValueError(f"variable {var_name!r} _FillValue must be a scalar, got shape {f32_arr.shape}")
     u32 = int(f32_arr.reshape(()).view("<u4"))
     if (u32 & 0x7F80_0000) == 0x7F80_0000 and (u32 & 0x007F_FFFF) != 0:
         hi = (u32 >> 16) & 0xFFFF
@@ -161,9 +158,7 @@ def _encode_fill_value_le(
     else:
         fill_arr = np_mod.asarray(fill_raw, dtype=dtype.newbyteorder("<"))
     if fill_arr.size != 1:
-        raise ValueError(
-            f"variable {var_name!r} _FillValue must be a scalar, got shape {fill_arr.shape}"
-        )
+        raise ValueError(f"variable {var_name!r} _FillValue must be a scalar, got shape {fill_arr.shape}")
     return bytes(fill_arr.tobytes())
 
 
@@ -193,9 +188,7 @@ def _resolve_compression_value(var_name: str, compression_raw: Any) -> Any:
     if compression_raw is None:
         return None
     if isinstance(compression_raw, bool):
-        raise ValueError(
-            f"variable {var_name!r} invalid boolean compression={compression_raw!r}"
-        )
+        raise ValueError(f"variable {var_name!r} invalid boolean compression={compression_raw!r}")
     if isinstance(compression_raw, numbers.Integral):
         mapped = _NUMERIC_COMPRESSION_ID_MAP.get(int(compression_raw))
         if mapped is None:
@@ -229,9 +222,7 @@ def _normalize_compression_encoding(var_name: str, raw: Mapping[str, Any]) -> di
     """Normalize h5netcdf-style and ``compression=`` encoding keys with conflict checking."""
     active_flags = [k for k in _H5_BOOL_COMPRESSION_KEYS if bool(raw.get(k, False))]
     if len(active_flags) > 1:
-        raise ValueError(
-            f"variable {var_name!r} specifies conflicting compression flags: {active_flags!r}"
-        )
+        raise ValueError(f"variable {var_name!r} specifies conflicting compression flags: {active_flags!r}")
     compression_raw = _resolve_compression_value(var_name, raw.get("compression"))
     comp_norm = str(compression_raw).strip().lower() if compression_raw is not None else None
     eff_comp: Any = None
@@ -326,9 +317,7 @@ def _extract_encoding_from_raw(
     chunks_alias = raw.get("chunks")
     if chunksizes is not None and chunks_alias is not None:
         if tuple(int(c) for c in chunksizes) != tuple(int(c) for c in chunks_alias):
-            raise ValueError(
-                f"variable {var_name!r} specifies conflicting 'chunksizes' and 'chunks'"
-            )
+            raise ValueError(f"variable {var_name!r} specifies conflicting 'chunksizes' and 'chunks'")
     chunks = chunksizes if chunksizes is not None else chunks_alias
     chunks_list = [int(c) for c in chunks] if chunks is not None else None
     comp = _normalize_compression_encoding(var_name, raw)
@@ -351,9 +340,7 @@ def _extract_encoding_from_raw(
     precision_raw = sig_raw if sig_raw is not None else qdigits_raw
     quantize: dict[str, Any] | None = None
     if qmode_raw is not None and precision_raw is None:
-        raise ValueError(
-            f"variable {var_name!r} specifies quantize_mode without significant_digits"
-        )
+        raise ValueError(f"variable {var_name!r} specifies quantize_mode without significant_digits")
     if precision_raw is not None:
         quantize = {
             "mode": str(qmode_raw) if qmode_raw is not None else "bitgroom",
@@ -398,9 +385,7 @@ def _extract_encoding_from_raw(
                 f"variable {var_name!r} CF packing requires floating-point input data, got {dtype}"
             )
         if raw_dtype is None:
-            raise ValueError(
-                f"variable {var_name!r} CF packing requires an integer 'dtype' in encoding"
-            )
+            raise ValueError(f"variable {var_name!r} CF packing requires an integer 'dtype' in encoding")
         dtype_key = str(np_mod.dtype(raw_dtype)) if not isinstance(raw_dtype, str) else raw_dtype.lower()
         target_dtype = _PACK_DTYPE_MAP.get(dtype_key)
         if target_dtype is None:
@@ -430,17 +415,14 @@ def _extract_encoding_from_raw(
                 dtype_override = "bfloat16"
             elif raw_dtype_key in {"float16", "f2", "half"}:
                 if not (
-                    (dtype.kind == "f" and dtype.itemsize == 2)
-                    or (dtype.kind == "u" and dtype.itemsize == 2)
+                    (dtype.kind == "f" and dtype.itemsize == 2) or (dtype.kind == "u" and dtype.itemsize == 2)
                 ):
                     raise ValueError(
                         f"variable {var_name!r} dtype='float16' requires float16 or uint16 raw bit view, got {dtype}"
                     )
                 dtype_override = "f2"
         if fill_raw is not None:
-            fill_value_le = _encode_fill_value_le(
-                var_name, fill_raw, dtype, dtype_override, np_mod
-            )
+            fill_value_le = _encode_fill_value_le(var_name, fill_raw, dtype, dtype_override, np_mod)
 
     byte_order = _normalize_byte_order_encoding(var_name, raw)
 
@@ -519,9 +501,7 @@ def _fmt_nonneg_float(var_name: str, key: str, value: Any) -> str:
         raise ValueError(f"variable {var_name!r} parameter {key!r} must be a float, got bool")
     fval = float(value)
     if not math.isfinite(fval) or fval < 0.0:
-        raise ValueError(
-            f"variable {var_name!r} parameter {key!r} must be finite and >= 0, got {value!r}"
-        )
+        raise ValueError(f"variable {var_name!r} parameter {key!r} must be finite and >= 0, got {value!r}")
     return repr(fval)
 
 
@@ -553,9 +533,7 @@ def _normalize_zfp_spec(var_name: str, raw: Mapping[str, Any], comp_str: str) ->
     tol_fmt = _resolve_float_alias(var_name, "zfp_tolerance", "zfp_accuracy", raw)
     rev_raw = raw.get("zfp_reversible")
     if rev_raw is not None and not isinstance(rev_raw, bool):
-        raise ValueError(
-            f"variable {var_name!r} parameter 'zfp_reversible' must be a bool, got {rev_raw!r}"
-        )
+        raise ValueError(f"variable {var_name!r} parameter 'zfp_reversible' must be a bool, got {rev_raw!r}")
     expert_keys = {
         "minbits": raw.get("zfp_minbits"),
         "maxbits": raw.get("zfp_maxbits"),
@@ -606,10 +584,12 @@ def _normalize_zfp_spec(var_name: str, raw: Mapping[str, Any], comp_str: str) ->
 def _normalize_sz3_spec(var_name: str, raw: Mapping[str, Any], comp_str: str) -> str:
     mode_a = raw.get("sz3_mode")
     mode_b = raw.get("sz3_eb_mode")
-    if mode_a is not None and mode_b is not None and str(mode_a).strip().lower() != str(mode_b).strip().lower():
-        raise ValueError(
-            f"variable {var_name!r} specifies conflicting 'sz3_mode' and 'sz3_eb_mode'"
-        )
+    if (
+        mode_a is not None
+        and mode_b is not None
+        and str(mode_a).strip().lower() != str(mode_b).strip().lower()
+    ):
+        raise ValueError(f"variable {var_name!r} specifies conflicting 'sz3_mode' and 'sz3_eb_mode'")
     mode_raw = mode_a if mode_a is not None else mode_b
     abs_fmt = _resolve_float_alias(var_name, "sz3_abs_bound", "sz3_abs", raw)
     rel_fmt = _resolve_float_alias(var_name, "sz3_rel_bound", "sz3_rel", raw)
@@ -715,9 +695,7 @@ _STORAGE_ENC_KEYS: frozenset[str] = frozenset(
 _CLASSIC_32_FORMATS: frozenset[str] = frozenset(
     {"NETCDF3_CLASSIC", "CLASSIC", "NETCDF3_64BIT_OFFSET", "NETCDF3_64BIT", "OFFSET64"}
 )
-_CLASSIC_ALL_FORMATS: frozenset[str] = _CLASSIC_32_FORMATS | frozenset(
-    {"NETCDF3_64BIT_DATA", "CDF5"}
-)
+_CLASSIC_ALL_FORMATS: frozenset[str] = _CLASSIC_32_FORMATS | frozenset({"NETCDF3_64BIT_DATA", "CDF5"})
 _SPECIAL_RAW_DTYPES: frozenset[str] = frozenset(
     {
         "bfloat16",
@@ -816,9 +794,7 @@ def _normalize_axis_chunk_intervals(
                 intervals.append(ax_iv or [(0, dim_len)])
                 continue
             if isinstance(c_ax, int) and c_ax > 0:
-                intervals.append(
-                    [(s, min(dim_len, s + c_ax)) for s in range(0, dim_len, c_ax)]
-                )
+                intervals.append([(s, min(dim_len, s + c_ax)) for s in range(0, dim_len, c_ax)])
                 continue
         intervals.append([(0, dim_len)])
     return intervals
@@ -852,9 +828,7 @@ def _subdivide_oversized_box(
         sub_len = min(step, total - off)
         sub_orig = (*origin[:split_ax], start + off, *origin[split_ax + 1 :])
         sub_sh = (*slab_shape[:split_ax], sub_len, *slab_shape[split_ax + 1 :])
-        yield from _subdivide_oversized_box(
-            sub_orig, sub_sh, elem_bytes, target_bytes, hard_cap_bytes
-        )
+        yield from _subdivide_oversized_box(sub_orig, sub_sh, elem_bytes, target_bytes, hard_cap_bytes)
 
 
 def _iter_dask_slab_boxes(
@@ -923,9 +897,7 @@ def _iter_dask_slab_boxes(
     for box in itertools.product(*active_ivs):
         origin = tuple(s for s, _e in box)
         slab_shape = tuple(e - s for s, e in box)
-        yield from _subdivide_oversized_box(
-            origin, slab_shape, elem_sz, target_eff, hard_eff
-        )
+        yield from _subdivide_oversized_box(origin, slab_shape, elem_sz, target_eff, hard_eff)
 
 
 def _iter_ndarray_subslabs(
@@ -963,9 +935,7 @@ def _coerce_masked_slab(obj: Any, np_mod: Any, fill_value: Any = None) -> Any:
             mask = np_mod.ma.getmaskarray(obj)
             data = np_mod.asarray(obj.data)
             if data.ndim == 0:
-                return np_mod.asarray(
-                    fill_value if bool(mask.item()) else data.item(), dtype=data.dtype
-                )
+                return np_mod.asarray(fill_value if bool(mask.item()) else data.item(), dtype=data.dtype)
             out = data.copy()
             if np_mod.any(mask):
                 out[mask] = np_mod.asarray(fill_value, dtype=data.dtype).item()
@@ -1023,8 +993,7 @@ def _record_dim_sizes(
         existing = dims_map.get(d)
         if existing is not None and existing != size:
             raise ValueError(
-                f"conflicting size for dimension {d!r} on variable {var_name!r}: "
-                f"{size} != {existing}"
+                f"conflicting size for dimension {d!r} on variable {var_name!r}: {size} != {existing}"
             )
         dims_map[d] = size
 
@@ -1033,8 +1002,7 @@ def _build_cf_enc(var_enc: Mapping[str, Any]) -> dict[str, Any]:
     cf_enc = {
         k: v
         for k, v in var_enc.items()
-        if k not in _STORAGE_ENC_KEYS
-        and k not in {"source", "original_shape", "preferred_chunks"}
+        if k not in _STORAGE_ENC_KEYS and k not in {"source", "original_shape", "preferred_chunks"}
     }
     if cf_enc.get("_FillValue") is False:
         cf_enc.pop("_FillValue", None)
@@ -1062,10 +1030,7 @@ def _encode_cf_var_lazy(
             and "must be prescribed" in str(exc)
             and ("dtype" not in cf_enc or "units" not in cf_enc)
         ):
-            first_sel = tuple(
-                slice(0, min(2 if ax == 0 else 1, int(s)))
-                for ax, s in enumerate(values.shape)
-            )
+            first_sel = tuple(slice(0, min(2 if ax == 0 else 1, int(s))) for ax, s in enumerate(values.shape))
             sample = values[first_sel].compute()
             sample_var = xr_mod.Variable(vdims, sample, dict(vattrs), dict(cf_enc))
             sample_enc = xr_mod.conventions.encode_cf_variable(sample_var, name=name)
@@ -1113,9 +1078,7 @@ def _encode_cf_temporal_variable(
     format_norm: str,
     np_mod: Any,
 ) -> tuple[tuple[str, ...], Any, dict[str, Any]]:
-    out_dims, arr, out_attrs, _cf_enc = _encode_cf_var_lazy(
-        name, vdims, values, vattrs, var_enc, np_mod
-    )
+    out_dims, arr, out_attrs, _cf_enc = _encode_cf_var_lazy(name, vdims, values, vattrs, var_enc, np_mod)
     if (
         format_norm in (_CLASSIC_32_FORMATS | {"NETCDF4_CLASSIC"})
         and np_mod.dtype(arr.dtype) == np_mod.dtype("int64")
@@ -1129,11 +1092,7 @@ def _encode_cf_temporal_variable(
 
 def _array_to_le_bytes(arr: Any, np_mod: Any) -> tuple[Any, Any]:
     le_dt = np_mod.dtype(arr.dtype).newbyteorder("<")
-    arr_le = (
-        arr.astype(le_dt, copy=False)
-        if arr.ndim == 0
-        else np_mod.ascontiguousarray(arr, dtype=le_dt)
-    )
+    arr_le = arr.astype(le_dt, copy=False) if arr.ndim == 0 else np_mod.ascontiguousarray(arr, dtype=le_dt)
     if arr_le.ndim > 0:
         try:
             return memoryview(arr_le).cast("B"), arr_le
@@ -1248,7 +1207,16 @@ def _coerce_var_temporal_and_bool(
     fill_override: Any,
     max_mem_bytes: int | None,
     np_mod: Any,
-) -> tuple[tuple[str, ...], Any, dict[str, Any], str | None, str | None, bool, tuple[tuple[int, ...], Any] | None, Iterator[Any] | None]:
+) -> tuple[
+    tuple[str, ...],
+    Any,
+    dict[str, Any],
+    str | None,
+    str | None,
+    bool,
+    tuple[tuple[int, ...], Any] | None,
+    Iterator[Any] | None,
+]:
     raw_dt_key = _normalize_raw_dtype(var_enc.get("dtype"), np_mod)
     if profile == "archival_nc4_classic" and raw_dt_key in {"str", "string"}:
         raise ValueError(
@@ -1258,9 +1226,8 @@ def _coerce_var_temporal_and_bool(
     obj_kind: str | None = None
     if src_dt.kind == "O":
         if (
-            (isinstance(var_enc.get("units"), str) and " since " in str(var_enc["units"]).lower())
-            or var_enc.get("calendar") is not None
-        ):
+            isinstance(var_enc.get("units"), str) and " since " in str(var_enc["units"]).lower()
+        ) or var_enc.get("calendar") is not None:
             obj_kind = "temporal"
         elif peeked_first is not None:
             obj_kind = _classify_object_sample(peeked_first[1], np_mod)
@@ -1269,10 +1236,7 @@ def _coerce_var_temporal_and_bool(
             if math.prod(shape) == 0:
                 obj_kind = "string"
             else:
-                first_sel = tuple(
-                    slice(0, min(2 if ax == 0 else 1, int(s)))
-                    for ax, s in enumerate(shape)
-                )
+                first_sel = tuple(slice(0, min(2 if ax == 0 else 1, int(s))) for ax, s in enumerate(shape))
                 sample = data_obj[first_sel].compute() if is_dask else data_obj[first_sel]
                 obj_kind = _classify_object_sample(sample, np_mod)
         elif not is_iter:
@@ -1321,9 +1285,7 @@ def _materialize_prepared_source(
     max_mem_bytes: int | None = None,
 ) -> Any:
     if not is_iter:
-        return _materialize_array(
-            data_obj, np_mod, fill_value=fill_override, max_mem_bytes=max_mem_bytes
-        )
+        return _materialize_array(data_obj, np_mod, fill_value=fill_override, max_mem_bytes=max_mem_bytes)
     slabs: list[Any] = []
     pos0 = 0
     if peeked_first is not None:
@@ -1418,18 +1380,14 @@ def _resolve_var_cast_and_encoding(
     if le_dtype.kind == "S" and le_dtype.itemsize == 1:
         dtype_tag = "S1"
     src_dtype_tag = (
-        "S1"
-        if (le_dtype.kind == "S" and le_dtype.itemsize == 1)
-        else f"{le_dtype.kind}{le_dtype.itemsize}"
+        "S1" if (le_dtype.kind == "S" and le_dtype.itemsize == 1) else f"{le_dtype.kind}{le_dtype.itemsize}"
     )
     return dtype_tag, src_dtype_tag, enc, vattrs, cast_le_dtype, nan_fill_for_int_cast
 
 
 def _flatten_string_payload(values: Any, np_mod: Any) -> list[str]:
     return [
-        ""
-        if x is None
-        else (x.decode("utf-8") if isinstance(x, (bytes, np_mod.bytes_)) else str(x))
+        "" if x is None else (x.decode("utf-8") if isinstance(x, (bytes, np_mod.bytes_)) else str(x))
         for x in values.ravel()
     ]
 
@@ -1522,17 +1480,13 @@ def _collect_dataset_payload(
                 is_string_var = True
                 string_payload = _flatten_string_payload(values, np)
             else:
-                values, vdims = _encode_strings_as_s1(
-                    values, vdims, dims_map, np, is_fixed_bytes=True
-                )
+                values, vdims = _encode_strings_as_s1(values, vdims, dims_map, np, is_fixed_bytes=True)
         elif values.dtype.kind == "U" or (values.dtype == object and obj_kind == "string"):
             if supports_nc_string and raw_dt_key not in {"s1", "char"}:
                 is_string_var = True
                 string_payload = _flatten_string_payload(values, np)
             else:
-                values, vdims = _encode_strings_as_s1(
-                    values, vdims, dims_map, np, is_fixed_bytes=False
-                )
+                values, vdims = _encode_strings_as_s1(values, vdims, dims_map, np, is_fixed_bytes=False)
 
         if is_string_var:
             enc_no_dtype = {k: v for k, v in var_enc.items() if k != "dtype"}
@@ -1587,16 +1541,16 @@ def _collect_dataset_payload(
             data_payload, arr_le = _bfloat16_to_le_bytes(arr, np)
         else:
             if cast_le_dt is not None:
-                if (
-                    arr.dtype.kind == "f"
-                    and cast_le_dt.kind in {"i", "u"}
-                    and nan_fill is not None
-                ):
+                if arr.dtype.kind == "f" and cast_le_dt.kind in {"i", "u"} and nan_fill is not None:
                     nan_mask = np.isnan(arr)
                     if bool(np.any(nan_mask)):
                         arr = arr.copy()
                         arr[nan_mask] = nan_fill
-                arr = arr.astype(cast_le_dt, copy=False) if arr.ndim == 0 else np.ascontiguousarray(arr, dtype=cast_le_dt)
+                arr = (
+                    arr.astype(cast_le_dt, copy=False)
+                    if arr.ndim == 0
+                    else np.ascontiguousarray(arr, dtype=cast_le_dt)
+                )
             data_payload, arr_le = _array_to_le_bytes(arr, np)
         shape_out = [int(s) for s in arr_le.shape]
         del arr
@@ -1659,11 +1613,7 @@ def _detect_classic_magic(path_str: str) -> bool:
 
 
 def _bytes_payload_to_ndarray(vs: Mapping[str, Any], np_mod: Any) -> tuple[Any, Any]:
-    src_dt = (
-        np_mod.dtype("S1")
-        if vs["dtype"] == "S1"
-        else np_mod.dtype(vs["dtype"]).newbyteorder("<")
-    )
+    src_dt = np_mod.dtype("S1") if vs["dtype"] == "S1" else np_mod.dtype(vs["dtype"]).newbyteorder("<")
     arr = np_mod.frombuffer(vs["data"], dtype=src_dt).reshape(tuple(vs["shape"]))
     return src_dt, arr
 
@@ -1840,9 +1790,7 @@ def _resolve_write_profile(
         raise TypeError(f"profile must be str or None, got {type(profile).__name__}")
     norm_profile = profile.strip().lower()
     if norm_profile != "archival_nc4_classic":
-        raise ValueError(
-            f"unsupported write profile {profile!r}; expected 'archival_nc4_classic'"
-        )
+        raise ValueError(f"unsupported write profile {profile!r}; expected 'archival_nc4_classic'")
     if mode is not None and mode.strip().lower() in {"a", "append"}:
         raise ValueError("profile='archival_nc4_classic' only supports mode='w'")
     if cloud_optimized or file_space_page_size is not None:
@@ -1885,9 +1833,7 @@ def _write_via_compat_spec(
     if fmt_norm is None:
         raise ValueError(f"unsupported NetCDF format {format!r}")
     if require_nc4_for_strings and fmt_norm != "NETCDF4":
-        raise ValueError(
-            f"variable-length string dtype requires NETCDF4, got {format!r}"
-        )
+        raise ValueError(f"variable-length string dtype requires NETCDF4, got {format!r}")
     unlim_set = set(unlimited_dims or ())
     spec_dims = [(dname, int(dsize), dname in unlim_set) for dname, dsize in dims_out]
     spec_attrs = [("/", ak, *_attr_value_and_tag(av)) for ak, av in global_attrs.items()]
@@ -2010,7 +1956,11 @@ def _append_classic_dataset(
 
 def _iter_dataset_sources(
     obj: Any,
-) -> tuple[dict[str, int], dict[str, Any], list[tuple[str, tuple[str, ...], Any, dict[str, Any], Mapping[str, Any] | None]]]:
+) -> tuple[
+    dict[str, int],
+    dict[str, Any],
+    list[tuple[str, tuple[str, ...], Any, dict[str, Any], Mapping[str, Any] | None]],
+]:
     dims_map: dict[str, int] = {}
     global_attrs: dict[str, Any] = {}
     entries: list[tuple[str, tuple[str, ...], Any, dict[str, Any], Mapping[str, Any] | None]] = []
@@ -2064,9 +2014,7 @@ def _iter_dataset_sources(
             elif len(spec) == 3:
                 spec_dims, values, vattrs_raw = spec
             else:
-                raise ValueError(
-                    f"variable {name!r} entry must be (dims, data) or (dims, data, attrs)"
-                )
+                raise ValueError(f"variable {name!r} entry must be (dims, data) or (dims, data, attrs)")
             entries.append(
                 (
                     str(name),
@@ -2089,7 +2037,9 @@ def _has_streaming_inputs(obj: Any) -> bool:
     return any(_is_streaming_data_obj(data_obj) for _n, _d, data_obj, _a, _e in entries)
 
 
-def _unpack_iterable_item(item: Any, pos0: int, ndim: int, np_mod: Any, fill_value: Any) -> tuple[tuple[int, ...], Any]:
+def _unpack_iterable_item(
+    item: Any, pos0: int, ndim: int, np_mod: Any, fill_value: Any
+) -> tuple[tuple[int, ...], Any]:
     if isinstance(item, tuple) and len(item) == 2 and not isinstance(item[0], (int, float, np_mod.number)):
         loc, raw_slab = item
         arr = _coerce_masked_slab(raw_slab, np_mod, fill_value=fill_value)
@@ -2192,11 +2142,7 @@ def _slab_array_to_le_bytes(
 
     le_dt = arr.dtype.newbyteorder("<")
     if cast_le_dtype is not None and cast_le_dtype != le_dt:
-        if (
-            arr.dtype.kind == "f"
-            and cast_le_dtype.kind in {"i", "u"}
-            and nan_fill_for_int_cast is not None
-        ):
+        if arr.dtype.kind == "f" and cast_le_dtype.kind in {"i", "u"} and nan_fill_for_int_cast is not None:
             nan_mask = np_mod.isnan(arr)
             if bool(np_mod.any(nan_mask)):
                 arr = arr.copy()
@@ -2498,7 +2444,9 @@ def _stream_prepared_var_slabs(
 
     def _emit_converted_slab(origin: tuple[int, ...], slab_shape: tuple[int, ...], raw_slab: Any) -> None:
         if is_string_var:
-            emit_slab(name, list(origin), list(slab_shape), "string", _flatten_string_payload(raw_slab, np_mod))
+            emit_slab(
+                name, list(origin), list(slab_shape), "string", _flatten_string_payload(raw_slab, np_mod)
+            )
             return
         payload, out_tag, arr_ref = _slab_array_to_le_bytes(
             raw_slab,
@@ -2531,7 +2479,9 @@ def _stream_prepared_var_slabs(
         it = item["iter_obj"]
         ndim = len(shape) - (1 if fixed_s1_strlen is not None else 0)
         pos0 = 0
-        elem_sz = 16 if is_string_var else max(1, int(np_mod.dtype(item["cast_le_dtype"] or src_tag).itemsize))
+        elem_sz = (
+            16 if is_string_var else max(1, int(np_mod.dtype(item["cast_le_dtype"] or src_tag).itemsize))
+        )
 
         def _consume_slab(origin_base: tuple[int, ...], arr_slab: Any) -> int:
             for sub_orig, sub_sh, sub_arr in _iter_ndarray_subslabs(
@@ -2741,8 +2691,7 @@ def _execute_streaming_write(
 
     has_nc_string = any(item["dtype"] == "string" for item in prepared)
     has_ext_only = any(
-        item["dtype"] in {"f2", "bfloat16"}
-        or item["enc"]["complex_storage"] == "hdf5_complex"
+        item["dtype"] in {"f2", "bfloat16"} or item["enc"]["complex_storage"] == "hdf5_complex"
         for item in prepared
     )
     if has_ext_only:
@@ -2962,9 +2911,7 @@ def _execute_streaming_append(
         if region_bounds is not None:
             for item in prepared:
                 if item["enc"]["packing"] is not None:
-                    raise ValueError(
-                        f"CF packing is not supported during region update for {item['name']!r}"
-                    )
+                    raise ValueError(f"CF packing is not supported during region update for {item['name']!r}")
                 base_origin: list[int] = []
                 for ax, dn in enumerate(item["dims"]):
                     if dn in region_bounds:
@@ -2978,9 +2925,7 @@ def _execute_streaming_append(
                         base_origin.append(0)
 
                 if item["enc"].get("deflate_profile") is not None:
-                    editor.set_variable_deflate_profile(
-                        item["name"], item["enc"]["deflate_profile"]
-                    )
+                    editor.set_variable_deflate_profile(item["name"], item["enc"]["deflate_profile"])
 
                 def _emit_reg(vn: str, orig: list[int], sh: list[int], dtag: str, pl: Any) -> None:
                     nonlocal windows
@@ -3011,7 +2956,11 @@ def _execute_streaming_append(
             target_bytes, hard_cap_bytes = _resolve_streaming_budget_bytes(max_mem_bytes)
             per_step_bytes = sum(
                 max(1, math.prod(s for ax, s in enumerate(it["shape"]) if it["dims"][ax] != dim_key))
-                * (16 if it["src_dtype_tag"] == "string" else max(1, int(np.dtype(it["src_dtype_tag"]).itemsize)))
+                * (
+                    16
+                    if it["src_dtype_tag"] == "string"
+                    else max(1, int(np.dtype(it["src_dtype_tag"]).itemsize))
+                )
                 for it in app_items
             )
             step = max(1, target_bytes // max(1, per_step_bytes))
@@ -3036,10 +2985,7 @@ def _execute_streaming_append(
                 for item in non_str_items:
                     ax = item["dims"].index(dim_key)
                     src_ndim = len(item["shape"]) - (1 if item["fixed_s1_strlen"] is not None else 0)
-                    sel = tuple(
-                        slice(pos, pos + cnt) if i == ax else slice(None)
-                        for i in range(src_ndim)
-                    )
+                    sel = tuple(slice(pos, pos + cnt) if i == ax else slice(None) for i in range(src_ndim))
                     raw_slab = item["data_obj"][sel].compute() if item["is_dask"] else item["data_obj"][sel]
                     payload, out_tag, arr_ref = _slab_array_to_le_bytes(
                         raw_slab,
@@ -3059,8 +3005,7 @@ def _execute_streaming_append(
                 for item in string_items:
                     ax = item["dims"].index(dim_key)
                     sel = tuple(
-                        slice(pos, pos + cnt) if i == ax else slice(None)
-                        for i in range(len(item["shape"]))
+                        slice(pos, pos + cnt) if i == ax else slice(None) for i in range(len(item["shape"]))
                     )
                     raw_slab = item["data_obj"][sel].compute() if item["is_dask"] else item["data_obj"][sel]
                     orig = [base_dim_len + pos if i == ax else 0 for i in range(len(item["shape"]))]
@@ -3243,10 +3188,12 @@ def _execute_write(
     path_str = os.fspath(path)
     if mode_norm in {"a", "append"}:
         if _detect_classic_magic(path_str):
-            return _append_classic_dataset(
-                path_str, vars_out, append_dim=append_dim, region=region
-            )
-        if not os.path.exists(path_str) and region is None and eff_format.strip().upper() in _CLASSIC_ALL_FORMATS:
+            return _append_classic_dataset(path_str, vars_out, append_dim=append_dim, region=region)
+        if (
+            not os.path.exists(path_str)
+            and region is None
+            and eff_format.strip().upper() in _CLASSIC_ALL_FORMATS
+        ):
             mode = "w"
             if append_dim is not None:
                 unlim = sorted({*(unlim or ()), append_dim})

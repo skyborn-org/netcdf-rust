@@ -92,7 +92,9 @@ def test_streaming_dask_write_incremental_cf_encoding_and_quantization(
     base_temp = np.linspace(250.0, 310.0, int(np.prod(shape)), dtype=np.float64).reshape(shape)
     base_temp[1, 3, 4] = np.nan
     base_temp[19, 10, 12] = np.nan
-    base_q = (np.sin(np.arange(int(np.prod(shape)), dtype=np.float32) * np.float32(0.03)) * np.float32(45.0)).reshape(shape)
+    base_q = (
+        np.sin(np.arange(int(np.prod(shape)), dtype=np.float32) * np.float32(0.03)) * np.float32(45.0)
+    ).reshape(shape)
     base_q[5, 2, 1] = np.nan
     times = np.array(
         [np.datetime64("2024-01-01") + np.timedelta64(i, "D") for i in range(shape[0])],
@@ -173,9 +175,19 @@ def test_streaming_dask_write_incremental_cf_encoding_and_quantization(
     auto_mono = tmp_path / "autopack_mono.nc"
     auto_stream = tmp_path / "autopack_stream.nc"
     auto_enc = {"temp": {"dtype": "int16", "auto_pack": True}}
-    ncr.to_netcdf({"dims": {"time": shape[0], "y": shape[1], "x": shape[2]}, "vars": {"temp": (("time", "y", "x"), base_temp)}}, auto_mono, encoding=auto_enc)
     ncr.to_netcdf(
-        {"dims": {"time": shape[0], "y": shape[1], "x": shape[2]}, "vars": {"temp": (("time", "y", "x"), da.from_array(base_temp, chunks=chunks))}},
+        {
+            "dims": {"time": shape[0], "y": shape[1], "x": shape[2]},
+            "vars": {"temp": (("time", "y", "x"), base_temp)},
+        },
+        auto_mono,
+        encoding=auto_enc,
+    )
+    ncr.to_netcdf(
+        {
+            "dims": {"time": shape[0], "y": shape[1], "x": shape[2]},
+            "vars": {"temp": (("time", "y", "x"), da.from_array(base_temp, chunks=chunks))},
+        },
         auto_stream,
         encoding=auto_enc,
         max_mem_bytes=32 * 1024,
@@ -184,8 +196,12 @@ def test_streaming_dask_write_incremental_cf_encoding_and_quantization(
         nc_ref.variables["temp"].set_auto_maskandscale(False)
         nc_got.variables["temp"].set_auto_maskandscale(False)
         np.testing.assert_array_equal(nc_got.variables["temp"][:], nc_ref.variables["temp"][:])
-        assert float(nc_got.variables["temp"].scale_factor) == pytest.approx(float(nc_ref.variables["temp"].scale_factor))
-        assert float(nc_got.variables["temp"].add_offset) == pytest.approx(float(nc_ref.variables["temp"].add_offset))
+        assert float(nc_got.variables["temp"].scale_factor) == pytest.approx(
+            float(nc_ref.variables["temp"].scale_factor)
+        )
+        assert float(nc_got.variables["temp"].add_offset) == pytest.approx(
+            float(nc_ref.variables["temp"].add_offset)
+        )
 
 
 @pytest.mark.parametrize("fmt", ["NETCDF3_CLASSIC", "NETCDF3_64BIT_DATA", "NETCDF4_CLASSIC"])
@@ -207,7 +223,13 @@ def test_streaming_dask_write_classic_and_nc4_classic_parity(
         attrs={"title": "classic-stream", "Conventions": "CF-1.8"},
     )
     dask_ds = xr.Dataset(
-        data_vars={"pr": (("time", "y", "x"), da.from_array(arr, chunks=chunks), {"units": "mm", "long_name": "precip"})},
+        data_vars={
+            "pr": (
+                ("time", "y", "x"),
+                da.from_array(arr, chunks=chunks),
+                {"units": "mm", "long_name": "precip"},
+            )
+        },
         coords={"time": ("time", da.from_array(times, chunks=(4,)))},
         attrs=mono_ds.attrs,
     )
@@ -263,7 +285,10 @@ def test_streaming_chunked_iterable_and_incremental_append_modes(
     # Incremental append_dim and region updates with Dask arrays.
     extra = np.arange(6 * 8 * 10, dtype=np.float64).reshape(6, 8, 10) + 1000.0
     ncr.to_netcdf(
-        {"dims": {"t": 6, "y": 8, "x": 10}, "vars": {"v": (("t", "y", "x"), da.from_array(extra, chunks=(2, 8, 10)))}},
+        {
+            "dims": {"t": 6, "y": 8, "x": 10},
+            "vars": {"v": (("t", "y", "x"), da.from_array(extra, chunks=(2, 8, 10)))},
+        },
         iter_path,
         mode="a",
         append_dim="t",
@@ -271,7 +296,10 @@ def test_streaming_chunked_iterable_and_incremental_append_modes(
     )
     patch = np.full((4, 8, 10), -5.5, dtype=np.float64)
     ncr.to_netcdf(
-        {"dims": {"t": 4, "y": 8, "x": 10}, "vars": {"v": (("t", "y", "x"), da.from_array(patch, chunks=(2, 8, 10)))}},
+        {
+            "dims": {"t": 4, "y": 8, "x": 10},
+            "vars": {"v": (("t", "y", "x"), da.from_array(patch, chunks=(2, 8, 10)))},
+        },
         iter_path,
         mode="a",
         region={"t": slice(2, 6)},
@@ -301,14 +329,24 @@ def test_streaming_datatree_dask_write_and_append(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    times = np.array(["2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-06"], dtype="datetime64[ns]")
+    times = np.array(
+        ["2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-06"],
+        dtype="datetime64[ns]",
+    )
     temp_vals = np.linspace(275.0, 295.0, 6 * 8 * 8, dtype=np.float64).reshape(6, 8, 8)
     temp_vals[2, 1, 3] = np.nan
     q_vals = (np.arange(6 * 8 * 8, dtype=np.float32).reshape(6, 8, 8) + np.float32(1.0)) * np.float32(0.1)
 
     dt_mono = xr.DataTree.from_dict(
         {
-            "/": xr.Dataset(coords={"time": times, "y": np.arange(8, dtype=np.float64), "x": np.arange(8, dtype=np.float64)}, attrs={"title": "dt-stream"}),
+            "/": xr.Dataset(
+                coords={
+                    "time": times,
+                    "y": np.arange(8, dtype=np.float64),
+                    "x": np.arange(8, dtype=np.float64),
+                },
+                attrs={"title": "dt-stream"},
+            ),
             "/obs": xr.Dataset(
                 data_vars={"temp": (("time", "y", "x"), temp_vals), "q": (("time", "y", "x"), q_vals)},
                 attrs={"sensor": "ir"},
@@ -319,7 +357,11 @@ def test_streaming_datatree_dask_write_and_append(
     dt_dask = xr.DataTree.from_dict(
         {
             "/": xr.Dataset(
-                coords={"time": da.from_array(times, chunks=(2,)), "y": np.arange(8, dtype=np.float64), "x": np.arange(8, dtype=np.float64)},
+                coords={
+                    "time": da.from_array(times, chunks=(2,)),
+                    "y": np.arange(8, dtype=np.float64),
+                    "x": np.arange(8, dtype=np.float64),
+                },
                 attrs={"title": "dt-stream"},
             ),
             "/obs": xr.Dataset(
@@ -375,7 +417,16 @@ def test_streaming_datatree_dask_write_and_append(
 
     # Append mode with Dask variable.
     extra_dt = xr.DataTree.from_dict(
-        {"/": xr.Dataset({"extra": (("z", "w"), da.from_array(np.arange(24, dtype=np.float32).reshape(6, 4), chunks=(2, 4)))})}
+        {
+            "/": xr.Dataset(
+                {
+                    "extra": (
+                        ("z", "w"),
+                        da.from_array(np.arange(24, dtype=np.float32).reshape(6, 4), chunks=(2, 4)),
+                    )
+                }
+            )
+        }
     )
     datatree_to_netcdf(extra_dt, stream_path, mode="a", group="/appended", max_mem_bytes=64)
     with netCDF4.Dataset(stream_path, "r") as nc_got:

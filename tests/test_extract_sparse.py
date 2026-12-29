@@ -133,7 +133,9 @@ def test_points_fill_values_become_nan_and_mapping_input(tmp_path: Path) -> None
     assert np.isnan(res.values[0, 0]) and np.isnan(res.values[2, 0])
     assert np.isfinite(res.values[1, 0])
     with _open_ref(f) as ds:
-        ref = ds[VAR].sel(lat=_pt("lat", np.array([lat[3]])), lon=_pt("lon", np.array([lon[4]])), method="nearest")
+        ref = ds[VAR].sel(
+            lat=_pt("lat", np.array([lat[3]])), lon=_pt("lon", np.array([lon[4]])), method="nearest"
+        )
     np.testing.assert_allclose(res.values, ref.values, rtol=RTOL, atol=ATOL, equal_nan=True)
 
 
@@ -170,8 +172,12 @@ def test_longitude_wrap_nearest_and_bilinear(tmp_path: Path) -> None:
     np.testing.assert_array_equal(near.values[:, 0], data[:, 10, 0])
     np.testing.assert_array_equal(near.values[:, 1], data[:, 10, 35])
     lin = extract_points(f, var=VAR, points=[(lat[10], -5.0)], method="bilinear")
-    np.testing.assert_allclose(lin.values[:, 0], 0.5 * (data[:, 10, 35] + data[:, 10, 0]), rtol=RTOL, atol=ATOL)
-    off = extract_points(f, var=VAR, points=[(lat[10], -5.0)], method="bilinear", config=ExtractConfig(wrap_longitude=False))
+    np.testing.assert_allclose(
+        lin.values[:, 0], 0.5 * (data[:, 10, 35] + data[:, 10, 0]), rtol=RTOL, atol=ATOL
+    )
+    off = extract_points(
+        f, var=VAR, points=[(lat[10], -5.0)], method="bilinear", config=ExtractConfig(wrap_longitude=False)
+    )
     assert np.isnan(off.values).all()
 
 
@@ -217,8 +223,12 @@ def test_out_of_bounds_policy_and_tolerance(tmp_path: Path) -> None:
     res = extract_points(f, var=VAR, points=[(80.0, 100.0), (0.0, 100.0)], method="bilinear")
     assert np.isnan(res.values[:, 0]).all() and np.isfinite(res.values[:, 1]).all()
     with pytest.raises(ValueError, match="outside the grid"):
-        extract_points(f, var=VAR, points=[(80.0, 100.0)], method="bilinear", config=ExtractConfig(out_of_bounds="error"))
-    tol = extract_points(f, var=VAR, points=[(80.0, 100.0)], method="nearest", config=ExtractConfig(nearest_tolerance=1.0))
+        extract_points(
+            f, var=VAR, points=[(80.0, 100.0)], method="bilinear", config=ExtractConfig(out_of_bounds="error")
+        )
+    tol = extract_points(
+        f, var=VAR, points=[(80.0, 100.0)], method="nearest", config=ExtractConfig(nearest_tolerance=1.0)
+    )
     assert np.isnan(tol.values).all()
 
 
@@ -228,7 +238,9 @@ def test_fixed_indices_required_for_extra_dimension(tmp_path: Path) -> None:
     lat, lon = _grid_axes(24, 36, jitter=True)
     with pytest.raises(ValueError, match="fixed_indices"):
         extract_points(f, var=VAR, points=[(lat[2], lon[3])])
-    res = extract_points(f, var=VAR, points=[(lat[2], lon[3])], config=ExtractConfig(fixed_indices={"lev": 1}))
+    res = extract_points(
+        f, var=VAR, points=[(lat[2], lon[3])], config=ExtractConfig(fixed_indices={"lev": 1})
+    )
     np.testing.assert_allclose(res.values[:, 0], data[:, 1, 2, 3], rtol=RTOL, atol=ATOL)
 
 
@@ -288,9 +300,7 @@ def test_mask_skips_fill_cells_and_empty_mask_is_nan(tmp_path: Path) -> None:
     mask[2:4, 2:4] = True
     res = extract_mask(f, var=VAR, mask=mask)
     sel = data[:, 2:4, 2:4].reshape(6, -1).copy()
-    expected = np.array(
-        [np.nanmean(np.where(row == -9999.0, np.nan, row)) for row in sel]
-    )
+    expected = np.array([np.nanmean(np.where(row == -9999.0, np.nan, row)) for row in sel])
     np.testing.assert_allclose(res.values, expected, rtol=RTOL, atol=ATOL)
     empty = extract_mask(f, var=VAR, mask=np.zeros((24, 36), dtype=bool))
     assert np.isnan(empty.values).all()
@@ -352,7 +362,10 @@ def test_chunk_pruning_telemetry_mask_and_trajectory(tmp_path: Path) -> None:
 
     lat, lon = _grid_axes(ny, nx, jitter=False)
     traj = extract_trajectory(
-        f, var=VAR, track={"time": [1.0, 1.0], "lat": [lat[40], lat[41]], "lon": [lon[50], lon[50]]}, config=cfg
+        f,
+        var=VAR,
+        track={"time": [1.0, 1.0], "lat": [lat[40], lat[41]], "lon": [lon[50], lon[50]]},
+        config=cfg,
     )
     trep = traj.reports[0]
     assert trep["planned_chunks"] == 1
@@ -437,7 +450,9 @@ def test_argument_validation(two_files: list[Path]) -> None:
         extract_points(two_files, var=VAR, points=[(0.0, 100.0)], method="cubic")
     with pytest.raises(TypeError):
         extract_trajectory(
-            two_files, var=VAR, track={"time": np.array(["2020-01-01"], dtype="datetime64[D]"), "lat": [0.0], "lon": [1.0]}
+            two_files,
+            var=VAR,
+            track={"time": np.array(["2020-01-01"], dtype="datetime64[D]"), "lat": [0.0], "lon": [1.0]},
         )
     with pytest.raises(TypeError):
         ExtractConfig(bogus=1)  # type: ignore[call-arg]
@@ -449,7 +464,9 @@ def _read_csv(path: Path) -> tuple[list[str], np.ndarray]:
     return rows[0], np.asarray([[float(c) for c in r] for r in rows[1:]], dtype=np.float64)
 
 
-def test_cli_extract_points_csv_json_and_report(two_files: list[Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_extract_points_csv_json_and_report(
+    two_files: list[Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     lat, lon = _random_points(np.random.default_rng(21), 3)
     argv = ["extract", "points", *map(str, two_files), "-v", VAR, "--method", "bilinear"]
     for la, lo in zip(lat, lon, strict=True):
@@ -475,10 +492,27 @@ def test_cli_extract_trajectory_mask_and_npz(two_files: list[Path], tmp_path: Pa
     track = tmp_path / "track.csv"
     track.write_text("time,lat,lon\n1.5,10.0,100.0\n7.25,-20.0,200.0\n", encoding="utf-8")
     out = tmp_path / "traj.csv"
-    assert cli_main(["extract", "trajectory", *map(str, two_files), "-v", VAR, "--track-csv", str(track), "-o", str(out)]) == 0
+    assert (
+        cli_main(
+            [
+                "extract",
+                "trajectory",
+                *map(str, two_files),
+                "-v",
+                VAR,
+                "--track-csv",
+                str(track),
+                "-o",
+                str(out),
+            ]
+        )
+        == 0
+    )
     header, table = _read_csv(out)
     assert header == ["vertex", "time", "lat", "lon", "value"]
-    api = extract_trajectory(two_files, var=VAR, track={"time": [1.5, 7.25], "lat": [10.0, -20.0], "lon": [100.0, 200.0]})
+    api = extract_trajectory(
+        two_files, var=VAR, track={"time": [1.5, 7.25], "lat": [10.0, -20.0], "lon": [100.0, 200.0]}
+    )
     np.testing.assert_allclose(table[:, 4], api.values, rtol=RTOL, atol=ATOL)
 
     mask = np.zeros((24, 36), dtype=bool)
@@ -486,16 +520,40 @@ def test_cli_extract_trajectory_mask_and_npz(two_files: list[Path], tmp_path: Pa
     mask_path = tmp_path / "mask.npy"
     np.save(mask_path, mask)
     npz = tmp_path / "mask.npz"
-    assert cli_main(["extract", "mask", *map(str, two_files), "-v", VAR, "--mask", str(mask_path), "--reduce", "max", "-o", str(npz)]) == 0
+    assert (
+        cli_main(
+            [
+                "extract",
+                "mask",
+                *map(str, two_files),
+                "-v",
+                VAR,
+                "--mask",
+                str(mask_path),
+                "--reduce",
+                "max",
+                "-o",
+                str(npz),
+            ]
+        )
+        == 0
+    )
     with np.load(npz) as z:
-        np.testing.assert_allclose(z["value"], extract_mask(two_files, var=VAR, mask=mask, reduce="max").values)
+        np.testing.assert_allclose(
+            z["value"], extract_mask(two_files, var=VAR, mask=mask, reduce="max").values
+        )
         assert z["time"].shape == (12,)
 
 
 def test_cli_extract_parquet_is_optional_and_lazy(two_files: list[Path], tmp_path: Path) -> None:
     pq = pytest.importorskip("pyarrow.parquet")
     out = tmp_path / "pts.parquet"
-    assert cli_main(["extract", "points", *map(str, two_files), "-v", VAR, "--point", "0.0,100.0", "-o", str(out)]) == 0
+    assert (
+        cli_main(
+            ["extract", "points", *map(str, two_files), "-v", VAR, "--point", "0.0,100.0", "-o", str(out)]
+        )
+        == 0
+    )
     table = pq.read_table(out)
     assert table.num_rows == 12
     assert table.column_names == ["time", "point", "lat", "lon", "value"]
@@ -508,19 +566,52 @@ def test_cli_extract_unmatched_trajectory_writes_valid_empty_outputs(
     track.write_text("time,lat,lon\n999.0,10.0,100.0\n", encoding="utf-8")
 
     # JSON output must carry kind="trajectory" and empty schema columns.
-    assert cli_main(["extract", "trajectory", str(two_files[0]), "-v", VAR, "--track-csv", str(track), "--json"]) == 0
+    assert (
+        cli_main(["extract", "trajectory", str(two_files[0]), "-v", VAR, "--track-csv", str(track), "--json"])
+        == 0
+    )
     payload = json.loads(capsys.readouterr().out)
     assert payload["kind"] == "trajectory"
     assert payload["columns"] == {"vertex": [], "time": [], "lat": [], "lon": [], "value": []}
 
     # CSV output must write a valid header row and 0 data rows.
     out_csv = tmp_path / "empty.csv"
-    assert cli_main(["extract", "trajectory", str(two_files[0]), "-v", VAR, "--track-csv", str(track), "-o", str(out_csv)]) == 0
+    assert (
+        cli_main(
+            [
+                "extract",
+                "trajectory",
+                str(two_files[0]),
+                "-v",
+                VAR,
+                "--track-csv",
+                str(track),
+                "-o",
+                str(out_csv),
+            ]
+        )
+        == 0
+    )
     assert out_csv.read_text(encoding="utf-8").splitlines() == ["vertex,time,lat,lon,value"]
 
     # NPZ output must contain typed 0-length arrays.
     out_npz = tmp_path / "empty.npz"
-    assert cli_main(["extract", "trajectory", str(two_files[0]), "-v", VAR, "--track-csv", str(track), "-o", str(out_npz)]) == 0
+    assert (
+        cli_main(
+            [
+                "extract",
+                "trajectory",
+                str(two_files[0]),
+                "-v",
+                VAR,
+                "--track-csv",
+                str(track),
+                "-o",
+                str(out_npz),
+            ]
+        )
+        == 0
+    )
     with np.load(out_npz) as z:
         assert set(z.files) == {"vertex", "time", "lat", "lon", "value"}
         assert z["value"].shape == (0,)
@@ -529,7 +620,9 @@ def test_cli_extract_unmatched_trajectory_writes_valid_empty_outputs(
     # Parquet output: when pyarrow is installed, verify schema-valid 0-row Parquet;
     # when absent, verify no corrupt 0-byte file is left behind on error.
     out_pq = tmp_path / "empty.parquet"
-    rc = cli_main(["extract", "trajectory", str(two_files[0]), "-v", VAR, "--track-csv", str(track), "-o", str(out_pq)])
+    rc = cli_main(
+        ["extract", "trajectory", str(two_files[0]), "-v", VAR, "--track-csv", str(track), "-o", str(out_pq)]
+    )
     try:
         import pyarrow.parquet as pq
     except ImportError:
@@ -542,8 +635,13 @@ def test_cli_extract_unmatched_trajectory_writes_valid_empty_outputs(
         assert table.column_names == ["vertex", "time", "lat", "lon", "value"]
 
 
-def test_cli_extract_errors_return_nonzero(two_files: list[Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_extract_errors_return_nonzero(
+    two_files: list[Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     assert cli_main(["extract", "points", str(two_files[0]), "-v", VAR]) == 1
     assert "at least one --point" in capsys.readouterr().err
-    assert cli_main(["extract", "points", str(two_files[0]), "-v", VAR, "--point", "1.0,2.0", "--format", "npz"]) == 1
+    assert (
+        cli_main(["extract", "points", str(two_files[0]), "-v", VAR, "--point", "1.0,2.0", "--format", "npz"])
+        == 1
+    )
     assert "requires -o" in capsys.readouterr().err

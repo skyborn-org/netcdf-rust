@@ -99,7 +99,9 @@ def _build_archival_dataset() -> dict:
             ),
             "tas": (
                 ("time", "lat", "lon"),
-                np.array([[[280.0, 281.0], [282.0, 283.0]], [[284.0, 285.0], [286.0, 287.0]]], dtype=np.float32),
+                np.array(
+                    [[[280.0, 281.0], [282.0, 283.0]], [[284.0, 285.0], [286.0, 287.0]]], dtype=np.float32
+                ),
                 {
                     "standard_name": "air_temperature",
                     "long_name": "Near-Surface Air Temperature",
@@ -452,9 +454,7 @@ def test_cli_validate_archival_formats_and_exit_codes(
     assert payload["acdd"]["completeness_ratio"] == 1.0
 
     sarif_out = tmp_path / "archival.sarif"
-    rc = cli_main(
-        ["validate", str(clean_path), "--archival", "--format", "sarif", "-o", str(sarif_out)]
-    )
+    rc = cli_main(["validate", str(clean_path), "--archival", "--format", "sarif", "-o", str(sarif_out)])
     assert rc == 0
     sarif = _strict_json_loads(sarif_out.read_text(encoding="utf-8"))
     assert sarif["version"] == "2.1.0"
@@ -473,9 +473,7 @@ def test_cli_validate_archival_formats_and_exit_codes(
     ds_no_title["attrs"] = {k: v for k, v in ds_no_title["attrs"].items() if k != "title"}
     ncr.to_netcdf(ds_no_title, str(missing_acdd), format="NETCDF3_CLASSIC")
 
-    rc = cli_main(
-        ["validate", str(missing_acdd), "--archival", "--acdd-required", "title", "--json"]
-    )
+    rc = cli_main(["validate", str(missing_acdd), "--archival", "--acdd-required", "title", "--json"])
     assert rc == 1
     fail_payload = _strict_json_loads(capsys.readouterr().out)
     assert fail_payload["valid"] is False
@@ -498,9 +496,7 @@ def test_cli_validate_archival_formats_and_exit_codes(
     leaked_payload = _strict_json_loads(capsys.readouterr().out)
     assert leaked_payload["structural"]["sanitized"] is False
 
-    rc = cli_main(
-        ["validate", str(leaked), "--archival", "--strict", "--no-sanitized-metadata", "--json"]
-    )
+    rc = cli_main(["validate", str(leaked), "--archival", "--strict", "--no-sanitized-metadata", "--json"])
     assert rc == 0
     _ = capsys.readouterr()
 

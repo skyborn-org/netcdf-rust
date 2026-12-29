@@ -33,9 +33,7 @@ sys.dont_write_bytecode = True
 _HDF5_MAGIC = b"\x89HDF\r\n\x1a\n"
 _MASK32 = 0xFFFF_FFFF
 _METADATA_SIGS = (b"OHDR", b"OCHK", b"FAHD", b"FADB", b"BTHD", b"BTLF", b"FRHP", b"FHDB")
-_SANITIZATION_LEAK_RE = re.compile(
-    r"(?:/(?:Users|Volumes|home|root|data\d+)/|[A-Za-z]:\\Users\\)"
-)
+_SANITIZATION_LEAK_RE = re.compile(r"(?:/(?:Users|Volumes|home|root|data\d+)/|[A-Za-z]:\\Users\\)")
 _NC_PROPS_CLEAN_RE = re.compile(r"^[A-Za-z0-9_.,=+\-/ ]+$")
 
 
@@ -82,9 +80,7 @@ class OracleValidatorConfig:
 
     def __post_init__(self) -> None:
         if self.tool_timeout_seconds < 1:
-            raise ValueError(
-                f"tool_timeout_seconds must be >= 1, got {self.tool_timeout_seconds}"
-            )
+            raise ValueError(f"tool_timeout_seconds must be >= 1, got {self.tool_timeout_seconds}")
 
     @classmethod
     def from_mapping(cls, mapping: Mapping[str, Any]) -> OracleValidatorConfig:
@@ -92,20 +88,14 @@ class OracleValidatorConfig:
         defaults = cls()
         return cls(
             fail_on_warning=bool(mapping.get("fail_on_warning", defaults.fail_on_warning)),
-            check_hdf5_structure=bool(
-                mapping.get("check_hdf5_structure", defaults.check_hdf5_structure)
-            ),
+            check_hdf5_structure=bool(mapping.get("check_hdf5_structure", defaults.check_hdf5_structure)),
             check_nc4_scales=bool(mapping.get("check_nc4_scales", defaults.check_nc4_scales)),
             require_sanitized_metadata=bool(
                 mapping.get("require_sanitized_metadata", defaults.require_sanitized_metadata)
             ),
-            tool_timeout_seconds=int(
-                mapping.get("tool_timeout_seconds", defaults.tool_timeout_seconds)
-            ),
+            tool_timeout_seconds=int(mapping.get("tool_timeout_seconds", defaults.tool_timeout_seconds)),
             warning_patterns=tuple(mapping.get("warning_patterns", defaults.warning_patterns)),
-            benign_line_patterns=tuple(
-                mapping.get("benign_line_patterns", defaults.benign_line_patterns)
-            ),
+            benign_line_patterns=tuple(mapping.get("benign_line_patterns", defaults.benign_line_patterns)),
             required_tools=tuple(mapping.get("required_tools", defaults.required_tools)),
             enabled_tools=tuple(mapping.get("enabled_tools", defaults.enabled_tools)),
         )
@@ -470,8 +460,7 @@ def inspect_hdf5_structure(path: Path, cfg: OracleValidatorConfig) -> Structural
                     else str(raw_ncp)
                 )
                 if cfg.require_sanitized_metadata and (
-                    not _NC_PROPS_CLEAN_RE.match(nc_properties)
-                    or _SANITIZATION_LEAK_RE.search(nc_properties)
+                    not _NC_PROPS_CLEAN_RE.match(nc_properties) or _SANITIZATION_LEAK_RE.search(nc_properties)
                 ):
                     errors.append(f"unsanitized _NCProperties: {sanitize_text(nc_properties)!r}")
 
@@ -557,38 +546,28 @@ def _check_h5py_nc4_hygiene(hf: Any, cfg: OracleValidatorConfig, errors: list[st
             coords = obj.attrs["_Netcdf4Coordinates"]
             if len(coords) != obj.ndim:
                 ok = False
-                errors.append(
-                    f"{name}: _Netcdf4Coordinates length ({len(coords)}) != rank ({obj.ndim})"
-                )
+                errors.append(f"{name}: _Netcdf4Coordinates length ({len(coords)}) != rank ({obj.ndim})")
         if not h5py_mod.h5ds.is_scale(obj.id) and "DIMENSION_LIST" in obj.attrs:
             dim_list = obj.attrs["DIMENSION_LIST"]
             if len(dim_list) != obj.ndim:
                 ok = False
-                errors.append(
-                    f"{name}: DIMENSION_LIST length ({len(dim_list)}) != rank ({obj.ndim})"
-                )
+                errors.append(f"{name}: DIMENSION_LIST length ({len(dim_list)}) != rank ({obj.ndim})")
                 return
             for ax, refs in enumerate(dim_list):
                 for ref in refs:
                     if not ref:
                         ok = False
-                        errors.append(
-                            f"{name}: null HDF5 object reference in DIMENSION_LIST at axis {ax}"
-                        )
+                        errors.append(f"{name}: null HDF5 object reference in DIMENSION_LIST at axis {ax}")
                         continue
                     try:
                         scale_ds = hf[ref]
                     except (KeyError, ValueError, RuntimeError) as exc:
                         ok = False
-                        errors.append(
-                            f"{name}: unresolvable DIMENSION_LIST reference at axis {ax}: {exc}"
-                        )
+                        errors.append(f"{name}: unresolvable DIMENSION_LIST reference at axis {ax}: {exc}")
                         continue
                     if not h5py_mod.h5ds.is_attached(obj.id, scale_ds.id, ax):
                         ok = False
-                        errors.append(
-                            f"{name}: broken DIMENSION_LIST <-> REFERENCE_LIST link at axis {ax}"
-                        )
+                        errors.append(f"{name}: broken DIMENSION_LIST <-> REFERENCE_LIST link at axis {ax}")
 
     hf.visititems(_visit)
     return ok
@@ -616,9 +595,7 @@ def _run_subprocess_check(
             errors=(sanitize_text(str(exc)),),
             detail=sanitize_text(str(exc)),
         )
-    return evaluate_tool_result(
-        tool, file_label, proc.returncode, proc.stdout, proc.stderr, cfg
-    )
+    return evaluate_tool_result(tool, file_label, proc.returncode, proc.stdout, proc.stderr, cfg)
 
 
 def _probe_fortran_nf90(
@@ -726,9 +703,7 @@ def _run_tools_for_file(
                 _skip("h5repack", "h5repack not installed")
             else:
                 repacked = tmp_dir / f"repacked_{path.name}"
-                results.append(
-                    _run_subprocess_check("h5repack", label, [exe, str(path), str(repacked)], cfg)
-                )
+                results.append(_run_subprocess_check("h5repack", label, [exe, str(path), str(repacked)], cfg))
 
     if path.suffix == ".nc":
         if "ncdump" in enabled:
@@ -744,9 +719,7 @@ def _run_tools_for_file(
                 _skip("nccopy", "nccopy not installed")
             else:
                 copied = tmp_dir / f"copied_{path.name}"
-                results.append(
-                    _run_subprocess_check("nccopy", label, [exe, str(path), str(copied)], cfg)
-                )
+                results.append(_run_subprocess_check("nccopy", label, [exe, str(path), str(copied)], cfg))
         if "cdo" in enabled:
             exe = shutil.which("cdo")
             if exe is None:
@@ -786,11 +759,7 @@ def validate_directory_or_files(
     for t in targets:
         if t.is_dir():
             files.extend(
-                sorted(
-                    p
-                    for p in t.iterdir()
-                    if p.is_file() and p.suffix in {".nc", ".h5", ".hdf5"}
-                )
+                sorted(p for p in t.iterdir() if p.is_file() and p.suffix in {".nc", ".h5", ".hdf5"})
             )
         elif t.is_file():
             files.append(t)

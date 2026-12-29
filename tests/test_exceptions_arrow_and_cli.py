@@ -120,7 +120,18 @@ def test_cli_json_stats_validate_copy_and_errors(tmp_path: Path) -> None:
 
     info_out = tmp_path / "info.json"
     res = subprocess.run(
-        [sys.executable, "-B", "-m", "netcdfrust.cli", "info", str(sample), "--values", "--json", "-o", str(info_out)],
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "netcdfrust.cli",
+            "info",
+            str(sample),
+            "--values",
+            "--json",
+            "-o",
+            str(info_out),
+        ],
         capture_output=True,
         text=True,
         check=True,
@@ -151,7 +162,20 @@ def test_cli_json_stats_validate_copy_and_errors(tmp_path: Path) -> None:
 
     copied = tmp_path / "copied.nc"
     copy_res = subprocess.run(
-        [sys.executable, "-B", "-m", "netcdfrust.cli", "copy", str(sample), "-o", str(copied), "-k", "netcdf4", "-d", "2"],
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "netcdfrust.cli",
+            "copy",
+            str(sample),
+            "-o",
+            str(copied),
+            "-k",
+            "netcdf4",
+            "-d",
+            "2",
+        ],
         capture_output=True,
         text=True,
         check=True,

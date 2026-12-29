@@ -96,20 +96,14 @@ def _normalize_attr(val: Any) -> Any:
 
 def _snapshot_group(grp: Any) -> dict[str, Any]:
     dims = {name: (len(dim), bool(dim.isunlimited())) for name, dim in grp.dimensions.items()}
-    attrs = {
-        name: _normalize_attr(grp.getncattr(name))
-        for name in grp.ncattrs()
-        if name != "_FillValue"
-    }
+    attrs = {name: _normalize_attr(grp.getncattr(name)) for name in grp.ncattrs() if name != "_FillValue"}
     variables: dict[str, dict[str, Any]] = {}
     for vname, var in grp.variables.items():
         raw = np.asarray(var[:])
         if np.ma.isMaskedArray(raw):
             raw = np.ma.filled(raw, np.nan)
         vattrs = {
-            aname: _normalize_attr(var.getncattr(aname))
-            for aname in var.ncattrs()
-            if aname != "_FillValue"
+            aname: _normalize_attr(var.getncattr(aname)) for aname in var.ncattrs() if aname != "_FillValue"
         }
         variables[vname] = {
             "dims": tuple(var.dimensions),
@@ -218,8 +212,7 @@ def _verify_4way_checkpoint(
 def _rand_f64_array(rng: random.Random, shape: tuple[int, ...]) -> np.ndarray:
     total = int(np.prod(shape))
     vals = [
-        float("nan") if rng.randrange(17) == 0 else (rng.randint(-500, 500) * 0.125)
-        for _ in range(total)
+        float("nan") if rng.randrange(17) == 0 else (rng.randint(-500, 500) * 0.125) for _ in range(total)
     ]
     return np.array(vals, dtype=np.float64).reshape(shape)
 

@@ -235,9 +235,7 @@ def _validate_userblock_size(userblock_size: int | None) -> int:
     if userblock_size < 0 or (
         userblock_size != 0 and (userblock_size < 512 or (userblock_size & (userblock_size - 1)) != 0)
     ):
-        raise ValueError(
-            f"User block size must be 0 or a power of 2 >= 512, got {userblock_size!r}"
-        )
+        raise ValueError(f"User block size must be 0 or a power of 2 >= 512, got {userblock_size!r}")
     return int(userblock_size)
 
 
@@ -260,9 +258,7 @@ def _detect_hdf5_userblock_size(
 ) -> int:
     if isinstance(target, (bytes, bytearray, memoryview)):
         mv = memoryview(target)
-        return _scan_userblock_bytes(
-            lambda off, n: bytes(mv[off : off + n]), len(mv), max_userblock_bytes
-        )
+        return _scan_userblock_bytes(lambda off, n: bytes(mv[off : off + n]), len(mv), max_userblock_bytes)
     if isinstance(target, io.IOBase):
         read_fn: Any = getattr(target, "read", None)
         if not callable(read_fn):
@@ -763,9 +759,7 @@ class Dataset:
         self._attrs_dict = attrs
         self._attrs = AttributeManager(self, attrs)
         self._dim_names = tuple(dim_names)
-        self._maxshape = (
-            tuple(maxshape) if maxshape is not None else tuple(int(s) for s in self._shape)
-        )
+        self._maxshape = tuple(maxshape) if maxshape is not None else tuple(int(s) for s in self._shape)
         self._chunks = tuple(int(c) for c in chunks) if chunks is not None else None
         self._storage = dict(storage) if storage is not None else None
         self._write_spec = write_spec
@@ -920,10 +914,7 @@ class Dataset:
                 raw = arr.item()
                 bval = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
                 return np.bytes_(bval)
-            flat = [
-                (x.encode("utf-8") if isinstance(x, str) else bytes(x))
-                for x in arr.ravel()
-            ]
+            flat = [(x.encode("utf-8") if isinstance(x, str) else bytes(x)) for x in arr.ravel()]
             return np.array(flat, dtype=self._dtype).reshape(arr.shape)
         if self._dtype_tag == "S1" and arr.dtype != np.dtype("S1"):
             return arr.view("S1")
@@ -996,9 +987,7 @@ class Dataset:
 
         normalized, bool_full, _scalar_axes = _parse_indexing_key(key, cur_shape)
         if bool_full is not None:
-            full_arr = np.asarray(
-                handle.read_variable(self._leaf_name, group_path=self._rel_group_path())
-            )
+            full_arr = np.asarray(handle.read_variable(self._leaf_name, group_path=self._rel_group_path()))
             if self._dtype_tag == "S1":
                 full_arr = full_arr.view("S1")
             return self._post_decode(full_arr[bool_full])
@@ -1108,9 +1097,7 @@ class Dataset:
             target_buf[sel] = value
             return
         rhs = self._coerce_rhs(value, target_shape)
-        target_buf[sel] = (
-            rhs.item() if target_shape == () and rhs.dtype == np.dtype(object) else rhs
-        )
+        target_buf[sel] = rhs.item() if target_shape == () and rhs.dtype == np.dtype(object) else rhs
 
     def _ensure_write_spec(self, editor: Nc4Editor) -> dict[str, Any]:
         if self._write_spec is None:
@@ -1143,9 +1130,7 @@ class Dataset:
             raw_le = np.ascontiguousarray(payload_arr, dtype=self._dtype.newbyteorder("<")).tobytes()
             editor.write_region(full_name, dtype_spec, origin, slab_shape, raw_le)
         elif isinstance(dtype_spec, dict):
-            raw_le = _encode_udt_payload(
-                payload_arr, dtype_spec, self._dtype, fill_value=self._fillvalue
-            )
+            raw_le = _encode_udt_payload(payload_arr, dtype_spec, self._dtype, fill_value=self._fillvalue)
             editor.write_region(full_name, dtype_spec, origin, slab_shape, raw_le)
         else:
             raw_le = _to_le_bytes(payload_arr, self._dtype)
@@ -1153,8 +1138,7 @@ class Dataset:
 
         if origin and slab_shape and len(self._shape) == len(origin):
             self._shape = tuple(
-                max(self._shape[ax], int(origin[ax]) + int(slab_shape[ax]))
-                for ax in range(len(self._shape))
+                max(self._shape[ax], int(origin[ax]) + int(slab_shape[ax])) for ax in range(len(self._shape))
             )
 
     def _plan_inplace_slab(
@@ -1235,7 +1219,9 @@ class Dataset:
             return None
         return origin, slab_shape, local_elems, needs_rmw
 
-    def _read_rmw_buffer(self, origin: list[int], slab_shape: list[int], cur_shape: tuple[int, ...]) -> np.ndarray:
+    def _read_rmw_buffer(
+        self, origin: list[int], slab_shape: list[int], cur_shape: tuple[int, ...]
+    ) -> np.ndarray:
         read_hi = [min(origin[ax] + slab_shape[ax], cur_shape[ax]) for ax in range(len(cur_shape))]
         needs_read = all(read_hi[ax] > origin[ax] for ax in range(len(cur_shape)))
         buf_dtype: Any = object if self._h5_kind in {"string", "vlen", "object", "udt"} else None
@@ -1243,7 +1229,11 @@ class Dataset:
             return self._init_staged(tuple(slab_shape))
         bbox = tuple(slice(origin[ax], read_hi[ax]) for ax in range(len(cur_shape)))
         read_arr = self.file._with_read_handle(lambda h: self._read_from_handle(h, bbox))
-        arr = np.array(read_arr, dtype=buf_dtype, copy=True) if buf_dtype is not None else np.array(read_arr, copy=True)
+        arr = (
+            np.array(read_arr, dtype=buf_dtype, copy=True)
+            if buf_dtype is not None
+            else np.array(read_arr, copy=True)
+        )
         if arr.shape == tuple(slab_shape):
             return arr
         buf = self._init_staged(tuple(slab_shape))
@@ -1263,9 +1253,7 @@ class Dataset:
             return
 
         unlim_axes = {ax for ax, m in enumerate(self._maxshape) if m is None}
-        normalized, bool_full, scalar_axes = _parse_indexing_key(
-            key, cur_shape, unlimited_axes=unlim_axes
-        )
+        normalized, bool_full, scalar_axes = _parse_indexing_key(key, cur_shape, unlimited_axes=unlim_axes)
         if bool_full is not None:
             if not bool(np.any(bool_full)):
                 return
@@ -1376,9 +1364,7 @@ class Dataset:
                 if new_d < 0:
                     raise ValueError(f"negative dimension size {new_d} at axis {ax_i}")
                 if max_d is not None and new_d > max_d:
-                    raise ValueError(
-                        f"Unable to resize axis {ax_i} to {new_d} (exceeds maxshape {max_d})"
-                    )
+                    raise ValueError(f"Unable to resize axis {ax_i} to {new_d} (exceeds maxshape {max_d})")
                 if new_d != old_d and self._chunks is None:
                     raise TypeError("Only chunked datasets can be resized")
 
@@ -1405,10 +1391,7 @@ class Dataset:
                 if new_d > cur_d:
                     origin = [0] * self.ndim
                     origin[ax_i] = cur_d
-                    slab_shape = [
-                        new_shape[j] if j <= ax_i else intermediate[j]
-                        for j in range(self.ndim)
-                    ]
+                    slab_shape = [new_shape[j] if j <= ax_i else intermediate[j] for j in range(self.ndim)]
                     slab_shape[ax_i] = new_d - cur_d
                     fill_buf = self._init_staged(tuple(slab_shape))
                     self._emit_editor_region(root._editor, origin, slab_shape, fill_buf)
@@ -1459,9 +1442,7 @@ class Dataset:
     def __repr__(self) -> str:
         if self.file._closed:
             return "<Closed HDF5 dataset>"
-        return (
-            f"<HDF5 dataset {self._leaf_name!r}: shape {self._shape}, type {self._dtype.str!r}>"
-        )
+        return f"<HDF5 dataset {self._leaf_name!r}: shape {self._shape}, type {self._dtype.str!r}>"
 
 
 class Group(Mapping[str, Any]):
@@ -1513,9 +1494,7 @@ class Group(Mapping[str, Any]):
         seen: set[tuple[str, str]] | None = None,
     ) -> Group | Dataset:
         if isinstance(link, ExternalLink):
-            raise KeyError(
-                f"Unable to open external link to {link.filename!r}:{link.path!r} before flush"
-            )
+            raise KeyError(f"Unable to open external link to {link.filename!r}:{link.path!r} before flush")
         target_raw = link.path
         if target_raw is None:
             raise KeyError("HardLink target path is not specified")
@@ -1530,9 +1509,7 @@ class Group(Mapping[str, Any]):
         visited.add(marker)
         return self.file._get_with_links(target_norm, visited)
 
-    def _resolve_path(
-        self, key: str, seen: set[tuple[str, str]] | None = None
-    ) -> tuple[Group, str]:
+    def _resolve_path(self, key: str, seen: set[tuple[str, str]] | None = None) -> tuple[Group, str]:
         self._require_open()
         norm = _normalize_hdf5_path(self._name, key)
         if norm == "/":
@@ -1548,9 +1525,7 @@ class Group(Mapping[str, Any]):
             cur = child
         return cur, parts[-1]
 
-    def _get_with_links(
-        self, key: str, seen: set[tuple[str, str]] | None = None
-    ) -> Group | Dataset:
+    def _get_with_links(self, key: str, seen: set[tuple[str, str]] | None = None) -> Group | Dataset:
         self._require_open()
         if key in ("", "/"):
             return self.file if key == "/" else self
@@ -1598,9 +1573,7 @@ class Group(Mapping[str, Any]):
             return default
         return type(obj) if getclass else obj
 
-    def _assign_link(
-        self, key: str, value: SoftLink | ExternalLink | HardLink | Dataset | Group
-    ) -> None:
+    def _assign_link(self, key: str, value: SoftLink | ExternalLink | HardLink | Dataset | Group) -> None:
         root = self._require_open()
         with root._io_lock:
             if root._closed:
@@ -1729,9 +1702,7 @@ class Group(Mapping[str, Any]):
                     try:
                         resolved = cur._resolve_link(cur, cur._links[part])
                     except KeyError as exc:
-                        raise ValueError(
-                            f"Unable to create group (name already exists: {norm!r})"
-                        ) from exc
+                        raise ValueError(f"Unable to create group (name already exists: {norm!r})") from exc
                     if not isinstance(resolved, Group):
                         raise ValueError(f"Unable to create group (name already exists: {norm!r})")
                     cur = resolved
@@ -1833,9 +1804,7 @@ class Group(Mapping[str, Any]):
     ) -> tuple[tuple[int | None, ...], tuple[int, ...] | None, dict[str, Any], dict[str, Any]]:
         if maxshape is not None:
             if len(maxshape) != len(eff_shape):
-                raise ValueError(
-                    f"maxshape rank {len(maxshape)} does not match shape rank {len(eff_shape)}"
-                )
+                raise ValueError(f"maxshape rank {len(maxshape)} does not match shape rank {len(eff_shape)}")
             eff_maxshape = tuple(None if m is None else int(m) for m in maxshape)
         else:
             eff_maxshape = eff_shape
@@ -1857,9 +1826,7 @@ class Group(Mapping[str, Any]):
         else:
             eff_chunks = tuple(int(c) for c in chunks)
         if eff_chunks is not None and len(eff_chunks) != len(eff_shape):
-            raise ValueError(
-                f"chunks rank {len(eff_chunks)} does not match shape rank {len(eff_shape)}"
-            )
+            raise ValueError(f"chunks rank {len(eff_chunks)} does not match shape rank {len(eff_shape)}")
 
         write_spec: dict[str, Any] = {
             "chunks": list(eff_chunks) if eff_chunks is not None else None,
@@ -1941,17 +1908,11 @@ class Group(Mapping[str, Any]):
             if h5_kind == "bool":
                 init_raw = np.ascontiguousarray(arr_data.astype(np.int8)).tobytes()
             elif h5_kind in {"compound", "complex", "opaque", "udt"} or isinstance(dtype_spec, dict):
-                encoded = _encode_write_payload(
-                    arr_data, dtype_spec, np_dtype, h5_kind, fillvalue=fillvalue
-                )
+                encoded = _encode_write_payload(arr_data, dtype_spec, np_dtype, h5_kind, fillvalue=fillvalue)
                 if isinstance(encoded, (bytes, bytearray, memoryview)):
                     init_raw = bytes(encoded)
                 else:
-                    base_tag = (
-                        dtype_spec.get("base")
-                        if isinstance(dtype_spec, dict)
-                        else None
-                    )
+                    base_tag = dtype_spec.get("base") if isinstance(dtype_spec, dict) else None
                     elem_dt = np.dtype(base_tag) if isinstance(base_tag, str) else np_dtype
                     init_raw = _to_le_bytes(encoded, elem_dt)
             else:
@@ -1987,9 +1948,7 @@ class Group(Mapping[str, Any]):
             complevel=write_spec["complevel"],
         )
         if arr_data is not None and is_vlen_or_str:
-            encoded_vlen = _encode_write_payload(
-                arr_data, dtype_spec, np_dtype, h5_kind, fillvalue=fillvalue
-            )
+            encoded_vlen = _encode_write_payload(arr_data, dtype_spec, np_dtype, h5_kind, fillvalue=fillvalue)
             editor.write_vlen_region(
                 full_name,
                 dtype_spec,
@@ -2038,22 +1997,20 @@ class Group(Mapping[str, Any]):
             if leaf in target_group._children or leaf in target_group._links:
                 raise ValueError(f"Unable to create dataset (name already exists: {norm!r})")
 
-            eff_shape, dtype_spec, np_dtype, h5_kind, arr_data = (
-                self._normalize_create_dataset_data(shape, dtype, data)
+            eff_shape, dtype_spec, np_dtype, h5_kind, arr_data = self._normalize_create_dataset_data(
+                shape, dtype, data
             )
             dtype_tag = dtype_spec if isinstance(dtype_spec, str) else "object"
             elem_sz = 16 if dtype_tag in {"string", "object"} else max(1, int(np_dtype.itemsize))
-            eff_maxshape, eff_chunks, write_spec, storage_meta = (
-                self._resolve_create_chunks_and_filters(
-                    eff_shape,
-                    maxshape,
-                    chunks,
-                    compression,
-                    compression_opts,
-                    shuffle,
-                    fletcher32,
-                    elem_size=elem_sz,
-                )
+            eff_maxshape, eff_chunks, write_spec, storage_meta = self._resolve_create_chunks_and_filters(
+                eff_shape,
+                maxshape,
+                chunks,
+                compression,
+                compression_opts,
+                shuffle,
+                fletcher32,
+                elem_size=elem_sz,
             )
             write_spec["dtype_spec"] = dtype_spec
 
@@ -2178,14 +2135,11 @@ class Group(Mapping[str, Any]):
             vdtype_tag = str(entry["dtype"])
             vstorage = entry.get("storage")
             vattrs = dict(entry["attrs"])
-            resolved_dt, h5_kind = _resolve_read_dtype(
-                handle, vname, self._rel_path(), vdtype_tag, vshape
-            )
+            resolved_dt, h5_kind = _resolve_read_dtype(handle, vname, self._rel_path(), vdtype_tag, vshape)
             chunks_raw = vstorage.get("chunks") if isinstance(vstorage, Mapping) else None
             chunks_tup = tuple(int(c) for c in chunks_raw) if chunks_raw else None
             maxshape: tuple[int | None, ...] = tuple(
-                None if dn in unlim_set else sz
-                for dn, sz in zip(vdims, vshape, strict=False)
+                None if dn in unlim_set else sz for dn, sz in zip(vdims, vshape, strict=False)
             )
             if len(maxshape) != len(vshape):
                 maxshape = vshape
@@ -2246,7 +2200,9 @@ class Group(Mapping[str, Any]):
             if isinstance(child, Dataset):
                 spec = child._write_spec or {}
                 dtype_spec = spec.get("dtype_spec", child._dtype_tag)
-                staged = child._staged_data if child._staged_data is not None else child._init_staged(child._shape)
+                staged = (
+                    child._staged_data if child._staged_data is not None else child._init_staged(child._shape)
+                )
                 data_payload = _encode_write_payload(
                     staged,
                     dtype_spec,
@@ -2254,13 +2210,9 @@ class Group(Mapping[str, Any]):
                     child._h5_kind,
                     fillvalue=child._fillvalue,
                 )
-                for dn, sz, max_d in zip(
-                    child._dim_names, child._shape, child._maxshape, strict=True
-                ):
+                for dn, sz, max_d in zip(child._dim_names, child._shape, child._maxshape, strict=True):
                     dims_out.append((dn, int(sz), max_d is None))
-                var_attrs = _var_attr_tuples(
-                    child._attrs_dict, dtype_spec, spec.get("fill_value_le")
-                )
+                var_attrs = _var_attr_tuples(child._attrs_dict, dtype_spec, spec.get("fill_value_le"))
                 vars_out.append(
                     {
                         "name": child._name.lstrip("/"),
@@ -2329,9 +2281,7 @@ class File(Group):
             raise ValueError(f"Invalid mode {mode!r}; must be one of {sorted(_VALID_FILE_MODES)}")
         if driver not in _VALID_DRIVERS:
             raise ValueError(f"Unsupported HDF5 driver {driver!r}")
-        req_userblock = (
-            _validate_userblock_size(userblock_size) if userblock_size is not None else None
-        )
+        req_userblock = _validate_userblock_size(userblock_size) if userblock_size is not None else None
         super().__init__(None, "/", "/")
 
         if isinstance(name, (str, os.PathLike)):

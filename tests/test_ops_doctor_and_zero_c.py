@@ -137,7 +137,10 @@ def test_repack_compare_validate_and_zero_c_roundtrip(tmp_path: Path) -> None:
     )
     assert rch_rep["engine"] == "rechunk_netcdf"
     assert rechunked.is_file()
-    assert ncr.compare_netcdf(str(dst), str(rechunked), compare_format=False, compare_chunking=False).exit_code == 0
+    assert (
+        ncr.compare_netcdf(str(dst), str(rechunked), compare_format=False, compare_chunking=False).exit_code
+        == 0
+    )
 
     corrupt = tmp_path / "corrupt.nc"
     corrupt.write_bytes(b"CDF\x01\x00\x00\x00")
@@ -219,7 +222,9 @@ def _build_synthetic_pe(dll_names: list[str], *, pe32_plus: bool, empty_imports:
     image[e_lfanew : e_lfanew + 4] = b"PE\x00\x00"
 
     coff_off = e_lfanew + 4
-    struct.pack_into("<HHIIIHH", image, coff_off, 0x8664 if pe32_plus else 0x14C, 1, 0, 0, 0, opt_size, 0x2000)
+    struct.pack_into(
+        "<HHIIIHH", image, coff_off, 0x8664 if pe32_plus else 0x14C, 1, 0, 0, 0, opt_size, 0x2000
+    )
 
     opt_off = coff_off + 20
     struct.pack_into("<H", image, opt_off, magic)
@@ -235,9 +240,7 @@ def _build_synthetic_pe(dll_names: list[str], *, pe32_plus: bool, empty_imports:
 
 
 @pytest.mark.parametrize("pe32_plus", [False, True])
-def test_windows_pe_zero_c_linkage(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pe32_plus: bool
-) -> None:
+def test_windows_pe_zero_c_linkage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pe32_plus: bool) -> None:
     monkeypatch.setattr("netcdfrust.diagnostics.platform.system", lambda: "Windows")
 
     clean_pe = tmp_path / "clean.pyd"
@@ -309,9 +312,7 @@ def test_windows_pe_zero_c_linkage(
     }
 
 
-def test_compat_dataset_mkdir_parents_policy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_compat_dataset_mkdir_parents_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import xarray as xr
 
     missing_target = tmp_path / "missing_dir" / "a.nc"

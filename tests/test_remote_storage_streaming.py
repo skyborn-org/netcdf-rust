@@ -151,7 +151,9 @@ def test_http_xarray_and_async_open_match_local_bit_exact(fixture_rel: str) -> N
     path = _fixture(fixture_rel)
     payload = path.read_bytes()
     with _RangeServer(payload) as srv:
-        with xr.open_dataset(path, engine="netcdf-rust", mask_and_scale=False, decode_times=False) as local_ds:
+        with xr.open_dataset(
+            path, engine="netcdf-rust", mask_and_scale=False, decode_times=False
+        ) as local_ds:
             with xr.open_dataset(
                 srv.url(path.name),
                 engine="netcdf-rust",
@@ -257,9 +259,7 @@ def test_async_obstore_and_fsspec_bridges_coalesce_and_deduplicate() -> None:
             await asyncio.sleep(0.015)
             return self._data[start : start + length]
 
-        async def get_ranges_async(
-            self, _path: str, *, starts: list[int], lengths: list[int]
-        ) -> list[bytes]:
+        async def get_ranges_async(self, _path: str, *, starts: list[int], lengths: list[int]) -> list[bytes]:
             self.batch_calls += 1
             await asyncio.sleep(0.01)
             return [self._data[s : s + ln] for s, ln in zip(starts, lengths, strict=True)]
@@ -276,9 +276,7 @@ def test_async_obstore_and_fsspec_bridges_coalesce_and_deduplicate() -> None:
             await asyncio.sleep(0.01)
             return self._data[start:end]
 
-        async def _cat_ranges(
-            self, _paths: list[str], starts: list[int], ends: list[int]
-        ) -> list[bytes]:
+        async def _cat_ranges(self, _paths: list[str], starts: list[int], ends: list[int]) -> list[bytes]:
             self.batch_calls += 1
             await asyncio.sleep(0.01)
             return [self._data[s:e] for s, e in zip(starts, ends, strict=True)]
@@ -312,10 +310,7 @@ def test_async_obstore_and_fsspec_bridges_coalesce_and_deduplicate() -> None:
 
 
 def test_unsupported_remote_scheme_raises_actionable_error() -> None:
-    if (
-        sys.modules.get("obstore") is not None
-        or sys.modules.get("fsspec") is not None
-    ):
+    if sys.modules.get("obstore") is not None or sys.modules.get("fsspec") is not None:
         pytest.skip("optional cloud backend already imported")
     code = (
         "import builtins, netcdfrust\n"

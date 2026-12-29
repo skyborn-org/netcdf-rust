@@ -60,9 +60,7 @@ def test_wide_years_decode_without_overflow_under_coarse_units(time_unit: str) -
     ]
     for units, vals in cases:
         arr = np.asarray(vals, dtype=np.float64)
-        got, diag = netcdfrust.decode_cf_datetime64(
-            arr, units, "proleptic_gregorian", time_unit=time_unit
-        )
+        got, diag = netcdfrust.decode_cf_datetime64(arr, units, "proleptic_gregorian", time_unit=time_unit)
         assert got is not None, diag
         assert diag["ok"] is True
         assert diag["unit"] == time_unit
@@ -102,9 +100,7 @@ def test_standard_cutover_and_negative_years_match_cftime() -> None:
     assert pre_diag["index"] == 0
 
     # High-level helper falls back deterministically to cftime across the reform jump.
-    cf_vals, cf_diag = netcdfrust.decode_cf_datetime(
-        np.array([0.0, 1.0]), units, "standard", time_unit="s"
-    )
+    cf_vals, cf_diag = netcdfrust.decode_cf_datetime(np.array([0.0, 1.0]), units, "standard", time_unit="s")
     assert cf_diag["used_cftime"] is True
     ref = cftime.num2date([0.0, 1.0], units, calendar="standard")
     assert [(d.year, d.month, d.day) for d in cf_vals] == [(1582, 10, 4), (1582, 10, 15)]
@@ -212,16 +208,12 @@ def test_exact_int64_and_uint64_precision_beyond_f64_mantissa(tmp_path: pathlib.
 @pytest.mark.parametrize("calendar", ["360_day", "noleap", "all_leap", "julian"])
 def test_non_gregorian_calendars_trigger_cftime_fallback(calendar: str) -> None:
     units = "days since 2000-01-01 00:00:00"
-    arr, diag = netcdfrust.decode_cf_datetime64(
-        np.array([0.0, 59.0]), units, calendar, time_unit="s"
-    )
+    arr, diag = netcdfrust.decode_cf_datetime64(np.array([0.0, 59.0]), units, calendar, time_unit="s")
     assert arr is None
     assert diag["ok"] is False
     assert diag["fallback_reason"] == "non_gregorian_calendar"
 
-    vals, high_diag = netcdfrust.decode_cf_datetime(
-        np.array([0.0, 59.0]), units, calendar, time_unit="s"
-    )
+    vals, high_diag = netcdfrust.decode_cf_datetime(np.array([0.0, 59.0]), units, calendar, time_unit="s")
     assert high_diag["used_cftime"] is True
     ref = cftime.num2date([0.0, 59.0], units, calendar=calendar)
     assert [(d.year, d.month, d.day) for d in vals] == [(d.year, d.month, d.day) for d in ref]
@@ -275,13 +267,17 @@ def test_auto_resolution_rounding_and_dyadic_parity() -> None:
     assert f32_in.dtype == np.dtype("datetime64[s]")
 
     # Empty array preserves unit-specific dtype.
-    empty_ns = netcdfrust.decode_cf_times([], "nanoseconds since 2024-01-01", "proleptic_gregorian", time_unit="auto")
+    empty_ns = netcdfrust.decode_cf_times(
+        [], "nanoseconds since 2024-01-01", "proleptic_gregorian", time_unit="auto"
+    )
     assert empty_ns.dtype == np.dtype("datetime64[ns]") and empty_ns.size == 0
 
     # Calendar 'none' and non-finite input surface diagnostics and raise in strict helper.
     none_arr, none_diag = netcdfrust.decode_cf_datetime64([0.0], units, "none", time_unit="s")
     assert none_arr is None and none_diag["fallback_reason"] == "calendar_none"
-    nan_arr, nan_diag = netcdfrust.decode_cf_datetime64([0.0, float("nan")], units, "proleptic_gregorian", time_unit="s")
+    nan_arr, nan_diag = netcdfrust.decode_cf_datetime64(
+        [0.0, float("nan")], units, "proleptic_gregorian", time_unit="s"
+    )
     assert nan_arr is None and nan_diag["fallback_reason"] == "non_finite_value"
     assert nan_diag["index"] == 1
     with pytest.raises(ValueError, match="non_finite_value"):
@@ -434,9 +430,9 @@ def test_one_million_hourly_decode_speed_and_memory() -> None:
     assert t_packed < t_tuple, f"packed={t_packed:.4f}s tuple={t_tuple:.4f}s"
     assert peak_packed < peak_tuple, f"peak_packed={peak_packed} peak_tuple={peak_tuple}"
     print(
-        f"\n[bench 1M hourly] tuple={t_tuple*1000:.2f}ms (peak={peak_tuple/1e6:.2f}MB) "
-        f"packed_s={t_packed*1000:.2f}ms (peak={peak_packed/1e6:.2f}MB) "
-        f"speedup={t_tuple/max(t_packed, 1e-9):.1f}x"
+        f"\n[bench 1M hourly] tuple={t_tuple * 1000:.2f}ms (peak={peak_tuple / 1e6:.2f}MB) "
+        f"packed_s={t_packed * 1000:.2f}ms (peak={peak_packed / 1e6:.2f}MB) "
+        f"speedup={t_tuple / max(t_packed, 1e-9):.1f}x"
     )
 
 
@@ -447,7 +443,5 @@ def test_time_decode_module_lazy_imports() -> None:
         "bad = [m for m in ('numpy', 'xarray', 'pandas', 'cftime') if m in sys.modules]\n"
         "assert not bad, bad\n"
     )
-    res = subprocess.run(
-        [sys.executable, "-B", "-c", code], capture_output=True, text=True, check=False
-    )
+    res = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr

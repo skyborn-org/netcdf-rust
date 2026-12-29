@@ -102,7 +102,9 @@ def test_inplace_editor_accepts_bytes_and_memoryview(tmp_path: pathlib.Path) -> 
         w_init = np.ones((2, 4), dtype=np.float32) * np.float32(7.0)
         ed.add_variable("w", ["t", "x"], "f4", raw_le_bytes=memoryview(w_init).cast("B"), chunks=[1, 4])
         extra = np.ones((1, 4), dtype=np.float32) * np.float32(9.0)
-        ed.append_along_dim("t", 1, [("v", "f4", extra.tobytes(order="C")), ("w", "f4", extra.tobytes(order="C"))])
+        ed.append_along_dim(
+            "t", 1, [("v", "f4", extra.tobytes(order="C")), ("w", "f4", extra.tobytes(order="C"))]
+        )
     finally:
         ed.close()
 
@@ -193,7 +195,9 @@ def test_concat_handle_cache_parity(tmp_path: pathlib.Path, fmt: str, file_count
     paths: list[str] = []
     expected_rows: list[np.ndarray] = []
     for idx in range(file_count):
-        step = np.full((2, 5), float(idx), dtype=np.float32) + np.arange(10, dtype=np.float32).reshape(2, 5) * np.float32(0.1)
+        step = np.full((2, 5), float(idx), dtype=np.float32) + np.arange(10, dtype=np.float32).reshape(
+            2, 5
+        ) * np.float32(0.1)
         expected_rows.append(step)
         p = tmp_path / f"part_{fmt}_{file_count}_{idx:02d}.nc"
         enc = {"temp": {"chunksizes": (1, 5), "zlib": True, "complevel": 1}} if fmt == "NETCDF4" else None
@@ -235,7 +239,14 @@ def test_big_endian_nc4_and_filtered_roundtrip(tmp_path: pathlib.Path) -> None:
         path,
         format="NETCDF4",
         encoding={
-            "temp_be": {"byte_order": "big", "chunksizes": (4, 6), "zlib": True, "complevel": 4, "shuffle": True, "fletcher32": True},
+            "temp_be": {
+                "byte_order": "big",
+                "chunksizes": (4, 6),
+                "zlib": True,
+                "complevel": 4,
+                "shuffle": True,
+                "fletcher32": True,
+            },
             "count_be": {"byte_order": "big", "chunksizes": (4, 6)},
         },
     )

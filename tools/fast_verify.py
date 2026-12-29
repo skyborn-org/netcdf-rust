@@ -165,9 +165,7 @@ FULL_PYTHON_MATRIX: tuple[dict[str, str], ...] = (
     {"os": "macos-latest", "python-version": "3.12"},
     {"os": "windows-latest", "python-version": "3.12"},
 )
-FAST_PYTHON_MATRIX: tuple[dict[str, str], ...] = (
-    {"os": "ubuntu-24.04", "python-version": "3.12"},
-)
+FAST_PYTHON_MATRIX: tuple[dict[str, str], ...] = ({"os": "ubuntu-24.04", "python-version": "3.12"},)
 
 RUFF_TARGETS: tuple[str, ...] = ("src", "tests", "tools", "benchmarks")
 MYPY_TARGETS: tuple[str, ...] = ("src/netcdfrust", "src/netcdfx")
@@ -364,9 +362,7 @@ def build_verification_plan(
     pr_has_full_ci_label: bool = False,
 ) -> VerificationPlan:
     """Classify changed paths into selective multi-crate CI and local verification gates."""
-    normalized = tuple(
-        norm for item in changed_files if (norm := _normalize_path(item))
-    )
+    normalized = tuple(norm for item in changed_files if (norm := _normalize_path(item)))
 
     full_ci = (
         event_name in {"push", "schedule"}
@@ -379,9 +375,7 @@ def build_verification_plan(
     rust_os_matrix = FULL_RUST_OS_MATRIX if use_full_matrix else FAST_RUST_OS_MATRIX
     python_matrix = FULL_PYTHON_MATRIX if use_full_matrix else FAST_PYTHON_MATRIX
 
-    if event_name in {"schedule", "workflow_dispatch"} or (
-        event_name == "push" and not normalized
-    ):
+    if event_name in {"schedule", "workflow_dispatch"} or (event_name == "push" and not normalized):
         rust_crates = tuple(sorted(PURE_RUST_CRATES))
         return VerificationPlan(
             tier="L2",
@@ -600,13 +594,16 @@ def collect_ci_changed_files(
 def collect_local_changed_files(root: pathlib.Path, base_ref: str) -> list[str]:
     """Collect committed diff vs base_ref plus unstaged/untracked local files."""
     files: set[str] = set()
-    if subprocess.run(
-        ["git", "rev-parse", "--verify", base_ref],
-        cwd=root,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    ).returncode == 0:
+    if (
+        subprocess.run(
+            ["git", "rev-parse", "--verify", base_ref],
+            cwd=root,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        ).returncode
+        == 0
+    ):
         files.update(_git_lines(root, ["diff", "--name-only", f"{base_ref}...HEAD"]))
     files.update(_git_lines(root, ["diff", "--name-only"]))
     files.update(_git_lines(root, ["diff", "--cached", "--name-only"]))
@@ -1072,9 +1069,7 @@ def build_local_commands(
                     prefix + ["cargo", "nextest", "run", "--cargo-profile", "fast-test", *test_flags]
                 )
             else:
-                commands.append(
-                    prefix + ["cargo", "test", "--profile", "fast-test", *test_flags]
-                )
+                commands.append(prefix + ["cargo", "test", "--profile", "fast-test", *test_flags])
         if plan.standalone_c_abi:
             commands.append(
                 prefix
@@ -1240,9 +1235,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         push_sha = os.environ.get("PUSH_SHA", "")
         repo_private = _parse_bool(os.environ.get("REPO_PRIVATE"), default=False)
         input_full_matrix = _parse_bool(os.environ.get("INPUT_FULL_MATRIX"), default=True)
-        pr_has_full_ci_label = _parse_bool(
-            os.environ.get("PR_HAS_FULL_CI_LABEL"), default=False
-        )
+        pr_has_full_ci_label = _parse_bool(os.environ.get("PR_HAS_FULL_CI_LABEL"), default=False)
         changed = (
             list(args.files)
             if args.files is not None
@@ -1267,9 +1260,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     changed = (
-        list(args.files)
-        if args.files is not None
-        else collect_local_changed_files(REPO_ROOT, args.base_ref)
+        list(args.files) if args.files is not None else collect_local_changed_files(REPO_ROOT, args.base_ref)
     )
     plan = build_verification_plan(
         changed,

@@ -95,9 +95,7 @@ def test_gpu_dlpack_imports_stay_lazy() -> None:
         "bad = [m for m in ('numpy', 'xarray', 'pandas', 'torch', 'jax', 'cupy', 'kvikio') if m in sys.modules]\n"
         "assert not bad, bad\n"
     )
-    res = subprocess.run(
-        [sys.executable, "-B", "-c", code], capture_output=True, text=True, check=False
-    )
+    res = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
 
 
@@ -434,9 +432,7 @@ def test_gpu_dlpack_empty_and_fortran_order_direct_dma_contracts(
         pread_calls.clear()
         edge_cap = read_dlpack(ds, "edge_1d", device="cuda:0", order="C")
         assert [sz for sz, _off in pread_calls] == [16, 4]
-        np.testing.assert_array_equal(
-            edge_cap[2], np.array([10.0, 20.0, 30.0, 40.0, 50.0], dtype=np.float32)
-        )
+        np.testing.assert_array_equal(edge_cap[2], np.array([10.0, 20.0, 30.0, 40.0, 50.0], dtype=np.float32))
 
         # Sparse 1-D chunked dataset with missing chunk falls back to host read_tensor with fill values.
         sparse_plan = plan_chunk_dma(ds, "sparse_1d")
@@ -623,9 +619,12 @@ def test_raw_chunk_dma_and_gpu_decompression_hook_parity_2d_to_4d(
         assert plan_3d.summary()["gpu_decompress_eligible"] is True
         plan_fletcher = plan_chunk_dma(ds, "temp_fletcher")
         assert plan_fletcher.gpu_decompress_eligible is False
-        assert KvikioNvcompBackend().supports_filters(
-            plan_fletcher.filters, plan_fletcher.dtype, plan_fletcher.byte_order
-        ) is False
+        assert (
+            KvikioNvcompBackend().supports_filters(
+                plan_fletcher.filters, plan_fletcher.dtype, plan_fletcher.byte_order
+            )
+            is False
+        )
 
         # 3. Spy on handle.read_tensor to guarantee ZERO CPU host bounce copies!
         handle = ds._require_open_handle()
@@ -638,6 +637,7 @@ def test_raw_chunk_dma_and_gpu_decompression_hook_parity_2d_to_4d(
         register_gpu_decompression_backend(backend)
         try:
             assert get_gpu_decompression_backend() is backend
+
             # Patch dataset handle wrapper to assert zero host fallback.
             class _GuardedSource:
                 _source_path = str(nc4_path)
@@ -705,7 +705,11 @@ def test_raw_chunk_dma_and_gpu_decompression_hook_parity_2d_to_4d(
                     cur = cur.reshape(w, n_elems).T.ravel()
                     decoded.append(cur)
                 return scatter_decompressed_chunks(
-                    np, raw_batch, decoded, selections=selections, order=order  # type: ignore[arg-type]
+                    np,
+                    raw_batch,
+                    decoded,
+                    selections=selections,
+                    order=order,  # type: ignore[arg-type]
                 )
 
         got_custom = read_tensor(
@@ -897,4 +901,3 @@ def test_gpu_decompression_wire_framing_negative_selections_and_strict_dma(
                 )
         finally:
             unregister_gpu_decompression_backend()
-

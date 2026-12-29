@@ -165,8 +165,7 @@ def _require_pyarrow() -> Any:
         import pyarrow as pa
     except ImportError as exc:  # pragma: no cover - exercised only without pyarrow
         raise ImportError(
-            "Arrow/Parquet output requires the optional 'pyarrow' package "
-            "(pip install 'netcdf-rust[arrow]')"
+            "Arrow/Parquet output requires the optional 'pyarrow' package (pip install 'netcdf-rust[arrow]')"
         ) from exc
     return pa
 
@@ -555,7 +554,9 @@ def _long_columns(
     return cols
 
 
-def batch_columns(batch: ExtractBatch, queries: Mapping[str, Any], *, query_offset: int = 0) -> dict[str, Any]:
+def batch_columns(
+    batch: ExtractBatch, queries: Mapping[str, Any], *, query_offset: int = 0
+) -> dict[str, Any]:
     """Long-format columns for a single streamed batch."""
     return _long_columns(
         batch.kind,

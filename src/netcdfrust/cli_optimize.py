@@ -20,27 +20,80 @@ def add_optimize_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]
         help="Benchmark chunk/codec layouts, report compression ratio, latency and amplification, optionally repack.",
     )
     p.add_argument("input", help="Input NetCDF file.")
-    p.add_argument("--access", choices=("timeseries", "spatial", "balanced"), default=None, help="Dominant read pattern to optimise for.")
-    p.add_argument("--target-chunk-mb", type=float, default=None, help="Target uncompressed chunk size in MiB.")
-    p.add_argument("--quantize", default=None, metavar="MODE:N", help="Explicit lossy opt-in: bitround:N or granular:N (default: lossless).")
-    p.add_argument("-o", "--output", default=None, help="Repack with the recommended layout into this new NetCDF-4 file.")
-    p.add_argument("-v", "--vars", dest="variables", default=None, help="Comma-separated variable names/paths to analyse.")
-    p.add_argument("--codec", action="append", dest="codecs", default=None, metavar="SPEC", help="Candidate codec preset such as 'shuffle+deflate:4' (repeatable; replaces the defaults).")
-    p.add_argument("--sample-budget-mb", type=float, default=None, help="Per-variable benchmark sample budget in MiB.")
+    p.add_argument(
+        "--access",
+        choices=("timeseries", "spatial", "balanced"),
+        default=None,
+        help="Dominant read pattern to optimise for.",
+    )
+    p.add_argument(
+        "--target-chunk-mb", type=float, default=None, help="Target uncompressed chunk size in MiB."
+    )
+    p.add_argument(
+        "--quantize",
+        default=None,
+        metavar="MODE:N",
+        help="Explicit lossy opt-in: bitround:N or granular:N (default: lossless).",
+    )
+    p.add_argument(
+        "-o", "--output", default=None, help="Repack with the recommended layout into this new NetCDF-4 file."
+    )
+    p.add_argument(
+        "-v",
+        "--vars",
+        dest="variables",
+        default=None,
+        help="Comma-separated variable names/paths to analyse.",
+    )
+    p.add_argument(
+        "--codec",
+        action="append",
+        dest="codecs",
+        default=None,
+        metavar="SPEC",
+        help="Candidate codec preset such as 'shuffle+deflate:4' (repeatable; replaces the defaults).",
+    )
+    p.add_argument(
+        "--sample-budget-mb", type=float, default=None, help="Per-variable benchmark sample budget in MiB."
+    )
     p.add_argument("--time-dim", default=None, help="Name of the time dimension.")
-    p.add_argument("--probe-repeats", type=int, default=None, help="Cold read probe repetitions (median reported).")
-    p.add_argument("--no-latency", action="store_true", help="Skip wall-clock latency probes (fully deterministic report).")
-    p.add_argument("--min-variable-bytes", type=int, default=None, help="Skip variables smaller than this many bytes.")
-    p.add_argument("--no-current-layout", action="store_true", help="Do not include the file's current chunk layout as a candidate.")
-    p.add_argument("--no-convert", action="store_true", help="Refuse to convert classic inputs to NetCDF-4 when repacking.")
-    p.add_argument("--no-verify", action="store_true", help="Skip the bit-exact round-trip check after a lossless repack.")
+    p.add_argument(
+        "--probe-repeats", type=int, default=None, help="Cold read probe repetitions (median reported)."
+    )
+    p.add_argument(
+        "--no-latency",
+        action="store_true",
+        help="Skip wall-clock latency probes (fully deterministic report).",
+    )
+    p.add_argument(
+        "--min-variable-bytes", type=int, default=None, help="Skip variables smaller than this many bytes."
+    )
+    p.add_argument(
+        "--no-current-layout",
+        action="store_true",
+        help="Do not include the file's current chunk layout as a candidate.",
+    )
+    p.add_argument(
+        "--no-convert",
+        action="store_true",
+        help="Refuse to convert classic inputs to NetCDF-4 when repacking.",
+    )
+    p.add_argument(
+        "--no-verify",
+        action="store_true",
+        help="Skip the bit-exact round-trip check after a lossless repack.",
+    )
     p.add_argument("--max-mem", type=int, default=None, help="Repack memory budget in bytes.")
     p.add_argument("--temp-dir", default=None, help="Staging directory for two-stage spill during repack.")
     p.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
     p.add_argument("--no-history", action="store_true", help="Do not append a CF history entry.")
     p.add_argument("--json", action="store_true", help="Emit the JSON advisor report.")
-    p.add_argument("--plain", action="store_true", help="Render plain ASCII output without ANSI or Unicode boxes.")
-    p.add_argument("--color", choices=("auto", "always", "never"), default="auto", help="Control ANSI color output.")
+    p.add_argument(
+        "--plain", action="store_true", help="Render plain ASCII output without ANSI or Unicode boxes."
+    )
+    p.add_argument(
+        "--color", choices=("auto", "always", "never"), default="auto", help="Control ANSI color output."
+    )
     p.add_argument("--width", type=int, default=None, help="Override terminal width in columns.")
     _add_security_args(p)
 
@@ -130,7 +183,12 @@ def render_optimize_report(report: dict[str, Any], console: Console) -> str:
                 Text(_fmt_ratio(best["compression_ratio"]) if best else "-", "attr"),
                 Text(_fmt_ratio(best["access_amplification"]) if best else "-", "attr"),
                 Text(_format_byte_size(best["estimated_stored_bytes"]) if best else "-", "body"),
-                Text(_fmt_ms(best["timeseries_latency_ms"]) + " / " + _fmt_ms(best["spatial_latency_ms"]) if best else "-", "dim"),
+                Text(
+                    _fmt_ms(best["timeseries_latency_ms"]) + " / " + _fmt_ms(best["spatial_latency_ms"])
+                    if best
+                    else "-",
+                    "dim",
+                ),
             ]
         )
         notes.extend(Text(f"{var['name']}: {note}", "dim") for note in var["notes"])
@@ -161,11 +219,18 @@ def render_optimize_report(report: dict[str, Any], console: Console) -> str:
     applied = report.get("applied")
     if applied is not None:
         verified = applied["roundtrip_verified"]
-        status = "bit-exact verified" if verified else ("lossy (quantized)" if applied["lossy_variables"] else "not verified")
+        status = (
+            "bit-exact verified"
+            if verified
+            else ("lossy (quantized)" if applied["lossy_variables"] else "not verified")
+        )
         ratio = applied["input_bytes"] / applied["output_bytes"] if applied["output_bytes"] else None
         line = (
             Text(f"{applied['output_path']}: ", "heading")
-            .append(f"{_format_byte_size(applied['input_bytes'])} -> {_format_byte_size(applied['output_bytes'])} ", "body")
+            .append(
+                f"{_format_byte_size(applied['input_bytes'])} -> {_format_byte_size(applied['output_bytes'])} ",
+                "body",
+            )
             .append(f"({_fmt_ratio(ratio)}) ", "attr")
             .append(status, "healthy" if verified else "error")
         )

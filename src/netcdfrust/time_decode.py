@@ -90,9 +90,7 @@ def decode_wrf_times(
     allow_rounding: bool = False,
 ) -> Any:
     """Decode a WRF rank-2 ``NC_CHAR`` timestamp variable (e.g. ``Times(Time, DateStrLen)``)."""
-    handle, eff_group = _resolve_handle_and_group(
-        source, group, required_attrs=("decode_wrf_times",)
-    )
+    handle, eff_group = _resolve_handle_and_group(source, group, required_attrs=("decode_wrf_times",))
     return handle.decode_wrf_times(
         var_name,
         group_path=eff_group,

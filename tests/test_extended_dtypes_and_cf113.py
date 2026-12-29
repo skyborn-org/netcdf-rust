@@ -59,10 +59,14 @@ def test_float16_bfloat16_complex_round_trip_file_and_bytes(tmp_path: Path) -> N
     c64_arr = (
         np.array(
             [
-                0x0000_0000, 0x8000_0000,  # (+0.0, -0.0)
-                0x0000_0001, 0x7F80_0000,  # (min subnormal, +inf)
-                0xFF80_0000, 0x7FC0_1234,  # (-inf, qNaN with payload)
-                0x3FC0_0000, 0xC010_0000,  # (1.5, -2.25)
+                0x0000_0000,
+                0x8000_0000,  # (+0.0, -0.0)
+                0x0000_0001,
+                0x7F80_0000,  # (min subnormal, +inf)
+                0xFF80_0000,
+                0x7FC0_1234,  # (-inf, qNaN with payload)
+                0x3FC0_0000,
+                0xC010_0000,  # (1.5, -2.25)
             ],
             dtype=np.uint32,
         )
@@ -72,10 +76,14 @@ def test_float16_bfloat16_complex_round_trip_file_and_bytes(tmp_path: Path) -> N
     c128_arr = (
         np.array(
             [
-                0x8000_0000_0000_0000, 0x0000_0000_0000_0000,  # (-0.0, +0.0)
-                0x0000_0000_0000_0001, 0x7FF0_0000_0000_0000,  # (min subnormal, +inf)
-                0xFFF0_0000_0000_0000, 0x7FF8_0000_0000_ABCD,  # (-inf, qNaN with payload)
-                0x400A_0000_0000_0000, 0xC012_0000_0000_0000,  # (3.25, -4.5)
+                0x8000_0000_0000_0000,
+                0x0000_0000_0000_0000,  # (-0.0, +0.0)
+                0x0000_0000_0000_0001,
+                0x7FF0_0000_0000_0000,  # (min subnormal, +inf)
+                0xFFF0_0000_0000_0000,
+                0x7FF8_0000_0000_ABCD,  # (-inf, qNaN with payload)
+                0x400A_0000_0000_0000,
+                0xC012_0000_0000_0000,  # (3.25, -4.5)
             ],
             dtype=np.uint64,
         )
@@ -437,9 +445,7 @@ def test_bfloat16_fill_value_decodes_as_float_attr(tmp_path: Path) -> None:
     )
     with netcdfrust.open(out_path) as ds:
         fill = ds.variables["x"].attrs["_FillValue"]
-        assert isinstance(fill, (float, np.floating)), (
-            f"unexpected _FillValue type: {type(fill)} ({fill!r})"
-        )
+        assert isinstance(fill, (float, np.floating)), f"unexpected _FillValue type: {type(fill)} ({fill!r})"
         assert float(fill) == pytest.approx(1.5)
     with netcdfrust.Dataset(out_path, "r") as ds_compat:
         compat_fill = ds_compat.variables["x"].getncattr("_FillValue")

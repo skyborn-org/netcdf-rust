@@ -85,9 +85,7 @@ def repack_netcdf(
         var_chunks_dict = (
             {k: list(v) for k, v in variable_chunks.items()} if variable_chunks is not None else None
         )
-        transpose_dict = (
-            {k: list(v) for k, v in transpose.items()} if transpose is not None else None
-        )
+        transpose_dict = {k: list(v) for k, v in transpose.items()} if transpose is not None else None
         raw = rechunk_netcdf(
             in_str,
             out_str,
@@ -134,11 +132,7 @@ def repack_netcdf(
     output_bytes: int | None = None
     if not dry_run and os.path.exists(out_str):
         output_bytes = os.path.getsize(out_str)
-    ratio = (
-        round(input_bytes / output_bytes, 4)
-        if output_bytes is not None and output_bytes > 0
-        else None
-    )
+    ratio = round(input_bytes / output_bytes, 4) if output_bytes is not None and output_bytes > 0 else None
     return {
         "engine": engine,
         "input_path": in_str,
@@ -240,7 +234,9 @@ class TraceIoReport:
     def to_dict(self) -> dict[str, Any]:
         return {
             "level": self.level,
-            "profiles": [json.loads(p["json"]) if isinstance(p.get("json"), str) else p for p in self.profiles],
+            "profiles": [
+                json.loads(p["json"]) if isinstance(p.get("json"), str) else p for p in self.profiles
+            ],
         }
 
     def to_json(self) -> str:

@@ -189,7 +189,9 @@ def test_nc4_classic_model_rules_enforced(tmp_path: pathlib.Path) -> None:
     with netCDF4.Dataset(path, "r") as nc:
         assert nc.data_model == "NETCDF4_CLASSIC"
         assert nc.title == "classic-ok"
-        np.testing.assert_array_equal(nc["temp"][0, :], np.array([273.0, 274.0, 275.0, 276.0], dtype=np.float32))
+        np.testing.assert_array_equal(
+            nc["temp"][0, :], np.array([273.0, 274.0, 275.0, 276.0], dtype=np.float32)
+        )
 
 
 def test_diskless_and_classic_formats_remain_on_staging_path(tmp_path: pathlib.Path) -> None:
@@ -342,4 +344,3 @@ def test_nc4_editor_reuses_global_heap_collection_and_rolls_over(tmp_path: pathl
         np.testing.assert_array_equal(nc["data"][:], np.arange(4, dtype=np.float32))
         for k, val in payloads.items():
             assert list(nc.getncattr(k)) == [val, val[::-1]]
-
