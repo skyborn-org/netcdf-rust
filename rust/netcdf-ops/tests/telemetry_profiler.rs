@@ -170,9 +170,10 @@ fn profile_netcdf_read_opens_nc4_once() {
     };
     let single_open_meta_bytes = baseline_tel.report().metadata_bytes;
     let single_open_ops = baseline_tel.report().read_ops;
-    for chunk in &manifest.chunks {
+    let single_open_index_bytes = baseline_tel.report().index_bytes;
+    {
         let _pg = enter_phase(IoPhase::Payload);
-        let _ = ds.read_raw_chunk(&chunk.chunk_coords).unwrap();
+        let _ = ds.read_raw_chunks_from_manifest(&manifest.chunks).unwrap();
     }
     let baseline_full = baseline_tel.report();
 
@@ -182,16 +183,78 @@ fn profile_netcdf_read_opens_nc4_once() {
         ProfiledReadOptions::default(),
     )
     .unwrap();
-    // Single open + dataset + manifest + chunk reads must match baseline exactly
-    // without paying for a second superblock/root-group open.
+    // Single open + dataset + manifest + manifest-backed chunk reads must match
+    // baseline exactly without paying for a second open or per-chunk index walks.
     assert_eq!(
         full.metadata_bytes, single_open_meta_bytes,
         "double-open detected: full metadata_bytes={} vs single={single_open_meta_bytes}",
         full.metadata_bytes
     );
     assert_eq!(
+        full.index_bytes, single_open_index_bytes,
+        "expected single index pass ({single_open_index_bytes} bytes), got {}",
+        full.index_bytes
+    );
+    assert_eq!(
+        full.read_ops,
+        single_open_ops + manifest.chunks.len() as u64,
+        "expected 1 payload read per chunk without index re-traversal"
+    );
+    assert_eq!(
         full.read_ops, baseline_full.read_ops,
         "expected single-open baseline read_ops={} (open_ops={single_open_ops}), got {}",
         baseline_full.read_ops, full.read_ops
+    );
+}
+
+#[test]
+fn profile_netcdf_read_traverses_chunk_index_once_across_many_chunks() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("many_chunks.nc");
+    let n_chunks = 64usize;
+    let chunk_len = 16usize;
+    let total = n_chunks * chunk_len;
+
+    let mut b = NcFileBuilder::new();
+    let x = b.add_dimension("x", total as u64).unwrap();
+    let v = b.add_variable::<f32>("v", &[x]).unwrap();
+    b.set_variable_chunking(v, &[chunk_len as u64]).unwrap();
+    b.set_variable_deflate(v, Some(1), false).unwrap();
+    let data: Vec<f32> = (0..total).map(|i| i as f32 * 0.25).collect();
+    b.write_variable(v, &data).unwrap();
+    b.write(
+        std::fs::File::create(&path).unwrap(),
+        NcWriteOptions {
+            format: NcWriteFormat::Nc4,
+        },
+    )
+    .unwrap();
+
+    let report = profile_netcdf_read(
+        &path,
+        Some(&["v".to_string()]),
+        ProfiledReadOptions {
+            record_events: true,
+            ..ProfiledReadOptions::default()
+        },
+    )
+    .unwrap();
+    let payload_ops = report
+        .events
+        .iter()
+        .filter(|e| e.phase == IoPhase::Payload && e.name == "storage_read")
+        .count();
+    let index_ops = report
+        .events
+        .iter()
+        .filter(|e| e.phase == IoPhase::Index && e.name == "storage_read")
+        .count();
+    assert_eq!(
+        payload_ops, n_chunks,
+        "expected exactly one payload read per chunk (no index re-traversal during payload phase), got {payload_ops}"
+    );
+    assert!(
+        index_ops > 0 && index_ops < n_chunks,
+        "expected O(1) index pass far below chunk count {n_chunks}, got index_ops={index_ops}"
     );
 }

@@ -189,6 +189,7 @@ def test_full_ci_triggers_on_label_push_and_schedule() -> None:
         pr_has_full_ci_label=True,
     )
     assert labeled.full_ci
+    assert labeled.use_full_matrix
     assert labeled.rust_quality
     assert labeled.rust_test
     assert labeled.standalone_c_abi
@@ -196,6 +197,12 @@ def test_full_ci_triggers_on_label_push_and_schedule() -> None:
     assert labeled.docs_build
     assert labeled.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
     assert labeled.python_matrix == fast_verify.FULL_PYTHON_MATRIX
+    assert labeled.rust_os_matrix == ("ubuntu-24.04", "ubuntu-24.04-arm", "windows-latest")
+    assert {entry["os"] for entry in labeled.python_matrix} == {
+        "ubuntu-24.04",
+        "ubuntu-24.04-arm",
+        "windows-latest",
+    }
 
     pushed = fast_verify.build_verification_plan(
         ["rust/netcdf-cdl/src/lib.rs"],
@@ -204,10 +211,13 @@ def test_full_ci_triggers_on_label_push_and_schedule() -> None:
         input_full_matrix=True,
     )
     assert pushed.full_ci
+    assert pushed.use_full_matrix
     assert pushed.docs_build
     assert pushed.rust_crates == fast_verify.PURE_RUST_CRATES
     assert pushed.rust_test_args == "--workspace --exclude netcdf-rust-py"
     assert pushed.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
+    assert pushed.rust_os_matrix == ("ubuntu-24.04", "ubuntu-24.04-arm", "windows-latest")
+    assert pushed.python_matrix == fast_verify.FULL_PYTHON_MATRIX
 
     scheduled = fast_verify.build_verification_plan(
         [],
@@ -216,6 +226,7 @@ def test_full_ci_triggers_on_label_push_and_schedule() -> None:
         input_full_matrix=False,
     )
     assert scheduled.full_ci
+    assert scheduled.use_full_matrix
     assert scheduled.rust_test
     assert scheduled.standalone_c_abi
     assert scheduled.standalone_wasm
@@ -229,6 +240,30 @@ def test_full_ci_triggers_on_label_push_and_schedule() -> None:
     )
     assert dispatched.docs_build
     assert scheduled.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
+    assert scheduled.rust_os_matrix == ("ubuntu-24.04", "ubuntu-24.04-arm", "windows-latest")
+    assert scheduled.python_matrix == fast_verify.FULL_PYTHON_MATRIX
+
+    private_push = fast_verify.build_verification_plan(
+        ["rust/netcdf-rust-py/src/lib.rs"],
+        event_name="push",
+        repo_private=True,
+        input_full_matrix=False,
+    )
+    assert private_push.full_ci
+    assert not private_push.use_full_matrix
+    assert private_push.rust_os_matrix == fast_verify.FAST_RUST_OS_MATRIX
+    assert private_push.python_matrix == fast_verify.FAST_PYTHON_MATRIX
+
+    private_dispatch = fast_verify.build_verification_plan(
+        [],
+        event_name="workflow_dispatch",
+        repo_private=True,
+        input_full_matrix=True,
+    )
+    assert private_dispatch.full_ci
+    assert private_dispatch.use_full_matrix
+    assert private_dispatch.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
+    assert private_dispatch.python_matrix == fast_verify.FULL_PYTHON_MATRIX
 
 
 def test_ci_plan_writes_expected_github_outputs(
@@ -260,6 +295,8 @@ def test_ci_plan_writes_expected_github_outputs(
     assert raw["regression_gate"] == "true"
     assert raw["free_threaded_test"] == "true"
     assert raw["docs_build"] == "true"
+    assert raw["full_ci"] == "false"
+    assert raw["use_full_matrix"] == "false"
     assert json.loads(raw["rust_os_matrix"]) == ["ubuntu-24.04"]
     assert json.loads(raw["python_matrix"]) == [{"os": "ubuntu-24.04", "python-version": "3.12"}]
 
@@ -289,3 +326,32 @@ def test_hygiene_and_rust_quality_commands_match_ci() -> None:
     assert any("cd rust/netcdf-wasm && cargo fmt --all -- --check" in cmd for cmd in rust_cmds)
     assert any("--target wasm32-unknown-unknown" in cmd for cmd in rust_cmds)
     assert any("--manifest-path fuzz/Cargo.toml --bins" in cmd for cmd in rust_cmds)
+
+
+def test_command_spec_format_display_uses_posix_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    win_root = pathlib.PureWindowsPath("C:/repo")
+    monkeypatch.setattr(fast_verify, "REPO_ROOT", win_root)
+
+    nested_spec = fast_verify.CommandSpec(
+        argv=("cargo", "fmt", "--all", "--", "--check"),
+        cwd=win_root / "rust" / "netcdf-c-abi",
+    )
+    assert nested_spec.format_display() == "(cd rust/netcdf-c-abi && cargo fmt --all -- --check)"
+
+    external_spec = fast_verify.CommandSpec(
+        argv=("cargo", "check"),
+        cwd=pathlib.PureWindowsPath("D:/external/crate"),
+    )
+    assert external_spec.format_display() == "(cd D:/external/crate && cargo check)"
+
+    spaced_spec = fast_verify.CommandSpec(
+        argv=("cargo", "test"),
+        cwd=win_root / "my crate" / "sub dir",
+    )
+    assert spaced_spec.format_display() == "(cd 'my crate/sub dir' && cargo test)"
+
+    root_spec = fast_verify.CommandSpec(
+        argv=("cargo", "test"),
+        cwd=win_root,
+    )
+    assert root_spec.format_display() == "cargo test"
