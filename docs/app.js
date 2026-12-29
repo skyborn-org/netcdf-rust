@@ -286,7 +286,15 @@
       'foot.docs': 'DOCS',
       'foot.issues': 'ISSUES',
       'btn.copy': 'COPY',
-      'btn.copied': 'COPIED ✓'
+      'btn.copied': 'COPIED ✓',
+      'status.copied': 'Copied to clipboard',
+      'aria.themeToggle': 'Toggle color theme',
+      'aria.langSwitch': 'Language switcher',
+      'aria.mobileNav': 'Toggle navigation menu',
+      'aria.codeTabs': 'Code examples',
+      'aria.benchMode': 'Benchmark view mode',
+      'aria.benchTable': 'Benchmark comparison table',
+      'aria.installExtras': 'Optional installation commands'
     },
     zh: {
       'nav.hero': 'NETCDF-RUST',
@@ -387,7 +395,15 @@
       'foot.docs': '在线文档',
       'foot.issues': '问题反馈',
       'btn.copy': '复制',
-      'btn.copied': '已复制 ✓'
+      'btn.copied': '已复制 ✓',
+      'status.copied': '已复制到剪贴板',
+      'aria.themeToggle': '切换深浅色主题',
+      'aria.langSwitch': '语言切换',
+      'aria.mobileNav': '切换导航菜单',
+      'aria.codeTabs': '代码示例',
+      'aria.benchMode': '基准视图模式',
+      'aria.benchTable': '性能基准对比表',
+      'aria.installExtras': '可选扩展安装命令'
     }
   };
 
@@ -479,13 +495,19 @@
     if (icon) {
       icon.textContent = state.theme === 'dark' ? '☀' : '◐';
     }
+    var themeBtn = document.getElementById('theme-toggle');
+    if (themeBtn) {
+      themeBtn.setAttribute('aria-pressed', state.theme === 'dark' ? 'true' : 'false');
+    }
   }
 
   function renderBenchExplorer(mode) {
     state.benchMode = mode === 'micro' ? 'micro' : 'mf4d';
     var btns = document.querySelectorAll('[data-bench-mode]');
     for (var i = 0; i < btns.length; i++) {
-      btns[i].classList.toggle('is-active', btns[i].getAttribute('data-bench-mode') === state.benchMode);
+      var active = btns[i].getAttribute('data-bench-mode') === state.benchMode;
+      btns[i].classList.toggle('is-active', active);
+      btns[i].setAttribute('aria-pressed', active ? 'true' : 'false');
     }
     var container = document.getElementById('bench-bars');
     if (!container) {
@@ -522,11 +544,21 @@
       }
     }
 
+    var ariaNodes = document.querySelectorAll('[data-i18n-aria]');
+    for (var j = 0; j < ariaNodes.length; j++) {
+      var ariaKey = ariaNodes[j].getAttribute('data-i18n-aria');
+      if (dict[ariaKey] !== undefined) {
+        ariaNodes[j].setAttribute('aria-label', dict[ariaKey]);
+      }
+    }
+
     var enBtn = document.getElementById('lang-en');
     var zhBtn = document.getElementById('lang-zh');
     if (enBtn && zhBtn) {
       enBtn.classList.toggle('is-active', state.lang === 'en');
       zhBtn.classList.toggle('is-active', state.lang === 'zh');
+      enBtn.setAttribute('aria-pressed', state.lang === 'en' ? 'true' : 'false');
+      zhBtn.setAttribute('aria-pressed', state.lang === 'zh' ? 'true' : 'false');
     }
 
     renderCodeTab(state.tab);
@@ -542,10 +574,20 @@
     state.tab = tabName;
 
     var tabs = document.querySelectorAll('.code-tab');
+    var activeTabId = '';
     for (var i = 0; i < tabs.length; i++) {
       var active = tabs[i].getAttribute('data-tab') === tabName;
       tabs[i].classList.toggle('is-active', active);
       tabs[i].setAttribute('aria-selected', active ? 'true' : 'false');
+      tabs[i].setAttribute('tabindex', active ? '0' : '-1');
+      if (active && tabs[i].id) {
+        activeTabId = tabs[i].id;
+      }
+    }
+
+    var panel = document.getElementById('code-tabpanel');
+    if (panel && activeTabId) {
+      panel.setAttribute('aria-labelledby', activeTabId);
     }
 
     var snippet = CODE_SNIPPETS[tabName];
@@ -559,6 +601,18 @@
     }
   }
 
+  function announceStatus(msg) {
+    var el = document.getElementById('a11y-status');
+    if (!el || !msg) {
+      return;
+    }
+    window.clearTimeout(el._liveTimer);
+    el.textContent = '';
+    el._liveTimer = window.setTimeout(function () {
+      el.textContent = msg;
+    }, 20);
+  }
+
   function copyWithFeedback(btn, text) {
     if (!btn || !text) {
       return;
@@ -567,6 +621,7 @@
     var copied = I18N[state.lang]['btn.copied'];
     function flash() {
       btn.textContent = copied;
+      announceStatus((I18N[state.lang] && I18N[state.lang]['status.copied']) || copied);
       window.setTimeout(function () {
         btn.textContent = I18N[state.lang]['btn.copy'] || orig;
       }, 1400);
@@ -1228,13 +1283,33 @@
 
     var codeTabs = document.querySelectorAll('.code-tab');
     for (var i = 0; i < codeTabs.length; i++) {
-      (function (btn) {
+      (function (btn, idx) {
         btn.addEventListener('click', function () {
           renderCodeTab(btn.getAttribute('data-tab'));
           updateSectionMarks();
           updateRuler();
         });
-      })(codeTabs[i]);
+        btn.addEventListener('keydown', function (e) {
+          var nextIdx = -1;
+          if (e.key === 'ArrowRight') {
+            nextIdx = (idx + 1) % codeTabs.length;
+          } else if (e.key === 'ArrowLeft') {
+            nextIdx = (idx - 1 + codeTabs.length) % codeTabs.length;
+          } else if (e.key === 'Home') {
+            nextIdx = 0;
+          } else if (e.key === 'End') {
+            nextIdx = codeTabs.length - 1;
+          }
+          if (nextIdx !== -1) {
+            e.preventDefault();
+            var nextBtn = codeTabs[nextIdx];
+            renderCodeTab(nextBtn.getAttribute('data-tab'));
+            nextBtn.focus();
+            updateSectionMarks();
+            updateRuler();
+          }
+        });
+      })(codeTabs[i], i);
     }
 
     var benchBtns = document.querySelectorAll('[data-bench-mode]');
