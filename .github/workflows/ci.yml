@@ -83,6 +83,11 @@ jobs:
           for sub_toml in sorted(pathlib.Path("rust").glob("*/Cargo.toml")):
               sub = tomllib.loads(sub_toml.read_text(encoding="utf-8"))
               assert sub["package"]["version"] == {"workspace": True}, f"{sub_toml} must inherit version.workspace = true"
+              if "workspace" in sub:
+                  sub_ver = sub.get("workspace", {}).get("package", {}).get("version")
+                  assert sub_ver == ver, (
+                      f"{sub_toml} standalone [workspace.package].version {sub_ver!r} != root version {ver!r}"
+                  )
 
           if os.environ.get("EVENT_NAME") == "pull_request" and os.environ.get("BASE_REF"):
               base_ref = f"origin/{os.environ['BASE_REF']}"
