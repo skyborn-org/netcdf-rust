@@ -240,6 +240,7 @@ def test_hygiene_and_rust_quality_commands_match_ci() -> None:
         )
     ]
     assert any("ruff check --no-cache src tests tools benchmarks" in cmd for cmd in hygiene_cmds)
+    assert any("ruff format --check --no-cache src tests tools benchmarks" in cmd for cmd in hygiene_cmds)
     assert any("--python-version 3.10" in cmd and "src/netcdfrust src/netcdfx" in cmd for cmd in hygiene_cmds)
     assert any("--python-version 3.12" in cmd and "src/netcdfrust src/netcdfx" in cmd for cmd in hygiene_cmds)
     assert any(cmd == "actionlint" for cmd in hygiene_cmds)

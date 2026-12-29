@@ -675,6 +675,7 @@ def build_hygiene_commands(
     mypy_cmd = _mypy_prefix(py_exe)
     specs: list[CommandSpec] = [
         CommandSpec(argv=("ruff", "check", "--no-cache", *RUFF_TARGETS)),
+        CommandSpec(argv=("ruff", "format", "--check", "--no-cache", *RUFF_TARGETS)),
     ]
     for py_ver in MYPY_PYTHON_VERSIONS:
         specs.append(
@@ -990,6 +991,7 @@ def build_local_commands(
 
     if plan.type_check or plan.python_test:
         commands.append(["ruff", "check", "--no-cache", *RUFF_TARGETS])
+        commands.append(["ruff", "format", "--check", "--no-cache", *RUFF_TARGETS])
         for py_ver in MYPY_PYTHON_VERSIONS:
             commands.append(
                 [
