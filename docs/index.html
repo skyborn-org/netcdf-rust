@@ -311,7 +311,7 @@
             <div id="bench-bars" class="bench-bars"></div>
           </div>
 
-          <div class="table-wrap" data-reveal>
+          <div class="table-wrap" tabindex="0" role="region" aria-label="Benchmark comparison table" data-i18n-aria="aria.benchTable" data-reveal>
             <table class="data-table">
               <thead>
                 <tr>
@@ -406,7 +406,7 @@
             </div>
 
             <div id="code-tabpanel" class="code-tabpanel" role="tabpanel" aria-labelledby="code-tab-quickstart">
-              <pre class="code-pre"><code id="code-display"></code></pre>
+              <pre class="code-pre" tabindex="0"><code id="code-display"></code></pre>
               <div id="code-foot" class="code-foot"></div>
             </div>
           </div>
@@ -501,7 +501,7 @@
                 <code id="install-cmd" class="install-cmd">pip install netcdf-rust</code>
                 <button type="button" id="copy-install-btn" class="invert-block hud-label" data-i18n="btn.copy">COPY</button>
               </div>
-              <pre class="install-extras"><code>pip install "netcdf-rust[arrow]"        # pyarrow C Data / Stream
+              <pre class="install-extras" tabindex="0" role="region" aria-label="Optional installation commands" data-i18n-aria="aria.installExtras"><code>pip install "netcdf-rust[arrow]"        # pyarrow C Data / Stream
 pip install "netcdf-rust[parquet]"      # streaming Parquet / GeoParquet
 pip install "netcdf-rust[polars]"       # polars DataFrame bridge
 pip install "netcdf-rust[duckdb]"       # DuckDB zero-copy SQL views
