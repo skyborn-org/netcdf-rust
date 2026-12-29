@@ -143,6 +143,7 @@ DOCS_BUILD_GLOBS: tuple[str, ...] = (
     "*.md",
     ".readthedocs.yaml",
     "tools/build_docs.py",
+    "tools/check_*contrast.py",
     "src/*",
     "src/**",
     "Cargo.toml",
@@ -458,6 +459,7 @@ def build_verification_plan(
     def _enable_all() -> None:
         nonlocal rust_quality, rust_test, standalone_c_abi, standalone_wasm
         nonlocal type_check, python_test, oracle_parity, regression_gate, free_threaded_test
+        nonlocal docs_build
         pure_set.update(PURE_RUST_CRATES)
         clippy_set.update(PURE_RUST_CRATES)
         rust_quality = True
@@ -469,6 +471,7 @@ def build_verification_plan(
         oracle_parity = True
         regression_gate = True
         free_threaded_test = True
+        docs_build = True
 
     def _enable_python_suite() -> None:
         nonlocal type_check, python_test, oracle_parity, regression_gate, free_threaded_test

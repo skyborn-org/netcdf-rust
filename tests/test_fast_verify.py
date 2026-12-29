@@ -180,6 +180,30 @@ def test_fuzz_only_edits_run_rust_quality_only() -> None:
     assert not plan.python_test
 
 
+@pytest.mark.parametrize(
+    ("changed_path", "expect_docs_build"),
+    [
+        ("tools/fast_verify.py", True),
+        ("pyproject.toml", True),
+        ("tools/check_contrast.py", True),
+        ("tools/check_wcag_contrast.py", True),
+        ("mkdocs.yml", True),
+        ("tools/check_ci_guardrails.py", False),
+        ("tests/test_fast_verify.py", False),
+        ("LICENSE", False),
+    ],
+)
+def test_docs_build_trigger_and_skip_paths(changed_path: str, expect_docs_build: bool) -> None:
+    plan = fast_verify.build_verification_plan(
+        [changed_path],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert plan.docs_build is expect_docs_build
+
+
 def test_full_ci_triggers_on_label_push_and_schedule() -> None:
     labeled = fast_verify.build_verification_plan(
         ["src/netcdfrust/dataset.py"],
