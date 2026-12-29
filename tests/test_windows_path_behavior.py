@@ -73,5 +73,7 @@ def test_windows_long_path_unicode_and_atomic_replace(tmp_path: pathlib.Path) ->
         os.replace(replacement, uni_file)
     finally:
         reader.close()
-    with xr.open_dataset(uni_file, engine="netcdf-rust", mask_and_scale=False, decode_times=False) as reopened:
+    with xr.open_dataset(
+        uni_file, engine="netcdf-rust", mask_and_scale=False, decode_times=False
+    ) as reopened:
         assert np.array_equal(reopened[first_var].values, ref_vals, equal_nan=True)

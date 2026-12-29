@@ -146,9 +146,7 @@ def test_io_concurrency_caps_across_single_mf_char_and_coalesced_reads(tmp_path:
             ds.createDimension("strlen", 6)
             vt = ds.createVariable("time", "i4", ("time",))
             vt[:] = np.arange(f_idx * 4, (f_idx + 1) * 4, dtype=np.int32)
-            vn = ds.createVariable(
-                "temp", "f4", ("time", "y", "x"), chunksizes=(1, 8, 8), zlib=True
-            )
+            vn = ds.createVariable("temp", "f4", ("time", "y", "x"), chunksizes=(1, 8, 8), zlib=True)
             vn[:] = num
             vc = ds.createVariable("label", "S1", ("time", "strlen"), chunksizes=(1, 6))
             vc[:] = ch
@@ -191,15 +189,11 @@ def test_io_concurrency_caps_across_single_mf_char_and_coalesced_reads(tmp_path:
     np.testing.assert_array_equal(got_single, expected_num[0])
     assert store.plan_summary()["decoupled_pipeline_runs"] >= 1
 
-    got_char = np.asarray(
-        store.read_file_slice(1, "label", [("a", [0, 2, 3]), ("s", 0, 6, 1)])
-    ).view("S1")
+    got_char = np.asarray(store.read_file_slice(1, "label", [("a", [0, 2, 3]), ("s", 0, 6, 1)])).view("S1")
     np.testing.assert_array_equal(got_char, expected_char[1][[0, 2, 3], :])
 
     got_concat = np.asarray(
-        store.read_concat_slice(
-            "temp", 0, [4, 4, 4], [("s", 0, 12, 1), ("s", 0, 16, 1), ("s", 0, 16, 1)]
-        )
+        store.read_concat_slice("temp", 0, [4, 4, 4], [("s", 0, 12, 1), ("s", 0, 16, 1), ("s", 0, 16, 1)])
     )
     np.testing.assert_array_equal(got_concat, expected_concat)
 
@@ -210,9 +204,7 @@ def test_io_concurrency_caps_across_single_mf_char_and_coalesced_reads(tmp_path:
     # Sequential flat_threads=1 with io_concurrency=1 must skip prefetch_all cleanly.
     seq_store = MfNcStore.open(paths, num_threads=1, io_concurrency=1, io_prefetch_bytes=1024)
     got_seq = np.asarray(
-        seq_store.read_concat_slice(
-            "temp", 0, [4, 4, 4], [("s", 0, 12, 1), ("s", 0, 16, 1), ("s", 0, 16, 1)]
-        )
+        seq_store.read_concat_slice("temp", 0, [4, 4, 4], [("s", 0, 12, 1), ("s", 0, 16, 1), ("s", 0, 16, 1)])
     )
     np.testing.assert_array_equal(got_seq, expected_concat)
 
@@ -231,6 +223,7 @@ def test_gil_detach_arrow_lookups_and_editors(tmp_path: pathlib.Path) -> None:
     with ThreadPoolExecutor(max_workers=4) as pool:
         futs = []
         for _ in range(4):
+
             def _arrow_export() -> int:
                 holder = handle.variable_to_arrow("temp")
                 assert holder.num_rows == 8
@@ -302,7 +295,12 @@ def test_thread_budgets_diagnostics_and_manifest_extraction(tmp_path: pathlib.Pa
     env = dict(os.environ)
     env["NETCDFRUST_NUM_THREADS"] = "3"
     out = subprocess.check_output(
-        [sys.executable, "-B", "-c", "import netcdfrust; print(netcdfrust.backend_info()['default_threads'])"],
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            "import netcdfrust; print(netcdfrust.backend_info()['default_threads'])",
+        ],
         env=env,
         text=True,
     )

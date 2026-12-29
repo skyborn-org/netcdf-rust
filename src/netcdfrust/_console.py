@@ -47,10 +47,22 @@ PALETTE: dict[str, Style] = {
 }
 
 _ANSI16_RGB: tuple[tuple[int, tuple[int, int, int]], ...] = (
-    (30, (0, 0, 0)), (31, (170, 0, 0)), (32, (0, 170, 0)), (33, (170, 85, 0)),
-    (34, (0, 0, 170)), (35, (170, 0, 170)), (36, (0, 170, 170)), (37, (170, 170, 170)),
-    (90, (85, 85, 85)), (91, (255, 85, 85)), (92, (85, 255, 85)), (93, (255, 255, 85)),
-    (94, (85, 85, 255)), (95, (255, 85, 255)), (96, (85, 255, 255)), (97, (255, 255, 255)),
+    (30, (0, 0, 0)),
+    (31, (170, 0, 0)),
+    (32, (0, 170, 0)),
+    (33, (170, 85, 0)),
+    (34, (0, 0, 170)),
+    (35, (170, 0, 170)),
+    (36, (0, 170, 170)),
+    (37, (170, 170, 170)),
+    (90, (85, 85, 85)),
+    (91, (255, 85, 85)),
+    (92, (85, 255, 85)),
+    (93, (255, 255, 85)),
+    (94, (85, 85, 255)),
+    (95, (255, 85, 255)),
+    (96, (85, 255, 255)),
+    (97, (255, 255, 255)),
 )
 _CUBE_LEVELS = (0, 95, 135, 175, 215, 255)
 
@@ -74,7 +86,9 @@ def _rgb_to_ansi256(rgb: tuple[int, int, int]) -> int:
     cube_rgb = (_CUBE_LEVELS[ri], _CUBE_LEVELS[gi], _CUBE_LEVELS[bi])
     gray_i = max(0, min(23, round(((rgb[0] + rgb[1] + rgb[2]) // 3 - 8) / 10)))
     gv = 8 + 10 * gray_i
-    return 232 + gray_i if _dist_sq(rgb, (gv, gv, gv)) < _dist_sq(rgb, cube_rgb) else 16 + 36 * ri + 6 * gi + bi
+    return (
+        232 + gray_i if _dist_sq(rgb, (gv, gv, gv)) < _dist_sq(rgb, cube_rgb) else 16 + 36 * ri + 6 * gi + bi
+    )
 
 
 def _style_sgr(style: Style | None, depth: ColorDepth) -> str:
@@ -94,7 +108,12 @@ def _style_sgr(style: Style | None, depth: ColorDepth) -> str:
 
 def char_width(ch: str) -> int:
     code = ord(ch)
-    if code < 32 or code == 0x7F or unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+    if (
+        code < 32
+        or code == 0x7F
+        or unicodedata.combining(ch)
+        or unicodedata.category(ch) in ("Mn", "Me", "Cf")
+    ):
         return 0
     return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
 
@@ -266,14 +285,27 @@ class Renderable(Protocol):
 class Console:
     """Terminal capability detector and renderer."""
 
-    def __init__(self, *, file: IO[str] | None = None, width: int | None = None, color_mode: str = "auto", plain: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        file: IO[str] | None = None,
+        width: int | None = None,
+        color_mode: str = "auto",
+        plain: bool = False,
+    ) -> None:
         self.file = sys.stdout if file is None else file
         self.plain = bool(plain)
         self.color_mode = color_mode
         self.color_depth = self._detect_color_depth()
-        self.use_unicode = (not self.plain) and ("utf" in (getattr(self.file, "encoding", None) or sys.stdout.encoding or "utf-8").lower())
+        self.use_unicode = (not self.plain) and (
+            "utf" in (getattr(self.file, "encoding", None) or sys.stdout.encoding or "utf-8").lower()
+        )
         self.box = SQUARE_BOX if self.use_unicode else ASCII_BOX
-        self.width = max(24, int(width)) if width is not None else max(24, shutil.get_terminal_size(fallback=(100, 24)).columns)
+        self.width = (
+            max(24, int(width))
+            if width is not None
+            else max(24, shutil.get_terminal_size(fallback=(100, 24)).columns)
+        )
 
     def _detect_color_depth(self) -> ColorDepth:
         if self.plain or self.color_mode == "never":
@@ -322,7 +354,9 @@ class Table:
             for i, cell in enumerate(row):
                 nat[i] = max(nat[i], max((cell_len(ln) for ln in cell.plain().splitlines()), default=0))
         gutters = self.gap * max(0, ncols - 1)
-        min_needed = sum(nat[i] if col.no_wrap else min(nat[i], col.min_width) for i, col in enumerate(self.columns))
+        min_needed = sum(
+            nat[i] if col.no_wrap else min(nat[i], col.min_width) for i, col in enumerate(self.columns)
+        )
         if min_needed + gutters > width:
             return self._render_stacked(width)
         widths = list(nat)
@@ -435,13 +469,22 @@ class Tree:
         return out
 
     def render_lines(self, console: Console, width: int) -> list[str]:
-        return [t.render(console.color_depth) for t in self.render_texts(width, use_unicode=console.use_unicode)]
+        return [
+            t.render(console.color_depth) for t in self.render_texts(width, use_unicode=console.use_unicode)
+        ]
 
 
 class Panel:
     """Boxed panel with embedded top-border title/badge and exact right-border alignment."""
 
-    def __init__(self, body: Sequence[Text | Table | Tree], *, title: str = "", badge: str | None = None, badge_style: str = "coord") -> None:
+    def __init__(
+        self,
+        body: Sequence[Text | Table | Tree],
+        *,
+        title: str = "",
+        badge: str | None = None,
+        badge_style: str = "coord",
+    ) -> None:
         self.body, self.title, self.badge, self.badge_style = body, title, badge, badge_style
 
     def render_lines(self, console: Console, width: int) -> list[str]:
@@ -452,7 +495,11 @@ class Panel:
         badge_part = f" [{self.badge}] " if self.badge else ""
         title_inline = bool(title_part) and (3 + cell_len(title_part) + 1 <= total_w)
         eff_title = title_part if title_inline else ""
-        min_b = 2 + (1 + cell_len(eff_title) if eff_title else 0) + (cell_len(badge_part) + 1 if badge_part else 0)
+        min_b = (
+            2
+            + (1 + cell_len(eff_title) if eff_title else 0)
+            + (cell_len(badge_part) + 1 if badge_part else 0)
+        )
         badge_inline = bool(badge_part) and min_b + 1 <= total_w
 
         top = Text(box.tl, "border")

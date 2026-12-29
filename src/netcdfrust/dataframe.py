@@ -135,11 +135,7 @@ def _wkt_to_projjson(crs_wkt: str) -> dict[str, Any] | None:
     name_match = re.search(r'(?:GEOGCRS|GEOGCS|PROJCRS|PROJCS)\["([^"]+)"', crs_wkt)
     crs_name = name_match.group(1) if name_match else "Unknown CRS"
     id_matches = re.findall(r'(?:ID|AUTHORITY)\["([^"]+)"\s*,\s*"?(\d+)"?\]', crs_wkt)
-    crs_id = (
-        {"authority": id_matches[-1][0], "code": int(id_matches[-1][1])}
-        if id_matches
-        else None
-    )
+    crs_id = {"authority": id_matches[-1][0], "code": int(id_matches[-1][1])} if id_matches else None
     if re.search(r"\b(?:GEOGCRS|GEOGCS)\[", crs_wkt):
         doc: dict[str, Any] = {
             "$schema": "https://proj.org/schemas/v0.7/projjson.schema.json",

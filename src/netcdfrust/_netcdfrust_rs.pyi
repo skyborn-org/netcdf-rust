@@ -243,6 +243,7 @@ class SecurityLimits:
     def max_metadata_cache_bytes(self) -> int | None: ...
 
 SecurityOption = SecurityLimits | Literal["default", "untrusted"] | None
+
 class SliceOutOfBoundsError(IndexError): ...
 class DatasetNotFoundError(KeyError): ...
 class GroupNotFoundError(KeyError): ...
@@ -951,7 +952,14 @@ class MfNcStore:
     def read_batch_chunks(
         self,
         file_idx: int,
-        requests: list[tuple[str, list[tuple[bool, int, int, int]] | None, list[int], list[tuple[list[tuple[bool, int, int, int]], list[int]]] | None]],
+        requests: list[
+            tuple[
+                str,
+                list[tuple[bool, int, int, int]] | None,
+                list[int],
+                list[tuple[list[tuple[bool, int, int, int]], list[int]]] | None,
+            ]
+        ],
         group_path: str | None = None,
         on_error: str = "raise",
         max_gap_bytes: int = 1048576,
@@ -1346,13 +1354,11 @@ def lint_cf(
     standard_name_table_xml: str | None = None,
     security: SecurityOption = None,
 ) -> CfLintReport: ...
-
 def list_archive_members(
     path: str,
     *,
     max_archive_bytes: int | None = None,
 ) -> list[dict[str, Any]]: ...
-
 def scan_catalog(
     paths: list[str],
     *,
@@ -1364,7 +1370,6 @@ def scan_catalog(
     skip_unchanged: dict[str, tuple[int, int]] | None = None,
     max_archive_bytes: int | None = None,
 ) -> dict[str, Any]: ...
-
 def concat_netcdf(
     inputs: list[str],
     output: str,
@@ -1379,7 +1384,6 @@ def concat_netcdf(
     dry_run: bool = False,
     security: SecurityOption = None,
 ) -> dict[str, Any]: ...
-
 def ensemble_mean(
     inputs: list[str],
     output: str,
@@ -1403,7 +1407,6 @@ def ensemble_mean(
     chunk_cache_slots: int | None = None,
     security: SecurityOption = None,
 ) -> dict[str, Any]: ...
-
 def ensemble_diff(
     left: str,
     right: str,
@@ -1429,7 +1432,6 @@ def ensemble_diff(
     chunk_cache_slots: int | None = None,
     security: SecurityOption = None,
 ) -> dict[str, Any]: ...
-
 def subset_netcdf(
     input: str,
     output: str,
@@ -1448,7 +1450,6 @@ def subset_netcdf(
     dry_run: bool = False,
     security: SecurityOption = None,
 ) -> dict[str, Any]: ...
-
 def convert_netcdf_kind(
     input: str,
     output: str,
@@ -1469,7 +1470,6 @@ def convert_netcdf_kind(
     dry_run: bool = False,
     security: SecurityOption = None,
 ) -> dict[str, Any]: ...
-
 def plan_two_stage_rechunk(
     shape: list[int],
     source_chunks: list[int],
@@ -1480,7 +1480,6 @@ def plan_two_stage_rechunk(
     order: list[int] | None = None,
     compression_ratio_hint: float = 1.0,
 ) -> dict[str, Any]: ...
-
 def rechunk_netcdf(
     input: str,
     output: str,
@@ -1501,7 +1500,6 @@ def rechunk_netcdf(
     compression_ratio_hint: float = 1.0,
     security: SecurityOption = None,
 ) -> dict[str, Any]: ...
-
 def transpose_netcdf(
     input: str,
     output: str,
@@ -1521,7 +1519,6 @@ def transpose_netcdf(
     dry_run: bool = False,
     security: SecurityOption = None,
 ) -> dict[str, Any]: ...
-
 def scan_file(
     path: str,
     *,
@@ -1529,7 +1526,6 @@ def scan_file(
     max_chunk_bytes: int | None = None,
     security: SecurityOption = None,
 ) -> dict[str, Any]: ...
-
 def recover_file(
     input: str,
     output: str,
@@ -1539,10 +1535,8 @@ def recover_file(
     max_chunk_bytes: int | None = None,
     security: SecurityOption = None,
 ) -> dict[str, Any]: ...
-
 def set_log_level(level: int | str) -> None: ...
 def get_log_level() -> int: ...
-
 def profile_netcdf_read(
     path: str,
     *,
@@ -1552,7 +1546,6 @@ def profile_netcdf_read(
     chunk_cache_slots: int | None = None,
     security: SecurityOption = None,
 ) -> dict[str, Any]: ...
-
 def plan_range_coalesce(
     ranges: list[tuple[int, int]],
     total_len: int,
@@ -1560,7 +1553,6 @@ def plan_range_coalesce(
     max_coalesced_bytes: int | None = None,
     max_concurrency: int = 8,
 ) -> list[tuple[int, int, list[tuple[int, int, int]]]]: ...
-
 def create_virtual_variable(
     name: str,
     sources: list[tuple[str, str, list[int]]],
@@ -1572,7 +1564,6 @@ def create_virtual_variable(
     cloud_optimized: bool = False,
     file_space_page_size: int | None = None,
 ) -> dict[str, Any]: ...
-
 def aggregate_netcdf(
     paths: list[str],
     out: str,
@@ -1584,7 +1575,6 @@ def aggregate_netcdf(
     cloud_optimized: bool = False,
     file_space_page_size: int | None = None,
 ) -> dict[str, Any]: ...
-
 def write_netcdf_dataset(
     path: str,
     dims: list[tuple[str, int]],
@@ -1601,7 +1591,6 @@ def write_netcdf_dataset(
     max_mem_bytes: int | None = None,
     atomic: bool = True,
 ) -> dict[str, Any]: ...
-
 def write_netcdf_bytes(
     dims: list[tuple[str, int]],
     vars: list[dict[str, Any]],
@@ -1892,6 +1881,7 @@ def extract_mask_file(
     config: Mapping[str, Any] | None = None,
     security: SecurityOption = None,
 ) -> dict[str, Any]: ...
+
 # --- end extract (#325) ---
 
 # --- optimize (#327) ---

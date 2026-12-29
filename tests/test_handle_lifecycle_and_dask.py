@@ -224,7 +224,9 @@ def test_concurrent_reopen_and_close_never_pins_closed_store(
         netcdfrust.clear_file_cache()
         barrier = threading.Barrier(2)
 
-        def call_reopen(target: xarray_plugin.NetcdfRustDataStore = s, b: threading.Barrier = barrier) -> None:
+        def call_reopen(
+            target: xarray_plugin.NetcdfRustDataStore = s, b: threading.Barrier = barrier
+        ) -> None:
             b.wait()
             try:
                 target._require_handle()

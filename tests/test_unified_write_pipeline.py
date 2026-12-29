@@ -109,9 +109,7 @@ def test_codec_matrix_bytes_bytesio_fill_and_paging(
     assert len(raw) % 65536 == 0
 
     buf = io.BytesIO()
-    stream_rep = ncr.to_netcdf(
-        payload, buf, encoding=enc, cloud_optimized=True, file_space_page_size=65536
-    )
+    stream_rep = ncr.to_netcdf(payload, buf, encoding=enc, cloud_optimized=True, file_space_page_size=65536)
     assert stream_rep["bytes_written"] == len(raw)
     assert buf.getvalue() == raw
 
@@ -204,11 +202,14 @@ def test_codec_matrix_cf_packing_and_quantization(
             np.testing.assert_allclose(got[valid], floats[valid], rtol=5e-3, atol=0.02)
 
 
-@pytest.mark.parametrize("qmode,attr_name,prec", [
-    ("BitGroom", "_QuantizeBitGroomNumberOfSignificantDigits", 3),
-    ("BitRound", "_QuantizeBitRoundNumberOfSignificantBits", 10),
-    ("GranularBitRound", "_QuantizeGranularBitRoundNumberOfSignificantDigits", 3),
-])
+@pytest.mark.parametrize(
+    "qmode,attr_name,prec",
+    [
+        ("BitGroom", "_QuantizeBitGroomNumberOfSignificantDigits", 3),
+        ("BitRound", "_QuantizeBitRoundNumberOfSignificantBits", 10),
+        ("GranularBitRound", "_QuantizeGranularBitRoundNumberOfSignificantDigits", 3),
+    ],
+)
 def test_all_quantize_modes_with_cf_container_and_to_bytes_parity(
     tmp_path: Path, qmode: str, attr_name: str, prec: int
 ) -> None:
@@ -538,12 +539,10 @@ def test_to_netcdf_xarray_encoding_dtypes_and_classic_append(tmp_path: Path) -> 
             np.testing.assert_array_equal(got["flag"].values, [True, False])
             np.testing.assert_array_equal(got["dt64"].values, ds_types["dt64"].values)
             assert [
-                x.decode("utf-8") if isinstance(x, (bytes, np.bytes_)) else str(x)
-                for x in got["uni"].values
+                x.decode("utf-8") if isinstance(x, (bytes, np.bytes_)) else str(x) for x in got["uni"].values
             ] == ["abc", "de"]
             assert [
-                x.decode("utf-8") if isinstance(x, (bytes, np.bytes_)) else str(x)
-                for x in got["obj"].values
+                x.decode("utf-8") if isinstance(x, (bytes, np.bytes_)) else str(x) for x in got["obj"].values
             ] == ["hello", "world"]
             assert [bytes(x) for x in got["fixed_b"].values] == [b"abc", b"de"]
 

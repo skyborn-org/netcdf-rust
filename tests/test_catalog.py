@@ -238,7 +238,17 @@ def test_catalog_build_update_query_mfdataset_and_cli(tmp_path: Path) -> None:
     # CLI subcommands with --json.
     cli_db = tmp_path / "cli_catalog.sqlite"
     b = subprocess.run(
-        [sys.executable, "-B", "-m", "netcdfrust.cli", "catalog", "build", str(cli_db), str(data_dir), "--json"],
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "netcdfrust.cli",
+            "catalog",
+            "build",
+            str(cli_db),
+            str(data_dir),
+            "--json",
+        ],
         check=True,
         capture_output=True,
         text=True,

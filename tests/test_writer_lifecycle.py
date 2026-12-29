@@ -89,6 +89,7 @@ def test_atomic_flag_classic_and_nc4(tmp_path: Path) -> None:
 def test_compute_false_returns_dask_delayed(tmp_path: Path) -> None:
     pytest.importorskip("dask")
     from dask.delayed import Delayed
+
     da = pytest.importorskip("dask.array")
 
     data = da.from_array(np.arange(20, dtype=np.float32).reshape(4, 5), chunks=(2, 5))

@@ -228,7 +228,9 @@ def test_dump_group_suppresses_root_data_and_json_cli_errors(
 
     ncdump_bin = shutil.which("ncdump")
     if ncdump_bin is not None:
-        ref = subprocess.run([ncdump_bin, "-g", "grp", str(p)], capture_output=True, text=True, check=True).stdout
+        ref = subprocess.run(
+            [ncdump_bin, "-g", "grp", str(p)], capture_output=True, text=True, check=True
+        ).stdout
         assert ("temp =" in ref) == ("temp =" in dumped)
         assert ("x = 42" in ref) == ("x = 42" in dumped)
 

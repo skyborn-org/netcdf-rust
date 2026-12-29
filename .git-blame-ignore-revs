@@ -1,0 +1,2 @@
+# Bulk formatting-only revisions to ignore in `git blame`.
+# Record final squash-merge commit SHAs from `main` after landing (never unmerged branch SHAs).

@@ -279,9 +279,7 @@ def _manifest_entry_to_v3_array(
 ) -> dict[str, Any]:
     dtype_tag = str(m["dtype"])
     if dtype_tag not in _ZARR_V3_DTYPES:
-        raise ValueError(
-            f"Unsupported dtype {dtype_tag!r} for Zarr v3 manifest on variable {var_name!r}"
-        )
+        raise ValueError(f"Unsupported dtype {dtype_tag!r} for Zarr v3 manifest on variable {var_name!r}")
     shape = [int(d) for d in m["dataset_shape"]]
     chunk_shape = [int(c) for c in m["chunk_shape"]]
     if not shape:
@@ -294,9 +292,7 @@ def _manifest_entry_to_v3_array(
     lengths = m["lengths"]
     filter_masks_raw = m.get("filter_masks")
     filter_masks: list[int] = (
-        [int(x) for x in filter_masks_raw]
-        if filter_masks_raw is not None
-        else [0] * int(m["chunk_count"])
+        [int(x) for x in filter_masks_raw] if filter_masks_raw is not None else [0] * int(m["chunk_count"])
     )
     for i in range(int(m["chunk_count"])):
         key = tuple(int(c) for c in coords[i])
@@ -440,18 +436,12 @@ def build_zarr_v3_manifest_spec(
         else:
             local_path = str(raw_src)
             per_var = local_manifests.get(local_path, {})
-            src_group_attrs, v_attrs = (
-                _read_all_metadata_attrs(local_path) if include_attrs else ({}, {})
-            )
+            src_group_attrs, v_attrs = _read_all_metadata_attrs(local_path) if include_attrs else ({}, {})
 
         target_group_key = prefix.rstrip("/")
         if include_attrs and src_group_attrs:
             for gname, gdict in src_group_attrs.items():
-                full_g = (
-                    f"{prefix}{gname}".strip("/")
-                    if gname
-                    else target_group_key
-                )
+                full_g = f"{prefix}{gname}".strip("/") if gname else target_group_key
                 if gdict:
                     group_attrs[full_g] = gdict
         source_records.append(
@@ -575,8 +565,7 @@ class NetcdfRustVirtualiZarrParser:
                         }
                 else:
                     elem_size = int(
-                        arr.get("element_size")
-                        or _DTYPE_ITEMSIZE.get(str(arr.get("dtype_tag", "")), 1)
+                        arr.get("element_size") or _DTYPE_ITEMSIZE.get(str(arr.get("dtype_tag", "")), 1)
                     )
                     for coord_key, span in arr["entries"].items():
                         str_key = ".".join(str(c) for c in coord_key) if coord_key else "0"
@@ -616,9 +605,7 @@ class NetcdfRustVirtualiZarrParser:
                     except Exception:
                         vz_fill = vz_fill.encode("latin-1", errors="replace")[:1] or b"\x00"
                 raw_chunk_shape = arr.get("chunk_shape") or shape_list
-                vz_chunk_shape = (
-                    tuple(max(1, int(c)) for c in raw_chunk_shape) if shape_list else ()
-                )
+                vz_chunk_shape = tuple(max(1, int(c)) for c in raw_chunk_shape) if shape_list else ()
                 meta = create_v3_array_metadata(
                     shape=tuple(shape_list),
                     data_type=np.dtype(arr["data_type"]),
@@ -707,7 +694,9 @@ def _filters_from_zarr_v3_codecs(
         if name == "bytes":
             continue
         if name == "numcodecs.shuffle":
-            out.append({"id": 2, "name": "shuffle", "client_data": [int(cfg.get("elementsize", element_size))]})
+            out.append(
+                {"id": 2, "name": "shuffle", "client_data": [int(cfg.get("elementsize", element_size))]}
+            )
         elif name == "numcodecs.zlib":
             out.append({"id": 1, "name": "deflate", "client_data": [int(cfg.get("level", 6))]})
         elif name == "gzip":
@@ -776,9 +765,7 @@ def _decode_hdf5_lz4(data: bytes) -> bytes:
     orig_size = int.from_bytes(data[:8], "big")
     max_expansion = max(len(data) * 256, 64 * 1024)
     if orig_size > max_expansion:
-        raise ValueError(
-            f"HDF5 LZ4 declared output size {orig_size} exceeds safe bound {max_expansion}"
-        )
+        raise ValueError(f"HDF5 LZ4 declared output size {orig_size} exceeds safe bound {max_expansion}")
     out = bytearray()
     pos = 8
     lz4_codec: Any = None
@@ -805,9 +792,7 @@ def _decode_hdf5_lz4(data: bytes) -> bytes:
                 lz4_codec = numcodecs.LZ4()
             decoded = bytes(lz4_codec.decode(orig_block_size.to_bytes(4, "little") + block))
             if len(decoded) != orig_block_size:
-                raise ValueError(
-                    f"HDF5 LZ4 block decoded {len(decoded)} bytes, expected {orig_block_size}"
-                )
+                raise ValueError(f"HDF5 LZ4 block decoded {len(decoded)} bytes, expected {orig_block_size}")
             out.extend(decoded)
     if len(out) != orig_size:
         raise ValueError(f"HDF5 LZ4 decoded {len(out)} bytes, header declares {orig_size}")
@@ -950,9 +935,9 @@ def _build_zarr_v3_metadata_map(
             rel_g = gpath
         attrs = dict(group_attrs_map.get(rel_g, {}))
         key = f"{gpath}/zarr.json" if gpath else "zarr.json"
-        meta_files[key] = json.dumps(
-            {"zarr_format": 3, "node_type": "group", "attributes": attrs}
-        ).encode("utf-8")
+        meta_files[key] = json.dumps({"zarr_format": 3, "node_type": "group", "attributes": attrs}).encode(
+            "utf-8"
+        )
 
     for var_name, arr in spec["arrays"].items():
         full_var = f"{prefix}{var_name.lstrip('/')}"
@@ -989,9 +974,7 @@ def _build_zarr_v3_metadata_map(
         if inline_data is not None:
             if 0 in shape:
                 continue
-            chunk_key = (
-                f"{full_var}/c" if not shape else f"{full_var}/c/{'/'.join('0' for _ in shape)}"
-            )
+            chunk_key = f"{full_var}/c" if not shape else f"{full_var}/c/{'/'.join('0' for _ in shape)}"
             chunk_table[chunk_key] = {
                 "inline_data": bytes(inline_data),
                 "expected_bytes": expected_chunk_bytes,
@@ -1062,9 +1045,7 @@ class _SyncRangeReader:
         src = self._source
         if isinstance(src, str) and is_remote_url(src):
             cfg = self._config or RemoteRangeConfig()
-            backend, store_obj, obj_path = _resolve_remote_url_backend(
-                src, cfg, self._storage_options
-            )
+            backend, store_obj, obj_path = _resolve_remote_url_backend(src, cfg, self._storage_options)
             self._backend = backend
             if backend == "urllib":
                 self._urllib_src = store_obj
@@ -1228,9 +1209,7 @@ def _build_zarr_store_class() -> type[Any]:
             out: dict[str, list[dict[str, Any]]] = {}
             for name in names:
                 arr = self._spec["arrays"][name]
-                out[name] = [
-                    {"coords": coord, **span} for coord, span in arr["entries"].items()
-                ]
+                out[name] = [{"coords": coord, **span} for coord, span in arr["entries"].items()]
             return out
 
         def __eq__(self, other: object) -> bool:

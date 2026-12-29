@@ -80,7 +80,11 @@ def _array_digest(arr: Any) -> dict[str, Any]:
     if np_arr.ndim == 0:
         le_arr = np_arr.astype(np_arr.dtype.newbyteorder("<"), copy=False)
         hasher.update(le_arr.tobytes())
-    elif np_arr.flags.c_contiguous and np_arr.dtype.byteorder in ("<", "|", "=" if sys.byteorder == "little" else ""):
+    elif np_arr.flags.c_contiguous and np_arr.dtype.byteorder in (
+        "<",
+        "|",
+        "=" if sys.byteorder == "little" else "",
+    ):
         hasher.update(memoryview(np_arr).cast("B"))
     else:
         for idx in range(np_arr.shape[0]):
@@ -114,9 +118,7 @@ def _create_smoke_fixtures(root: Path, count: int = 4) -> tuple[list[str], str]:
     t_len, z_len, y_len, x_len = 8, 4, 16, 16
     paths: list[str] = []
     for idx in range(count):
-        arr = rng.normal(loc=270.0 + idx, scale=10.0, size=(t_len, z_len, y_len, x_len)).astype(
-            np.float32
-        )
+        arr = rng.normal(loc=270.0 + idx, scale=10.0, size=(t_len, z_len, y_len, x_len)).astype(np.float32)
         arr[idx % t_len, 1, 2, 3] = np.nan
         ds = xr.Dataset(
             {
@@ -356,9 +358,7 @@ def _prepare_write_dataset(
         pref = da.encoding.get("preferred_chunks")
         raw_chunks: tuple[int, ...] | None = None
         if isinstance(pref, dict) and pref:
-            raw_chunks = tuple(
-                min(int(pref[d]), int(da.sizes[d])) for d in da.dims if d in pref
-            )
+            raw_chunks = tuple(min(int(pref[d]), int(da.sizes[d])) for d in da.dims if d in pref)
         sub_ds = xr.Dataset({var: da.load()})
 
     for vname in list(sub_ds.variables):
@@ -691,9 +691,7 @@ def _run_suite(args: argparse.Namespace) -> dict[str, Any]:
                 for _ in range(args.repeats)
             ]
         single_ref = single_raw["nr_parallel"][0]["digest"]
-        single_results = {
-            mode: _aggregate_read_runs(runs, single_ref) for mode, runs in single_raw.items()
-        }
+        single_results = {mode: _aggregate_read_runs(runs, single_ref) for mode, runs in single_raw.items()}
 
         # 2. Multi-file read-to-RAM scaling
         mf_modes = ["nr_hdd", "nr_parallel"]
@@ -723,8 +721,7 @@ def _run_suite(args: argparse.Namespace) -> dict[str, Any]:
                 {
                     "count": count,
                     "modes": {
-                        mode: _aggregate_read_runs(runs, ref_digest)
-                        for mode, runs in mode_runs.items()
+                        mode: _aggregate_read_runs(runs, ref_digest) for mode, runs in mode_runs.items()
                     },
                 }
             )

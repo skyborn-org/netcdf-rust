@@ -227,9 +227,7 @@ def test_ci_plan_writes_expected_github_outputs(
     assert raw["regression_gate"] == "true"
     assert raw["free_threaded_test"] == "true"
     assert json.loads(raw["rust_os_matrix"]) == ["ubuntu-24.04"]
-    assert json.loads(raw["python_matrix"]) == [
-        {"os": "ubuntu-24.04", "python-version": "3.12"}
-    ]
+    assert json.loads(raw["python_matrix"]) == [{"os": "ubuntu-24.04", "python-version": "3.12"}]
 
 
 def test_hygiene_and_rust_quality_commands_match_ci() -> None:
@@ -241,21 +239,13 @@ def test_hygiene_and_rust_quality_commands_match_ci() -> None:
             require_actionlint=True,
         )
     ]
-    assert any(
-        "ruff check --no-cache src tests tools benchmarks" in cmd for cmd in hygiene_cmds
-    )
-    assert any(
-        "--python-version 3.10" in cmd and "src/netcdfrust src/netcdfx" in cmd
-        for cmd in hygiene_cmds
-    )
-    assert any(
-        "--python-version 3.12" in cmd and "src/netcdfrust src/netcdfx" in cmd
-        for cmd in hygiene_cmds
-    )
+    assert any("ruff check --no-cache src tests tools benchmarks" in cmd for cmd in hygiene_cmds)
+    assert any("ruff format --check --no-cache src tests tools benchmarks" in cmd for cmd in hygiene_cmds)
+    assert any("--python-version 3.10" in cmd and "src/netcdfrust src/netcdfx" in cmd for cmd in hygiene_cmds)
+    assert any("--python-version 3.12" in cmd and "src/netcdfrust src/netcdfx" in cmd for cmd in hygiene_cmds)
     assert any(cmd == "actionlint" for cmd in hygiene_cmds)
     assert any(
-        "tools/check_ci_guardrails.py" in cmd
-        and "--cpd --cpd-threshold 0.2 --jscpd" in cmd
+        "tools/check_ci_guardrails.py" in cmd and "--cpd --cpd-threshold 0.2 --jscpd" in cmd
         for cmd in hygiene_cmds
     )
 
@@ -265,4 +255,3 @@ def test_hygiene_and_rust_quality_commands_match_ci() -> None:
     assert any("cd rust/netcdf-wasm && cargo fmt --all -- --check" in cmd for cmd in rust_cmds)
     assert any("--target wasm32-unknown-unknown" in cmd for cmd in rust_cmds)
     assert any("--manifest-path fuzz/Cargo.toml --bins" in cmd for cmd in rust_cmds)
-

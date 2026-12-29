@@ -170,8 +170,7 @@ def _render_html_table(
         body_rows.append(f"<tr>{cells}</tr>")
     if total > len(rows):
         body_rows.append(
-            f"<tr><td colspan='{len(cols)}' class='ncr-muted'>"
-            f"... ({total - len(rows)} more)</td></tr>"
+            f"<tr><td colspan='{len(cols)}' class='ncr-muted'>... ({total - len(rows)} more)</td></tr>"
         )
     return (
         f"<details class='ncr-section'{open_attr}><summary>{esc(heading)}</summary>"
@@ -210,9 +209,7 @@ def render_schema_text(
     """Render a multi-line plain-text schema summary for a NetCDF dataset or group."""
     sub = f" {subtitle!r}" if subtitle else ""
     badge_str = f" [{' | '.join(badges)}]" if badges else ""
-    lines = [
-        f"<{title}{sub}{badge_str} (dims={len(dims)}, vars={len(variables)}, groups={len(groups)})>"
-    ]
+    lines = [f"<{title}{sub}{badge_str} (dims={len(dims)}, vars={len(variables)}, groups={len(groups)})>"]
     if dims:
         shown = [
             f"{name}={size} (unlimited)" if is_unlim else f"{name}={size}"
@@ -292,9 +289,7 @@ def render_schema_html(
         )
     if groups:
         grp_rows = [(g,) for g in groups[:max_items]]
-        sections.append(
-            _render_html_table(f"Groups ({len(groups)})", ("group",), grp_rows, len(groups))
-        )
+        sections.append(_render_html_table(f"Groups ({len(groups)})", ("group",), grp_rows, len(groups)))
     attr_items = list(attrs.items()) if attrs else []
     if attr_items:
         attr_rows = [(ak, format_attr_value(av)) for ak, av in attr_items[:max_items]]
@@ -390,9 +385,7 @@ def render_h5_group_text(
 ) -> str:
     """Render a multi-line plain-text summary for an HDF5 file or group."""
     badge_str = f" [{' | '.join(badges)}]" if badges else ""
-    lines = [
-        f"<{title} {subtitle!r}{badge_str} (datasets={len(datasets)}, groups={len(groups)})>"
-    ]
+    lines = [f"<{title} {subtitle!r}{badge_str} (datasets={len(datasets)}, groups={len(groups)})>"]
     if datasets:
         lines.append("  Datasets:")
         for dname, dshape, ddtype in datasets[:max_items]:

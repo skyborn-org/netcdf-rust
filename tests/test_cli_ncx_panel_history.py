@@ -78,10 +78,7 @@ def _create_rich_nc4(path: Path) -> None:
 
 
 def test_ncx_entrypoint_and_lazy_import() -> None:
-    scripts = {
-        ep.name: ep.value
-        for ep in importlib.metadata.entry_points(group="console_scripts")
-    }
+    scripts = {ep.name: ep.value for ep in importlib.metadata.entry_points(group="console_scripts")}
     assert scripts.get("ncx") == "netcdfrust.cli:main"
     assert scripts.get("netcdf-rust") == "netcdfrust.cli:main"
     assert scripts.get("netcdfx") == "netcdfrust.cli:main"
@@ -109,9 +106,7 @@ def test_ncx_entrypoint_and_lazy_import() -> None:
     assert lazy_probe.returncode == 0
 
 
-def test_ncx_shortcut_dispatch_and_cdl_isolation(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_ncx_shortcut_dispatch_and_cdl_isolation(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     nc_file = tmp_path / "dispatch_sample.nc"
     _create_rich_nc4(nc_file)
 
@@ -324,9 +319,7 @@ def test_cli_transforms_default_history_and_opt_out(tmp_path: Path) -> None:
         assert _UTC_HIST_RE.match(str(ds.attrs["history"]).splitlines()[0])
 
 
-def test_library_writes_default_and_history_opt_in(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_library_writes_default_and_history_opt_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ds = xr.Dataset({"v": (("x",), np.array([1.0, 2.0], dtype=np.float32))})
 
     # Default library writes must remain non-invasive.
@@ -340,7 +333,9 @@ def test_library_writes_default_and_history_opt_in(
     opt_nc = tmp_path / "lib_opt.nc"
     netcdfrust.to_netcdf(ds, opt_nc, format="NETCDF4", append_history=True)
     with netcdfrust.open(opt_nc) as h:
-        assert re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z: netcdfrust\.to_netcdf$", str(h.attrs["history"]))
+        assert re.match(
+            r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z: netcdfrust\.to_netcdf$", str(h.attrs["history"])
+        )
 
     custom_nc = tmp_path / "lib_custom.nc"
     netcdfrust.to_netcdf(ds, custom_nc, format="NETCDF4", append_history="custom pipeline v1")
@@ -405,7 +400,9 @@ def test_console_text_wrap_hanging_indent_and_cjk_header_width() -> None:
     for line in rendered:
         assert cell_len(line.plain()) <= 24
     # Continuation lines indent by 4 + cell_len("变量名称") = 12 cells (not 4 + len = 8).
-    wrapped_desc_lines = [ln.plain() for ln in rendered if "surface_" in ln.plain() or ln.plain().startswith(" " * 12)]
+    wrapped_desc_lines = [
+        ln.plain() for ln in rendered if "surface_" in ln.plain() or ln.plain().startswith(" " * 12)
+    ]
     assert len(wrapped_desc_lines) >= 2
     assert wrapped_desc_lines[1].startswith(" " * 12)
 

@@ -216,9 +216,7 @@ def _all_files_var_equal(
     equal_nan = ref_vals.dtype.kind == "f"
     for fidx in range(1, num_files):
         cur_vals = _read_store_full_var(store, fidx, rel_group, vname, shape)
-        if cur_vals.dtype != ref_vals.dtype or not np.array_equal(
-            cur_vals, ref_vals, equal_nan=equal_nan
-        ):
+        if cur_vals.dtype != ref_vals.dtype or not np.array_equal(cur_vals, ref_vals, equal_nan=equal_nan):
             return False
     return True
 
@@ -385,9 +383,7 @@ def combine_via_xarray_fallback(
         combined_obj = xr.combine_by_coords(datasets, **combine_kwargs)
     else:
         nested_ds = (
-            _fill_nested_tree(nested_index_tree, datasets)
-            if nested_index_tree is not None
-            else datasets
+            _fill_nested_tree(nested_index_tree, datasets) if nested_index_tree is not None else datasets
         )
         eff_concat_dim: Any = concat_dim
         if nested_index_tree is None and (isinstance(concat_dim, str) or concat_dim is None):

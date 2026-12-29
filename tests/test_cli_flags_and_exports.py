@@ -70,29 +70,46 @@ def test_max_mem_iec_and_integer_bytes_across_subcommands(
 
     # optimize (both IEC string and integer bytes)
     out_opt = tmp_path / "optimized.nc"
-    assert cli_main(["optimize", str(f1), "-o", str(out_opt), "--max-mem", "64MiB", "--no-latency", "--json"]) == 0
+    assert (
+        cli_main(["optimize", str(f1), "-o", str(out_opt), "--max-mem", "64MiB", "--no-latency", "--json"])
+        == 0
+    )
     assert json.loads(capsys.readouterr().out)["input_path"] == str(f1)
     assert out_opt.is_file()
 
     out_opt_int = tmp_path / "optimized_int.nc"
-    assert cli_main(["optimize", str(f1), "-o", str(out_opt_int), "--max-mem", "67108864", "--no-latency", "--json"]) == 0
+    assert (
+        cli_main(
+            ["optimize", str(f1), "-o", str(out_opt_int), "--max-mem", "67108864", "--no-latency", "--json"]
+        )
+        == 0
+    )
     capsys.readouterr()
 
     # extract points (IEC --max-mem and preserved single-variable -v/--var)
-    assert cli_main(
-        ["extract", "points", str(f1), "-v", "t2m", "--point", "0.0,90.0", "--max-mem", "64MiB", "--json"]
-    ) == 0
+    assert (
+        cli_main(
+            ["extract", "points", str(f1), "-v", "t2m", "--point", "0.0,90.0", "--max-mem", "64MiB", "--json"]
+        )
+        == 0
+    )
     ext_payload = json.loads(capsys.readouterr().out)
     assert ext_payload["kind"] == "points"
     assert len(ext_payload["columns"]["value"]) == 2
 
     # ensemble-mean & ensemble-diff
     out_mean = tmp_path / "mean.nc"
-    assert cli_main(["ensemble-mean", str(f1), str(f2), "-o", str(out_mean), "--max-mem", "64MiB", "--json"]) == 0
+    assert (
+        cli_main(["ensemble-mean", str(f1), str(f2), "-o", str(out_mean), "--max-mem", "64MiB", "--json"])
+        == 0
+    )
     capsys.readouterr()
 
     out_diff = tmp_path / "diff.nc"
-    assert cli_main(["ensemble-diff", str(f2), str(f1), "-o", str(out_diff), "--max-mem", "64MiB", "--json"]) == 0
+    assert (
+        cli_main(["ensemble-diff", str(f2), str(f1), "-o", str(out_diff), "--max-mem", "64MiB", "--json"])
+        == 0
+    )
     capsys.readouterr()
 
     # export-parquet (if pyarrow is available)
@@ -148,9 +165,7 @@ def test_diff_and_catalog_jobs_and_deprecated_threads_alias(
     assert "--threads" in captured.err and "--jobs" in captured.err
 
 
-def test_catalog_query_vars_and_var_alias_parity(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_catalog_query_vars_and_var_alias_parity(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     f1 = _make_grid_nc4(tmp_path / "q1.nc")
     db = tmp_path / "query.sqlite"
     assert cli_main(["catalog", "build", str(db), str(f1)]) == 0

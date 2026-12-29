@@ -65,8 +65,7 @@ def _create_fixtures(root: Path, *, mf_count: int = 8) -> tuple[Path, list[Path]
         attrs={"title": "synthetic benchmark fixture"},
     )
     enc = {
-        v: {"zlib": True, "complevel": 3, "shuffle": True, "chunksizes": (2, 4, 32, 32)}
-        for v in ("ta", "zg")
+        v: {"zlib": True, "complevel": 3, "shuffle": True, "chunksizes": (2, 4, 32, 32)} for v in ("ta", "zg")
     }
     ds.to_netcdf(single, format="NETCDF4", engine="netcdf4", encoding=enc)
 
@@ -207,10 +206,7 @@ def render_svg(report: dict[str, Any]) -> str:
 
     y = top_pad + 18
     for scen in scenarios:
-        vals = [
-            report["results"][eng].get(scen, {}).get("median_ms", -1.0)
-            for eng in engines
-        ]
+        vals = [report["results"][eng].get(scen, {}).get("median_ms", -1.0) for eng in engines]
         pos_vals = [v for v in vals if v > 0]
         vmax = max(pos_vals) if pos_vals else 1.0
         lines.append(
@@ -221,7 +217,9 @@ def render_svg(report: dict[str, Any]) -> str:
             col = colors.get(eng, "#334155")
             if val > 0:
                 bw = max(4.0, (val / vmax) * chart_w)
-                lines.append(f'<rect x="{left_pad}" y="{y}" width="{bw:.1f}" height="18" rx="3" fill="{col}"/>')
+                lines.append(
+                    f'<rect x="{left_pad}" y="{y}" width="{bw:.1f}" height="18" rx="3" fill="{col}"/>'
+                )
                 lines.append(
                     f'<text x="{left_pad + bw + 8:.1f}" y="{y + 13}" font-size="11.5" fill="#334155">{val:.2f} ms</text>'
                 )
@@ -263,9 +261,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     engines = (
-        [e.strip() for e in args.engines.split(",") if e.strip()]
-        if args.engines
-        else _available_engines()
+        [e.strip() for e in args.engines.split(",") if e.strip()] if args.engines else _available_engines()
     )
     cpu_count = os.cpu_count() or 1
     env_summary = (

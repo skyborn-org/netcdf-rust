@@ -18,7 +18,9 @@ FIXTURE_NC3 = pathlib.Path(__file__).resolve().parent.parent / "testdata" / "cla
 def _pick_numeric_var(handle) -> tuple[str, tuple[int, ...]]:
     _dims, vars_meta, _attrs, _children = handle.group_metadata(None)
     for name, _vdims, shape, dtype_str, _vattrs, _chunks in vars_meta:
-        if dtype_str in {"i1", "u1", "i2", "u2", "i4", "u4", "i8", "u8", "f4", "f8"} and all(s > 0 for s in shape):
+        if dtype_str in {"i1", "u1", "i2", "u2", "i4", "u4", "i8", "u8", "f4", "f8"} and all(
+            s > 0 for s in shape
+        ):
             return name, tuple(int(s) for s in shape)
     raise AssertionError("fixture contains no non-empty numeric variable")
 
@@ -101,7 +103,9 @@ def test_concurrent_xarray_and_mf_store_reads() -> None:
     var_name = None
     shape: tuple[int, ...] = ()
     for name, _vdims, vshape, dtype_str, _vattrs, _chunks in vars_meta:
-        if dtype_str in {"i1", "u1", "i2", "u2", "i4", "u4", "i8", "u8", "f4", "f8"} and all(s > 0 for s in vshape):
+        if dtype_str in {"i1", "u1", "i2", "u2", "i4", "u4", "i8", "u8", "f4", "f8"} and all(
+            s > 0 for s in vshape
+        ):
             var_name = name
             shape = tuple(int(s) for s in vshape)
             break

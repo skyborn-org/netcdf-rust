@@ -218,9 +218,7 @@ def test_catalog_stac_multifile_collection_and_items(tmp_path: Path) -> None:
         assert col["type"] == "Collection"
         assert col["id"] == "cesm2-hist"
         assert col["extent"]["spatial"]["bbox"] == [[-180.0, -30.0, 90.0, 45.0]]
-        assert col["extent"]["temporal"]["interval"] == [
-            ["2000-01-01T00:00:00Z", "2000-01-31T00:00:00Z"]
-        ]
+        assert col["extent"]["temporal"]["interval"] == [["2000-01-01T00:00:00Z", "2000-01-31T00:00:00Z"]]
         assert col["summaries"]["netcdf:file_count"] == 2
         assert col["summaries"]["netcdf:format"] == ["CLASSIC"]
         assert "air_temperature" in col["summaries"]["cf:standard_names"]

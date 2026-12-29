@@ -410,7 +410,9 @@ def _compare_datasets(
     return rows
 
 
-def _to_handle_selections(sel: tuple[int | slice, ...], shape: tuple[int, ...]) -> list[tuple[bool, int, int, int]]:
+def _to_handle_selections(
+    sel: tuple[int | slice, ...], shape: tuple[int, ...]
+) -> list[tuple[bool, int, int, int]]:
     out: list[tuple[bool, int, int, int]] = []
     for item, dim_len in zip(sel, shape, strict=True):
         if isinstance(item, slice):
@@ -587,10 +589,16 @@ def _build_synthetic_multichunk_nc4(path: pathlib.Path) -> dict[str, Any]:
             "fletcher32": True,
             "chunksizes": chunks,
         }
-        v_f32 = nc.createVariable("f32_chk", "f4", ("time", "y", "x"), fill_value=np.float32(-9999.0), **kwargs)
-        v_f64 = nc.createVariable("f64_chk", "f8", ("time", "y", "x"), fill_value=np.float64(-1.0e20), **kwargs)
+        v_f32 = nc.createVariable(
+            "f32_chk", "f4", ("time", "y", "x"), fill_value=np.float32(-9999.0), **kwargs
+        )
+        v_f64 = nc.createVariable(
+            "f64_chk", "f8", ("time", "y", "x"), fill_value=np.float64(-1.0e20), **kwargs
+        )
         v_i16 = nc.createVariable("i16_chk", "i2", ("time", "y", "x"), fill_value=np.int16(-32767), **kwargs)
-        v_i32 = nc.createVariable("i32_chk", "i4", ("time", "y", "x"), fill_value=np.int32(-999_999), **kwargs)
+        v_i32 = nc.createVariable(
+            "i32_chk", "i4", ("time", "y", "x"), fill_value=np.int32(-999_999), **kwargs
+        )
         v_packed = nc.createVariable(
             "i16_packed", "i2", ("time", "y", "x"), fill_value=np.int16(-32767), **kwargs
         )
@@ -697,10 +705,24 @@ def _synthetic_multichunk_parity_rows(workdir: pathlib.Path) -> list[dict[str, A
     )
     for grp, fvs in (("obs/surface", meta["surf_fill_values"]), ("obs/upper_air", {})):
         rows.extend(
-            _compare_datasets(path, "read:multichunk_nc4", group=grp, mask_and_scale=True, decode_times=True, fill_values=fvs)
+            _compare_datasets(
+                path,
+                "read:multichunk_nc4",
+                group=grp,
+                mask_and_scale=True,
+                decode_times=True,
+                fill_values=fvs,
+            )
         )
         rows.extend(
-            _compare_datasets(path, "read:multichunk_nc4", group=grp, mask_and_scale=False, decode_times=False, fill_values=fvs)
+            _compare_datasets(
+                path,
+                "read:multichunk_nc4",
+                group=grp,
+                mask_and_scale=False,
+                decode_times=False,
+                fill_values=fvs,
+            )
         )
 
     direct_specs: list[tuple[str | None, str, Any, list[tuple[int | slice, ...]]]] = [
@@ -802,9 +824,7 @@ def _writer_dual_readback_rows(writer_dir: pathlib.Path) -> list[dict[str, Any]]
                 got_raw = np.asarray(handle.read_variable(name, group_path))
                 fv = spec.get("fill_value")
                 raw_def = spec.get("defined_slice")
-                def_sel = (
-                    tuple(slice(int(a), int(b)) for a, b in raw_def) if raw_def is not None else None
-                )
+                def_sel = tuple(slice(int(a), int(b)) for a, b in raw_def) if raw_def is not None else None
 
                 _record_row(
                     rows,
@@ -968,9 +988,7 @@ def check_report(
             worst_max_abs = math.inf
             continue
         if not row.get("dtype_match", True):
-            failures.append(
-                f"{tag}: dtype mismatch got={row.get('dtype_got')} ref={row.get('dtype_ref')}"
-            )
+            failures.append(f"{tag}: dtype mismatch got={row.get('dtype_got')} ref={row.get('dtype_ref')}")
             row_failed = True
         if not row.get("nan_mask_match", True):
             nan_mask_mismatches += 1
@@ -992,9 +1010,7 @@ def check_report(
             row_failed = True
         if "sha256_match" in row and not row.get("sha256_match", False):
             sha256_mismatches += 1
-            failures.append(
-                f"{tag}: sha256 mismatch got={row.get('sha256_got')} ref={row.get('sha256_ref')}"
-            )
+            failures.append(f"{tag}: sha256 mismatch got={row.get('sha256_got')} ref={row.get('sha256_ref')}")
             row_failed = True
         detail = row.get("first_mismatch")
         if row_failed and detail:

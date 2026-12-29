@@ -122,7 +122,7 @@ def test_mfdataset_parallel_scan_sorting_and_virtual_array(tmp_path: pathlib.Pat
             lon = nc.createVariable("lon", "f4", ("lon",))
             lon[:] = np.array([0.0, 1.0, 2.0, 3.0], dtype=np.float32)
             v = nc.createVariable("t2m", "f4", ("time", "lat", "lon"), chunksizes=(1, 3, 4))
-            v[:] = (np.arange(2 * 3 * 4, dtype=np.float32).reshape(2, 3, 4) + offset)
+            v[:] = np.arange(2 * 3 * 4, dtype=np.float32).reshape(2, 3, 4) + offset
             extra = nc.createVariable("drop_var", "f4", ("time",))
             extra[:] = np.array([1.0, 2.0], dtype=np.float32)
 

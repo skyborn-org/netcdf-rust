@@ -129,10 +129,7 @@ def test_netcdfx_attribute_submodule_missing_and_reload() -> None:
 
 
 def test_netcdfx_xarray_engine_and_entrypoint(tmp_path: pathlib.Path) -> None:
-    eps = {
-        ep.name: ep.value
-        for ep in importlib.metadata.entry_points(group="xarray.backends")
-    }
+    eps = {ep.name: ep.value for ep in importlib.metadata.entry_points(group="xarray.backends")}
     assert eps.get("netcdfx") == "netcdfrust.xarray_plugin:NetcdfRustBackendEntrypoint"
 
     target = tmp_path / "sample.nc"
@@ -146,10 +143,7 @@ def test_netcdfx_xarray_engine_and_entrypoint(tmp_path: pathlib.Path) -> None:
 
 
 def test_netcdfx_cli_entrypoint_and_script() -> None:
-    scripts = {
-        ep.name: ep.value
-        for ep in importlib.metadata.entry_points(group="console_scripts")
-    }
+    scripts = {ep.name: ep.value for ep in importlib.metadata.entry_points(group="console_scripts")}
     assert scripts.get("netcdfx") == "netcdfrust.cli:main"
 
     exe = shutil.which("netcdfx")
@@ -173,11 +167,7 @@ def test_installed_package_and_optional_wheel_layout() -> None:
     if "netcdfx/__init__.py" in files:
         assert "netcdfrust/__init__.py" in files
         assert "netcdfx/py.typed" in files
-        ext_files = [
-            f
-            for f in files
-            if "_netcdfrust_rs" in f and f.endswith((".so", ".pyd", ".dylib"))
-        ]
+        ext_files = [f for f in files if "_netcdfrust_rs" in f and f.endswith((".so", ".pyd", ".dylib"))]
         assert len(ext_files) == 1, f"expected single compiled extension, got {ext_files}"
 
     wheel_env = os.environ.get("NETCDFX_WHEEL_PATH")
@@ -190,9 +180,5 @@ def test_installed_package_and_optional_wheel_layout() -> None:
         assert "netcdfrust/__init__.py" in names
         assert "netcdfx/__init__.py" in names
         assert "netcdfx/py.typed" in names
-        ext_entries = [
-            n
-            for n in names
-            if "_netcdfrust_rs" in n and n.endswith((".so", ".pyd", ".dylib"))
-        ]
+        ext_entries = [n for n in names if "_netcdfrust_rs" in n and n.endswith((".so", ".pyd", ".dylib"))]
         assert len(ext_entries) == 1, f"expected single .so in wheel, got {ext_entries}"

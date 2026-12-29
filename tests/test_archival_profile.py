@@ -353,6 +353,10 @@ def test_appender_add_dimension_and_ochk_chain_parity(tmp_path: pathlib.Path) ->
         exe = shutil.which(tool)
         if exe is None:
             continue
-        cmd = [exe, str(out_path), str(tmp_path / "repacked_353.nc")] if tool == "h5repack" else [exe, str(out_path)]
+        cmd = (
+            [exe, str(out_path), str(tmp_path / "repacked_353.nc")]
+            if tool == "h5repack"
+            else [exe, str(out_path)]
+        )
         res = subprocess.run(cmd, check=True, capture_output=True, text=True)
         assert "HDF5-DIAG" not in res.stderr

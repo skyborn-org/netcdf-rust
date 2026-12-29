@@ -16,7 +16,7 @@ def _write_sample_nc4(path: Path, *, n_vars: int = 2, title: str = "Demo <script
         ds.createDimension("time", None)
         ds.createDimension("lat", 4)
         ds.setncattr("title", title)
-        ds.setncattr("notes", "a & b \"quoted\"")
+        ds.setncattr("notes", 'a & b "quoted"')
         for i in range(n_vars):
             v = ds.createVariable(f"var_{i}", "f4", ("time", "lat"))
             v.setncattr("units", "K" if i == 0 else f"u_{i}")

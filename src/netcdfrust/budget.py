@@ -166,9 +166,7 @@ def parse_offline_storage_policy(
         norm = value.strip().lower().replace("-", "_")
         if norm in _OFFLINE_POLICY_VALUES:
             return norm  # type: ignore[return-value]
-    raise ValueError(
-        f"{name} must be 'sequential', 'warn_sequential', or 'fail_fast'; got {value!r}"
-    )
+    raise ValueError(f"{name} must be 'sequential', 'warn_sequential', or 'fail_fast'; got {value!r}")
 
 
 def _read_env_positive_int(env_names: tuple[str, ...]) -> int | None:
@@ -351,9 +349,7 @@ class ResourceBudget:
         if self.num_threads is not None:
             object.__setattr__(self, "num_threads", _parse_positive_int(self.num_threads, "num_threads"))
         if self.auto_stream is not None:
-            object.__setattr__(
-                self, "auto_stream", parse_auto_stream(self.auto_stream, name="auto_stream")
-            )
+            object.__setattr__(self, "auto_stream", parse_auto_stream(self.auto_stream, name="auto_stream"))
         if self.num_workers is not None:
             object.__setattr__(self, "num_workers", _parse_positive_int(self.num_workers, "num_workers"))
         if self.shared_mmap_bytes is not None:
@@ -451,9 +447,7 @@ def _extract_budget_mapping(obj: Any) -> dict[str, Any]:
             out[ikey] = _parse_positive_int(ival, ikey)
     raw_io_prefetch = getter("io_prefetch_bytes")
     if raw_io_prefetch is not None:
-        out["io_prefetch_bytes"] = parse_memory_size_bytes(
-            raw_io_prefetch, name="io_prefetch_bytes"
-        )
+        out["io_prefetch_bytes"] = parse_memory_size_bytes(raw_io_prefetch, name="io_prefetch_bytes")
     raw_shared_cache = getter("shared_chunk_cache_bytes")
     if raw_shared_cache is not None:
         out["shared_chunk_cache_bytes"] = _parse_nonneg_memory_size_bytes(
@@ -547,9 +541,7 @@ class resource_budget:
             "io_concurrency": _parse_positive_int(io_concurrency, "io_concurrency")
             if io_concurrency is not None
             else None,
-            "io_prefetch_bytes": parse_memory_size_bytes(
-                io_prefetch_bytes, name="io_prefetch_bytes"
-            )
+            "io_prefetch_bytes": parse_memory_size_bytes(io_prefetch_bytes, name="io_prefetch_bytes")
             if io_prefetch_bytes is not None
             else None,
             "shared_chunk_cache_bytes": _parse_nonneg_memory_size_bytes(
@@ -565,9 +557,7 @@ class resource_budget:
                 merged[key] = val
 
         self.budget = ResourceBudget(**merged)
-        self._stack: list[
-            tuple[contextvars.Token[ResourceBudget | None], bool, int | None, int | None]
-        ] = []
+        self._stack: list[tuple[contextvars.Token[ResourceBudget | None], bool, int | None, int | None]] = []
 
     def _effective_shared_cache_limit(self) -> int | None:
         if self.budget.shared_chunk_cache_bytes is not None:
@@ -724,9 +714,7 @@ def configure_shared_chunk_cache(
     strings such as ``"128MiB"`` or integer byte counts.
     """
     eff_bytes = (
-        _parse_nonneg_memory_size_bytes(max_bytes, name="max_bytes")
-        if max_bytes is not None
-        else None
+        _parse_nonneg_memory_size_bytes(max_bytes, name="max_bytes") if max_bytes is not None else None
     )
     eff_slots = _parse_positive_int(max_slots, "max_slots") if max_slots is not None else None
     eff_w0: float | None = None

@@ -76,7 +76,7 @@ class _NetcdfxAliasFinder(_importlib_abc.MetaPathFinder):
         del path, target
         if not fullname.startswith(_ALIAS_PREFIX):
             return None
-        target_name = f"{_TARGET_PKG}.{fullname[len(_ALIAS_PREFIX):]}"
+        target_name = f"{_TARGET_PKG}.{fullname[len(_ALIAS_PREFIX) :]}"
         existing = _sys.modules.get(target_name)
         if existing is not None:
             existing_spec = getattr(existing, "__spec__", None)

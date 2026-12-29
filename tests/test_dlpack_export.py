@@ -372,9 +372,7 @@ def test_dlpack_module_lazy_imports() -> None:
         "bad = [m for m in ('numpy', 'xarray', 'pandas', 'torch', 'jax', 'cupy') if m in sys.modules]\n"
         "assert not bad, bad\n"
     )
-    res = subprocess.run(
-        [sys.executable, "-B", "-c", code], capture_output=True, text=True, check=False
-    )
+    res = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
 
 
@@ -415,9 +413,7 @@ def test_dlpack_cpu_read_tensor_and_read_dlpack_negative_selections(
         t_cpu = netcdfrust.read_tensor(ds, "cube", selections=neg_sel, device="cpu")
         np.testing.assert_array_equal(np.from_dlpack(t_cpu), expected)
 
-        cap_cpu = netcdfrust.read_dlpack(
-            ds, "cube", selections=neg_sel, device="cpu", max_version=(1, 0)
-        )
+        cap_cpu = netcdfrust.read_dlpack(ds, "cube", selections=neg_sel, device="cpu", max_version=(1, 0))
         assert _PY.PyCapsule_GetName(cap_cpu) == b"dltensor_versioned"
         raw_cap = _PY.PyCapsule_GetPointer(cap_cpu, b"dltensor_versioned")
         managed = ctypes.cast(raw_cap, ctypes.POINTER(_DLManagedTensorVersioned))
