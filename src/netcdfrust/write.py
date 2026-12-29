@@ -8,6 +8,7 @@ import itertools
 import math
 import numbers
 import os
+import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from typing import Any
 
@@ -1810,6 +1811,80 @@ def _resolve_write_profile(
     return norm_profile, eff_format, eff_verify
 
 
+def _normalize_target_group(group: str | None) -> str:
+    if group is None:
+        return "/"
+    if not isinstance(group, str):
+        raise TypeError(f"group must be str or None, got {type(group).__name__}")
+    parts = [p for p in group.strip().split("/") if p]
+    if any(p in {".", ".."} for p in parts):
+        raise ValueError(f"invalid group path {group!r}")
+    return "/" + "/".join(parts) if parts else "/"
+
+
+def _group_ancestors_and_self(norm_group: str) -> list[str]:
+    if norm_group == "/":
+        return []
+    parts = norm_group.strip("/").split("/")
+    return ["/" + "/".join(parts[: idx + 1]) for idx in range(len(parts))]
+
+
+def _validate_group_format(
+    norm_group: str,
+    raw_group: str | None,
+    eff_format: str,
+    *,
+    eff_profile: str | None = None,
+) -> None:
+    if norm_group == "/":
+        return
+    from .compat import _FORMAT_ALIASES
+
+    fmt_norm = _FORMAT_ALIASES.get(eff_format.strip().upper())
+    if fmt_norm != "NETCDF4":
+        if eff_profile is not None:
+            raise ValueError(
+                f"subgroups (group={raw_group!r}) require format='NETCDF4' and are incompatible with profile={eff_profile!r}"
+            )
+        raise ValueError(f"subgroups (group={raw_group!r}) require format='NETCDF4', got {eff_format!r}")
+
+
+def _make_exclusive_temp_path(path_str: str) -> str:
+    abs_path = os.path.abspath(path_str)
+    parent = os.path.dirname(abs_path) or "."
+    base = os.path.basename(abs_path)
+    return os.path.join(parent, f".{base}.excl_{os.getpid()}_{uuid.uuid4().hex[:12]}.tmp")
+
+
+def _publish_exclusive_atomic(tmp_path: str, dst_path: str) -> None:
+    try:
+        os.link(tmp_path, dst_path)
+    except FileExistsError:
+        raise
+    except OSError:
+        if os.path.exists(dst_path):
+            raise FileExistsError(f"File already exists: {dst_path!r}") from None
+        os.replace(tmp_path, dst_path)
+        return
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _qualify_var_spec(raw_vs: dict[str, Any], norm_group: str) -> dict[str, Any]:
+    if norm_group == "/":
+        return raw_vs
+    from .compat import _qualify_path
+
+    out = dict(raw_vs)
+    out["name"] = _qualify_path(norm_group, raw_vs["name"])
+    out["dims"] = [_qualify_path(norm_group, d) for d in raw_vs["dims"]]
+    return out
+
+
 def _write_via_compat_spec(
     dims_out: list[tuple[str, int]],
     vars_out: list[dict[str, Any]],
@@ -1817,6 +1892,7 @@ def _write_via_compat_spec(
     *,
     format: str,
     unlimited_dims: list[str] | None,
+    group: str | None = None,
     path: Any | None = None,
     stream: Any | None = None,
     profile: str | None = None,
@@ -1827,24 +1903,30 @@ def _write_via_compat_spec(
     require_nc4_for_strings: bool = False,
 ) -> bytes | dict[str, Any]:
     np = importlib.import_module("numpy")
-    from .compat import _FORMAT_ALIASES, _attr_value_and_tag
+    from .compat import _FORMAT_ALIASES, _attr_value_and_tag, _qualify_path
 
     fmt_norm = _FORMAT_ALIASES.get(format.strip().upper())
     if fmt_norm is None:
         raise ValueError(f"unsupported NetCDF format {format!r}")
+    norm_group = _normalize_target_group(group)
+    _validate_group_format(norm_group, group, fmt_norm, eff_profile=profile)
     if require_nc4_for_strings and fmt_norm != "NETCDF4":
         raise ValueError(f"variable-length string dtype requires NETCDF4, got {format!r}")
     unlim_set = set(unlimited_dims or ())
-    spec_dims = [(dname, int(dsize), dname in unlim_set) for dname, dsize in dims_out]
-    spec_attrs = [("/", ak, *_attr_value_and_tag(av)) for ak, av in global_attrs.items()]
-    spec_vars = [_pack_and_build_compat_var_spec(raw_vs, np) for raw_vs in vars_out]
+    spec_dims = [
+        (_qualify_path(norm_group, dname), int(dsize), dname in unlim_set) for dname, dsize in dims_out
+    ]
+    spec_attrs = [(norm_group, ak, *_attr_value_and_tag(av)) for ak, av in global_attrs.items()]
+    spec_vars = [
+        _pack_and_build_compat_var_spec(_qualify_var_spec(raw_vs, norm_group), np) for raw_vs in vars_out
+    ]
     spec = {
         "format": fmt_norm,
         "fill_mode": "fill",
         "dims": spec_dims,
         "attrs": spec_attrs,
         "vars": spec_vars,
-        "groups": [],
+        "groups": _group_ancestors_and_self(norm_group),
         "profile": profile,
         "verify_on_close": verify_on_close,
         "atomic": atomic,
@@ -2529,6 +2611,7 @@ def _stream_into_nc4_editor_from_base(
     *,
     format: str,
     unlim_list: Sequence[str],
+    group: str | None = None,
     atomic: bool,
     cloud_optimized: bool,
     file_space_page_size: int | None,
@@ -2538,11 +2621,13 @@ def _stream_into_nc4_editor_from_base(
     np_mod: Any,
 ) -> dict[str, Any]:
     from ._netcdfrust_rs import Nc4Editor
-    from .compat import _FORMAT_ALIASES, _attr_value_and_tag, _var_attr_tuples
+    from .compat import _FORMAT_ALIASES, _attr_value_and_tag, _qualify_path, _var_attr_tuples
 
     fmt_norm = _FORMAT_ALIASES.get(format.strip().upper())
     if fmt_norm is None or fmt_norm not in {"NETCDF4", "NETCDF4_CLASSIC"}:
         raise ValueError(f"streaming string/mixed NetCDF write requires NETCDF4, got {format!r}")
+    norm_group = _normalize_target_group(group)
+    _validate_group_format(norm_group, group, fmt_norm, eff_profile=profile)
 
     unlim_set = set(unlim_list)
     non_stream_vars: list[dict[str, Any]] = []
@@ -2565,8 +2650,8 @@ def _stream_into_nc4_editor_from_base(
                 )
                 data_obj = bytes(payload)
             spec_base = {
-                "name": item["name"],
-                "dims": item["dims"],
+                "name": _qualify_path(norm_group, item["name"]),
+                "dims": [_qualify_path(norm_group, d) for d in item["dims"]],
                 "dtype": item["dtype"],
                 "shape": item["shape"],
                 "data": data_obj,
@@ -2599,10 +2684,12 @@ def _stream_into_nc4_editor_from_base(
         base_spec = {
             "format": fmt_norm,
             "fill_mode": "fill",
-            "dims": [(dn, int(dsz), dn in unlim_set) for dn, dsz in dims_map.items()],
-            "attrs": [("/", ak, *_attr_value_and_tag(av)) for ak, av in global_attrs.items()],
+            "dims": [
+                (_qualify_path(norm_group, dn), int(dsz), dn in unlim_set) for dn, dsz in dims_map.items()
+            ],
+            "attrs": [(norm_group, ak, *_attr_value_and_tag(av)) for ak, av in global_attrs.items()],
             "vars": non_stream_vars,
-            "groups": [],
+            "groups": _group_ancestors_and_self(norm_group),
             "profile": profile,
             "verify_on_close": verify_on_close,
             "atomic": False,
@@ -2619,11 +2706,13 @@ def _stream_into_nc4_editor_from_base(
                     raise ValueError(
                         f"CF packing with variable-length strings in streaming NetCDF-4 write is unsupported for {item['name']!r}"
                     )
+                qname = _qualify_path(norm_group, item["name"])
+                qdims = [_qualify_path(norm_group, d) for d in item["dims"]]
                 attrs_t = _var_attr_tuples(item["attrs"], item["dtype"], enc["fill_value_le"])
                 _add_nc4_editor_variable(
                     editor,
-                    item["name"],
-                    item["dims"],
+                    qname,
+                    qdims,
                     item["dtype"],
                     enc,
                     fill_value_le=enc["fill_value_le"],
@@ -2631,9 +2720,16 @@ def _stream_into_nc4_editor_from_base(
                     default_chunks_shape=item["shape"],
                 )
 
-                def _emit_ed(vn: str, orig: list[int], sh: list[int], dtag: str, pl: Any) -> None:
+                def _emit_ed(
+                    vn: str,
+                    orig: list[int],
+                    sh: list[int],
+                    dtag: str,
+                    pl: Any,
+                    _qn: str = qname,
+                ) -> None:
                     nonlocal windows
-                    _editor_write_slab(editor, vn, orig, sh, dtag, pl)
+                    _editor_write_slab(editor, _qn, orig, sh, dtag, pl)
                     windows += 1
 
                 _stream_prepared_var_slabs(item, _emit_ed, np_mod, max_mem_bytes)
@@ -2663,6 +2759,7 @@ def _execute_streaming_write(
     path_str: str,
     *,
     format: str,
+    group: str | None = None,
     encoding: Mapping[str, Mapping[str, Any]] | None,
     unlimited_dims: Sequence[str] | None,
     cloud_optimized: bool,
@@ -2674,6 +2771,10 @@ def _execute_streaming_write(
     verify_on_close: bool,
 ) -> dict[str, Any]:
     from ._netcdfrust_rs import StreamingNcWriter
+    from .compat import _attr_value_and_tag, _qualify_path
+
+    norm_group = _normalize_target_group(group)
+    _validate_group_format(norm_group, group, format, eff_profile=profile)
 
     np = importlib.import_module("numpy")
     dims_map, global_attrs, prepared, unlim_list = _prepare_streaming_var_specs(
@@ -2690,6 +2791,7 @@ def _execute_streaming_write(
         _prepend_history_attr(global_attrs, history_entry)
 
     has_nc_string = any(item["dtype"] == "string" for item in prepared)
+    has_subgroup_s1 = norm_group != "/" and any(item["dtype"] == "S1" for item in prepared)
     has_ext_only = any(
         item["dtype"] in {"f2", "bfloat16"} or item["enc"]["complex_storage"] == "hdf5_complex"
         for item in prepared
@@ -2702,6 +2804,7 @@ def _execute_streaming_write(
             prepared,
             path_str=path_str,
             format=format,
+            group=norm_group,
             unlim_list=unlim_list,
             cloud_optimized=cloud_optimized,
             file_space_page_size=file_space_page_size,
@@ -2711,13 +2814,14 @@ def _execute_streaming_write(
             verify_on_close=verify_on_close,
             np_mod=np,
         )
-    if has_nc_string:
+    if has_nc_string or has_subgroup_s1:
         return _stream_into_nc4_editor_from_base(
             path_str,
             dims_map,
             global_attrs,
             prepared,
             format=format,
+            group=norm_group,
             unlim_list=unlim_list,
             atomic=atomic,
             cloud_optimized=cloud_optimized,
@@ -2729,14 +2833,14 @@ def _execute_streaming_write(
         )
 
     unlim_set = set(unlim_list)
-    schema_dims = [(dn, int(dsz), dn in unlim_set) for dn, dsz in dims_map.items()]
+    schema_dims = [(_qualify_path(norm_group, dn), int(dsz), dn in unlim_set) for dn, dsz in dims_map.items()]
     schema_vars: list[dict[str, Any]] = []
     for item in prepared:
         enc = item["enc"]
         schema_vars.append(
             {
-                "name": item["name"],
-                "dims": item["dims"],
+                "name": _qualify_path(norm_group, item["name"]),
+                "dims": [_qualify_path(norm_group, d) for d in item["dims"]],
                 "dtype": item["dtype"],
                 "chunksizes": enc["chunksizes"],
                 "deflate_level": enc["deflate_level"],
@@ -2756,11 +2860,21 @@ def _execute_streaming_write(
             }
         )
 
+    groups_arg = _group_ancestors_and_self(norm_group) if norm_group != "/" else None
+    attrs_arg = (
+        [(norm_group, ak, *_attr_value_and_tag(av)) for ak, av in global_attrs.items()]
+        if norm_group != "/" and global_attrs
+        else None
+    )
+    global_attrs_arg = (global_attrs or None) if norm_group == "/" else None
+
     writer = StreamingNcWriter.create(
         path_str,
         schema_dims,
         schema_vars,
-        global_attrs=global_attrs or None,
+        groups=groups_arg,
+        attrs=attrs_arg,
+        global_attrs=global_attrs_arg,
         format=format,
         cloud_optimized=cloud_optimized,
         file_space_page_size=file_space_page_size,
@@ -2769,8 +2883,16 @@ def _execute_streaming_write(
         atomic=atomic,
     )
     try:
+        if norm_group == "/":
+            emit_fn: Any = writer.write_slab_bytes
+        else:
+
+            def _emit_grouped(vn: str, orig: list[int], sh: list[int], dtag: str, pl: Any) -> None:
+                writer.write_slab_bytes(_qualify_path(norm_group, vn), orig, sh, dtag, pl)
+
+            emit_fn = _emit_grouped
         for item in prepared:
-            _stream_prepared_var_slabs(item, writer.write_slab_bytes, np, max_mem_bytes)
+            _stream_prepared_var_slabs(item, emit_fn, np, max_mem_bytes)
         return writer.finish()
     except BaseException:
         writer.close()
@@ -2784,6 +2906,7 @@ def _execute_write_materialized_fallback(
     *,
     path_str: str,
     format: str,
+    group: str | None = None,
     unlim_list: Sequence[str],
     cloud_optimized: bool,
     file_space_page_size: int | None,
@@ -2795,6 +2918,7 @@ def _execute_write_materialized_fallback(
 ) -> dict[str, Any]:
     from ._netcdfrust_rs import write_netcdf_dataset
 
+    norm_group = _normalize_target_group(group)
     dims_out = [(dn, int(dsz)) for dn, dsz in dims_map.items()]
     vars_out: list[dict[str, Any]] = []
     for item in prepared:
@@ -2844,12 +2968,13 @@ def _execute_write_materialized_fallback(
                 "attrs": item["attrs"],
             }
         )
-    if profile is not None or verify_on_close:
+    if profile is not None or verify_on_close or norm_group != "/":
         rep = _write_via_compat_spec(
             dims_out,
             vars_out,
             dict(global_attrs),
             format=format,
+            group=norm_group,
             unlimited_dims=list(unlim_list),
             path=path_str,
             profile=profile,
@@ -2875,11 +3000,185 @@ def _execute_write_materialized_fallback(
     )
 
 
+def _resolve_region_origin(
+    var_name: str,
+    var_dims: Sequence[str],
+    var_shape: Sequence[int],
+    region_bounds: Mapping[str, tuple[int, int]],
+    norm_group: str,
+) -> list[int]:
+    from .compat import _qualify_path
+
+    base_origin: list[int] = []
+    for ax, dn in enumerate(var_dims):
+        bounds = region_bounds.get(dn)
+        if bounds is None and norm_group != "/":
+            bounds = region_bounds.get(_qualify_path(norm_group, dn))
+        if bounds is not None:
+            start, stop = bounds
+            if stop - start != int(var_shape[ax]):
+                raise ValueError(
+                    f"region[{dn!r}] length {stop - start} != variable {var_name!r} shape {var_shape[ax]}"
+                )
+            base_origin.append(start)
+        else:
+            base_origin.append(0)
+    return base_origin
+
+
+def _apply_nc4_editor_group_and_dims(
+    editor: Any,
+    norm_group: str,
+    dims_items: Iterable[tuple[str, int]],
+    global_attrs: Mapping[str, Any],
+    unlim_set: set[str],
+) -> None:
+    from .compat import _attr_value_and_tag, _qualify_path
+
+    if norm_group != "/":
+        editor.create_group(norm_group)
+    for ak, av in global_attrs.items():
+        if str(ak) == "_NCProperties":
+            continue
+        atag, aval = _attr_value_and_tag(av)
+        editor.set_attribute(norm_group, str(ak), aval, atag)
+    existing_dims = set(editor.dimension_names())
+    for dn, dsz in dims_items:
+        qdn = _qualify_path(norm_group, dn)
+        if qdn not in existing_dims:
+            editor.add_dimension(qdn, int(dsz), dn in unlim_set)
+            existing_dims.add(qdn)
+
+
+def _append_via_nc4_editor(
+    path_str: str,
+    dims_out: list[tuple[str, int]],
+    vars_out: list[dict[str, Any]],
+    global_attrs: Mapping[str, Any],
+    *,
+    group: str | None = None,
+    unlimited_dims: Sequence[str] | None = None,
+    append_dim: str | None = None,
+    region: Mapping[str, slice] | None = None,
+) -> dict[str, Any]:
+    from ._netcdfrust_rs import Nc4Editor
+    from .compat import _qualify_path, _var_attr_tuples
+
+    norm_group = _normalize_target_group(group)
+    region_bounds = _normalize_region(region)
+    unlim_set = set(unlimited_dims or ())
+    windows = 0
+    appended_count = 0
+    editor = Nc4Editor.open(path_str)
+    try:
+        if region_bounds is not None:
+            for vs in vars_out:
+                if vs["packing"] is not None:
+                    raise ValueError(f"CF packing is not supported during region update for {vs['name']!r}")
+                qname = _qualify_path(norm_group, vs["name"])
+                base_origin = _resolve_region_origin(
+                    vs["name"], vs["dims"], vs["shape"], region_bounds, norm_group
+                )
+                dp = vs.get("deflate_profile")
+                if dp is not None:
+                    editor.set_variable_deflate_profile(qname, dp)
+                sh = [int(s) for s in vs["shape"]]
+                if vs["dtype"] == "string":
+                    editor.write_vlen_region(qname, "string", base_origin, sh, vs["data"])
+                else:
+                    editor.write_region(qname, vs["dtype"], base_origin, sh, bytes(vs["data"]))
+                windows += 1
+        elif append_dim is not None:
+            dim_key = append_dim.strip("/")
+            qdim = _qualify_path(norm_group, dim_key)
+            app_vars = [vs for vs in vars_out if dim_key in vs["dims"]]
+            if not app_vars:
+                raise ValueError(f"no input variable spans append_dim {append_dim!r}")
+            for vs in app_vars:
+                if vs["packing"] is not None:
+                    raise ValueError(
+                        f"CF packing is not supported during append_dim update for {vs['name']!r}"
+                    )
+            total_len = int(app_vars[0]["shape"][app_vars[0]["dims"].index(dim_key)])
+            for vs in app_vars[1:]:
+                ilen = int(vs["shape"][vs["dims"].index(dim_key)])
+                if ilen != total_len:
+                    raise ValueError(
+                        f"variable {vs['name']!r} append length {ilen} does not match {total_len}"
+                    )
+            string_vars = [vs for vs in app_vars if vs["dtype"] == "string"]
+            non_str_vars = [vs for vs in app_vars if vs["dtype"] != "string"]
+            base_dim_len = int(editor.dimension_size(qdim)) if string_vars else 0
+            entries: list[tuple[str, str, Any]] = []
+            for vs in non_str_vars:
+                qname = _qualify_path(norm_group, vs["name"])
+                dp = vs.get("deflate_profile")
+                if dp is not None:
+                    editor.set_variable_deflate_profile(qname, dp)
+                entries.append((qname, vs["dtype"], bytes(vs["data"])))
+            if entries:
+                editor.append_along_dim(qdim, total_len, entries)
+                windows += len(entries)
+            for vs in string_vars:
+                qname = _qualify_path(norm_group, vs["name"])
+                ax = vs["dims"].index(dim_key)
+                orig = [base_dim_len if i == ax else 0 for i in range(len(vs["shape"]))]
+                sh = [int(s) for s in vs["shape"]]
+                editor.write_vlen_region(qname, "string", orig, sh, vs["data"])
+                windows += 1
+            appended_count = total_len
+        else:
+            np = importlib.import_module("numpy")
+            _apply_nc4_editor_group_and_dims(editor, norm_group, dims_out, global_attrs, unlim_set)
+            for raw_vs in vars_out:
+                vs = _pack_var_in_python(raw_vs, np)
+                qname = _qualify_path(norm_group, vs["name"])
+                qdims = [_qualify_path(norm_group, d) for d in vs["dims"]]
+                attrs_t = _var_attr_tuples(vs["attrs"], vs["dtype"], vs["fill_value_le"])
+                if vs["dtype"] == "string":
+                    _add_nc4_editor_variable(
+                        editor,
+                        qname,
+                        qdims,
+                        "string",
+                        vs,
+                        fill_value_le=vs["fill_value_le"],
+                        attrs=attrs_t,
+                        default_chunks_shape=vs["shape"],
+                    )
+                    sh = [int(s) for s in vs["shape"]]
+                    editor.write_vlen_region(qname, "string", [0] * len(sh), sh, vs["data"])
+                else:
+                    _add_nc4_editor_variable(
+                        editor,
+                        qname,
+                        qdims,
+                        vs["dtype"],
+                        vs,
+                        raw_le_bytes=bytes(vs["data"]),
+                        fill_value_le=vs["fill_value_le"],
+                        attrs=attrs_t,
+                        default_chunks_shape=vs["shape"],
+                    )
+                windows += 1
+    finally:
+        editor.close()
+    return {
+        "output_path": path_str,
+        "format": "NETCDF4",
+        "windows_written": windows,
+        "file_space_page_size": None,
+        "appended_dim": append_dim.strip("/") if append_dim is not None else None,
+        "appended_count": appended_count,
+    }
+
+
 def _execute_streaming_append(
     obj: Any,
     path_str: str,
     *,
     format: str,
+    group: str | None = None,
     encoding: Mapping[str, Mapping[str, Any]] | None,
     unlimited_dims: Sequence[str] | None,
     append_dim: str | None,
@@ -2887,14 +3186,19 @@ def _execute_streaming_append(
     max_mem_bytes: int | None,
 ) -> dict[str, Any]:
     from ._netcdfrust_rs import Nc4Editor
-    from .compat import _var_attr_tuples
+    from .compat import _qualify_path, _var_attr_tuples
 
+    norm_group = _normalize_target_group(group)
     if _detect_classic_magic(path_str):
+        if norm_group != "/":
+            raise ValueError(
+                f"subgroups (group={group!r}) require format='NETCDF4', got NetCDF-3 Classic/CDF-5"
+            )
         raise ValueError(
             "incremental mode='a' / append_dim in to_netcdf requires NetCDF-4 format, got NetCDF-3 Classic/CDF-5"
         )
     np = importlib.import_module("numpy")
-    dims_map, _gattrs, prepared, _unlim_list = _prepare_streaming_var_specs(
+    dims_map, gattrs, prepared, unlim_list = _prepare_streaming_var_specs(
         obj,
         encoding,
         format=format,
@@ -2912,30 +3216,32 @@ def _execute_streaming_append(
             for item in prepared:
                 if item["enc"]["packing"] is not None:
                     raise ValueError(f"CF packing is not supported during region update for {item['name']!r}")
-                base_origin: list[int] = []
-                for ax, dn in enumerate(item["dims"]):
-                    if dn in region_bounds:
-                        start, stop = region_bounds[dn]
-                        if stop - start != int(item["shape"][ax]):
-                            raise ValueError(
-                                f"region[{dn!r}] length {stop - start} != variable {item['name']!r} shape {item['shape'][ax]}"
-                            )
-                        base_origin.append(start)
-                    else:
-                        base_origin.append(0)
+                qname = _qualify_path(norm_group, item["name"])
+                base_origin = _resolve_region_origin(
+                    item["name"], item["dims"], item["shape"], region_bounds, norm_group
+                )
 
                 if item["enc"].get("deflate_profile") is not None:
-                    editor.set_variable_deflate_profile(item["name"], item["enc"]["deflate_profile"])
+                    editor.set_variable_deflate_profile(qname, item["enc"]["deflate_profile"])
 
-                def _emit_reg(vn: str, orig: list[int], sh: list[int], dtag: str, pl: Any) -> None:
+                def _emit_reg(
+                    vn: str,
+                    orig: list[int],
+                    sh: list[int],
+                    dtag: str,
+                    pl: Any,
+                    _qn: str = qname,
+                    _bo: list[int] = base_origin,
+                ) -> None:
                     nonlocal windows
-                    full_orig = [bo + o for bo, o in zip(base_origin, orig, strict=True)]
-                    _editor_write_slab(editor, vn, full_orig, sh, dtag, pl)
+                    full_orig = [bo + o for bo, o in zip(_bo, orig, strict=True)]
+                    _editor_write_slab(editor, _qn, full_orig, sh, dtag, pl)
                     windows += 1
 
                 _stream_prepared_var_slabs(item, _emit_reg, np, max_mem_bytes)
         elif append_dim is not None:
             dim_key = append_dim.strip("/")
+            qdim = _qualify_path(norm_group, dim_key)
             app_items = [item for item in prepared if dim_key in item["dims"]]
             if not app_items:
                 raise ValueError(f"no input variable spans append_dim {append_dim!r}")
@@ -2968,15 +3274,11 @@ def _execute_streaming_append(
                 step = max(1, hard_cap_bytes // max(1, per_step_bytes))
             string_items = [it for it in app_items if it["dtype"] == "string"]
             non_str_items = [it for it in app_items if it["dtype"] != "string"]
-            base_dim_len = (
-                int(editor.variable_shape(string_items[0]["name"])[string_items[0]["dims"].index(dim_key)])
-                if string_items
-                else 0
-            )
+            base_dim_len = int(editor.dimension_size(qdim)) if string_items else 0
             for item in non_str_items:
                 dp = item["enc"].get("deflate_profile")
                 if dp is not None:
-                    editor.set_variable_deflate_profile(item["name"], dp)
+                    editor.set_variable_deflate_profile(_qualify_path(norm_group, item["name"]), dp)
             pos = 0
             while pos < total_len:
                 cnt = min(step, total_len - pos)
@@ -2997,9 +3299,9 @@ def _execute_streaming_append(
                         fixed_s1_strlen=item["fixed_s1_strlen"],
                     )
                     keep_refs.append(arr_ref)
-                    entries.append((item["name"], out_tag, payload))
+                    entries.append((_qualify_path(norm_group, item["name"]), out_tag, payload))
                 if entries:
-                    editor.append_along_dim(dim_key, cnt, entries)
+                    editor.append_along_dim(qdim, cnt, entries)
                     windows += len(entries)
                 del entries, keep_refs
                 for item in string_items:
@@ -3011,28 +3313,31 @@ def _execute_streaming_append(
                     orig = [base_dim_len + pos if i == ax else 0 for i in range(len(item["shape"]))]
                     sh = [cnt if i == ax else int(s) for i, s in enumerate(item["shape"])]
                     editor.write_vlen_region(
-                        item["name"], "string", orig, sh, _flatten_string_payload(raw_slab, np)
+                        _qualify_path(norm_group, item["name"]),
+                        "string",
+                        orig,
+                        sh,
+                        _flatten_string_payload(raw_slab, np),
                     )
                     windows += 1
                     del raw_slab
                 appended_count += cnt
                 pos += cnt
         else:
-            existing_dims = set(editor.dimension_names())
-            for dn, dsz in dims_map.items():
-                if dn not in existing_dims:
-                    editor.add_dimension(dn, int(dsz), False)
+            _apply_nc4_editor_group_and_dims(editor, norm_group, dims_map.items(), gattrs, set(unlim_list))
             for item in prepared:
                 enc = item["enc"]
                 if enc["packing"] is not None:
                     raise ValueError(
                         f"CF packing is not supported when appending streaming variable {item['name']!r}"
                     )
+                qname = _qualify_path(norm_group, item["name"])
+                qdims = [_qualify_path(norm_group, d) for d in item["dims"]]
                 attrs_t = _var_attr_tuples(item["attrs"], item["dtype"], enc["fill_value_le"])
                 _add_nc4_editor_variable(
                     editor,
-                    item["name"],
-                    item["dims"],
+                    qname,
+                    qdims,
                     item["dtype"],
                     enc,
                     fill_value_le=enc["fill_value_le"],
@@ -3040,9 +3345,16 @@ def _execute_streaming_append(
                     default_chunks_shape=item["shape"],
                 )
 
-                def _emit_new(vn: str, orig: list[int], sh: list[int], dtag: str, pl: Any) -> None:
+                def _emit_new(
+                    vn: str,
+                    orig: list[int],
+                    sh: list[int],
+                    dtag: str,
+                    pl: Any,
+                    _qn: str = qname,
+                ) -> None:
                     nonlocal windows
-                    _editor_write_slab(editor, vn, orig, sh, dtag, pl)
+                    _editor_write_slab(editor, _qn, orig, sh, dtag, pl)
                     windows += 1
 
                 _stream_prepared_var_slabs(item, _emit_new, np, max_mem_bytes)
@@ -3058,12 +3370,16 @@ def _execute_streaming_append(
     }
 
 
-def _execute_write(
+def _execute_write_to_disk(
     obj: Any,
-    path: Any,
+    path_str: str,
     *,
-    mode: str,
-    format: str | None,
+    mode_norm: str,
+    eff_format: str,
+    eff_profile: str | None,
+    eff_verify: bool,
+    group: str | None,
+    norm_group: str,
     encoding: Mapping[str, Mapping[str, Any]] | None,
     unlimited_dims: Sequence[str] | None,
     append_dim: str | None,
@@ -3072,29 +3388,18 @@ def _execute_write(
     file_space_page_size: int | None,
     max_mem_bytes: int | None,
     atomic: bool,
-    append_history: bool | str | None = None,
-    profile: str | None = None,
-    verify_on_close: bool | None = None,
+    append_history: bool | str | None,
 ) -> dict[str, Any]:
-    from ._netcdfrust_rs import write_netcdf_bytes, write_netcdf_dataset
+    from ._netcdfrust_rs import write_netcdf_dataset
 
-    eff_profile, eff_format, eff_verify = _resolve_write_profile(
-        profile,
-        format,
-        verify_on_close,
-        cloud_optimized=cloud_optimized,
-        file_space_page_size=file_space_page_size,
-        mode=mode,
-    )
-    is_stream = _is_writable_stream(path)
-    mode_norm = mode.strip().lower()
-    if mode_norm in {"a", "append"} and not is_stream:
-        path_str = os.fspath(path)
-        if _detect_classic_magic(path_str):
-            eff_format = "NETCDF3_CLASSIC"
+    if mode_norm in {"a", "append"} and _detect_classic_magic(path_str):
+        if norm_group != "/":
+            raise ValueError(
+                f"subgroups (group={group!r}) require format='NETCDF4', got NetCDF-3 Classic/CDF-5"
+            )
+        eff_format = "NETCDF3_CLASSIC"
 
-    if not is_stream and _has_streaming_inputs(obj):
-        path_str = os.fspath(path)
+    if _has_streaming_inputs(obj):
         if mode_norm in {"a", "append"}:
             if not os.path.exists(path_str) and region is None:
                 if append_dim is not None:
@@ -3104,6 +3409,7 @@ def _execute_write(
                     obj,
                     path_str,
                     format=eff_format,
+                    group=norm_group,
                     encoding=encoding,
                     unlimited_dims=unlimited_dims,
                     cloud_optimized=cloud_optimized,
@@ -3118,6 +3424,7 @@ def _execute_write(
                 obj,
                 path_str,
                 format=eff_format,
+                group=norm_group,
                 encoding=encoding,
                 unlimited_dims=unlimited_dims,
                 append_dim=append_dim,
@@ -3128,6 +3435,7 @@ def _execute_write(
             obj,
             path_str,
             format=eff_format,
+            group=norm_group,
             encoding=encoding,
             unlimited_dims=unlimited_dims,
             cloud_optimized=cloud_optimized,
@@ -3154,61 +3462,45 @@ def _execute_write(
         unlim = None
 
     has_nc_string = any(v["dtype"] == "string" for v in vars_out)
-    use_compat_spec = has_nc_string or eff_profile is not None or eff_verify
-    if is_stream:
-        if use_compat_spec:
-            rep = _write_via_compat_spec(
-                dims_out,
-                vars_out,
-                global_attrs,
-                format=eff_format,
-                unlimited_dims=unlim,
-                stream=path,
-                profile=eff_profile,
-                verify_on_close=eff_verify,
-                atomic=atomic,
-                cloud_optimized=cloud_optimized,
-                file_space_page_size=file_space_page_size,
-                require_nc4_for_strings=has_nc_string,
-            )
-            assert isinstance(rep, dict)
-            return rep
-        actual_fmt, payload = write_netcdf_bytes(
+    is_append = mode_norm in {"a", "append"}
+    if is_append:
+        if _detect_classic_magic(path_str):
+            if has_nc_string:
+                raise ValueError("variable-length string dtype requires NETCDF4, got NetCDF-3 Classic/CDF-5")
+            return _append_classic_dataset(path_str, vars_out, append_dim=append_dim, region=region)
+        if not os.path.exists(path_str) and region is None:
+            if eff_format.strip().upper() in _CLASSIC_ALL_FORMATS or has_nc_string or norm_group != "/":
+                is_append = False
+                if append_dim is not None:
+                    unlim = sorted({*(unlim or ()), append_dim})
+                    append_dim = None
+
+    if is_append and (has_nc_string or norm_group != "/"):
+        if eff_verify:
+            raise ValueError("incremental mode='a' is not supported with verify_on_close=True in to_netcdf")
+        return _append_via_nc4_editor(
+            path_str,
             dims_out,
             vars_out,
-            format=eff_format,
+            global_attrs,
+            group=norm_group,
             unlimited_dims=unlim,
-            global_attrs=global_attrs or None,
-            cloud_optimized=cloud_optimized,
-            file_space_page_size=file_space_page_size,
+            append_dim=append_dim,
+            region=region,
         )
-        path.write(payload)
-        return {"bytes_written": len(payload), "format": actual_fmt}
 
-    path_str = os.fspath(path)
-    if mode_norm in {"a", "append"}:
-        if _detect_classic_magic(path_str):
-            return _append_classic_dataset(path_str, vars_out, append_dim=append_dim, region=region)
-        if (
-            not os.path.exists(path_str)
-            and region is None
-            and eff_format.strip().upper() in _CLASSIC_ALL_FORMATS
-        ):
-            mode = "w"
-            if append_dim is not None:
-                unlim = sorted({*(unlim or ()), append_dim})
-                append_dim = None
-
+    use_compat_spec = has_nc_string or norm_group != "/" or eff_profile is not None or eff_verify
     if use_compat_spec:
-        if mode_norm in {"a", "append"}:
+        if is_append:
             raise ValueError(
-                "incremental mode='a' is not supported for variable-length string or profiled writes in to_netcdf"
+                "incremental mode='a' is not supported for profiled or verify_on_close writes in to_netcdf"
             )
         rep = _write_via_compat_spec(
             dims_out,
             vars_out,
             global_attrs,
             format=eff_format,
+            group=norm_group,
             unlimited_dims=unlim,
             path=path_str,
             profile=eff_profile,
@@ -3226,7 +3518,7 @@ def _execute_write(
         path_str,
         dims_out,
         vars_out,
-        mode=mode,
+        mode="a" if is_append else "w",
         format=eff_format,
         unlimited_dims=unlim,
         append_dim=append_dim,
@@ -3239,10 +3531,183 @@ def _execute_write(
     )
 
 
+def _execute_write(
+    obj: Any,
+    path: Any,
+    *,
+    mode: str,
+    format: str | None,
+    group: str | None = None,
+    encoding: Mapping[str, Mapping[str, Any]] | None,
+    unlimited_dims: Sequence[str] | None,
+    append_dim: str | None,
+    region: Mapping[str, slice] | None,
+    cloud_optimized: bool,
+    file_space_page_size: int | None,
+    max_mem_bytes: int | None,
+    atomic: bool,
+    append_history: bool | str | None = None,
+    profile: str | None = None,
+    verify_on_close: bool | None = None,
+) -> bytes | dict[str, Any]:
+    from ._netcdfrust_rs import write_netcdf_bytes
+
+    norm_group = _normalize_target_group(group)
+    eff_profile, eff_format, eff_verify = _resolve_write_profile(
+        profile,
+        format,
+        verify_on_close,
+        cloud_optimized=cloud_optimized,
+        file_space_page_size=file_space_page_size,
+        mode=mode,
+    )
+    _validate_group_format(norm_group, group, eff_format, eff_profile=eff_profile)
+
+    is_bytes = path is None
+    is_stream = not is_bytes and _is_writable_stream(path)
+    if is_bytes or is_stream:
+        dims_out, vars_out, global_attrs = _collect_dataset_payload(
+            obj, encoding, format=eff_format, profile=eff_profile
+        )
+        history_entry = _resolve_append_history(append_history, "netcdfrust.to_netcdf")
+        if history_entry is not None:
+            _prepend_history_attr(global_attrs, history_entry)
+        if unlimited_dims is not None:
+            unlim: list[str] | None = [str(d) for d in unlimited_dims]
+        elif hasattr(obj, "encoding") and isinstance(getattr(obj, "encoding", None), Mapping):
+            obj_unlim = obj.encoding.get("unlimited_dims")
+            unlim = [str(d) for d in obj_unlim] if obj_unlim else None
+        else:
+            unlim = None
+
+        has_nc_string = any(v["dtype"] == "string" for v in vars_out)
+        use_compat_spec = has_nc_string or norm_group != "/" or eff_profile is not None or eff_verify
+        if use_compat_spec:
+            return _write_via_compat_spec(
+                dims_out,
+                vars_out,
+                global_attrs,
+                format=eff_format,
+                group=norm_group,
+                unlimited_dims=unlim,
+                path=None,
+                stream=path if is_stream else None,
+                profile=eff_profile,
+                verify_on_close=eff_verify,
+                atomic=atomic,
+                cloud_optimized=cloud_optimized,
+                file_space_page_size=file_space_page_size,
+                require_nc4_for_strings=has_nc_string,
+            )
+        actual_fmt, payload = write_netcdf_bytes(
+            dims_out,
+            vars_out,
+            format=eff_format,
+            unlimited_dims=unlim,
+            global_attrs=global_attrs or None,
+            cloud_optimized=cloud_optimized,
+            file_space_page_size=file_space_page_size,
+        )
+        if is_stream:
+            path.write(payload)
+            return {"bytes_written": len(payload), "format": actual_fmt}
+        return payload
+
+    path_str = os.fspath(path)
+    mode_norm = mode.strip().lower()
+    if mode_norm == "x":
+        if os.path.exists(path_str):
+            raise FileExistsError(f"File already exists: {path_str!r}")
+        parent = os.path.dirname(os.path.abspath(path_str)) or "."
+        os.makedirs(parent, exist_ok=True)
+        if atomic:
+            tmp_path = _make_exclusive_temp_path(path_str)
+            try:
+                rep = _execute_write_to_disk(
+                    obj,
+                    tmp_path,
+                    mode_norm="w",
+                    eff_format=eff_format,
+                    eff_profile=eff_profile,
+                    eff_verify=eff_verify,
+                    group=group,
+                    norm_group=norm_group,
+                    encoding=encoding,
+                    unlimited_dims=unlimited_dims,
+                    append_dim=append_dim,
+                    region=region,
+                    cloud_optimized=cloud_optimized,
+                    file_space_page_size=file_space_page_size,
+                    max_mem_bytes=max_mem_bytes,
+                    atomic=False,
+                    append_history=append_history,
+                )
+                _publish_exclusive_atomic(tmp_path, path_str)
+            except BaseException:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                raise
+            rep["output_path"] = path_str
+            return rep
+        fd = os.open(path_str, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(fd)
+        try:
+            return _execute_write_to_disk(
+                obj,
+                path_str,
+                mode_norm="w",
+                eff_format=eff_format,
+                eff_profile=eff_profile,
+                eff_verify=eff_verify,
+                group=group,
+                norm_group=norm_group,
+                encoding=encoding,
+                unlimited_dims=unlimited_dims,
+                append_dim=append_dim,
+                region=region,
+                cloud_optimized=cloud_optimized,
+                file_space_page_size=file_space_page_size,
+                max_mem_bytes=max_mem_bytes,
+                atomic=False,
+                append_history=append_history,
+            )
+        except BaseException:
+            if os.path.exists(path_str):
+                try:
+                    os.unlink(path_str)
+                except OSError:
+                    pass
+            raise
+
+    return _execute_write_to_disk(
+        obj,
+        path_str,
+        mode_norm=mode_norm,
+        eff_format=eff_format,
+        eff_profile=eff_profile,
+        eff_verify=eff_verify,
+        group=group,
+        norm_group=norm_group,
+        encoding=encoding,
+        unlimited_dims=unlimited_dims,
+        append_dim=append_dim,
+        region=region,
+        cloud_optimized=cloud_optimized,
+        file_space_page_size=file_space_page_size,
+        max_mem_bytes=max_mem_bytes,
+        atomic=atomic,
+        append_history=append_history,
+    )
+
+
 def to_bytes(
     obj: Any,
     *,
     format: str | None = None,
+    group: str | None = None,
     encoding: Mapping[str, Mapping[str, Any]] | None = None,
     unlimited_dims: Sequence[str] | None = None,
     cloud_optimized: bool = False,
@@ -3253,6 +3718,7 @@ def to_bytes(
     """Serialize a dataset directly to NetCDF bytes with zero temporary disk writes."""
     from ._netcdfrust_rs import write_netcdf_bytes
 
+    norm_group = _normalize_target_group(group)
     eff_profile, eff_format, eff_verify = _resolve_write_profile(
         profile,
         format,
@@ -3260,17 +3726,19 @@ def to_bytes(
         cloud_optimized=cloud_optimized,
         file_space_page_size=file_space_page_size,
     )
+    _validate_group_format(norm_group, group, eff_format, eff_profile=eff_profile)
     dims_out, vars_out, global_attrs = _collect_dataset_payload(
         obj, encoding, format=eff_format, profile=eff_profile
     )
     unlim = [str(d) for d in unlimited_dims] if unlimited_dims is not None else None
     has_nc_string = any(v["dtype"] == "string" for v in vars_out)
-    if has_nc_string or eff_profile is not None or eff_verify:
+    if has_nc_string or norm_group != "/" or eff_profile is not None or eff_verify:
         raw = _write_via_compat_spec(
             dims_out,
             vars_out,
             global_attrs,
             format=eff_format,
+            group=norm_group,
             unlimited_dims=unlim,
             profile=eff_profile,
             verify_on_close=eff_verify,
@@ -3294,10 +3762,11 @@ def to_bytes(
 
 def to_netcdf(
     obj: Any,
-    path: str | os.PathLike[str] | Any,
+    path: str | os.PathLike[str] | Any | None = None,
     *,
     mode: str = "w",
     format: str | None = None,
+    group: str | None = None,
     encoding: Mapping[str, Mapping[str, Any]] | None = None,
     unlimited_dims: Sequence[str] | None = None,
     append_dim: str | None = None,
@@ -3311,9 +3780,11 @@ def to_netcdf(
     profile: str | None = None,
     verify_on_close: bool | None = None,
 ) -> Any:
-    """Write or incrementally update a NetCDF file or binary stream via the pure-Rust engine.
+    """Write or incrementally update a NetCDF file, binary stream, or in-memory bytes via the pure-Rust engine.
 
-    Supports atomic temp-file writes (``atomic=True``), in-memory ``BytesIO`` targets
+    Supports exclusive creation (``mode="x"``), named NetCDF-4 subgroups
+    (``group="/sub/path"``), in-memory ``bytes`` output (``path=None``),
+    atomic temp-file writes (``atomic=True``), in-memory ``BytesIO`` targets
     with zero temporary disk writes, deferred ``dask.delayed.Delayed`` execution
     (``compute=False``), cloud-optimized paged layout (``cloud_optimized=True`` /
     ``file_space_page_size=...``), planner-governed streaming writes
@@ -3323,17 +3794,25 @@ def to_netcdf(
     unspecified while preserving user-specified HDF5 ``complevel`` metadata),
     strict archival conformance (``profile="archival_nc4_classic"``,
     ``verify_on_close=True``), and incremental ``append_dim`` / ``region`` updates
-    on existing NetCDF-4 files.
+    on existing NetCDF-4 files (including variable-length ``NC_STRING`` variables
+    and named subgroups).
     """
     mode_norm = mode.strip().lower()
-    if mode_norm not in {"w", "write", "overwrite", "a", "append"}:
-        raise ValueError(f"unsupported write mode {mode!r}; expected 'w' or 'a'")
-    is_write = mode_norm in {"w", "write", "overwrite"}
+    if mode_norm not in {"w", "write", "overwrite", "x", "a", "append"}:
+        raise ValueError(f"unsupported write mode {mode!r}; expected 'w', 'x', or 'a'")
+    is_write = mode_norm in {"w", "write", "overwrite", "x"}
     if append_dim is not None and region is not None:
         raise ValueError("append_dim and region are mutually exclusive")
     if is_write and (append_dim is not None or region is not None):
         raise ValueError("append_dim and region require mode='a'")
-    if _is_writable_stream(path):
+    if path is None:
+        if not is_write:
+            raise ValueError("writing to in-memory bytes (path=None) requires mode='w' or 'x'")
+        if append_dim is not None or region is not None:
+            raise ValueError("append_dim and region are not supported when path=None")
+        if max_mem_bytes is not None:
+            raise ValueError("max_mem_bytes is not supported when path=None")
+    elif _is_writable_stream(path):
         if not is_write:
             raise ValueError("writing to a binary stream requires mode='w'")
         if append_dim is not None or region is not None:
@@ -3344,6 +3823,7 @@ def to_netcdf(
     kwargs: dict[str, Any] = {
         "mode": mode,
         "format": format,
+        "group": group,
         "encoding": encoding,
         "unlimited_dims": unlimited_dims,
         "append_dim": append_dim,

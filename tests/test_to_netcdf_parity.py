@@ -1,0 +1,399 @@
+"""Tests for xarray.Dataset.to_netcdf parity: group, mode='x', path=None, and NC_STRING appends."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import io
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+import netcdfrust as ncr
+
+
+def _open_xr_dataset(source: Any, **kwargs: Any) -> Any:
+    xr = pytest.importorskip("xarray")
+    return xr.open_dataset(source, engine="netcdf-rust", **kwargs)
+
+
+def test_mode_x_creates_file_and_rejects_existing(tmp_path: Path) -> None:
+    xr = pytest.importorskip("xarray")
+    ds = xr.Dataset(
+        {"temp": (("x",), np.array([1.5, 2.5, 3.5], dtype=np.float32))},
+        coords={"x": np.arange(3, dtype=np.int32)},
+        attrs={"source": "exclusive"},
+    )
+
+    for atomic in (True, False):
+        out = tmp_path / f"exclusive_atomic_{atomic}.nc"
+        rep = ncr.to_netcdf(ds, out, mode="x", atomic=atomic)
+        assert rep["output_path"] == str(out)
+        assert out.exists()
+
+        with pytest.raises(FileExistsError):
+            ncr.to_netcdf(ds, out, mode="x", atomic=atomic)
+
+        with _open_xr_dataset(out) as got:
+            np.testing.assert_array_equal(got["temp"].values, ds["temp"].values)
+            assert got.attrs["source"] == "exclusive"
+
+
+def test_mode_x_atomic_concurrent_writers_do_not_overwrite(tmp_path: Path) -> None:
+    out = tmp_path / "race_exclusive.nc"
+    barrier = threading.Barrier(4)
+
+    def _worker(idx: int) -> tuple[int, str]:
+        payload = {
+            "dims": {"x": 8},
+            "attrs": {"winner": idx},
+            "vars": {"v": (("x",), np.full(8, float(idx), dtype=np.float64))},
+        }
+        barrier.wait()
+        try:
+            ncr.to_netcdf(payload, out, mode="x", atomic=True)
+            return idx, "ok"
+        except FileExistsError:
+            return idx, "exists"
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_worker, range(4)))
+
+    winners = [idx for idx, status in results if status == "ok"]
+    losers = [idx for idx, status in results if status == "exists"]
+    assert len(winners) == 1
+    assert len(losers) == 3
+
+    with ncr.open(out) as fh:
+        assert fh.attrs["winner"] == winners[0]
+        np.testing.assert_array_equal(fh["v"][:], np.full(8, float(winners[0]), dtype=np.float64))
+    # No leftover temporary files.
+    assert [p.name for p in tmp_path.iterdir()] == ["race_exclusive.nc"]
+
+
+def test_path_none_returns_bytes_for_root_and_subgroup(monkeypatch: pytest.MonkeyPatch) -> None:
+    xr = pytest.importorskip("xarray")
+
+    def fail_temp(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("temporary disk file must not be created for path=None")
+
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", fail_temp)
+    monkeypatch.setattr(tempfile, "mkstemp", fail_temp)
+
+    ds = xr.Dataset(
+        {
+            "temp": (("x",), np.array([10.0, 20.0, 30.0], dtype=np.float32)),
+            "label": (("x",), np.array(["a", "bb", "ccc"], dtype=object)),
+        },
+        coords={"x": np.arange(3, dtype=np.int32)},
+        attrs={"title": "in-memory"},
+    )
+
+    raw_root = ncr.to_netcdf(ds)
+    assert isinstance(raw_root, bytes)
+    assert raw_root[:4] == b"\x89HDF"
+    with _open_xr_dataset(io.BytesIO(raw_root)) as got:
+        np.testing.assert_array_equal(got["temp"].values, ds["temp"].values)
+        assert list(got["label"].values) == ["a", "bb", "ccc"]
+        assert got.attrs["title"] == "in-memory"
+
+    raw_sub = ncr.to_netcdf(ds, group="/a/b")
+    assert isinstance(raw_sub, bytes)
+    assert raw_sub[:4] == b"\x89HDF"
+    with _open_xr_dataset(io.BytesIO(raw_sub), group="/a/b") as got:
+        np.testing.assert_array_equal(got["temp"].values, ds["temp"].values)
+        assert list(got["label"].values) == ["a", "bb", "ccc"]
+        assert got.attrs["title"] == "in-memory"
+
+    raw_via_to_bytes = ncr.to_bytes(ds, group="nested/sub")
+    assert isinstance(raw_via_to_bytes, bytes)
+    with _open_xr_dataset(io.BytesIO(raw_via_to_bytes), group="/nested/sub") as got:
+        np.testing.assert_array_equal(got["temp"].values, ds["temp"].values)
+        assert got.attrs["title"] == "in-memory"
+
+
+def test_path_none_rejects_invalid_combinations() -> None:
+    payload = {"dims": {"x": 3}, "vars": {"v": (("x",), np.arange(3, dtype=np.float32))}}
+
+    with pytest.raises(ValueError, match="mode='w' or 'x'"):
+        ncr.to_netcdf(payload, None, mode="a")
+    with pytest.raises(ValueError, match="append_dim"):
+        ncr.to_netcdf(payload, None, mode="w", append_dim="x")
+    with pytest.raises(ValueError, match="region"):
+        ncr.to_netcdf(payload, None, mode="w", region={"x": slice(0, 3)})
+    with pytest.raises(ValueError, match="max_mem_bytes"):
+        ncr.to_netcdf(payload, None, max_mem_bytes=1024)
+
+
+def test_path_none_with_compute_false() -> None:
+    pytest.importorskip("dask")
+    payload = {"dims": {"x": 4}, "vars": {"v": (("x",), np.arange(4, dtype=np.float32))}}
+
+    delayed = ncr.to_netcdf(payload, None, group="/delayed/grp", compute=False)
+    raw = delayed.compute()
+    assert isinstance(raw, bytes)
+    with _open_xr_dataset(io.BytesIO(raw), group="/delayed/grp") as got:
+        np.testing.assert_array_equal(got["v"].values, np.arange(4, dtype=np.float32))
+
+
+def test_multi_group_write_and_append_roundtrip(tmp_path: Path) -> None:
+    xr = pytest.importorskip("xarray")
+    out = tmp_path / "multi_group.nc"
+
+    ds1 = xr.Dataset(
+        {"obs_t": (("station",), np.array([280.5, 281.2], dtype=np.float64))},
+        coords={"station": np.array([101, 102], dtype=np.int32)},
+        attrs={"group_role": "observations"},
+    )
+    ds2 = xr.Dataset(
+        {
+            "mod_t": (("time", "x"), np.arange(6, dtype=np.float32).reshape(2, 3)),
+            "note": (("time",), np.array(["init", "fcst"], dtype=object)),
+        },
+        coords={"time": np.array([0, 6], dtype=np.int32)},
+        attrs={"group_role": "model_surface"},
+    )
+
+    ncr.to_netcdf(ds1, out, mode="x", group="/obs")
+    ncr.to_netcdf(ds2, out, mode="a", group="/model/surface")
+
+    with _open_xr_dataset(out, group="/obs") as got1:
+        np.testing.assert_array_equal(got1["obs_t"].values, ds1["obs_t"].values)
+        np.testing.assert_array_equal(got1["station"].values, ds1["station"].values)
+        assert got1.attrs["group_role"] == "observations"
+
+    with _open_xr_dataset(out, group="/model/surface") as got2:
+        np.testing.assert_array_equal(got2["mod_t"].values, ds2["mod_t"].values)
+        assert list(got2["note"].values) == ["init", "fcst"]
+        assert got2.attrs["group_role"] == "model_surface"
+
+    # Cross-check with netCDF4 oracle as well.
+    nc4 = pytest.importorskip("netCDF4")
+    with nc4.Dataset(out, "r") as root:
+        assert "obs" in root.groups
+        assert "model" in root.groups
+        assert "surface" in root.groups["model"].groups
+        assert root.groups["obs"].getncattr("group_role") == "observations"
+        assert root.groups["model"].groups["surface"].getncattr("group_role") == "model_surface"
+
+
+def test_streaming_dask_writes_and_appends_to_subgroups(tmp_path: Path) -> None:
+    xr = pytest.importorskip("xarray")
+    da = pytest.importorskip("dask.array")
+    out = tmp_path / "dask_subgroups.nc"
+
+    ds_ab = xr.Dataset(
+        {"val": (("y", "x"), da.from_array(np.arange(12, dtype=np.float32).reshape(3, 4), chunks=(2, 2)))},
+        attrs={"branch": "ab"},
+    )
+    ds_ac = xr.Dataset(
+        {
+            "val2": (
+                ("y", "x"),
+                da.from_array(np.arange(12, 24, dtype=np.float32).reshape(3, 4), chunks=(2, 2)),
+            ),
+            "tag": (("y",), da.from_array(np.array(["r0", "r1", "r2"], dtype=object), chunks=(2,))),
+        },
+        attrs={"branch": "ac"},
+    )
+
+    ncr.to_netcdf(ds_ab, out, mode="w", group="/a/b")
+    ncr.to_netcdf(ds_ac, out, mode="a", group="/a/c")
+
+    with _open_xr_dataset(out, group="/a/b") as got_ab:
+        np.testing.assert_array_equal(got_ab["val"].values, np.arange(12, dtype=np.float32).reshape(3, 4))
+        assert got_ab.attrs["branch"] == "ab"
+
+    with _open_xr_dataset(out, group="/a/c") as got_ac:
+        np.testing.assert_array_equal(
+            got_ac["val2"].values, np.arange(12, 24, dtype=np.float32).reshape(3, 4)
+        )
+        assert list(got_ac["tag"].values) == ["r0", "r1", "r2"]
+        assert got_ac.attrs["branch"] == "ac"
+
+
+def test_eager_mode_a_nc_string_add_append_dim_and_region(tmp_path: Path) -> None:
+    xr = pytest.importorskip("xarray")
+    out = tmp_path / "strings_append.nc"
+
+    ds0 = xr.Dataset(
+        {
+            "temp": (("time",), np.array([1.0, 2.0], dtype=np.float32)),
+            "station_name": (("time",), np.array(["alpha", "beta"], dtype=object)),
+        }
+    )
+    ncr.to_netcdf(ds0, out, mode="w", unlimited_dims=["time"])
+
+    # 1. Append a brand-new NC_STRING variable.
+    ds_new_var = xr.Dataset({"quality": (("time",), np.array(["good", "ok"], dtype=object))})
+    ncr.to_netcdf(ds_new_var, out, mode="a")
+
+    # 2. Extend unlimited time dimension with both numeric and NC_STRING variables.
+    ds_ext = xr.Dataset(
+        {
+            "temp": (("time",), np.array([3.0, 4.0], dtype=np.float32)),
+            "station_name": (("time",), np.array(["gamma", "delta"], dtype=object)),
+            "quality": (("time",), np.array(["good", "warn"], dtype=object)),
+        }
+    )
+    rep = ncr.to_netcdf(ds_ext, out, mode="a", append_dim="time")
+    assert rep["appended_count"] == 2
+
+    # 3. Update a region slice on an NC_STRING variable.
+    ds_reg = xr.Dataset({"station_name": (("time",), np.array(["BETA_UPDATED"], dtype=object))})
+    ncr.to_netcdf(ds_reg, out, mode="a", region={"time": slice(1, 2)})
+
+    with _open_xr_dataset(out) as got:
+        np.testing.assert_array_equal(got["temp"].values, np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32))
+        assert list(got["station_name"].values) == ["alpha", "BETA_UPDATED", "gamma", "delta"]
+        assert list(got["quality"].values) == ["good", "ok", "good", "warn"]
+
+
+def test_subgroup_append_dim_and_region_updates(tmp_path: Path) -> None:
+    xr = pytest.importorskip("xarray")
+    out = tmp_path / "subgroup_incremental.nc"
+
+    ds0 = xr.Dataset(
+        {
+            "v": (("time", "x"), np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)),
+            "lbl": (("time",), np.array(["t0", "t1"], dtype=object)),
+        },
+        attrs={"grp": "sensor"},
+    )
+    ncr.to_netcdf(ds0, out, mode="w", group="/sensor/raw", unlimited_dims=["time"])
+
+    ds_more = xr.Dataset(
+        {
+            "v": (("time", "x"), np.array([[5.0, 6.0]], dtype=np.float32)),
+            "lbl": (("time",), np.array(["t2"], dtype=object)),
+        }
+    )
+    rep = ncr.to_netcdf(ds_more, out, mode="a", group="/sensor/raw", append_dim="time")
+    assert rep["appended_count"] == 1
+
+    ds_patch = xr.Dataset(
+        {
+            "v": (("time", "x"), np.array([[30.0, 40.0]], dtype=np.float32)),
+            "lbl": (("time",), np.array(["t1_patched"], dtype=object)),
+        }
+    )
+    ncr.to_netcdf(ds_patch, out, mode="a", group="/sensor/raw", region={"time": slice(1, 2)})
+
+    with _open_xr_dataset(out, group="/sensor/raw") as got:
+        expected = np.array([[1.0, 2.0], [30.0, 40.0], [5.0, 6.0]], dtype=np.float32)
+        np.testing.assert_array_equal(got["v"].values, expected)
+        assert list(got["lbl"].values) == ["t0", "t1_patched", "t2"]
+        assert got.attrs["grp"] == "sensor"
+
+
+def test_invalid_group_format_and_profile_combinations(tmp_path: Path) -> None:
+    payload = {"dims": {"x": 3}, "vars": {"v": (("x",), np.arange(3, dtype=np.float32))}}
+    out = tmp_path / "invalid_group.nc"
+
+    with pytest.raises(ValueError, match="NETCDF4"):
+        ncr.to_netcdf(payload, out, group="/sub", format="NETCDF3_CLASSIC")
+    assert not out.exists()
+
+    with pytest.raises(ValueError, match="NETCDF4"):
+        ncr.to_netcdf(payload, out, group="/sub", format="NETCDF4_CLASSIC")
+    assert not out.exists()
+
+    with pytest.raises(ValueError, match="NETCDF4"):
+        ncr.to_netcdf(payload, out, group="/sub", profile="archival_nc4_classic")
+    assert not out.exists()
+
+    with pytest.raises(ValueError, match="NETCDF4"):
+        ncr.to_netcdf(payload, None, group="/sub", format="NETCDF3_CLASSIC")
+
+    # Appending a subgroup into an existing classic file must also fail cleanly.
+    classic_out = tmp_path / "existing_classic.nc"
+    ncr.to_netcdf(payload, classic_out, format="NETCDF3_CLASSIC")
+    with pytest.raises(ValueError, match="NETCDF4"):
+        ncr.to_netcdf(payload, classic_out, mode="a", group="/sub")
+
+
+def test_plain_mapping_inputs_do_not_import_xarray(tmp_path: Path) -> None:
+    out = tmp_path / "no_xarray.nc"
+    code = (
+        "import sys, numpy as np, netcdfrust as ncr; "
+        f"p = {str(out)!r}; "
+        "ds = {'dims': {'x': 3}, 'attrs': {'k': 'v'}, 'vars': {'a': (('x',), np.arange(3, dtype=np.float32))}}; "
+        "raw = ncr.to_netcdf(ds, group='/g1'); "
+        "assert isinstance(raw, bytes); "
+        "ncr.to_netcdf(ds, p, mode='x', group='/g1'); "
+        "ncr.to_netcdf(ds, p, mode='a', group='/g2'); "
+        "assert 'xarray' not in sys.modules"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_string_only_append_dim_and_streaming_subgroup_incremental(tmp_path: Path) -> None:
+    xr = pytest.importorskip("xarray")
+    da = pytest.importorskip("dask.array")
+
+    # String-only append_dim (eager) at root and inside subgroup.
+    out_str = tmp_path / "string_only.nc"
+    ds_init = xr.Dataset({"msg": (("t",), np.array(["m0", "m1"], dtype=object))})
+    ncr.to_netcdf(ds_init, out_str, mode="a", group="/logs", unlimited_dims=["t"])
+    ds_next = xr.Dataset({"msg": (("t",), np.array(["m2", "m3"], dtype=object))})
+    rep = ncr.to_netcdf(ds_next, out_str, mode="a", group="/logs", append_dim="t")
+    assert rep["appended_count"] == 2
+    with _open_xr_dataset(out_str, group="/logs") as got:
+        assert list(got["msg"].values) == ["m0", "m1", "m2", "m3"]
+
+    # Streaming Dask append_dim and region inside a named subgroup.
+    out_dask = tmp_path / "dask_subgroup_inc.nc"
+    ds0 = xr.Dataset(
+        {
+            "v": (("t", "x"), da.from_array(np.arange(6, dtype=np.float32).reshape(2, 3), chunks=(1, 3))),
+            "s": (("t",), da.from_array(np.array(["a", "b"], dtype=object), chunks=(1,))),
+        }
+    )
+    ncr.to_netcdf(ds0, out_dask, mode="w", group="/stream/sub", unlimited_dims=["t"])
+
+    ds_add = xr.Dataset(
+        {
+            "v": (("t", "x"), da.from_array(np.arange(6, 12, dtype=np.float32).reshape(2, 3), chunks=(1, 3))),
+            "s": (("t",), da.from_array(np.array(["c", "d"], dtype=object), chunks=(1,))),
+        }
+    )
+    ncr.to_netcdf(ds_add, out_dask, mode="a", group="/stream/sub", append_dim="t")
+
+    ds_reg = xr.Dataset(
+        {
+            "v": (("t", "x"), da.from_array(np.full((1, 3), 99.0, dtype=np.float32), chunks=(1, 3))),
+            "s": (("t",), da.from_array(np.array(["B_NEW"], dtype=object), chunks=(1,))),
+        }
+    )
+    ncr.to_netcdf(ds_reg, out_dask, mode="a", group="/stream/sub", region={"t": slice(1, 2)})
+
+    with _open_xr_dataset(out_dask, group="/stream/sub") as got:
+        expected = np.array([[0, 1, 2], [99, 99, 99], [6, 7, 8], [9, 10, 11]], dtype=np.float32)
+        np.testing.assert_array_equal(got["v"].values, expected)
+        assert list(got["s"].values) == ["a", "B_NEW", "c", "d"]
+
+
+def test_stream_target_with_group() -> None:
+    xr = pytest.importorskip("xarray")
+    ds = xr.Dataset(
+        {"a": (("x",), np.array([1, 2, 3], dtype=np.int32))},
+        attrs={"note": "stream_group"},
+    )
+    buf = io.BytesIO()
+    rep = ncr.to_netcdf(ds, buf, group="/buf/sub")
+    assert rep["bytes_written"] == len(buf.getvalue())
+    buf.seek(0)
+    with _open_xr_dataset(buf, group="/buf/sub") as got:
+        np.testing.assert_array_equal(got["a"].values, ds["a"].values)
+        assert got.attrs["note"] == "stream_group"
