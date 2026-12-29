@@ -100,19 +100,50 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Cache Linux Rust toolchain and Cargo home
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/manylinux-cache/rustup
+            ${{ runner.temp }}/manylinux-cache/cargo
+          key: linux-rustup-cargo-${{ runner.os }}-${{ matrix.arch }}-${{ env.FULL_MATRIX == 'true' && 'dist' || 'release' }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            linux-rustup-cargo-${{ runner.os }}-${{ matrix.arch }}-${{ env.FULL_MATRIX == 'true' && 'dist' || 'release' }}-
+
+      - name: Cache Linux Cargo target directory
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/manylinux-cache/target
+          key: linux-cargo-target-${{ runner.os }}-${{ matrix.arch }}-${{ env.FULL_MATRIX == 'true' && 'dist' || 'release' }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            linux-cargo-target-${{ runner.os }}-${{ matrix.arch }}-${{ env.FULL_MATRIX == 'true' && 'dist' || 'release' }}-
+
       - name: Build wheels in manylinux2014 container
         shell: bash
         run: |
           set -euo pipefail
           IMAGE="${{ matrix.image }}"
+          mkdir -p "$RUNNER_TEMP/manylinux-cache/cargo" "$RUNNER_TEMP/manylinux-cache/rustup" "$RUNNER_TEMP/manylinux-cache/target"
           docker pull "$IMAGE"
           docker run --rm \
             -e FULL_MATRIX="${{ env.FULL_MATRIX }}" \
-            -e CARGO_TARGET_DIR="/tmp/cargo-target" \
+            -e CARGO_HOME="/cache/cargo" \
+            -e RUSTUP_HOME="/cache/rustup" \
+            -e CARGO_TARGET_DIR="/cache/target" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -v "$RUNNER_TEMP/manylinux-cache/cargo:/cache/cargo" \
+            -v "$RUNNER_TEMP/manylinux-cache/rustup:/cache/rustup" \
+            -v "$RUNNER_TEMP/manylinux-cache/target:/cache/target" \
             -v "$PWD:/io" -w /io "$IMAGE" \
             bash -euxo pipefail -c '
-              curl --tlsv1.2 -sSf --retry 5 --retry-delay 2 https://sh.rustup.rs | sh -s -- -y --profile minimal
-              export PATH="$HOME/.cargo/bin:$PATH"
+              trap '\''chown -R "${HOST_UID}:${HOST_GID}" /cache/cargo /cache/rustup /cache/target 2>/dev/null || true; chmod -R u+rwX,go+rX /cache/cargo /cache/rustup /cache/target 2>/dev/null || true'\'' EXIT
+              export PATH="$CARGO_HOME/bin:$PATH"
+              if [ -x "$CARGO_HOME/bin/rustup" ] && [ -x "$CARGO_HOME/bin/rustc" ] && [ -x "$CARGO_HOME/bin/cargo" ] && [ -d "$RUSTUP_HOME/toolchains" ]; then
+                rustup update stable --no-self-update
+              else
+                curl --tlsv1.2 -sSf --retry 5 --retry-delay 2 https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
+              fi
               /opt/python/cp312-cp312/bin/pip install --no-cache-dir --only-binary=:all: "maturin>=1.0,<2.0"
               # PyO3 0.30+ supports free-threaded CPython >= 3.14t (3.13t is rejected at build time).
               if [ "$FULL_MATRIX" = "true" ]; then
@@ -218,7 +249,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "wheels-macos-${{ matrix.target }}-${{ env.FULL_MATRIX == 'true' && 'dist' || 'release' }}"
       - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
       - name: Build macOS wheels
         shell: bash
         run: |
@@ -308,7 +344,12 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "wheels-windows-x86_64-${{ env.FULL_MATRIX == 'true' && 'dist' || 'release' }}"
       - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
       - name: Build Windows wheels
         shell: bash
         run: |
