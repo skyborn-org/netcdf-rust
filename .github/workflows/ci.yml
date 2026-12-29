@@ -289,6 +289,7 @@ jobs:
           tests/test_reader_and_xarray.py
           tests/test_slicing_and_dtypes.py
           tests/test_xarray_store_and_pool.py
+          tests/test_windows_path_behavior.py
 
   oracle-parity:
     needs: changes
