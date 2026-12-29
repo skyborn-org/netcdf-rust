@@ -402,7 +402,7 @@ class PlannedSession:
 
     def open_mfdataset(
         self,
-        paths: str | os.PathLike[str] | Iterable[str | os.PathLike[str]],
+        paths: str | os.PathLike[str] | Iterable[Any],
         **kwargs: Any,
     ) -> Any:
         from .xarray_plugin import open_mfdataset as open_mf

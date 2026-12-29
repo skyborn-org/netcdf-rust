@@ -2284,10 +2284,10 @@ struct VLenHeapReference {
 }
 
 #[derive(Debug, Clone)]
-struct GlobalHeapObjectPlan {
-    reference_count: u16,
-    data: Vec<u8>,
-    nested_refs: Vec<(usize, VLenHeapReference)>,
+pub(crate) struct GlobalHeapObjectPlan {
+    pub(crate) reference_count: u16,
+    pub(crate) data: Vec<u8>,
+    pub(crate) nested_refs: Vec<(usize, VLenHeapReference)>,
 }
 
 impl GlobalHeapObjectPlan {
@@ -2305,6 +2305,7 @@ impl GlobalHeapObjectPlan {
 pub(crate) struct HeapLayout<'a> {
     pub(crate) address: u64,
     pub(crate) collection_offsets: &'a [u64],
+    pub(crate) index_offset: u16,
 }
 
 impl HeapLayout<'_> {
@@ -2312,6 +2313,7 @@ impl HeapLayout<'_> {
     pub(crate) const PLACEHOLDER: HeapLayout<'static> = HeapLayout {
         address: 0,
         collection_offsets: &[],
+        index_offset: 0,
     };
 
     /// The collection address and object index of a 1-based heap object position.
@@ -2323,7 +2325,7 @@ impl HeapLayout<'_> {
             .get(collection)
             .copied()
             .unwrap_or(0);
-        let index = position % GLOBAL_HEAP_MAX_OBJECTS + 1;
+        let index = position % GLOBAL_HEAP_MAX_OBJECTS + 1 + usize::from(self.index_offset);
         (self.address + offset, index as u32)
     }
 }
@@ -4891,6 +4893,7 @@ impl EncodedGlobalHeap {
         HeapLayout {
             address,
             collection_offsets: &self.collection_offsets,
+            index_offset: 0,
         }
     }
 
@@ -4901,6 +4904,7 @@ impl EncodedGlobalHeap {
         let layout = HeapLayout {
             address: heap_address,
             collection_offsets: &self.collection_offsets,
+            index_offset: 0,
         };
         for (byte_offset, href) in &self.nested_patches {
             let encoded = encode_vlen_heap_references(std::slice::from_ref(href), layout);

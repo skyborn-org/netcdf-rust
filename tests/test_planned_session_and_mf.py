@@ -204,6 +204,7 @@ def test_single_pass_scan_skips_redundant_stat_and_reopen(
     ds = netcdfrust.open_mfdataset(
         [str(p) for p in paths],
         combine="by_coords",
+        data_vars="minimal",
         consolidate_chunks=True,
         target_chunk_bytes="512B",
     )
@@ -251,12 +252,14 @@ def test_preferred_chunks_consolidation_aligns_spatial_chunks_for_dask(
         netcdfrust.open_mfdataset(
             [str(p) for p in paths],
             combine="by_coords",
+            data_vars="minimal",
             chunks={},
             consolidate_chunks=False,
         ) as ds_raw,
         netcdfrust.open_mfdataset(
             [str(p) for p in paths],
             combine="by_coords",
+            data_vars="minimal",
             chunks={},
             consolidate_chunks=True,
             target_chunk_bytes=4 * 4 * 6 * 4,
@@ -264,6 +267,7 @@ def test_preferred_chunks_consolidation_aligns_spatial_chunks_for_dask(
         netcdfrust.open_mfdataset(
             [str(p) for p in paths],
             combine="by_coords",
+            data_vars="minimal",
             chunks="auto",
             target_chunk_bytes=4 * 4 * 6 * 4,
         ) as ds_auto,

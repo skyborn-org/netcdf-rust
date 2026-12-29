@@ -105,13 +105,19 @@ pub struct FractalHeapDirectBlockCache {
 
 type DirectBlockCacheKey = (u64, u64, Option<u64>, u32);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DirectBlockLocation {
     address: u64,
     block_offset_in_heap: u64,
     block_size: u64,
     filtered_size: Option<u64>,
     filter_mask: u32,
+}
+
+struct IndirectTraversalContext<'a> {
+    offset_size: u8,
+    length_size: u8,
+    visited: &'a mut HashSet<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1131,15 +1137,29 @@ impl FractalHeap {
         } else {
             // Root block is an indirect block — traverse the doubling table.
             let mut visited = HashSet::new();
-            self.find_direct_block_via_indirect(
-                self.root_block_address,
-                heap_offset,
-                file_data,
+            let mut ctx = IndirectTraversalContext {
                 offset_size,
                 length_size,
+                visited: &mut visited,
+            };
+            self.find_direct_block_via_indirect_with(
+                self.root_block_address,
+                heap_offset,
                 self.current_rows_in_root_indirect,
                 MAX_FRACTAL_HEAP_INDIRECT_DEPTH,
-                &mut visited,
+                &mut ctx,
+                &|indirect_address, block_len| {
+                    let addr = usize::try_from(indirect_address)
+                        .map_err(|_| Error::OffsetOutOfBounds(indirect_address))?;
+                    let sig = addr
+                        .checked_add(4)
+                        .and_then(|end| file_data.get(addr..end))
+                        .ok_or(Error::OffsetOutOfBounds(indirect_address))?;
+                    check_indirect_signature(sig, indirect_address)?;
+                    addr.checked_add(block_len)
+                        .and_then(|end| file_data.get(addr..end))
+                        .ok_or(Error::OffsetOutOfBounds(indirect_address))
+                },
             )
         }
     }
@@ -1166,60 +1186,74 @@ impl FractalHeap {
             })
         } else {
             let mut visited = HashSet::new();
-            self.find_direct_block_via_indirect_storage(
-                self.root_block_address,
-                heap_offset,
-                storage,
+            let mut ctx = IndirectTraversalContext {
                 offset_size,
                 length_size,
+                visited: &mut visited,
+            };
+            self.find_direct_block_via_indirect_with(
+                self.root_block_address,
+                heap_offset,
                 self.current_rows_in_root_indirect,
                 MAX_FRACTAL_HEAP_INDIRECT_DEPTH,
-                &mut visited,
-                security,
+                &mut ctx,
+                &|indirect_address, block_len| {
+                    let sig = storage.read_range(indirect_address, 4)?;
+                    check_indirect_signature(sig.as_ref(), indirect_address)?;
+                    crate::io::check_metadata_read_len(
+                        block_len,
+                        crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
+                        security,
+                        "fractal heap indirect block",
+                    )?;
+                    let available = storage.len().saturating_sub(indirect_address);
+                    let needed = u64::try_from(block_len).map_err(|_| {
+                        Error::InvalidData(
+                            "fractal heap indirect block length overflows u64".into(),
+                        )
+                    })?;
+                    if needed > available {
+                        return Err(Error::UnexpectedEof {
+                            offset: indirect_address,
+                            needed,
+                            available,
+                        });
+                    }
+                    storage.read_range(indirect_address, block_len)
+                },
             )
         }
     }
 
     /// Traverse an indirect block to find the direct block for a given offset.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal fractal heap indirect block traversal"
-    )]
-    fn find_direct_block_via_indirect(
+    fn find_direct_block_via_indirect_with<B, F>(
         &self,
         indirect_address: u64,
         heap_offset: u64,
-        file_data: &[u8],
-        offset_size: u8,
-        length_size: u8,
         nrows: u16,
         depth_remaining: usize,
-        visited: &mut HashSet<u64>,
-    ) -> Result<DirectBlockLocation> {
-        self.enter_indirect_block(indirect_address, nrows, depth_remaining, visited)?;
+        ctx: &mut IndirectTraversalContext<'_>,
+        load_block: &F,
+    ) -> Result<DirectBlockLocation>
+    where
+        B: AsRef<[u8]>,
+        F: Fn(u64, usize) -> Result<B>,
+    {
+        self.enter_indirect_block(indirect_address, nrows, depth_remaining, ctx.visited)?;
 
-        // Validate the FHIB signature, version and trailing checksum.
-        let addr = usize::try_from(indirect_address)
-            .map_err(|_| Error::OffsetOutOfBounds(indirect_address))?;
-        let sig = addr
-            .checked_add(4)
-            .and_then(|end| file_data.get(addr..end))
-            .ok_or(Error::OffsetOutOfBounds(indirect_address))?;
-        check_indirect_signature(sig, indirect_address)?;
+        let offset_size = ctx.offset_size;
+        let length_size = ctx.length_size;
         let block_len = self.indirect_block_len_usize(nrows, offset_size, length_size)?;
-        let block = addr
-            .checked_add(block_len)
-            .and_then(|end| file_data.get(addr..end))
-            .ok_or(Error::OffsetOutOfBounds(indirect_address))?;
-        self.verify_indirect_block_bytes(block)?;
+        let block = load_block(indirect_address, block_len)?;
+        self.verify_indirect_block_bytes(block.as_ref())?;
 
         // The doubling table has `table_width` entries per row.
         // Row 0 and 1 have blocks of size `starting_block_size`.
         // Row r (for r >= 1) has blocks of size `starting_block_size * 2^(r-1)`.
         //
         // We iterate through the rows to find which block contains the
-        // target offset, then read the block address from the indirect block.
-
+        // target offset, then decode the matching entry from the verified
+        // indirect block buffer.
         let width = u64::from(self.table_width);
         let mut running_offset: u64 = 0;
 
@@ -1232,8 +1266,6 @@ impl FractalHeap {
                     Error::InvalidData("fractal heap indirect block offset overflows u64".into())
                 })?;
                 if heap_offset >= running_offset && heap_offset < block_end {
-                    // This is the block we want. Read its address from the
-                    // indirect block.
                     let entry_index = row
                         .checked_mul(width)
                         .and_then(|value| value.checked_add(col))
@@ -1255,213 +1287,33 @@ impl FractalHeap {
                                     "fractal heap direct entry offset overflows u64".into(),
                                 )
                             })?;
-                        let entry_pos = indirect_address
-                            .checked_add(iblock_header_size)
-                            .and_then(|pos| pos.checked_add(entry_offset))
-                            .ok_or_else(|| {
-                                Error::InvalidData(
-                                    "fractal heap direct entry address overflows u64".into(),
-                                )
-                            })?;
+                        let entry_rel =
+                            iblock_header_size
+                                .checked_add(entry_offset)
+                                .ok_or_else(|| {
+                                    Error::InvalidData(
+                                        "fractal heap direct entry address overflows u64".into(),
+                                    )
+                                })?;
                         let entry_len = usize::try_from(entry_size).map_err(|_| {
                             Error::InvalidData(
                                 "fractal heap direct entry size exceeds platform usize".into(),
                             )
                         })?;
-                        let entry_pos_usize = usize::try_from(entry_pos)
-                            .map_err(|_| Error::OffsetOutOfBounds(entry_pos))?;
-                        if entry_pos_usize
+                        let entry_rel_usize = usize::try_from(entry_rel).map_err(|_| {
+                            Error::InvalidData(
+                                "fractal heap direct entry offset exceeds platform usize".into(),
+                            )
+                        })?;
+                        let entry_bytes = entry_rel_usize
                             .checked_add(entry_len)
-                            .is_none_or(|end| end > file_data.len())
-                        {
-                            return Err(Error::OffsetOutOfBounds(entry_pos));
-                        }
-                        let mut cursor = Cursor::new(file_data);
-                        cursor.set_position(entry_pos);
-                        let block_address = cursor.read_offset(offset_size)?;
-                        if Cursor::is_undefined_offset(block_address, offset_size) {
-                            return Err(Error::UndefinedAddress);
-                        }
-                        let (filtered_size, filter_mask) = if self.io_filters_len > 0 {
-                            (
-                                Some(cursor.read_length(length_size)?),
-                                cursor.read_u32_le()?,
-                            )
-                        } else {
-                            (None, 0)
-                        };
-                        return Ok(DirectBlockLocation {
-                            address: block_address,
-                            block_offset_in_heap: running_offset,
-                            block_size,
-                            filtered_size,
-                            filter_mask,
-                        });
-                    } else {
-                        // Need to recurse into a sub-indirect block.
-                        let direct_count = self
-                            .max_direct_block_rows_checked()?
-                            .checked_mul(u64::from(self.table_width))
+                            .and_then(|end| block.as_ref().get(entry_rel_usize..end))
                             .ok_or_else(|| {
                                 Error::InvalidData(
-                                    "fractal heap direct entry count overflows u64".into(),
+                                    "fractal heap direct entry exceeds indirect block".into(),
                                 )
                             })?;
-                        let indirect_index =
-                            entry_index.checked_sub(direct_count).ok_or_else(|| {
-                                Error::InvalidData(
-                                    "fractal heap indirect entry precedes direct entries".into(),
-                                )
-                            })?;
-                        let direct_entry_bytes = direct_count
-                            .checked_mul(self.direct_block_entry_size(offset_size, length_size))
-                            .ok_or_else(|| {
-                                Error::InvalidData(
-                                    "fractal heap direct entry table size overflows u64".into(),
-                                )
-                            })?;
-                        let indirect_entry_offset = indirect_index
-                            .checked_mul(u64::from(offset_size))
-                            .ok_or_else(|| {
-                                Error::InvalidData(
-                                    "fractal heap indirect entry offset overflows u64".into(),
-                                )
-                            })?;
-                        let entry_pos = indirect_address
-                            .checked_add(iblock_header_size)
-                            .and_then(|pos| pos.checked_add(direct_entry_bytes))
-                            .and_then(|pos| pos.checked_add(indirect_entry_offset))
-                            .ok_or_else(|| {
-                                Error::InvalidData(
-                                    "fractal heap indirect entry address overflows u64".into(),
-                                )
-                            })?;
-                        let entry_pos_usize = usize::try_from(entry_pos)
-                            .map_err(|_| Error::OffsetOutOfBounds(entry_pos))?;
-                        if entry_pos_usize
-                            .checked_add(usize::from(offset_size))
-                            .is_none_or(|end| end > file_data.len())
-                        {
-                            return Err(Error::OffsetOutOfBounds(entry_pos));
-                        }
-                        let mut cursor = Cursor::new(file_data);
-                        cursor.set_position(entry_pos);
-                        let block_address = cursor.read_offset(offset_size)?;
-                        if Cursor::is_undefined_offset(block_address, offset_size) {
-                            return Err(Error::UndefinedAddress);
-                        }
-                        // Determine how many rows the sub-indirect has.
-                        let sub_rows = self.rows_for_block_size_checked(block_size)?;
-                        let mut location = self.find_direct_block_via_indirect(
-                            block_address,
-                            heap_offset.saturating_sub(running_offset),
-                            file_data,
-                            offset_size,
-                            length_size,
-                            sub_rows,
-                            depth_remaining.saturating_sub(1),
-                            visited,
-                        )?;
-                        location.block_offset_in_heap = location
-                            .block_offset_in_heap
-                            .checked_add(running_offset)
-                            .ok_or_else(|| {
-                                Error::InvalidData("fractal heap block offset overflows u64".into())
-                            })?;
-                        return Ok(location);
-                    }
-                }
-                running_offset = block_end;
-            }
-        }
-
-        Err(Error::InvalidData(format!(
-            "fractal heap offset {} not found in doubling table",
-            heap_offset
-        )))
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal storage-backed indirect block traversal"
-    )]
-    fn find_direct_block_via_indirect_storage(
-        &self,
-        indirect_address: u64,
-        heap_offset: u64,
-        storage: &dyn Storage,
-        offset_size: u8,
-        length_size: u8,
-        nrows: u16,
-        depth_remaining: usize,
-        visited: &mut HashSet<u64>,
-        security: Option<(&SecurityLimits, &SecurityState)>,
-    ) -> Result<DirectBlockLocation> {
-        self.enter_indirect_block(indirect_address, nrows, depth_remaining, visited)?;
-
-        let sig = storage.read_range(indirect_address, 4)?;
-        check_indirect_signature(sig.as_ref(), indirect_address)?;
-        let block_len = self.indirect_block_len_usize(nrows, offset_size, length_size)?;
-        crate::io::check_metadata_read_len(
-            block_len,
-            crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
-            security,
-            "fractal heap indirect block",
-        )?;
-        let available = storage.len().saturating_sub(indirect_address);
-        if (block_len as u64) > available {
-            return Err(Error::UnexpectedEof {
-                offset: indirect_address,
-                needed: block_len as u64,
-                available,
-            });
-        }
-        let block = storage.read_range(indirect_address, block_len)?;
-        self.verify_indirect_block_bytes(block.as_ref())?;
-
-        let width = u64::from(self.table_width);
-        let mut running_offset = 0u64;
-
-        for row in 0..u64::from(nrows) {
-            let block_size = self.block_size_for_row_checked(row)?;
-            let is_direct = block_size <= self.max_direct_block_size;
-
-            for col in 0..width {
-                let block_end = running_offset.checked_add(block_size).ok_or_else(|| {
-                    Error::InvalidData("fractal heap indirect block offset overflows u64".into())
-                })?;
-                if heap_offset >= running_offset && heap_offset < block_end {
-                    let entry_index = row
-                        .checked_mul(width)
-                        .and_then(|value| value.checked_add(col))
-                        .ok_or_else(|| {
-                            Error::InvalidData("fractal heap entry index overflows u64".into())
-                        })?;
-                    let iblock_header_size = self.indirect_block_header_size(offset_size);
-
-                    if is_direct {
-                        let entry_size = self.direct_block_entry_size(offset_size, length_size);
-                        let entry_offset =
-                            entry_index.checked_mul(entry_size).ok_or_else(|| {
-                                Error::InvalidData(
-                                    "fractal heap direct entry offset overflows u64".into(),
-                                )
-                            })?;
-                        let entry_pos = indirect_address
-                            .checked_add(iblock_header_size)
-                            .and_then(|pos| pos.checked_add(entry_offset))
-                            .ok_or_else(|| {
-                                Error::InvalidData(
-                                    "fractal heap direct entry address overflows u64".into(),
-                                )
-                            })?;
-                        let entry_len = usize::try_from(entry_size).map_err(|_| {
-                            Error::InvalidData(
-                                "fractal heap direct entry size exceeds platform usize".into(),
-                            )
-                        })?;
-                        let entry = storage.read_range(entry_pos, entry_len)?;
-                        let mut cursor = Cursor::new(entry.as_ref());
+                        let mut cursor = Cursor::new(entry_bytes);
                         let block_address = cursor.read_offset(offset_size)?;
                         if Cursor::is_undefined_offset(block_address, offset_size) {
                             return Err(Error::UndefinedAddress);
@@ -1483,9 +1335,10 @@ impl FractalHeap {
                         });
                     }
 
+                    // Need to recurse into a sub-indirect block.
                     let direct_count = self
                         .max_direct_block_rows_checked()?
-                        .checked_mul(u64::from(self.table_width))
+                        .checked_mul(width)
                         .ok_or_else(|| {
                             Error::InvalidData(
                                 "fractal heap direct entry count overflows u64".into(),
@@ -1511,33 +1364,44 @@ impl FractalHeap {
                                 "fractal heap indirect entry offset overflows u64".into(),
                             )
                         })?;
-                    let entry_addr_pos = indirect_address
-                        .checked_add(iblock_header_size)
-                        .and_then(|pos| pos.checked_add(direct_entry_bytes))
+                    let entry_rel = iblock_header_size
+                        .checked_add(direct_entry_bytes)
                         .and_then(|pos| pos.checked_add(indirect_entry_offset))
                         .ok_or_else(|| {
                             Error::InvalidData(
                                 "fractal heap indirect entry address overflows u64".into(),
                             )
                         })?;
-                    let entry = storage.read_range(entry_addr_pos, usize::from(offset_size))?;
-                    let mut cursor = Cursor::new(entry.as_ref());
+                    let entry_rel_usize = usize::try_from(entry_rel).map_err(|_| {
+                        Error::InvalidData(
+                            "fractal heap indirect entry offset exceeds platform usize".into(),
+                        )
+                    })?;
+                    let entry_bytes = entry_rel_usize
+                        .checked_add(usize::from(offset_size))
+                        .and_then(|end| block.as_ref().get(entry_rel_usize..end))
+                        .ok_or_else(|| {
+                            Error::InvalidData(
+                                "fractal heap indirect entry exceeds indirect block".into(),
+                            )
+                        })?;
+                    let mut cursor = Cursor::new(entry_bytes);
                     let block_address = cursor.read_offset(offset_size)?;
                     if Cursor::is_undefined_offset(block_address, offset_size) {
                         return Err(Error::UndefinedAddress);
                     }
-
+                    // Determine how many rows the sub-indirect has, and drop the
+                    // parent buffer before recursing so deep chains do not hold
+                    // ancestor buffers in memory.
                     let sub_rows = self.rows_for_block_size_checked(block_size)?;
-                    let mut location = self.find_direct_block_via_indirect_storage(
+                    drop(block);
+                    let mut location = self.find_direct_block_via_indirect_with(
                         block_address,
                         heap_offset.saturating_sub(running_offset),
-                        storage,
-                        offset_size,
-                        length_size,
                         sub_rows,
                         depth_remaining.saturating_sub(1),
-                        visited,
-                        security,
+                        ctx,
+                        load_block,
                     )?;
                     location.block_offset_in_heap = location
                         .block_offset_in_heap
@@ -2740,6 +2604,186 @@ mod tests {
                 .unwrap(),
                 payload_l2
             );
+        }
+    }
+
+    #[test]
+    fn find_direct_block_slice_and_storage_match_for_filtered_and_multi_depth_indirect_blocks() {
+        let offset_size = 8u8;
+        let length_size = 8u8;
+        for filtered in [false, true] {
+            let mut heap = if filtered {
+                filtered_heap_with_info(deflate_filter_info())
+            } else {
+                base_heap()
+            };
+            heap.table_width = 2;
+            heap.starting_block_size = 256;
+            heap.max_direct_block_size = 512;
+            heap.max_heap_size = 24;
+            heap.max_managed_object_size = 128;
+            heap.current_rows_in_root_indirect = 6;
+            heap.root_block_address = 128;
+
+            let iblock_hdr = heap.indirect_block_header_size(offset_size) as usize;
+            let direct_entry_size = heap.direct_block_entry_size(offset_size, length_size) as usize;
+            let root_rows = 6u16;
+            let child_l1_rows = heap.rows_for_block_size_checked(1024).unwrap();
+            let child_l2_rows = heap.rows_for_block_size_checked(4096).unwrap();
+            let grand_rows = heap.rows_for_block_size_checked(1024).unwrap();
+
+            let root_len = heap
+                .indirect_block_len_usize(root_rows, offset_size, length_size)
+                .unwrap();
+            let child_l1_len = heap
+                .indirect_block_len_usize(child_l1_rows, offset_size, length_size)
+                .unwrap();
+            let child_l2_len = heap
+                .indirect_block_len_usize(child_l2_rows, offset_size, length_size)
+                .unwrap();
+            let grand_len = heap
+                .indirect_block_len_usize(grand_rows, offset_size, length_size)
+                .unwrap();
+
+            let root_addr = 128u64;
+            let root_db_addr = root_addr + root_len as u64 + 32;
+            let child_l1_addr = root_db_addr + 64;
+            let child_l1_db_addr = child_l1_addr + child_l1_len as u64 + 32;
+            let child_l2_addr = child_l1_db_addr + 64;
+            let grand_addr = child_l2_addr + child_l2_len as u64 + 32;
+            let grand_db_addr = grand_addr + grand_len as u64 + 32;
+
+            let mut file_data = vec![0u8; grand_db_addr as usize + 64];
+            let write_iblock = |buf: &mut [u8],
+                                addr: u64,
+                                nrows: u16,
+                                direct_entries: &[(usize, u64, u64, u32)],
+                                indirect_entries: &[(usize, u64)]| {
+                let mut block = vec![
+                    0u8;
+                    heap.indirect_block_len_usize(nrows, offset_size, length_size)
+                        .unwrap()
+                ];
+                block[0..4].copy_from_slice(b"FHIB");
+                block[4] = 0;
+                for &(slot, target, stored_len, mask) in direct_entries {
+                    let pos = iblock_hdr + slot * direct_entry_size;
+                    block[pos..pos + 8].copy_from_slice(&target.to_le_bytes());
+                    if filtered {
+                        block[pos + 8..pos + 16].copy_from_slice(&stored_len.to_le_bytes());
+                        block[pos + 16..pos + 20].copy_from_slice(&mask.to_le_bytes());
+                    }
+                }
+                let direct_count = heap.max_direct_block_rows_checked().unwrap() as usize
+                    * usize::from(heap.table_width);
+                let indirect_base = iblock_hdr + direct_count * direct_entry_size;
+                for &(slot, target) in indirect_entries {
+                    let pos = indirect_base + slot * 8;
+                    block[pos..pos + 8].copy_from_slice(&target.to_le_bytes());
+                }
+                let csum_pos = block.len() - 4;
+                let csum = jenkins_lookup3(&block[..csum_pos]);
+                block[csum_pos..].copy_from_slice(&csum.to_le_bytes());
+                let start = addr as usize;
+                buf[start..start + block.len()].copy_from_slice(&block);
+            };
+
+            // Root: direct slot 4 (row 2 col 0, offset 1024..1536),
+            // indirect slot 1 -> child_l1 (row 3 col 1), indirect slot 4 -> child_l2 (row 5 col 0).
+            write_iblock(
+                &mut file_data,
+                root_addr,
+                root_rows,
+                &[(4, root_db_addr, 177, 0x01)],
+                &[(1, child_l1_addr), (4, child_l2_addr)],
+            );
+            // child_l1: row 1 col 0 is direct slot 2 (offset 3072 + 512 = 3584).
+            write_iblock(
+                &mut file_data,
+                child_l1_addr,
+                child_l1_rows,
+                &[(2, child_l1_db_addr, 111, 0x02)],
+                &[],
+            );
+            // child_l2: row 3 col 0 is indirect slot 0 -> grand.
+            write_iblock(
+                &mut file_data,
+                child_l2_addr,
+                child_l2_rows,
+                &[],
+                &[(0, grand_addr)],
+            );
+            // grand: row 0 col 1 is direct slot 1 (offset 8192 + 2048 + 256 = 10496).
+            write_iblock(
+                &mut file_data,
+                grand_addr,
+                grand_rows,
+                &[(1, grand_db_addr, 99, 0x04)],
+                &[],
+            );
+
+            let reads = Arc::new(Mutex::new(Vec::new()));
+            let storage = CountingStorage {
+                data: file_data.clone(),
+                reads: Arc::clone(&reads),
+            };
+
+            let cases = [
+                (
+                    1024u64 + 17,
+                    DirectBlockLocation {
+                        address: root_db_addr,
+                        block_offset_in_heap: 1024,
+                        block_size: 512,
+                        filtered_size: filtered.then_some(177),
+                        filter_mask: if filtered { 0x01 } else { 0 },
+                    },
+                    2usize,
+                ),
+                (
+                    3584u64 + 19,
+                    DirectBlockLocation {
+                        address: child_l1_db_addr,
+                        block_offset_in_heap: 3584,
+                        block_size: 256,
+                        filtered_size: filtered.then_some(111),
+                        filter_mask: if filtered { 0x02 } else { 0 },
+                    },
+                    4usize,
+                ),
+                (
+                    10496u64 + 23,
+                    DirectBlockLocation {
+                        address: grand_db_addr,
+                        block_offset_in_heap: 10496,
+                        block_size: 256,
+                        filtered_size: filtered.then_some(99),
+                        filter_mask: if filtered { 0x04 } else { 0 },
+                    },
+                    6usize,
+                ),
+            ];
+
+            for (heap_offset, expected, expected_storage_reads) in cases {
+                reads.lock().unwrap().clear();
+                let from_slice = heap
+                    .find_direct_block(heap_offset, &file_data, offset_size, length_size)
+                    .unwrap();
+                let from_storage = heap
+                    .find_direct_block_storage(
+                        heap_offset,
+                        &storage,
+                        offset_size,
+                        length_size,
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(from_slice, expected);
+                assert_eq!(from_storage, from_slice);
+                // Each indirect block performs only the 4-byte signature read
+                // and full block read; entries are decoded from the verified buffer.
+                assert_eq!(reads.lock().unwrap().len(), expected_storage_reads);
+            }
         }
     }
 

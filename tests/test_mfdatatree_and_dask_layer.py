@@ -214,7 +214,7 @@ def test_open_mfdataset_by_coords_non_cf_time_and_mfdatatree_s1_fusion(tmp_path:
         np.testing.assert_array_equal(got["t"].values, ref["t"].values)
         assert list(got["t"].values) == [5.0, 6.0, 10.0, 11.0]
 
-    # Ambiguous multi-coordinate variation still raises ValueError.
+    # Multi-coordinate variation now delegates to xarray.combine_by_coords parity.
     ambig = [tmp_path / "a0.nc", tmp_path / "a1.nc"]
     for idx, p in enumerate(ambig):
         with netCDF4.Dataset(p, "w") as ds:
@@ -226,8 +226,16 @@ def test_open_mfdataset_by_coords_non_cf_time_and_mfdatatree_s1_fusion(tmp_path:
             vy[:] = [idx * 10.0, idx * 10.0 + 1.0]
             v = ds.createVariable("v", "f4", ("x", "y"))
             v[:] = np.ones((2, 2), dtype="f4")
-    with pytest.raises(ValueError, match="unique concat_dim"):
-        ncr.open_mfdataset(ambig, combine="by_coords")
+    with (
+        xr.open_mfdataset(ambig, combine="by_coords", engine="netcdf4") as ref_ambig,
+        ncr.open_mfdataset(ambig, combine="by_coords") as got_ambig,
+    ):
+        assert dict(got_ambig.sizes) == dict(ref_ambig.sizes) == {"x": 4, "y": 4}
+        np.testing.assert_array_equal(got_ambig["x"].values, ref_ambig["x"].values)
+        np.testing.assert_array_equal(got_ambig["y"].values, ref_ambig["y"].values)
+        np.testing.assert_allclose(
+            got_ambig["v"].values, ref_ambig["v"].values, rtol=0, atol=0, equal_nan=True
+        )
 
     # 2. open_mfdatatree(..., chunks="auto", dask_fusion=True) preserves trailing S1 char axis.
     char_nc = tmp_path / "char_fusion.nc"
