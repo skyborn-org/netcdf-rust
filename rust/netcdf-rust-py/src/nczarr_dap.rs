@@ -30,8 +30,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
 use crate::exceptions::{
-    io_err_to_py, ChecksumError, DatasetNotFoundError, GroupNotFoundError, NetcdfError,
-    ResourceLimitError, SliceOutOfBoundsError, UnsupportedEncodingError,
+    enrich_resource_limit, io_err_to_py, ChecksumError, DatasetNotFoundError, GroupNotFoundError,
+    NetcdfError, ResourceLimitError, SliceOutOfBoundsError, UnsupportedEncodingError,
 };
 use crate::indexing::{
     checked_shape_elems, parse_outer_axes, row_major_strides_checked, AxisSelection,
@@ -81,7 +81,7 @@ fn nczarr_err_to_py(err: netcdf_nczarr::Error) -> PyErr {
         | netcdf_nczarr::Error::InvalidArchive(_)
             if is_nczarr_limit_msg(&msg) =>
         {
-            ResourceLimitError::new_err(msg)
+            ResourceLimitError::new_err(enrich_resource_limit(&msg))
         }
         netcdf_nczarr::Error::InvalidUri(_)
         | netcdf_nczarr::Error::InvalidKey(_)
@@ -102,7 +102,9 @@ fn dap_err_to_py(err: netcdf_dap::Error) -> PyErr {
         netcdf_dap::Error::Io(io_err) => io_err_to_py(&io_err, msg),
         netcdf_dap::Error::NotFound(_) => DatasetNotFoundError::new_err(msg),
         netcdf_dap::Error::ChecksumMismatch { .. } => ChecksumError::new_err(msg),
-        netcdf_dap::Error::LimitExceeded { .. } => ResourceLimitError::new_err(msg),
+        netcdf_dap::Error::LimitExceeded { .. } => {
+            ResourceLimitError::new_err(enrich_resource_limit(&msg))
+        }
         netcdf_dap::Error::Unsupported(_) => UnsupportedEncodingError::new_err(msg),
         netcdf_dap::Error::InvalidUrl(_)
         | netcdf_dap::Error::InvalidConstraint(_)

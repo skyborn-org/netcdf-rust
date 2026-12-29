@@ -347,7 +347,9 @@ fn ops_err_to_py(err: OpsError) -> PyErr {
                 .unwrap_or_else(|| PyRuntimeError::new_err(msg))
         }
         OpsError::Hdf5Reader(h5_err) if h5_err.is_resource_limit() => {
-            crate::exceptions::ResourceLimitError::new_err(err.to_string())
+            crate::exceptions::ResourceLimitError::new_err(
+                crate::exceptions::enrich_resource_limit(&err.to_string()),
+            )
         }
         OpsError::Planner(p_err) => match p_err {
             netcdf_planner::PlannerError::InvalidArgument(_)
