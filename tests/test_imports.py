@@ -1,4 +1,4 @@
-"""Basic import, typing stub, and CLI tests for netcdf-rust."""
+"""Basic import, typing stub, curated export, and CLI tests for netcdf-rust."""
 
 from __future__ import annotations
 
@@ -6,7 +6,10 @@ import pathlib
 import subprocess
 import sys
 
+import pytest
+
 import netcdfrust
+import netcdfrust.internals as nc_internals
 
 
 def test_public_exports() -> None:
@@ -14,38 +17,31 @@ def test_public_exports() -> None:
 
     assert isinstance(netcdfrust.__version__, str)
     assert netcdfrust.__version__
-    assert set(netcdfrust._LAZY) == set(netcdfrust.__all__)
+    assert set(netcdfrust._LAZY) | set(netcdfrust._LAZY_MODULES) == set(netcdfrust.__all__)
     assert set(netcdfx.__all__) == set(netcdfrust.__all__)
+    assert set(netcdfrust._LAZY).isdisjoint(set(netcdfrust._DEPRECATED_LAZY))
+
     for symbol in (
-        "NcFileHandle",
+        "compat",
+        "compat_h5py",
         "NetcdfCatalog",
         "NetcdfDataset",
-        "NetcdfRustBackendArray",
-        "NetcdfRustBackendEntrypoint",
-        "NetcdfRustDataStore",
         "NetcdfVariable",
         "open",
         "open_dataset",
-        # Wave 1-3 top-level lazy re-exports
+        "Dataset",
         "AcddConfig",
         "ArchivalCfReport",
         "ArchivalValidationConfig",
         "ArchivalValidationReport",
         "CfLintConfig",
-        "ChunkDmaBatch",
-        "ChunkDmaExtent",
-        "ChunkDmaPlan",
-        "CudaDeviceStagingConfig",
-        "CudaRuntimeInfo",
         "CudaRuntimeUnavailableError",
         "ExtractBatch",
         "ExtractConfig",
         "ExtractResult",
         "LintDiagnostic",
         "OptimizeConfig",
-        "build_zarr_v3_manifest_spec",
         "commit_to_icechunk",
-        "cuda_runtime_info",
         "ensemble_diff",
         "ensemble_mean",
         "extract_mask",
@@ -57,16 +53,35 @@ def test_public_exports() -> None:
         "lint_cf_archival",
         "optimize_defaults",
         "optimize_netcdf",
-        "parse_dlpack_device",
-        "plan_chunk_dma",
-        "probe_storage_medium",
         "to_zarr_manifest_store",
         "validate_archival",
-        "validate_icechunk_codecs",
     ):
         assert symbol in netcdfrust.__all__, f"missing from __all__: {symbol}"
         assert hasattr(netcdfrust, symbol), f"missing export: {symbol}"
         assert getattr(netcdfx, symbol) is getattr(netcdfrust, symbol)
+
+    for internal_symbol in (
+        "NcFileHandle",
+        "Nc4Editor",
+        "ArrowArrayHolder",
+        "CooperativeHostLease",
+        "LiveRssGovernor",
+        "FileHandlePool",
+        "NetcdfRustBackendArray",
+        "NetcdfRustBackendEntrypoint",
+        "NetcdfRustDataStore",
+        "ChunkDmaBatch",
+        "probe_storage_medium",
+    ):
+        assert internal_symbol not in netcdfrust.__all__, f"internal leaked into __all__: {internal_symbol}"
+        assert internal_symbol in nc_internals.__all__
+        expected_obj = getattr(nc_internals, internal_symbol)
+        with pytest.warns(DeprecationWarning, match=internal_symbol):
+            legacy_obj = getattr(netcdfrust, internal_symbol)
+        assert legacy_obj is expected_obj
+        with pytest.warns(DeprecationWarning, match=internal_symbol):
+            alias_obj = getattr(netcdfx, internal_symbol)
+        assert alias_obj is expected_obj
 
 
 def test_typing_artifacts_present() -> None:

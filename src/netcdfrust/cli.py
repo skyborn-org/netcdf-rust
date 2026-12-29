@@ -189,18 +189,97 @@ def _add_security_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _parse_max_mem_arg(raw: str) -> int:
+    from .budget import parse_memory_size_bytes
+
+    try:
+        return parse_memory_size_bytes(raw, name="--max-mem")
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _add_max_mem_arg(
+    parser: argparse.ArgumentParser,
+    *,
+    help: str = "Memory budget (bytes or IEC size string like 64MiB).",
+) -> None:
+    parser.add_argument("--max-mem", type=_parse_max_mem_arg, default=None, help=help)
+
+
+def _add_jobs_arg(
+    parser: argparse.ArgumentParser,
+    *,
+    help: str = "Worker thread count.",
+    legacy_threads: bool = False,
+) -> None:
+    parser.add_argument("--jobs", type=int, default=None, help=help)
+    if legacy_threads:
+        parser.add_argument(
+            "--threads",
+            type=int,
+            default=None,
+            help="Deprecated alias for --jobs.",
+        )
+
+
+def _resolve_jobs_arg(args: argparse.Namespace) -> int | None:
+    jobs: int | None = getattr(args, "jobs", None)
+    threads: int | None = getattr(args, "threads", None)
+    if threads is not None:
+        print(
+            "warning: --threads is deprecated and will be removed in a future release; use --jobs instead.",
+            file=sys.stderr,
+        )
+        if jobs is not None and jobs != threads:
+            raise ValueError(f"conflicting values for --jobs ({jobs}) and deprecated --threads ({threads})")
+        return threads
+    return jobs
+
+
+def _add_vars_arg(
+    parser: argparse.ArgumentParser,
+    *,
+    help: str = "Comma-separated variable names.",
+    legacy_repeatable_var: bool = False,
+) -> None:
+    parser.add_argument("-v", "--vars", dest="variables", default=None, help=help)
+    if legacy_repeatable_var:
+        parser.add_argument(
+            "--var",
+            action="append",
+            default=None,
+            metavar="NAME",
+            help="Backward-compatible alias for -v/--vars (repeatable).",
+        )
+
+
+def _resolve_vars_arg(args: argparse.Namespace) -> list[str] | None:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for item in _parse_csv(getattr(args, "variables", None)) or ():
+        if item not in seen:
+            seen.add(item)
+            merged.append(item)
+    for raw in getattr(args, "var", None) or ():
+        for item in _parse_csv(raw) or ():
+            if item not in seen:
+                seen.add(item)
+                merged.append(item)
+    return merged or None
+
+
 def _add_ensemble_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("-o", "--output", required=True, help="Output NetCDF file path.")
-    parser.add_argument("-v", "--vars", dest="variables", default=None, help="Comma-separated variable names.")
+    _add_vars_arg(parser)
     parser.add_argument("--no-coords", action="store_true", help="Do not copy coordinate variables.")
     parser.add_argument("-k", "--kind", dest="format", default=None, help="Target output format kind.")
     parser.add_argument("-d", "--deflate", type=int, default=None, help="Deflate compression level (0-9).")
     parser.add_argument("-s", "--shuffle", action="store_true", default=None, help="Enable shuffle filter.")
     parser.add_argument("--fletcher32", action="store_true", default=None, help="Enable Fletcher-32 checksum filter.")
-    parser.add_argument("--max-mem", default=None, help="Memory budget (bytes or IEC size string like 64MiB).")
+    _add_max_mem_arg(parser)
     parser.add_argument("--auto-stream", choices=("auto", "always", "never"), default=None, help="Wavefront streaming mode.")
     parser.add_argument("--offline-policy", choices=("sequential", "warn_sequential", "fail_fast"), default=None, help="Offline/tape storage policy.")
-    parser.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
+    _add_jobs_arg(parser)
     parser.add_argument("--no-history", action="store_true", help="Do not append a CF-1.12 history entry.")
     parser.add_argument("--dry-run", action="store_true", help="Print plan without writing output.")
     parser.add_argument("--json", action="store_true", help="Emit JSON report.")
@@ -339,7 +418,7 @@ def _add_diff_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     diff_parser.add_argument("--max-diff", type=int, default=None, help="Stop per variable after N diffs.")
     diff_parser.add_argument("-q", "--quiet", action="store_true", help="Stop at the first mismatch.")
     diff_parser.add_argument("-S", "--stats", action="store_true", help="Include summary statistics.")
-    diff_parser.add_argument("--threads", type=int, default=None, help="Worker thread count.")
+    _add_jobs_arg(diff_parser, legacy_threads=True)
     diff_parser.add_argument(
         "--slab-budget",
         type=int,
@@ -403,6 +482,7 @@ def _run_diff(args: argparse.Namespace) -> int:
         cmp_meta, cmp_data = True, True
 
     try:
+        num_threads = _resolve_jobs_arg(args)
         report = compare_netcdf(
             args.left,
             args.right,
@@ -427,7 +507,7 @@ def _run_diff(args: argparse.Namespace) -> int:
             max_diffs_per_var=args.max_diff,
             quiet=args.quiet,
             slab_budget_bytes=args.slab_budget,
-            num_threads=args.threads,
+            num_threads=num_threads,
             security=_security_from_args(args),
         )
     except BrokenPipeError:
@@ -522,7 +602,7 @@ def _parse_precision(raw: str | None) -> tuple[int, int] | None:
 def _add_catalog_scan_args(parser: argparse.ArgumentParser, attr_help: str) -> None:
     parser.add_argument("--no-recursive", action="store_true", help="Do not recurse into subdirectories.")
     parser.add_argument("--attr", action="append", default=None, metavar="KEY", help=attr_help)
-    parser.add_argument("--threads", type=int, default=None, help="Scanner worker thread count.")
+    _add_jobs_arg(parser, help="Scanner worker thread count.", legacy_threads=True)
     parser.add_argument("--no-archives", action="store_true", help="Skip compressed/archive containers.")
     parser.add_argument("--ignore-errors", action="store_true", help="Collect unreadable files instead of aborting.")
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
@@ -546,7 +626,7 @@ def _add_catalog_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]
 
     q = cat_sub.add_parser("query", help="Query a SQLite catalog with SQL pushdown filters.")
     q.add_argument("db", help="Explicit SQLite catalog database path.")
-    q.add_argument("--var", action="append", default=None, metavar="NAME", help="Require variable name (repeatable).")
+    _add_vars_arg(q, help="Comma-separated variable names to require.", legacy_repeatable_var=True)
     q.add_argument("--standard-name", default=None, help="Require CF standard_name.")
     q.add_argument("--format", default=None, help="Filter by NetCDF format (e.g. NETCDF4, CLASSIC).")
     q.add_argument("--attr", action="append", default=[], metavar="KEY=VAL", help="Filter global attr equality (repeatable).")
@@ -573,12 +653,13 @@ def _run_catalog(args: argparse.Namespace) -> int:
     try:
         cmd = args.catalog_command
         if cmd == "build":
+            num_threads = _resolve_jobs_arg(args)
             with NetcdfCatalog(args.db) as cat:
                 summary = cat.build(
                     args.paths,
                     recursive=not args.no_recursive,
                     attrs=args.attr,
-                    num_threads=args.threads,
+                    num_threads=num_threads,
                     include_archives=not args.no_archives,
                     ignore_errors=args.ignore_errors,
                     replace=not args.append,
@@ -593,12 +674,13 @@ def _run_catalog(args: argparse.Namespace) -> int:
                 )
             return 0
         if cmd == "update":
+            num_threads = _resolve_jobs_arg(args)
             with NetcdfCatalog(args.db) as cat:
                 summary = cat.update(
                     args.paths or None,
                     recursive=not args.no_recursive,
                     attrs=args.attr,
-                    num_threads=args.threads,
+                    num_threads=num_threads,
                     include_archives=not args.no_archives,
                     ignore_errors=args.ignore_errors,
                     prune=not args.no_prune,
@@ -622,7 +704,7 @@ def _run_catalog(args: argparse.Namespace) -> int:
                 attr_map[k] = v
             with NetcdfCatalog(args.db, readonly=True) as cat:
                 res = cat.query(
-                    variables=args.var,
+                    variables=_resolve_vars_arg(args),
                     standard_name=args.standard_name,
                     format=args.format,
                     attrs=attr_map or None,
@@ -664,7 +746,14 @@ def _build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         prog="netcdf-rust",
-        description="Inspect, compare, check, dump, and compile NetCDF-3/CDF-5 and NetCDF-4 (HDF5) files with pure Rust.",
+        description=(
+            "Inspect, compare, check, dump, and compile NetCDF-3/CDF-5 and NetCDF-4 (HDF5) "
+            "files with pure Rust."
+        ),
+        epilog=(
+            "Canonical names: Python package 'netcdfrust', xarray engine 'netcdf-rust', "
+            "and CLI command 'netcdf-rust' ('ncx' and 'netcdfx' are retained as compatibility aliases)."
+        ),
     )
     parser.add_argument("--version", action="version", version=f"netcdf-rust {__version__}")
     sub = parser.add_subparsers(dest="command")
@@ -682,7 +771,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     stats_parser = sub.add_parser("stats", help="Compute per-variable summary statistics.")
     stats_parser.add_argument("path", help="Path to the NetCDF file.")
-    stats_parser.add_argument("-v", "--vars", dest="variables", default=None, help="Comma-separated variable names.")
+    _add_vars_arg(stats_parser)
     stats_parser.add_argument("--group", default=None, help="Optional NetCDF-4 group path.")
     stats_parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     stats_parser.add_argument("-o", "--output", dest="output", default=None, help="Atomic output file path.")
@@ -747,7 +836,7 @@ def _build_parser() -> argparse.ArgumentParser:
     copy_parser.add_argument("-d", "--deflate", type=int, default=None, help="Deflate compression level (0-9).")
     copy_parser.add_argument("-s", "--shuffle", action="store_true", default=None, help="Enable shuffle filter.")
     copy_parser.add_argument("--fletcher32", action="store_true", default=None, help="Enable Fletcher-32 filter.")
-    copy_parser.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
+    _add_jobs_arg(copy_parser)
     copy_parser.add_argument("--no-history", action="store_true", help="Do not append a CF-1.12 history entry.")
     copy_parser.add_argument("--dry-run", action="store_true", help="Print plan without writing.")
     copy_parser.add_argument("--json", action="store_true", help="Emit JSON summary.")
@@ -757,10 +846,10 @@ def _build_parser() -> argparse.ArgumentParser:
     pq_parser.add_argument("input", help="Input NetCDF file.")
     pq_parser.add_argument("-o", "--output", required=True, help="Output Parquet file path.")
     pq_parser.add_argument("--group", default=None, help="Optional NetCDF-4 group path.")
-    pq_parser.add_argument("-v", "--vars", dest="variables", default=None, help="Comma-separated variable names.")
+    _add_vars_arg(pq_parser)
     pq_parser.add_argument("--mode", choices=("auto", "grid", "dsg", "geometry"), default="auto", help="Export mode.")
     pq_parser.add_argument("--row-group-rows", type=int, default=65536, help="Target rows per Parquet row group.")
-    pq_parser.add_argument("--max-mem", type=int, default=None, help="Memory budget in bytes.")
+    _add_max_mem_arg(pq_parser)
     pq_parser.add_argument("--compression", default="zstd", help="Parquet compression codec (zstd, snappy, gzip, none).")
     pq_parser.add_argument("--bbox", default=None, help="Bounding box filter: min_lon,min_lat,max_lon,max_lat.")
     pq_parser.add_argument("--time-start", default=None, help="Minimum time bound (ISO-8601 or numeric).")
@@ -806,12 +895,17 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Format coordinate CF times as ISO-8601 (equivalent to -t -c).",
     )
-    dump_parser.add_argument("-k", "--kind", dest="kind", action="store_true", help="Print format kind only.")
+    dump_parser.add_argument(
+        "-k",
+        "--print-kind",
+        "--kind",
+        dest="kind",
+        action="store_true",
+        help="Print format kind only (ncdump -k parity; --kind kept as compatibility alias).",
+    )
     dump_parser.add_argument("-x", "--ncml", dest="ncml", action="store_true", help="Emit NcML 2.2 XML.")
     dump_parser.add_argument("--json", dest="json", action="store_true", help="Emit structured JSON.")
-    dump_parser.add_argument(
-        "-v", "--vars", dest="variables", default=None, help="Comma-separated variable names/paths."
-    )
+    _add_vars_arg(dump_parser, help="Comma-separated variable names/paths.")
     dump_parser.add_argument(
         "-g", "--groups", dest="groups", default=None, help="Comma-separated group names/paths."
     )
@@ -889,9 +983,9 @@ def _build_parser() -> argparse.ArgumentParser:
     repack_parser.add_argument("-s", "--shuffle", action="store_true", default=None, help="Enable shuffle filter.")
     repack_parser.add_argument("--fletcher32", action="store_true", default=None, help="Enable Fletcher-32 filter.")
     repack_parser.add_argument("-u", "--fix-all-unlimited", action="store_true", help="Convert unlimited dims to fixed.")
-    repack_parser.add_argument("--max-mem", type=int, default=None, help="Memory budget in bytes.")
+    _add_max_mem_arg(repack_parser)
     repack_parser.add_argument("--temp-dir", default=None, help="Explicit staging directory for streaming rechunk.")
-    repack_parser.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
+    _add_jobs_arg(repack_parser)
     repack_parser.add_argument("--no-history", action="store_true", help="Do not append a CF-1.12 history entry.")
     repack_parser.add_argument("--dry-run", action="store_true", help="Print plan without writing output.")
     repack_parser.add_argument("--json", action="store_true", help="Emit JSON report.")
@@ -928,21 +1022,21 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     cat_p.add_argument("--mode", choices=("record", "new_dim"), default="record", help="Concatenation mode.")
     cat_p.add_argument("--append-history", action="store_true", help="Append provenance to history attribute (enabled by default).")
     cat_p.add_argument("--no-history", action="store_true", help="Do not append a CF-1.12 history entry.")
-    cat_p.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
-    cat_p.add_argument("--max-mem", type=int, default=None, help="Memory budget in bytes.")
+    _add_jobs_arg(cat_p)
+    _add_max_mem_arg(cat_p)
     cat_p.add_argument("--dry-run", action="store_true", help="Print planned copy-vs-recode report without writing.")
     _add_security_args(cat_p)
 
     sub_p = sub.add_parser("subset", help="Subset variables, groups, or hyperslabs (ncks parity).")
     sub_p.add_argument("input", help="Input NetCDF file.")
     sub_p.add_argument("-o", "--output", required=True, help="Output NetCDF file path.")
-    sub_p.add_argument("-v", "--vars", dest="variables", default=None, help="Comma-separated variable names.")
+    _add_vars_arg(sub_p)
     sub_p.add_argument("-g", "--groups", dest="groups", default=None, help="Comma-separated group names.")
     sub_p.add_argument("-d", "--dim", dest="hyperslab", action="append", help="dim,start,stop,stride slice spec.")
     sub_p.add_argument("--fix-rec-dmn", dest="fix_unlimited", action="append", default=[], help="Convert unlimited dim to fixed.")
     sub_p.add_argument("--mk-rec-dmn", dest="make_unlimited", action="append", default=[], help="Convert fixed dim to unlimited.")
     sub_p.add_argument("-u", "--fix-all-unlimited", action="store_true", help="Convert all unlimited dims to fixed.")
-    sub_p.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
+    _add_jobs_arg(sub_p)
     sub_p.add_argument("--no-history", action="store_true", help="Do not append a CF-1.12 history entry.")
     sub_p.add_argument("--dry-run", action="store_true", help="Print plan without writing.")
     _add_security_args(sub_p)
@@ -956,7 +1050,7 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     conv_p.add_argument("-d", "--deflate", type=int, default=None, help="Deflate compression level (0-9).")
     conv_p.add_argument("-s", "--shuffle", action="store_true", default=None, help="Enable shuffle filter.")
     conv_p.add_argument("--fletcher32", action="store_true", default=None, help="Enable Fletcher-32 checksum filter.")
-    conv_p.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
+    _add_jobs_arg(conv_p)
     conv_p.add_argument("--no-history", action="store_true", help="Do not append a CF-1.12 history entry.")
     conv_p.add_argument("--dry-run", action="store_true", help="Print plan and compression ratio without writing.")
     _add_security_args(conv_p)
@@ -965,7 +1059,7 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     rch_p.add_argument("input", help="Input NetCDF file.")
     rch_p.add_argument("-o", "--output", required=True, help="Output NetCDF file path.")
     rch_p.add_argument("-c", "--chunks", default=None, help="Comma-separated default target chunk sizes.")
-    rch_p.add_argument("--max-mem", type=int, default=None, help="Memory budget in bytes.")
+    _add_max_mem_arg(rch_p)
     rch_p.add_argument("--temp-dir", default=None, help="Explicit staging directory for two-stage spill.")
     rch_p.add_argument("-d", "--deflate", type=int, default=None, help="Deflate compression level (0-9).")
     rch_p.add_argument("-s", "--shuffle", action="store_true", help="Enable shuffle filter.")
@@ -990,7 +1084,7 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
 
     tr_p = sub.add_parser("trace", help="Profile I/O, chunk amplification, and filter timing for a file read.")
     tr_p.add_argument("path", help="Input NetCDF file.")
-    tr_p.add_argument("-v", "--vars", dest="variables", default=None, help="Comma-separated variable names.")
+    _add_vars_arg(tr_p)
     tr_p.add_argument("--level", choices=("summary", "detailed"), default="summary", help="Trace verbosity.")
     tr_p.add_argument("--json", action="store_true", help="Print JSON report.")
     tr_p.add_argument("--chrome-trace", default=None, help="Write Chrome Trace Event JSONL to path.")
@@ -1004,7 +1098,7 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     w_p.add_argument("-n", "--interval", type=float, default=1.0, help="Polling interval in seconds.")
     w_p.add_argument("--once", action="store_true", help="Poll once and exit.")
     w_p.add_argument("--max-iterations", "--count", dest="max_iterations", type=int, default=None, help="Maximum polling iterations.")
-    w_p.add_argument("-v", "--vars", dest="variables", default=None, help="Comma-separated variable names.")
+    _add_vars_arg(w_p)
     w_p.add_argument("--group", default=None, help="Optional NetCDF-4 group path.")
     w_p.add_argument("--plain", action="store_true", help="Render plain ASCII output without ANSI or Unicode boxes.")
     w_p.add_argument("--color", choices=("auto", "always", "never"), default="auto", help="Control ANSI color output.")
@@ -1086,7 +1180,22 @@ _TRANSFORM_COMMANDS = frozenset(
     }
 )
 _NCDUMP_SHORTCUT_BOOL_FLAGS = frozenset(
-    {"-c", "--coords", "-k", "--kind", "-s", "--special", "-x", "--ncml", "-t", "--iso-times", "-tc", "-ct", "--full-data"}
+    {
+        "-c",
+        "--coords",
+        "-k",
+        "--print-kind",
+        "--kind",
+        "-s",
+        "--special",
+        "-x",
+        "--ncml",
+        "-t",
+        "--iso-times",
+        "-tc",
+        "-ct",
+        "--full-data",
+    }
 )
 _NCDUMP_SHORTCUT_VAL_FLAGS = frozenset(
     {
@@ -2143,7 +2252,7 @@ def _emit_tty_guarded_preview(
     else:
         _emit_output(preview_text, None, end="")
     sys.stderr.write(
-        f"[netcdfx dump] interactive TTY guard: dataset would dump {total_elements} elements "
+        f"[netcdf-rust dump] interactive TTY guard: dataset would dump {total_elements} elements "
         f"(limit={cfg.max_tty_elements}). Showing header only; pass -h for headers, "
         "-v <var> to filter variables, or --full-data for full output.\n"
     )
@@ -2572,10 +2681,9 @@ def main(argv: list[str] | None = None) -> int:
             )
             return run_watch(cfg)
         if args.command in ("ensemble-mean", "ensemble-diff", "anomaly"):
-            from .budget import parse_memory_size_bytes
             from .ops import ensemble_diff, ensemble_mean
 
-            max_mem = parse_memory_size_bytes(args.max_mem) if args.max_mem is not None else None
+            max_mem = args.max_mem
             append_hist = not bool(getattr(args, "no_history", False))
             hist_entry = getattr(args, "_cli_history_entry", None) if append_hist else None
             common_kwargs = {
