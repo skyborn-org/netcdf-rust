@@ -462,3 +462,79 @@ jobs:
           WHL=$(find "$RUNNER_TEMP/wheels" -name 'netcdf_rust-*.whl' | head -n 1)
           python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
           python -B tools/check_regression.py --require-oracle --writer-dir "$WRITER_DIR"
+
+  ci-gate:
+    name: CI Gate
+    needs:
+      - changes
+      - rust-quality
+      - rust-test
+      - python-test
+      - oracle-parity
+      - free-threaded-test
+      - hygiene-check
+      - regression-gate
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Evaluate upstream CI job results
+        shell: bash
+        env:
+          RESULT_CHANGES: ${{ needs.changes.result }}
+          RESULT_RUST_QUALITY: ${{ needs.rust-quality.result }}
+          RESULT_RUST_TEST: ${{ needs.rust-test.result }}
+          RESULT_PYTHON_TEST: ${{ needs.python-test.result }}
+          RESULT_ORACLE_PARITY: ${{ needs.oracle-parity.result }}
+          RESULT_FREE_THREADED_TEST: ${{ needs.free-threaded-test.result }}
+          RESULT_HYGIENE_CHECK: ${{ needs.hygiene-check.result }}
+          RESULT_REGRESSION_GATE: ${{ needs.regression-gate.result }}
+        run: |
+          set -euo pipefail
+
+          failed=0
+
+          {
+            echo "## CI Gate Summary"
+            echo ""
+            echo "| Job | Policy | Result | Status |"
+            echo "| :--- | :--- | :--- | :--- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          check_job() {
+            local job="$1"
+            local policy="$2"
+            local result="$3"
+            local status="PASS"
+
+            if [ "$policy" = "required" ]; then
+              if [ "$result" != "success" ]; then
+                status="FAIL"
+                failed=1
+              fi
+            else
+              if [ "$result" != "success" ] && [ "$result" != "skipped" ]; then
+                status="FAIL"
+                failed=1
+              fi
+            fi
+
+            printf '%-22s %-13s %-10s %s\n' "$job" "($policy)" "${result:-unknown}" "$status"
+            printf '| `%s` | %s | `%s` | %s |\n' "$job" "$policy" "${result:-unknown}" "$status" >> "$GITHUB_STEP_SUMMARY"
+          }
+
+          check_job "changes" "required" "$RESULT_CHANGES"
+          check_job "hygiene-check" "required" "$RESULT_HYGIENE_CHECK"
+          check_job "rust-quality" "conditional" "$RESULT_RUST_QUALITY"
+          check_job "rust-test" "conditional" "$RESULT_RUST_TEST"
+          check_job "python-test" "conditional" "$RESULT_PYTHON_TEST"
+          check_job "oracle-parity" "conditional" "$RESULT_ORACLE_PARITY"
+          check_job "free-threaded-test" "conditional" "$RESULT_FREE_THREADED_TEST"
+          check_job "regression-gate" "conditional" "$RESULT_REGRESSION_GATE"
+
+          if [ "$failed" -ne 0 ]; then
+            echo "CI Gate failed: one or more upstream jobs did not meet policy." >&2
+            exit 1
+          fi
