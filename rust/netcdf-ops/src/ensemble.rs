@@ -351,6 +351,7 @@ struct InputPool<'a> {
     offline_policy: OfflineStoragePolicy,
     cache_all: bool,
     cached: Vec<Option<NcFile>>,
+    open_count: usize,
 }
 
 impl<'a> InputPool<'a> {
@@ -370,6 +371,8 @@ impl<'a> InputPool<'a> {
             if !cached.is_empty() {
                 cached[0] = Some(first_nc);
             }
+        } else if max_open_files >= 1 && !paths.is_empty() {
+            cached.push(Some(first_nc));
         }
         Self {
             paths,
@@ -379,6 +382,7 @@ impl<'a> InputPool<'a> {
             offline_policy,
             cache_all,
             cached,
+            open_count: 0,
         }
     }
 
@@ -390,6 +394,10 @@ impl<'a> InputPool<'a> {
         )
     }
 
+    fn open_count(&self) -> usize {
+        self.open_count
+    }
+
     fn with_file<T>(&mut self, idx: usize, f: impl FnOnce(&NcFile) -> Result<T>) -> Result<T> {
         if self.cache_all {
             if self.cached[idx].is_none() {
@@ -398,6 +406,7 @@ impl<'a> InputPool<'a> {
                     self.make_opts(),
                     self.offline_policy,
                 )?;
+                self.open_count = self.open_count.saturating_add(1);
                 self.cached[idx] = Some(nc);
             }
             let Some(ref nc) = self.cached[idx] else {
@@ -406,12 +415,15 @@ impl<'a> InputPool<'a> {
                 ));
             };
             f(nc)
+        } else if let Some(Some(ref nc)) = self.cached.get(idx) {
+            f(nc)
         } else {
             let nc = NcFile::open_with_offline_policy(
                 &self.paths[idx],
                 self.make_opts(),
                 self.offline_policy,
             )?;
+            self.open_count = self.open_count.saturating_add(1);
             f(&nc)
         }
     }
@@ -885,17 +897,172 @@ fn prepare_reduced_vars(
     Ok((reduced, var_plans, peak_ws))
 }
 
-fn write_reduced_tiles<F, E>(
+type TileEmitFn<'a> = dyn FnMut(usize, &PreparedVar, &[u64], &[u64], &[u8]) -> Result<()> + 'a;
+
+#[inline]
+fn welford_accumulate_slice(src: &[f64], means: &mut [f64], counts: &mut [u64]) {
+    for ((&x, mean), count) in src.iter().zip(means.iter_mut()).zip(counts.iter_mut()) {
+        if x.is_nan() {
+            continue;
+        }
+        let c = count.saturating_add(1);
+        *count = c;
+        if c == 1 {
+            *mean = x;
+        } else if x.is_finite() && mean.is_finite() {
+            *mean += (x - *mean) / (c as f64);
+        } else {
+            *mean += x;
+        }
+    }
+}
+
+fn encode_f64_tile_le(vals: &[f64], dst_bytes: &mut [u8]) -> usize {
+    let byte_len = vals.len().saturating_mul(std::mem::size_of::<f64>());
+    for (slot, &val) in dst_bytes[..byte_len]
+        .chunks_exact_mut(std::mem::size_of::<f64>())
+        .zip(vals)
+    {
+        slot.copy_from_slice(&val.to_le_bytes());
+    }
+    byte_len
+}
+
+fn wave_element_budget(opts: &EnsembleOptions, plan: &EnsemblePlanData) -> usize {
+    let budget_bytes = opts.max_mem_bytes.unwrap_or(plan.peak_ws);
+    let elem_f64_bytes = u128::try_from(std::mem::size_of::<f64>()).unwrap_or(8);
+    let accum_bytes_per_elem =
+        u128::try_from(std::mem::size_of::<f64>().saturating_add(std::mem::size_of::<u64>()))
+            .unwrap_or(16);
+    let scratch_bytes = u128::try_from(plan.max_tile_elems)
+        .unwrap_or(u128::MAX)
+        .saturating_mul(elem_f64_bytes);
+    let avail_bytes = budget_bytes.saturating_sub(scratch_bytes);
+    usize::try_from(avail_bytes / accum_bytes_per_elem).unwrap_or(usize::MAX)
+}
+
+struct WaveTile {
+    origin: Vec<u64>,
+    box_shape: Vec<u64>,
+    offset: usize,
+    elems: usize,
+}
+
+fn write_ensemble_mean_waves(
+    plan: &EnsemblePlanData,
+    input_count: usize,
+    wave_elem_budget: usize,
+    pool: &mut InputPool<'_>,
+    tile_bytes: &mut [u8],
+    emit_tile: &mut TileEmitFn<'_>,
+) -> Result<()> {
+    let mut scratch = vec![0.0_f64; plan.max_tile_elems];
+    let mut wave_means: Vec<f64> = Vec::new();
+    let mut wave_counts: Vec<u64> = Vec::new();
+    let mut wave_tiles: Vec<WaveTile> = Vec::new();
+
+    for (vidx, pv) in plan.reduced.iter().enumerate() {
+        if pv.slab_count == 0 {
+            continue;
+        }
+        let rank = pv.shape.len();
+        let mut origin = vec![0u64; rank];
+        let mut has_more = true;
+
+        while has_more {
+            wave_tiles.clear();
+            let mut wave_elems = 0usize;
+
+            while has_more {
+                let box_shape: Vec<u64> = origin
+                    .iter()
+                    .zip(&pv.plan.window_shape)
+                    .zip(&pv.shape)
+                    .map(|((&o, &w), &s)| w.max(1).min(s.saturating_sub(o)))
+                    .collect();
+                let elems = usize::try_from(checked_product_u64(&box_shape)?)
+                    .map_err(|_| OpsError::InvalidOption("tile elements overflow usize".into()))?;
+
+                if !wave_tiles.is_empty()
+                    && wave_elems
+                        .checked_add(elems)
+                        .map_or(true, |sum| sum > wave_elem_budget)
+                {
+                    break;
+                }
+
+                let offset = wave_elems;
+                wave_elems = wave_elems.checked_add(elems).ok_or_else(|| {
+                    OpsError::InvalidOption("wave elements overflow usize".into())
+                })?;
+                wave_tiles.push(WaveTile {
+                    origin: origin.clone(),
+                    box_shape,
+                    offset,
+                    elems,
+                });
+
+                if rank == 0 || !next_tile_origin(&mut origin, &pv.plan.window_shape, &pv.shape) {
+                    has_more = false;
+                }
+            }
+
+            if wave_means.len() < wave_elems {
+                wave_means.resize(wave_elems, f64::NAN);
+            }
+            if wave_counts.len() < wave_elems {
+                wave_counts.resize(wave_elems, 0);
+            }
+            wave_means[..wave_elems].fill(f64::NAN);
+            wave_counts[..wave_elems].fill(0);
+
+            for file_idx in 0..input_count {
+                pool.with_file(file_idx, |nc| {
+                    for tile in &wave_tiles {
+                        read_decoded_tile_f64(
+                            nc,
+                            &pv.lv.rel_path,
+                            &tile.origin,
+                            &tile.box_shape,
+                            &mut scratch[..tile.elems],
+                        )?;
+                        let end = tile.offset.saturating_add(tile.elems);
+                        welford_accumulate_slice(
+                            &scratch[..tile.elems],
+                            &mut wave_means[tile.offset..end],
+                            &mut wave_counts[tile.offset..end],
+                        );
+                    }
+                    Ok(())
+                })?;
+            }
+
+            for tile in &wave_tiles {
+                let end = tile.offset.saturating_add(tile.elems);
+                let byte_len = encode_f64_tile_le(&wave_means[tile.offset..end], tile_bytes);
+                emit_tile(
+                    vidx,
+                    pv,
+                    &tile.origin,
+                    &tile.box_shape,
+                    &tile_bytes[..byte_len],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_reduced_tiles<F>(
     reduced: &[PreparedVar],
     pool: &mut InputPool<'_>,
     tile_vals: &mut [f64],
     tile_bytes: &mut [u8],
     compute_tile: &mut F,
-    mut emit_tile: E,
+    emit_tile: &mut TileEmitFn<'_>,
 ) -> Result<()>
 where
     F: FnMut(&mut InputPool<'_>, &PreparedVar, &[u64], &[u64], &mut [f64]) -> Result<()>,
-    E: FnMut(usize, &PreparedVar, &[u64], &[u64], &[u8]) -> Result<()>,
 {
     for (vidx, pv) in reduced.iter().enumerate() {
         if pv.slab_count == 0 {
@@ -913,13 +1080,7 @@ where
             let elems = usize::try_from(checked_product_u64(&box_shape)?)
                 .map_err(|_| OpsError::InvalidOption("tile elements overflow usize".into()))?;
             compute_tile(pool, pv, &origin, &box_shape, &mut tile_vals[..elems])?;
-            let byte_len = elems.saturating_mul(std::mem::size_of::<f64>());
-            for (slot, &val) in tile_bytes[..byte_len]
-                .chunks_exact_mut(std::mem::size_of::<f64>())
-                .zip(&tile_vals[..elems])
-            {
-                slot.copy_from_slice(&val.to_le_bytes());
-            }
+            let byte_len = encode_f64_tile_le(&tile_vals[..elems], tile_bytes);
             emit_tile(vidx, pv, &origin, &box_shape, &tile_bytes[..byte_len])?;
             if rank == 0 || !next_tile_origin(&mut origin, &pv.plan.window_shape, &pv.shape) {
                 break;
@@ -946,17 +1107,16 @@ fn register_classic_var(
     Ok(vid)
 }
 
-fn write_ensemble_nc4<F>(
+fn write_ensemble_nc4<R>(
     output: &Path,
     opts: &EnsembleOptions,
     plan: &EnsemblePlanData,
     pool: &mut InputPool<'_>,
-    tile_vals: &mut [f64],
     tile_bytes: &mut [u8],
-    compute_tile: &mut F,
+    drive_tiles: &mut R,
 ) -> Result<()>
 where
-    F: FnMut(&mut InputPool<'_>, &PreparedVar, &[u64], &[u64], &mut [f64]) -> Result<()>,
+    R: FnMut(&EnsemblePlanData, &mut InputPool<'_>, &mut [u8], &mut TileEmitFn<'_>) -> Result<()>,
 {
     atomic_write_file(output, |writer| {
         let mut sb = Nc4SinkBuilder::new(plan.eff_fmt);
@@ -1012,13 +1172,8 @@ where
         }
 
         let mut sink = sb.create(writer)?;
-        write_reduced_tiles(
-            &plan.reduced,
-            pool,
-            tile_vals,
-            tile_bytes,
-            compute_tile,
-            |vidx, pv, origin, box_shape, bytes| {
+        let mut emit =
+            |vidx: usize, pv: &PreparedVar, origin: &[u64], box_shape: &[u64], bytes: &[u8]| {
                 if sink.chunk_shape(vidx).is_some() {
                     sink.write_slab(vidx, origin, box_shape, bytes)
                 } else if pv.shape.is_empty() {
@@ -1041,8 +1196,8 @@ where
                         },
                     )
                 }
-            },
-        )?;
+            };
+        drive_tiles(plan, pool, tile_bytes, &mut emit)?;
 
         let base_idx = plan.reduced.len();
         for (offset, lv) in plan.passthrough.iter().enumerate() {
@@ -1080,17 +1235,16 @@ where
     })
 }
 
-fn write_ensemble_classic<F>(
+fn write_ensemble_classic<R>(
     output: &Path,
     opts: &EnsembleOptions,
     plan: &EnsemblePlanData,
     pool: &mut InputPool<'_>,
-    tile_vals: &mut [f64],
     tile_bytes: &mut [u8],
-    compute_tile: &mut F,
+    drive_tiles: &mut R,
 ) -> Result<()>
 where
-    F: FnMut(&mut InputPool<'_>, &PreparedVar, &[u64], &[u64], &mut [f64]) -> Result<()>,
+    R: FnMut(&EnsemblePlanData, &mut InputPool<'_>, &mut [u8], &mut TileEmitFn<'_>) -> Result<()>,
 {
     atomic_write_file(output, |writer| {
         let mut schema = StreamingNcSchema::new();
@@ -1138,13 +1292,8 @@ where
                 format: nc_format_to_write(plan.eff_fmt),
             },
         )?;
-        write_reduced_tiles(
-            &plan.reduced,
-            pool,
-            tile_vals,
-            tile_bytes,
-            compute_tile,
-            |vidx, _pv, origin, box_shape, bytes| {
+        let mut emit =
+            |vidx: usize, _pv: &PreparedVar, origin: &[u64], box_shape: &[u64], bytes: &[u8]| {
                 classic_write_slab_bytes(
                     &mut sw,
                     reduced_ids[vidx],
@@ -1153,8 +1302,8 @@ where
                     box_shape,
                     bytes,
                 )
-            },
-        )?;
+            };
+        drive_tiles(plan, pool, tile_bytes, &mut emit)?;
         for (idx, lv) in plan.passthrough.iter().enumerate() {
             let shape = lv.var.shape();
             pool.with_file(0, |nc| {
@@ -1182,37 +1331,39 @@ where
     })
 }
 
-fn write_ensemble_output<F>(
+fn write_ensemble_output<R>(
     inputs: &[PathBuf],
     output: &Path,
     opts: &EnsembleOptions,
     operation: &str,
     prep: PreparedEnsemble,
-    mut compute_tile: F,
-) -> Result<EnsembleReport>
+    mut drive_tiles: R,
+) -> Result<(EnsembleReport, usize)>
 where
-    F: FnMut(&mut InputPool<'_>, &PreparedVar, &[u64], &[u64], &mut [f64]) -> Result<()>,
+    R: FnMut(&EnsemblePlanData, &mut InputPool<'_>, &mut [u8], &mut TileEmitFn<'_>) -> Result<()>,
 {
     let plan = prep.plan;
     let target_label = format_label(plan.eff_fmt).to_string();
     let medium_label = plan.mf_plan.storage_medium.as_str().to_string();
     let max_open = plan.mf_plan.max_open_files;
     if opts.dry_run {
-        return Ok(EnsembleReport {
-            dry_run: true,
-            operation: operation.to_string(),
-            input_count: inputs.len(),
-            output_path: None,
-            target_format: target_label,
-            storage_medium: medium_label,
-            max_open_files: max_open,
-            peak_working_set_bytes: plan.peak_ws,
-            variables: plan.var_plans,
-            warnings: plan.mf_plan.warnings,
-        });
+        return Ok((
+            EnsembleReport {
+                dry_run: true,
+                operation: operation.to_string(),
+                input_count: inputs.len(),
+                output_path: None,
+                target_format: target_label,
+                storage_medium: medium_label,
+                max_open_files: max_open,
+                peak_working_set_bytes: plan.peak_ws,
+                variables: plan.var_plans,
+                warnings: plan.mf_plan.warnings,
+            },
+            0,
+        ));
     }
 
-    let mut tile_vals = vec![0.0_f64; plan.max_tile_elems];
     let mut tile_bytes = vec![
         0_u8;
         plan.max_tile_elems
@@ -1235,9 +1386,8 @@ where
             opts,
             &plan,
             &mut pool,
-            &mut tile_vals,
             &mut tile_bytes,
-            &mut compute_tile,
+            &mut drive_tiles,
         )?;
     } else {
         write_ensemble_classic(
@@ -1245,24 +1395,27 @@ where
             opts,
             &plan,
             &mut pool,
-            &mut tile_vals,
             &mut tile_bytes,
-            &mut compute_tile,
+            &mut drive_tiles,
         )?;
     }
+    let open_count = pool.open_count();
 
-    Ok(EnsembleReport {
-        dry_run: false,
-        operation: operation.to_string(),
-        input_count: inputs.len(),
-        output_path: Some(output.to_path_buf()),
-        target_format: target_label,
-        storage_medium: medium_label,
-        max_open_files: max_open,
-        peak_working_set_bytes: plan.peak_ws,
-        variables: plan.var_plans,
-        warnings: plan.mf_plan.warnings,
-    })
+    Ok((
+        EnsembleReport {
+            dry_run: false,
+            operation: operation.to_string(),
+            input_count: inputs.len(),
+            output_path: Some(output.to_path_buf()),
+            target_format: target_label,
+            storage_medium: medium_label,
+            max_open_files: max_open,
+            peak_working_set_bytes: plan.peak_ws,
+            variables: plan.var_plans,
+            warnings: plan.mf_plan.warnings,
+        },
+        open_count,
+    ))
 }
 
 /// Compute a single-pass streaming ensemble mean across `inputs` (`ncra` parity).
@@ -1291,52 +1444,90 @@ fn ensemble_mean_inner(
     output: &Path,
     opts: &EnsembleOptions,
 ) -> Result<EnsembleReport> {
+    ensemble_mean_inner_counted(inputs, output, opts).map(|(rep, _)| rep)
+}
+
+fn ensemble_mean_inner_counted(
+    inputs: &[PathBuf],
+    output: &Path,
+    opts: &EnsembleOptions,
+) -> Result<(EnsembleReport, usize)> {
     let prep = prepare_ensemble(inputs, opts, 3, || {
         let names: Vec<&str> = inputs.iter().map(|p| path_basename(p.as_path())).collect();
         format!("netcdfrust ensemble-mean {}", names.join(" "))
     })?;
-    let mut counts = vec![0u64; prep.plan.max_tile_elems];
-    let mut scratch = vec![0.0_f64; prep.plan.max_tile_elems];
+    let use_wave_batching = inputs.len() > prep.plan.mf_plan.max_open_files;
+    let wave_budget = wave_element_budget(opts, &prep.plan);
 
-    write_ensemble_output(
-        inputs,
-        output,
-        opts,
-        "ensemble_mean",
-        prep,
-        |pool, pv, origin, box_shape, mean_out| {
-            let elems = mean_out.len();
-            mean_out.fill(f64::NAN);
-            counts[..elems].fill(0);
-            for file_idx in 0..inputs.len() {
-                pool.with_file(file_idx, |nc| {
-                    read_decoded_tile_f64(
-                        nc,
-                        &pv.lv.rel_path,
-                        origin,
-                        box_shape,
-                        &mut scratch[..elems],
-                    )
-                })?;
-                for i in 0..elems {
-                    let x = scratch[i];
-                    if x.is_nan() {
-                        continue;
-                    }
-                    let c = counts[i].saturating_add(1);
-                    counts[i] = c;
-                    if c == 1 {
-                        mean_out[i] = x;
-                    } else if x.is_finite() && mean_out[i].is_finite() {
-                        mean_out[i] += (x - mean_out[i]) / (c as f64);
-                    } else {
-                        mean_out[i] += x;
-                    }
-                }
-            }
-            Ok(())
-        },
-    )
+    if use_wave_batching {
+        let input_count = inputs.len();
+        write_ensemble_output(
+            inputs,
+            output,
+            opts,
+            "ensemble_mean",
+            prep,
+            |plan, pool, tile_bytes, emit_tile| {
+                write_ensemble_mean_waves(
+                    plan,
+                    input_count,
+                    wave_budget,
+                    pool,
+                    tile_bytes,
+                    emit_tile,
+                )
+            },
+        )
+    } else {
+        let mut tile_vals = vec![0.0_f64; prep.plan.max_tile_elems];
+        let mut counts = vec![0u64; prep.plan.max_tile_elems];
+        let mut scratch = vec![0.0_f64; prep.plan.max_tile_elems];
+
+        write_ensemble_output(
+            inputs,
+            output,
+            opts,
+            "ensemble_mean",
+            prep,
+            |plan, pool, tile_bytes, emit_tile| {
+                let mut compute_tile =
+                    |pool: &mut InputPool<'_>,
+                     pv: &PreparedVar,
+                     origin: &[u64],
+                     box_shape: &[u64],
+                     mean_out: &mut [f64]| {
+                        let elems = mean_out.len();
+                        mean_out.fill(f64::NAN);
+                        counts[..elems].fill(0);
+                        for file_idx in 0..inputs.len() {
+                            pool.with_file(file_idx, |nc| {
+                                read_decoded_tile_f64(
+                                    nc,
+                                    &pv.lv.rel_path,
+                                    origin,
+                                    box_shape,
+                                    &mut scratch[..elems],
+                                )
+                            })?;
+                            welford_accumulate_slice(
+                                &scratch[..elems],
+                                mean_out,
+                                &mut counts[..elems],
+                            );
+                        }
+                        Ok(())
+                    };
+                write_reduced_tiles(
+                    &plan.reduced,
+                    pool,
+                    &mut tile_vals,
+                    tile_bytes,
+                    &mut compute_tile,
+                    emit_tile,
+                )
+            },
+        )
+    }
 }
 
 /// Compute a streaming element-wise binary difference/anomaly between `left` and `right` (`ncbo` parity).
@@ -1368,6 +1559,7 @@ fn ensemble_diff_inner(
             path_basename(&inputs[1])
         )
     })?;
+    let mut tile_vals = vec![0.0_f64; prep.plan.max_tile_elems];
     let mut right_buf = vec![0.0_f64; prep.plan.max_tile_elems];
     let op_name = format!("ensemble_diff_{}", op.as_str());
 
@@ -1377,26 +1569,41 @@ fn ensemble_diff_inner(
         opts,
         &op_name,
         prep,
-        |pool, pv, origin, box_shape, left_out| {
-            let elems = left_out.len();
-            pool.with_file(0, |nc| {
-                read_decoded_tile_f64(nc, &pv.lv.rel_path, origin, box_shape, left_out)
-            })?;
-            pool.with_file(1, |nc| {
-                read_decoded_tile_f64(
-                    nc,
-                    &pv.lv.rel_path,
-                    origin,
-                    box_shape,
-                    &mut right_buf[..elems],
-                )
-            })?;
-            for i in 0..elems {
-                left_out[i] = op.apply(left_out[i], right_buf[i]);
-            }
-            Ok(())
+        |plan, pool, tile_bytes, emit_tile| {
+            let mut compute_tile = |pool: &mut InputPool<'_>,
+                                    pv: &PreparedVar,
+                                    origin: &[u64],
+                                    box_shape: &[u64],
+                                    left_out: &mut [f64]| {
+                let elems = left_out.len();
+                pool.with_file(0, |nc| {
+                    read_decoded_tile_f64(nc, &pv.lv.rel_path, origin, box_shape, left_out)
+                })?;
+                pool.with_file(1, |nc| {
+                    read_decoded_tile_f64(
+                        nc,
+                        &pv.lv.rel_path,
+                        origin,
+                        box_shape,
+                        &mut right_buf[..elems],
+                    )
+                })?;
+                for i in 0..elems {
+                    left_out[i] = op.apply(left_out[i], right_buf[i]);
+                }
+                Ok(())
+            };
+            write_reduced_tiles(
+                &plan.reduced,
+                pool,
+                &mut tile_vals,
+                tile_bytes,
+                &mut compute_tile,
+                emit_tile,
+            )
         },
     )
+    .map(|(rep, _)| rep)
 }
 
 #[cfg(test)]
@@ -1551,5 +1758,400 @@ mod tests {
         };
         let err_off = ensemble_mean(&[&f0], &out, &offline_opts).unwrap_err();
         assert!(matches!(err_off, OpsError::Planner(_)));
+    }
+
+    fn make_chunked_member_with_coord(
+        path: &Path,
+        rows: u64,
+        cols: u64,
+        chunk_rows: u64,
+        values: Vec<i16>,
+        fill: i16,
+    ) {
+        let mut bytes = Vec::with_capacity(values.len() * 2);
+        for v in values {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut coord_bytes = Vec::with_capacity((rows as usize) * 8);
+        for r in 0..rows {
+            coord_bytes.extend_from_slice(&((r as f64) * 2.5).to_le_bytes());
+        }
+        let dims = vec![("x".to_string(), rows), ("y".to_string(), cols)];
+        let vars = vec![
+            WriteVarInput {
+                name: "x".to_string(),
+                dim_names: vec!["x".to_string()],
+                dtype: NcType::Double,
+                shape: vec![rows],
+                data_le: coord_bytes,
+                chunk_shape: None,
+                deflate_level: None,
+                shuffle: false,
+                fletcher32: false,
+                fill_value_le: None,
+                attributes: Vec::new(),
+                packing: None,
+            },
+            WriteVarInput {
+                name: "tas".to_string(),
+                dim_names: vec!["x".to_string(), "y".to_string()],
+                dtype: NcType::Short,
+                shape: vec![rows, cols],
+                data_le: bytes,
+                chunk_shape: Some(vec![chunk_rows, cols]),
+                deflate_level: None,
+                shuffle: false,
+                fletcher32: false,
+                fill_value_le: Some(fill.to_le_bytes().to_vec()),
+                attributes: vec![
+                    NcAttribute {
+                        name: "_FillValue".to_string(),
+                        value: NcAttrValue::Shorts(vec![fill]),
+                    },
+                    NcAttribute {
+                        name: "scale_factor".to_string(),
+                        value: NcAttrValue::Doubles(vec![0.25]),
+                    },
+                    NcAttribute {
+                        name: "add_offset".to_string(),
+                        value: NcAttrValue::Doubles(vec![200.0]),
+                    },
+                ],
+                packing: None,
+            },
+        ];
+        let opts = WriteDatasetOptions {
+            mode: WriteDatasetMode::Overwrite,
+            format: NcWriteFormat::Nc4,
+            ..WriteDatasetOptions::default()
+        };
+        write_dataset(path, &dims, &vars, &opts).unwrap();
+    }
+
+    fn assert_f64_bit_parity(expected: &[f64], actual: &[f64]) {
+        assert_eq!(expected.len(), actual.len());
+        for (idx, (&e, &a)) in expected.iter().zip(actual.iter()).enumerate() {
+            if e.is_nan() {
+                assert!(a.is_nan(), "index {idx}: expected NaN, got {a}");
+            } else {
+                assert_eq!(
+                    e.to_bits(),
+                    a.to_bits(),
+                    "index {idx}: expected {e} ({:#x}), got {a} ({:#x})",
+                    e.to_bits(),
+                    a.to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ensemble_mean_bounded_open_files_matches_cached_parity_and_limits_opens() {
+        let dir = tempdir().unwrap();
+        let fill = -9999i16;
+        let rows = 18u64;
+        let cols = 4u64;
+        let num_files = 5usize;
+        let mut inputs = Vec::with_capacity(num_files);
+
+        for f in 0..num_files {
+            let p = dir.path().join(format!("m{f}.nc"));
+            let mut vals = Vec::with_capacity((rows * cols) as usize);
+            for i in 0..((rows * cols) as usize) {
+                if i == 5 {
+                    vals.push(fill);
+                } else if (i + f) % 7 == 0 {
+                    vals.push(fill);
+                } else {
+                    vals.push(((i as i16) * 3) + ((f as i16) * 11));
+                }
+            }
+            make_chunked_member_with_coord(&p, rows, cols, 3, vals, fill);
+            inputs.push(p);
+        }
+
+        // Reference run with all handles cached.
+        let cached_out = dir.path().join("mean_cached.nc");
+        let cached_opts = EnsembleOptions {
+            max_open_files: Some(16),
+            max_mem_bytes: Some(256),
+            auto_stream: AutoStreamMode::Always,
+            ..EnsembleOptions::default()
+        };
+        let (cached_rep, cached_opens) =
+            ensemble_mean_inner_counted(&inputs, &cached_out, &cached_opts).unwrap();
+        let slab_count = cached_rep.variables[0].slab_count as usize;
+        assert!(
+            slab_count >= 4,
+            "expected multiple tiles for test, got {slab_count}"
+        );
+        assert_eq!(cached_opens, num_files - 1);
+
+        let nc_cached = NcFile::open(&cached_out).unwrap();
+        let expected_tas: Vec<f64> = nc_cached
+            .read_variable_unpacked_masked("tas")
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+        let expected_x: Vec<f64> = nc_cached
+            .read_variable_unpacked_masked("x")
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+
+        // Bounded-open-files run with enough memory to group multiple tiles per pass.
+        let grouped_out = dir.path().join("mean_grouped.nc");
+        let grouped_opts = EnsembleOptions {
+            max_open_files: Some(2),
+            max_mem_bytes: Some(512),
+            auto_stream: AutoStreamMode::Always,
+            ..EnsembleOptions::default()
+        };
+        let (grouped_rep, grouped_opens) =
+            ensemble_mean_inner_counted(&inputs, &grouped_out, &grouped_opts).unwrap();
+        let grouped_slabs = grouped_rep.variables[0].slab_count as usize;
+        assert!(grouped_slabs >= 2);
+        // Opens must scale with pass count (< tile count) and never reopen inputs[0].
+        assert_eq!(grouped_opens % (num_files - 1), 0);
+        assert!(
+            grouped_opens < grouped_slabs * (num_files - 1),
+            "expected grouped opens ({grouped_opens}) < per-tile opens ({})",
+            grouped_slabs * (num_files - 1)
+        );
+        let nc_grouped = NcFile::open(&grouped_out).unwrap();
+        let got_tas: Vec<f64> = nc_grouped
+            .read_variable_unpacked_masked("tas")
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+        let got_x: Vec<f64> = nc_grouped
+            .read_variable_unpacked_masked("x")
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+        assert_f64_bit_parity(&expected_tas, &got_tas);
+        assert_f64_bit_parity(&expected_x, &got_x);
+
+        // Tight-memory run clamping to 1 tile per pass must still match bit-for-bit
+        // and never reopen inputs[0].
+        let tight_out = dir.path().join("mean_tight.nc");
+        let tight_opts = EnsembleOptions {
+            max_open_files: Some(2),
+            max_mem_bytes: Some(24),
+            auto_stream: AutoStreamMode::Always,
+            ..EnsembleOptions::default()
+        };
+        let (tight_rep, tight_opens) =
+            ensemble_mean_inner_counted(&inputs, &tight_out, &tight_opts).unwrap();
+        let tight_slabs = tight_rep.variables[0].slab_count as usize;
+        assert_eq!(tight_opens, tight_slabs * (num_files - 1));
+        let nc_tight = NcFile::open(&tight_out).unwrap();
+        let tight_tas: Vec<f64> = nc_tight
+            .read_variable_unpacked_masked("tas")
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+        assert_f64_bit_parity(&expected_tas, &tight_tas);
+    }
+
+    #[test]
+    fn ensemble_mean_bounded_open_files_handles_scalars_empty_and_classic_format() {
+        let dir = tempdir().unwrap();
+        let num_files = 4usize;
+
+        // 1. Classic format with 2D variable, 0-D scalar, and 1D coordinate.
+        let mut classic_inputs = Vec::with_capacity(num_files);
+        for f in 0..num_files {
+            let p = dir.path().join(format!("classic_{f}.nc"));
+            let grid_bytes: Vec<u8> = (0..32)
+                .flat_map(|i| {
+                    let v = if i == 3 {
+                        f64::NAN
+                    } else if i == 4 && f == 0 {
+                        f64::INFINITY
+                    } else {
+                        (i as f64) + (f as f64) * 10.0
+                    };
+                    v.to_le_bytes()
+                })
+                .collect();
+            let scalar_val: f64 = if f == 1 {
+                f64::NAN
+            } else {
+                10.0 + (f as f64) * 5.0
+            };
+            let coord_bytes: Vec<u8> = (0..8).flat_map(|r| (r as f64).to_le_bytes()).collect();
+            let dims = vec![("x".to_string(), 8), ("y".to_string(), 4)];
+            let vars = vec![
+                WriteVarInput {
+                    name: "x".to_string(),
+                    dim_names: vec!["x".to_string()],
+                    dtype: NcType::Double,
+                    shape: vec![8],
+                    data_le: coord_bytes,
+                    chunk_shape: None,
+                    deflate_level: None,
+                    shuffle: false,
+                    fletcher32: false,
+                    fill_value_le: None,
+                    attributes: Vec::new(),
+                    packing: None,
+                },
+                WriteVarInput {
+                    name: "temp".to_string(),
+                    dim_names: vec!["x".to_string(), "y".to_string()],
+                    dtype: NcType::Double,
+                    shape: vec![8, 4],
+                    data_le: grid_bytes,
+                    chunk_shape: None,
+                    deflate_level: None,
+                    shuffle: false,
+                    fletcher32: false,
+                    fill_value_le: None,
+                    attributes: Vec::new(),
+                    packing: None,
+                },
+                WriteVarInput {
+                    name: "scalar_bias".to_string(),
+                    dim_names: Vec::new(),
+                    dtype: NcType::Double,
+                    shape: Vec::new(),
+                    data_le: scalar_val.to_le_bytes().to_vec(),
+                    chunk_shape: None,
+                    deflate_level: None,
+                    shuffle: false,
+                    fletcher32: false,
+                    fill_value_le: None,
+                    attributes: Vec::new(),
+                    packing: None,
+                },
+            ];
+            write_dataset(
+                &p,
+                &dims,
+                &vars,
+                &WriteDatasetOptions {
+                    mode: WriteDatasetMode::Overwrite,
+                    format: NcWriteFormat::Classic,
+                    ..WriteDatasetOptions::default()
+                },
+            )
+            .unwrap();
+            classic_inputs.push(p);
+        }
+
+        let classic_cached_out = dir.path().join("classic_cached.nc");
+        let classic_bounded_out = dir.path().join("classic_bounded.nc");
+        let cached_opts = EnsembleOptions {
+            max_open_files: Some(8),
+            max_mem_bytes: Some(256),
+            auto_stream: AutoStreamMode::Always,
+            format: Some(NcWriteFormat::Classic),
+            ..EnsembleOptions::default()
+        };
+        let bounded_opts = EnsembleOptions {
+            max_open_files: Some(2),
+            max_mem_bytes: Some(256),
+            auto_stream: AutoStreamMode::Always,
+            format: Some(NcWriteFormat::Classic),
+            ..EnsembleOptions::default()
+        };
+        ensemble_mean(&classic_inputs, &classic_cached_out, &cached_opts).unwrap();
+        let (_, bounded_opens) =
+            ensemble_mean_inner_counted(&classic_inputs, &classic_bounded_out, &bounded_opts)
+                .unwrap();
+        assert_eq!(bounded_opens % (num_files - 1), 0);
+
+        let nc_ref = NcFile::open(&classic_cached_out).unwrap();
+        let nc_got = NcFile::open(&classic_bounded_out).unwrap();
+        for var in ["temp", "scalar_bias", "x"] {
+            let e: Vec<f64> = nc_ref
+                .read_variable_unpacked_masked(var)
+                .unwrap()
+                .iter()
+                .copied()
+                .collect();
+            let a: Vec<f64> = nc_got
+                .read_variable_unpacked_masked(var)
+                .unwrap()
+                .iter()
+                .copied()
+                .collect();
+            assert_f64_bit_parity(&e, &a);
+        }
+
+        // 2. NetCDF-4 with an empty dimension (slab_count == 0) alongside a scalar.
+        let mut empty_inputs = Vec::with_capacity(num_files);
+        for f in 0..num_files {
+            let p = dir.path().join(format!("empty_{f}.nc"));
+            let dims = vec![("empty_dim".to_string(), 0), ("y".to_string(), 3)];
+            let vars = vec![
+                WriteVarInput {
+                    name: "empty_var".to_string(),
+                    dim_names: vec!["empty_dim".to_string(), "y".to_string()],
+                    dtype: NcType::Double,
+                    shape: vec![0, 3],
+                    data_le: Vec::new(),
+                    chunk_shape: None,
+                    deflate_level: None,
+                    shuffle: false,
+                    fletcher32: false,
+                    fill_value_le: None,
+                    attributes: Vec::new(),
+                    packing: None,
+                },
+                WriteVarInput {
+                    name: "scalar_only".to_string(),
+                    dim_names: Vec::new(),
+                    dtype: NcType::Double,
+                    shape: Vec::new(),
+                    data_le: ((f as f64) * 2.0).to_le_bytes().to_vec(),
+                    chunk_shape: None,
+                    deflate_level: None,
+                    shuffle: false,
+                    fletcher32: false,
+                    fill_value_le: None,
+                    attributes: Vec::new(),
+                    packing: None,
+                },
+            ];
+            write_dataset(
+                &p,
+                &dims,
+                &vars,
+                &WriteDatasetOptions {
+                    mode: WriteDatasetMode::Overwrite,
+                    format: NcWriteFormat::Nc4,
+                    unlimited_dims: BTreeSet::from(["empty_dim".to_string()]),
+                    ..WriteDatasetOptions::default()
+                },
+            )
+            .unwrap();
+            empty_inputs.push(p);
+        }
+        let empty_out = dir.path().join("empty_mean.nc");
+        let empty_opts = EnsembleOptions {
+            max_open_files: Some(2),
+            auto_stream: AutoStreamMode::Always,
+            ..EnsembleOptions::default()
+        };
+        let (empty_rep, empty_opens) =
+            ensemble_mean_inner_counted(&empty_inputs, &empty_out, &empty_opts).unwrap();
+        assert_eq!(empty_rep.variables[0].slab_count, 0);
+        assert_eq!(empty_rep.variables[1].slab_count, 1);
+        assert_eq!(empty_opens, num_files - 1);
+        let nc_empty = NcFile::open(&empty_out).unwrap();
+        let scalar_got: Vec<f64> = nc_empty
+            .read_variable_unpacked_masked("scalar_only")
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(scalar_got, vec![3.0]);
     }
 }
