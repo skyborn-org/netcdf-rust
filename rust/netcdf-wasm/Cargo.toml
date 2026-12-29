@@ -35,6 +35,7 @@ undocumented_unsafe_blocks = "deny"
 [dependencies]
 hdf5-reader = { path = "../hdf5-reader", default-features = false, features = ["lz4"] }
 ndarray = "0.17"
+netcdf-cdl = { path = "../netcdf-cdl", default-features = false, features = ["netcdf4"] }
 netcdf-core = { path = "../netcdf-core" }
 netcdf-reader = { path = "../netcdf-reader", default-features = false, features = ["netcdf4"] }
 serde = { version = "1", features = ["derive"] }
