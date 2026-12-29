@@ -204,7 +204,7 @@ def render_schema_text(
     dims: Sequence[tuple[str, int, bool]] = (),
     variables: Sequence[tuple[str, tuple[str, ...], tuple[int, ...], str]] = (),
     groups: Sequence[str] = (),
-    attrs: Mapping[str, Any] = (),  # type: ignore[assignment]
+    attrs: Mapping[str, Any] | None = None,
     max_items: int = MAX_ITEMS,
 ) -> str:
     """Render a multi-line plain-text schema summary for a NetCDF dataset or group."""
@@ -233,7 +233,7 @@ def render_schema_text(
         if len(groups) > max_items:
             shown_g.append(f"... ({len(groups) - max_items} more)")
         lines.append(f"  Groups: {', '.join(shown_g)}")
-    attr_items = list(attrs.items())
+    attr_items = list(attrs.items()) if attrs else []
     if attr_items:
         lines.append("  Attributes:")
         for ak, av in attr_items[:max_items]:
@@ -251,7 +251,7 @@ def render_schema_html(
     dims: Sequence[tuple[str, int, bool]] = (),
     variables: Sequence[tuple[str, tuple[str, ...], tuple[int, ...], str]] = (),
     groups: Sequence[str] = (),
-    attrs: Mapping[str, Any] = (),  # type: ignore[assignment]
+    attrs: Mapping[str, Any] | None = None,
     max_items: int = MAX_ITEMS,
 ) -> str:
     """Render an escaped HTML inspection card for a NetCDF dataset or group."""
@@ -295,7 +295,7 @@ def render_schema_html(
         sections.append(
             _render_html_table(f"Groups ({len(groups)})", ("group",), grp_rows, len(groups))
         )
-    attr_items = list(attrs.items())
+    attr_items = list(attrs.items()) if attrs else []
     if attr_items:
         attr_rows = [(ak, format_attr_value(av)) for ak, av in attr_items[:max_items]]
         sections.append(
@@ -325,7 +325,7 @@ def render_variable_text(
     shape: tuple[int, ...] = (),
     dtype: str = "",
     extra: Sequence[tuple[str, Any]] = (),
-    attrs: Mapping[str, Any] = (),  # type: ignore[assignment]
+    attrs: Mapping[str, Any] | None = None,
     max_items: int = MAX_ITEMS,
 ) -> str:
     """Render a multi-line plain-text summary for a variable or HDF5 dataset."""
@@ -333,7 +333,7 @@ def render_variable_text(
     lines = [f"<{title} {name!r}{dim_part} shape={shape} dtype={dtype}>"]
     for key, val in extra:
         lines.append(f"  {key}: {format_attr_value(val)}")
-    attr_items = list(attrs.items())
+    attr_items = list(attrs.items()) if attrs else []
     if attr_items:
         lines.append("  Attributes:")
         for ak, av in attr_items[:max_items]:
@@ -351,7 +351,7 @@ def render_variable_html(
     shape: tuple[int, ...] = (),
     dtype: str = "",
     extra: Sequence[tuple[str, Any]] = (),
-    attrs: Mapping[str, Any] = (),  # type: ignore[assignment]
+    attrs: Mapping[str, Any] | None = None,
     max_items: int = MAX_ITEMS,
 ) -> str:
     """Render an escaped HTML card for a variable or HDF5 dataset."""
@@ -364,7 +364,7 @@ def render_variable_html(
     for key, val in extra:
         meta_rows.append((key, format_attr_value(val)))
     sections = [_render_html_table("Schema", ("property", "value"), meta_rows, len(meta_rows))]
-    attr_items = list(attrs.items())
+    attr_items = list(attrs.items()) if attrs else []
     if attr_items:
         attr_rows = [(ak, format_attr_value(av)) for ak, av in attr_items[:max_items]]
         sections.append(
@@ -385,7 +385,7 @@ def render_h5_group_text(
     badges: Sequence[str] = (),
     datasets: Sequence[tuple[str, tuple[int, ...], str]] = (),
     groups: Sequence[tuple[str, int]] = (),
-    attrs: Mapping[str, Any] = (),  # type: ignore[assignment]
+    attrs: Mapping[str, Any] | None = None,
     max_items: int = MAX_ITEMS,
 ) -> str:
     """Render a multi-line plain-text summary for an HDF5 file or group."""
@@ -405,7 +405,7 @@ def render_h5_group_text(
             lines.append(f"    {gname}/ ({count} members)")
         if len(groups) > max_items:
             lines.append(f"    ... ({len(groups) - max_items} more)")
-    attr_items = list(attrs.items())
+    attr_items = list(attrs.items()) if attrs else []
     if attr_items:
         lines.append("  Attributes:")
         for ak, av in attr_items[:max_items]:
@@ -422,7 +422,7 @@ def render_h5_group_html(
     badges: Sequence[str] = (),
     datasets: Sequence[tuple[str, tuple[int, ...], str]] = (),
     groups: Sequence[tuple[str, int]] = (),
-    attrs: Mapping[str, Any] = (),  # type: ignore[assignment]
+    attrs: Mapping[str, Any] | None = None,
     max_items: int = MAX_ITEMS,
 ) -> str:
     """Render an escaped HTML card for an HDF5 file or group."""
@@ -446,7 +446,7 @@ def render_h5_group_html(
         sections.append(
             _render_html_table(f"Groups ({len(groups)})", ("group", "members"), grp_rows, len(groups))
         )
-    attr_items = list(attrs.items())
+    attr_items = list(attrs.items()) if attrs else []
     if attr_items:
         attr_rows = [(ak, format_attr_value(av)) for ak, av in attr_items[:max_items]]
         sections.append(

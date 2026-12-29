@@ -2293,8 +2293,10 @@ class Variable(_AttrObject):
         )
 
     def __repr__(self) -> str:
-        from ._repr import render_variable_text
+        from ._repr import render_closed_text, render_variable_text
 
+        if getattr(self._group._root(), "_closed", False):
+            return render_closed_text("netcdfrust.compat.Variable", self.name)
         return render_variable_text(
             "netcdfrust.compat.Variable",
             self.name,
@@ -2305,8 +2307,10 @@ class Variable(_AttrObject):
         )
 
     def _repr_html_(self) -> str:
-        from ._repr import render_variable_html
+        from ._repr import render_closed_html, render_variable_html
 
+        if getattr(self._group._root(), "_closed", False):
+            return render_closed_html("netcdfrust.compat.Variable", self.name)
         return render_variable_html(
             "netcdfrust.compat.Variable",
             self.name,

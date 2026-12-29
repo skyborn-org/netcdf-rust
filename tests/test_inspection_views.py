@@ -104,6 +104,8 @@ def test_compat_dataset_group_variable_and_closed(tmp_path: Path) -> None:
     assert "CLOSED" in ds._repr_html_()
     assert "CLOSED" in repr(grp)
     assert "CLOSED" in grp._repr_html_()
+    assert "CLOSED" in repr(v)
+    assert "CLOSED" in v._repr_html_()
 
 
 def test_compat_mfdataset_and_mfvariable_repr_html_and_closed(tmp_path: Path) -> None:
@@ -174,3 +176,14 @@ def test_compat_h5py_file_group_dataset_repr_html_and_closed(tmp_path: Path) -> 
     assert "CLOSED" in grp._repr_html_()
     assert "CLOSED" in repr(dset)
     assert "CLOSED" in dset._repr_html_()
+
+
+def test_repr_helpers_accept_default_none_attrs() -> None:
+    from netcdfrust import _repr
+
+    assert "Demo" in _repr.render_schema_text("Demo")
+    assert "ncr-card" in _repr.render_schema_html("Demo")
+    assert "v" in _repr.render_variable_text("Var", "v", shape=(2,), dtype="float32")
+    assert "ncr-card" in _repr.render_variable_html("Var", "v", shape=(2,), dtype="float32")
+    assert "Grp" in _repr.render_h5_group_text("Grp", "/")
+    assert "ncr-card" in _repr.render_h5_group_html("Grp", "/")
