@@ -17,14 +17,18 @@ workspace = true
 [dependencies]
 netcdf-core = { workspace = true }
 netcdf-reader = { path = "../netcdf-reader", default-features = false }
-netcdf-writer = { path = "../netcdf-writer", default-features = false }
+netcdf-writer = { path = "../netcdf-writer", default-features = false, optional = true }
 thiserror = { workspace = true }
 
 [features]
-default = ["netcdf4", "cf"]
-netcdf4 = ["netcdf-reader/netcdf4", "netcdf-writer/netcdf4"]
+default = ["netcdf4", "cf", "compiler", "ncml", "json"]
+parser = []
+compiler = ["parser", "dep:netcdf-writer"]
+ncml = []
+json = []
+netcdf4 = ["netcdf-reader/netcdf4", "netcdf-writer?/netcdf4"]
 cf = ["netcdf-reader/cf"]
-rayon = ["netcdf-reader/rayon", "netcdf-writer/rayon"]
+rayon = ["netcdf-reader/rayon", "netcdf-writer?/rayon"]
 
 [dev-dependencies]
 tempfile = "3"
