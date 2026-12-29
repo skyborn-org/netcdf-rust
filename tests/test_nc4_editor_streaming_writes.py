@@ -304,3 +304,42 @@ def test_unlimited_1000_step_memory_and_linear_timing(
         for sample in (0, 500, n_steps - 1):
             np.testing.assert_array_equal(nc["temp"][sample, :, :], slab_a + np.float32(sample))
             np.testing.assert_array_equal(nc["pres"][sample, :, :], slab_b + np.float32(sample))
+
+
+def test_nc4_editor_reuses_global_heap_collection_and_rolls_over(tmp_path: pathlib.Path) -> None:
+    """Multiple variables share one active 4 KiB GCOL collection and roll over cleanly when full."""
+    path_compact = tmp_path / "compact_gcol.nc"
+    with ncr.Dataset(path_compact, "w", format="NETCDF4") as ds:
+        ds.createDimension("t", 2)
+        ds.createDimension("x", 4)
+        for i in range(12):
+            v = ds.createVariable(f"v{i}", "f4", ("t", "x"))
+            v[:] = np.full((2, 4), float(i), dtype=np.float32)
+
+    raw_compact = path_compact.read_bytes()
+    assert raw_compact.count(b"GCOL") == 1, "expected 12 small DIMENSION_LISTs to share 1 GCOL"
+
+    with netCDF4.Dataset(path_compact, "r") as nc:
+        for i in range(12):
+            assert nc[f"v{i}"].dimensions == ("t", "x")
+            np.testing.assert_array_equal(nc[f"v{i}"][:], np.full((2, 4), float(i), dtype=np.float32))
+
+    # Overflow the 4 KiB collection with vlen string attributes and verify rollover.
+    path_rollover = tmp_path / "rollover_gcol.nc"
+    payloads = {f"note_{i}": f"{i:02d}_" + ("x" * 500) for i in range(12)}
+    with ncr.Dataset(path_rollover, "w", format="NETCDF4") as ds:
+        ds.createDimension("x", 4)
+        v = ds.createVariable("data", "f4", ("x",))
+        v[:] = np.arange(4, dtype=np.float32)
+        for k, val in payloads.items():
+            ds.setncattr(k, [val, val[::-1]])
+
+    raw_rollover = path_rollover.read_bytes()
+    assert raw_rollover.count(b"GCOL") >= 2
+
+    with netCDF4.Dataset(path_rollover, "r") as nc:
+        assert nc["data"].dimensions == ("x",)
+        np.testing.assert_array_equal(nc["data"][:], np.arange(4, dtype=np.float32))
+        for k, val in payloads.items():
+            assert list(nc.getncattr(k)) == [val, val[::-1]]
+

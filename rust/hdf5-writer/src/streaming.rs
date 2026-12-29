@@ -2460,6 +2460,7 @@ fn finalize_streaming_hdf5_metadata(
     let heap = HeapLayout {
         address: ctx.heap_address,
         collection_offsets: ctx.heap_collection_offsets,
+        index_offset: 0,
     };
     let mut cursor = align_u64(ctx.cursor, 8);
     let mut patches: Vec<(u64, usize, Vec<u8>)> = Vec::with_capacity(ctx.datasets.len());
