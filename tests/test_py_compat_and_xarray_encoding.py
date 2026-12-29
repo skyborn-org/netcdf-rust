@@ -723,3 +723,248 @@ def test_compat_underscore_attrs_and_char_byte_fill_masking(tmp_path: pathlib.Pa
         assert np.ma.isMaskedArray(cm_got)
         np.testing.assert_array_equal(cm_got.mask, [False, True, False, True])
         np.testing.assert_array_equal(cm_got.compressed(), np.array([b"A", b"B"], dtype="S1"))
+
+
+def test_mfdataset_indexing_and_mask_scale_setters(tmp_path: pathlib.Path) -> None:
+    mf_files = []
+    for idx in range(2):
+        fp = tmp_path / f"mf_idx_{idx}.nc"
+        with netCDF4.Dataset(fp, "w", format="NETCDF4_CLASSIC") as nc:
+            nc.createDimension("time", None)
+            nc.createDimension("lat", 4)
+            nc.createDimension("lon", 4)
+            v = nc.createVariable("temp", "i2", ("time", "lat", "lon"), fill_value=-999)
+            v.scale_factor = 0.5
+            v.add_offset = 10.0
+            v.set_auto_maskandscale(False)
+            arr = np.full((2, 4, 4), (idx + 1) * 2, dtype=np.int16)
+            if idx == 0:
+                arr[0, 0, 0] = -999
+            v[:] = arr
+            s = nc.createVariable("static", "f4", ("lat",))
+            s[:] = np.arange(4, dtype=np.float32) + float(idx * 10)
+        mf_files.append(fp)
+
+    with (
+        netcdfrust.MFDataset(mf_files) as mf_rs,
+        netCDF4.MFDataset([str(p) for p in mf_files]) as mf_nc,
+    ):
+        assert "temp" in mf_rs
+        assert "/temp" in mf_rs
+        assert "temp/" in mf_rs
+        assert "/temp/" in mf_rs
+        assert "static" in mf_rs
+        assert "/static" in mf_rs
+        assert "missing" not in mf_rs
+        assert "/missing" not in mf_rs
+        assert "/" not in mf_rs
+        assert "" not in mf_rs
+        assert 123 not in mf_rs
+
+        # Direct indexing & Quick Start slice pattern + leading slash handling
+        sub_rs = mf_rs["temp"][0:4, ::2, ::2]
+        sub_nc = mf_nc["temp"][0:4, ::2, ::2]
+        np.testing.assert_array_equal(np.ma.getmaskarray(sub_rs), np.ma.getmaskarray(sub_nc))
+        np.testing.assert_allclose(sub_rs.compressed(), sub_nc.compressed())
+        np.testing.assert_allclose(mf_rs["/temp"][:].compressed(), mf_nc["/temp"][:].compressed())
+        np.testing.assert_allclose(mf_rs["temp/"][:].compressed(), mf_nc["temp/"][:].compressed())
+
+        with pytest.raises(IndexError):
+            _ = mf_rs["missing"]
+        with pytest.raises(IndexError):
+            _ = mf_nc["missing"]
+        with pytest.raises(KeyError):
+            _ = mf_rs[123]  # type: ignore[index]
+
+        # Per-variable mask/scale overrides match netCDF4.MFDataset and do not affect siblings
+        v_temp_rs = mf_rs["temp"]
+        v_temp_nc = mf_nc["temp"]
+        v_static_rs = mf_rs["static"]
+        for setter_name in (
+            "set_auto_mask",
+            "set_auto_scale",
+            "set_auto_maskandscale",
+            "set_always_mask",
+        ):
+            assert callable(getattr(v_temp_rs, setter_name))
+            assert callable(getattr(v_temp_nc, setter_name))
+
+        v_temp_rs.set_auto_mask(False)
+        v_temp_nc.set_auto_mask(False)
+        assert not np.ma.isMaskedArray(mf_rs["temp"][:])
+        assert not np.ma.isMaskedArray(mf_nc["temp"][:])
+        # Dataset-level propagation overrides the per-variable setting
+        mf_rs.set_auto_mask(True)
+        mf_nc.set_auto_mask(True)
+        assert np.ma.isMaskedArray(mf_rs["temp"][:])
+        assert np.ma.isMaskedArray(mf_nc["temp"][:])
+
+        v_temp_rs.set_auto_scale(False)
+        v_temp_nc.set_auto_scale(False)
+        assert mf_rs["temp"][:].dtype == np.int16
+        assert mf_nc["temp"][:].dtype == np.int16
+        mf_rs.set_auto_scale(True)
+        mf_nc.set_auto_scale(True)
+        assert mf_rs["temp"][:].dtype == np.float64
+
+        v_temp_rs.set_auto_maskandscale(False)
+        v_temp_nc.set_auto_maskandscale(False)
+        raw_var_rs = mf_rs["temp"][:]
+        raw_var_nc = mf_nc["temp"][:]
+        assert not np.ma.isMaskedArray(raw_var_rs)
+        assert not np.ma.isMaskedArray(raw_var_nc)
+        assert raw_var_rs.dtype == np.int16
+        assert int(raw_var_rs[0, 0, 0]) == -999
+        # Sibling variable remains unaffected by per-variable always_mask override
+        v_static_rs.set_always_mask(True)
+        assert np.ma.isMaskedArray(mf_rs["static"][:])
+        assert not np.ma.isMaskedArray(mf_rs["temp"][:])
+        mf_rs.set_always_mask(False)
+        mf_rs.set_auto_maskandscale(True)
+        mf_nc.set_auto_maskandscale(True)
+        assert not np.ma.isMaskedArray(mf_rs["static"][:])
+        assert np.ma.isMaskedArray(mf_rs["temp"][:])
+
+        # set_auto_mask(False) + set_auto_scale(True): unmasked, scaled
+        mf_rs.set_auto_mask(False)
+        mf_rs.set_auto_scale(True)
+        mf_nc.set_auto_mask(False)
+        mf_nc.set_auto_scale(True)
+        got_ms = mf_rs["temp"][:]
+        assert not np.ma.isMaskedArray(got_ms)
+        assert got_ms[0, 0, 0] == pytest.approx(-999 * 0.5 + 10.0)
+        assert got_ms[0, 0, 1] == pytest.approx(2 * 0.5 + 10.0)
+
+        # set_auto_mask(True) + set_auto_scale(False): masked, unscaled int16
+        mf_rs.set_auto_mask(True)
+        mf_rs.set_auto_scale(False)
+        got_m_only = mf_rs["temp"][:]
+        assert np.ma.isMaskedArray(got_m_only)
+        assert got_m_only.dtype == np.int16
+        assert bool(got_m_only.mask[0, 0, 0]) is True
+        assert int(got_m_only.data[0, 0, 1]) == 2
+
+        # set_always_mask(True) forces MaskedArray even without fill values
+        mf_rs.set_always_mask(True)
+        static_masked = mf_rs["static"][:]
+        assert np.ma.isMaskedArray(static_masked)
+        assert not bool(np.any(static_masked.mask))
+
+        mf_rs.set_always_mask(False)
+        static_plain = mf_rs["static"][:]
+        assert not np.ma.isMaskedArray(static_plain)
+
+        # set_auto_maskandscale toggles both flags together
+        mf_rs.set_auto_maskandscale(False)
+        raw = mf_rs["temp"][:]
+        assert not np.ma.isMaskedArray(raw)
+        assert raw.dtype == np.int16
+        assert int(raw[0, 0, 0]) == -999
+
+        mf_rs.set_auto_maskandscale(True)
+        restored = mf_rs["temp"][:]
+        assert np.ma.isMaskedArray(restored)
+        assert bool(restored.mask[0, 0, 0]) is True
+        assert float(restored[0, 0, 1]) == pytest.approx(11.0)
+
+
+def test_mfdataset_master_file_and_check_validation(tmp_path: pathlib.Path) -> None:
+    f0 = tmp_path / "m0.nc"
+    f1 = tmp_path / "m1.nc"
+    f_ext = tmp_path / "m_ext.nc"
+
+    for idx, (fp, tlen) in enumerate([(f0, 2), (f1, 3)]):
+        with netCDF4.Dataset(fp, "w", format="NETCDF4_CLASSIC") as nc:
+            nc.title = f"file_{idx}"
+            nc.createDimension("time", None)
+            nc.createDimension("x", 3)
+            v = nc.createVariable("temp", "f4", ("time", "x"))
+            v.units = f"K_{idx}"
+            v[:] = np.full((tlen, 3), float(idx + 1), dtype=np.float32)
+            s = nc.createVariable("static", "f4", ("x",))
+            s[:] = np.full(3, float(idx + 100), dtype=np.float32)
+
+    with netCDF4.Dataset(f_ext, "w", format="NETCDF4_CLASSIC") as nc:
+        nc.title = "external_master"
+        nc.createDimension("time", None)
+        nc.createDimension("x", 3)
+        v = nc.createVariable("temp", "f4", ("time", "x"))
+        v.units = "K_ext"
+        v[:] = np.zeros((1, 3), dtype=np.float32)
+        s = nc.createVariable("static", "f4", ("x",))
+        s[:] = np.full(3, 999.0, dtype=np.float32)
+
+    # master_file inside paths (Path and str) matches netCDF4.MFDataset
+    for master_arg in (f1, str(f1)):
+        with (
+            netcdfrust.MFDataset([f0, f1], master_file=master_arg, check=True) as mf_rs,
+            netCDF4.MFDataset([str(f0), str(f1)], master_file=str(f1), check=True) as mf_nc,
+        ):
+            assert mf_rs.title == mf_nc.title == "file_1"
+            assert mf_rs["temp"].units == mf_nc["temp"].units == "K_1"
+            assert mf_rs["temp"].shape == mf_nc["temp"].shape == (5, 3)
+            np.testing.assert_array_equal(mf_rs["static"][:], mf_nc["static"][:])
+            np.testing.assert_array_equal(mf_rs["static"][:], np.full(3, 101.0, dtype=np.float32))
+
+    # master_file outside paths reads metadata from external file and falls back to file 0 for static reads
+    with netcdfrust.MFDataset([f0, f1], master_file=f_ext, check=True) as mf_ext:
+        assert mf_ext.title == "external_master"
+        assert mf_ext["temp"].units == "K_ext"
+        assert mf_ext["temp"].shape == (5, 3)
+        np.testing.assert_array_equal(mf_ext["static"][:], np.full(3, 100.0, dtype=np.float32))
+
+    # Unreadable master_file raises OSError
+    with pytest.raises(OSError):
+        netcdfrust.MFDataset([f0, f1], master_file=tmp_path / "does_not_exist.nc")
+
+    # check=True detects non-aggregation dimension size mismatch
+    f_bad_dim = tmp_path / "bad_dim.nc"
+    with netCDF4.Dataset(f_bad_dim, "w", format="NETCDF4_CLASSIC") as nc:
+        nc.createDimension("time", None)
+        nc.createDimension("x", 4)
+        v = nc.createVariable("temp", "f4", ("time", "x"))
+        v[:] = np.ones((2, 4), dtype=np.float32)
+        s = nc.createVariable("static", "f4", ("x",))
+        s[:] = np.ones(4, dtype=np.float32)
+    with pytest.raises(ValueError, match="dimension 'x' size mismatch"):
+        netcdfrust.MFDataset([f0, f_bad_dim], check=True)
+    # check=False skips schema validation
+    with netcdfrust.MFDataset([f0, f_bad_dim], check=False) as mf_unchecked:
+        assert mf_unchecked.dimensions["x"].size == 3
+
+    # check=True detects variable dtype mismatch
+    f_bad_dtype = tmp_path / "bad_dtype.nc"
+    with netCDF4.Dataset(f_bad_dtype, "w", format="NETCDF4_CLASSIC") as nc:
+        nc.createDimension("time", None)
+        nc.createDimension("x", 3)
+        v = nc.createVariable("temp", "f8", ("time", "x"))
+        v[:] = np.ones((2, 3), dtype=np.float64)
+        s = nc.createVariable("static", "f4", ("x",))
+        s[:] = np.ones(3, dtype=np.float32)
+    with pytest.raises(ValueError, match="dtype mismatch"):
+        netcdfrust.MFDataset([f0, f_bad_dtype], check=True)
+
+    # check=True detects variable dimensions mismatch
+    f_bad_vdims = tmp_path / "bad_vdims.nc"
+    with netCDF4.Dataset(f_bad_vdims, "w", format="NETCDF4_CLASSIC") as nc:
+        nc.createDimension("time", None)
+        nc.createDimension("x", 3)
+        v = nc.createVariable("temp", "f4", ("x", "time"))
+        v[:] = np.ones((3, 2), dtype=np.float32)
+        s = nc.createVariable("static", "f4", ("x",))
+        s[:] = np.ones(3, dtype=np.float32)
+    with pytest.raises(ValueError, match="dimensions mismatch"):
+        netcdfrust.MFDataset([f0, f_bad_vdims], check=True)
+
+    # check=True detects missing variable, unless excluded
+    f_missing_var = tmp_path / "missing_var.nc"
+    with netCDF4.Dataset(f_missing_var, "w", format="NETCDF4_CLASSIC") as nc:
+        nc.createDimension("time", None)
+        nc.createDimension("x", 3)
+        v = nc.createVariable("temp", "f4", ("time", "x"))
+        v[:] = np.ones((2, 3), dtype=np.float32)
+    with pytest.raises(ValueError, match="variable 'static' not found"):
+        netcdfrust.MFDataset([f0, f_missing_var], check=True)
+    with netcdfrust.MFDataset([f0, f_missing_var], check=True, exclude=("static",)) as mf_excl:
+        assert "temp" in mf_excl
+        assert "static" not in mf_excl
