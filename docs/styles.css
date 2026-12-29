@@ -3,58 +3,7 @@
    Apache-2.0
    ========================================================================== */
 
-:root,
-[data-theme="light"] {
-  --bg: #f2f1ee;
-  --bg-raised: #faf9f7;
-  --bg-sunken: #e7e6e1;
-  --ink: #0f172a;
-  --ink-strong: #020617;
-  --muted: rgba(15, 23, 42, 0.72);
-  --faint: rgba(15, 23, 42, 0.64);
-  --line: rgba(15, 23, 42, 0.16);
-  --line-strong: rgba(15, 23, 42, 0.38);
-  --accent: #2563eb;
-  --accent-ink: #1d4ed8;
-  --app: #1e40af;
-  --app-ink: #1d4ed8;
-  --teal: #0369a1;
-  --emerald: #046c4e;
-  --invert-bg: #0f172a;
-  --invert-fg: #f2f1ee;
-  --specular: rgba(255, 255, 255, 0.65);
-  --syn-kw: #1d4ed8;
-  --syn-fn: #0369a1;
-  --syn-str: #046c4e;
-  --syn-cmt: rgba(15, 23, 42, 0.64);
-  color-scheme: light;
-}
-
-[data-theme="dark"] {
-  --bg: #0f172a;
-  --bg-raised: #131d35;
-  --bg-sunken: #080d1a;
-  --ink: #f1f5f9;
-  --ink-strong: #ffffff;
-  --muted: rgba(226, 232, 240, 0.68);
-  --faint: rgba(226, 232, 240, 0.60);
-  --line: rgba(148, 163, 184, 0.18);
-  --line-strong: rgba(148, 163, 184, 0.42);
-  --accent: #3b82f6;
-  --accent-ink: #60a5fa;
-  --app: #2563eb;
-  --app-ink: #60a5fa;
-  --teal: #38bdf8;
-  --emerald: #34d399;
-  --invert-bg: #f8fafc;
-  --invert-fg: #090e1a;
-  --specular: rgba(255, 255, 255, 0.08);
-  --syn-kw: #38bdf8;
-  --syn-fn: #60a5fa;
-  --syn-str: #34d399;
-  --syn-cmt: rgba(148, 163, 184, 0.82);
-  color-scheme: dark;
-}
+/* Color tokens are loaded from docs/tokens.css before styles.css. */
 
 :root {
   --font-display: 'Archivo', 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans SC', sans-serif;
@@ -383,7 +332,7 @@ pre {
 
 .github-cta:hover {
   background: var(--app);
-  color: #ffffff;
+  color: var(--on-app);
 }
 
 /* ==========================================================================
@@ -553,7 +502,7 @@ pre {
 
 .invert-block--primary:hover {
   background: var(--app);
-  color: #ffffff;
+  color: var(--on-app);
   border-color: var(--app);
 }
 
