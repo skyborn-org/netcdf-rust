@@ -224,6 +224,17 @@ impl HandleCache {
         self.touch(idx);
         Some(leased)
     }
+
+    fn clear(&mut self) -> Vec<Arc<TrackedNcFile>> {
+        self.lru.clear();
+        let mut dropped = Vec::new();
+        for slot in &mut self.slots {
+            if let Some(handle) = slot.take() {
+                dropped.push(handle);
+            }
+        }
+        dropped
+    }
 }
 
 struct MfState {
@@ -2939,6 +2950,17 @@ impl MfNcStore {
             &out_shape,
         )
     }
+
+    /// Evict all cached file handles and release their FD tracker slots.
+    /// Idempotent and safe to call multiple times or during garbage collection.
+    fn close(&self) {
+        let dropped = {
+            let mut guard = lock_unpoisoned(&self.state);
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.cache.clear()
+        };
+        drop(dropped);
+    }
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -3068,5 +3090,24 @@ mod tests {
         for handle in threads {
             handle.join().unwrap();
         }
+    }
+
+    #[test]
+    fn handle_cache_clear_releases_fd_slots_and_is_idempotent() {
+        let pool = TestLeasePool::new(3, 3);
+        let l0 = pool.acquire(0);
+        let l1 = pool.acquire(1);
+        drop(l0);
+        drop(l1);
+        assert_eq!(lock_unpoisoned(&pool.tracker.state).live, 2);
+
+        let dropped = lock_unpoisoned(&pool.cache).clear();
+        assert_eq!(dropped.len(), 2);
+        drop(dropped);
+        assert_eq!(lock_unpoisoned(&pool.tracker.state).live, 0);
+
+        let dropped_again = lock_unpoisoned(&pool.cache).clear();
+        assert!(dropped_again.is_empty());
+        assert_eq!(lock_unpoisoned(&pool.tracker.state).live, 0);
     }
 }
