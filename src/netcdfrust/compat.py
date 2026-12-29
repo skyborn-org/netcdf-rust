@@ -1632,6 +1632,10 @@ class Variable(_AttrObject):
     def _init_staged_buffer(self, shape: tuple[int, ...]) -> np.ndarray:
         spec = (self._write_spec or {}).get("dtype_spec", self._dtype_tag)
         if isinstance(spec, dict) and spec.get("kind") == "compound":
+            fill_le = (self._write_spec or {}).get("fill_value_le")
+            if isinstance(fill_le, (bytes, bytearray)) and len(fill_le) == self.dtype.itemsize:
+                fill_elem = np.frombuffer(fill_le, dtype=self.dtype.newbyteorder("<"))[0]
+                return np.full(shape, fill_elem, dtype=self.dtype)
             return np.zeros(shape, dtype=self.dtype)
         if isinstance(spec, dict) and spec.get("kind") == "enum":
             fill = self._attr_store().get("_FillValue", 0)
@@ -2440,15 +2444,26 @@ class Group(_AttrObject):
         root._fill_mode = NC_NOFILL
         return prev
 
-    def createDimension(self, dimname: str, size: int | None = None) -> Dimension:
+    def _create_dimension(
+        self,
+        dimname: str,
+        size: int | None = None,
+        *,
+        zero_is_unlimited: bool = True,
+    ) -> Dimension:
         root = self._require_writable_root()
         if dimname in self.dimensions:
             raise RuntimeError(f"NetCDF: String match to name in use: {dimname!r}")
-        is_unlim = size is None or size == 0
+        if size is not None:
+            if isinstance(size, bool) or not isinstance(size, (int, np.integer)):
+                raise TypeError(f"Dimension size must be an integer or None, got {type(size).__name__}")
+            if int(size) < 0:
+                raise ValueError(f"Dimension size must be non-negative, got {size!r}")
+        is_unlim = size is None or (zero_is_unlimited and int(size) == 0)
         if root._format == "NETCDF4_CLASSIC" and is_unlim:
             if any(d.isunlimited() for d in self.dimensions.values()):
                 raise ValueError("classic NetCDF supports at most one unlimited dimension")
-        eff_size = 0 if (size is None or size == 0) else int(size)
+        eff_size = 0 if (size is None or int(size) == 0) else int(size)
         if root._editor is not None:
             root._editor.add_dimension(
                 _qualify_path(self.path, dimname),
@@ -2459,6 +2474,73 @@ class Group(_AttrObject):
         self.dimensions[dimname] = dim
         root._dirty = True
         return dim
+
+    def createDimension(self, dimname: str, size: int | None = None) -> Dimension:
+        return self._create_dimension(dimname, size, zero_is_unlimited=True)
+
+    def _resize_dimension(self, dimname: str, size: int) -> None:
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+            raise ValueError(f"Dimension size must be a non-negative integer, got {size!r}")
+        dim_obj = self._lookup_dimension(dimname)
+        if not dim_obj.isunlimited():
+            raise ValueError(f"Dimension {dimname!r} is not unlimited and thus cannot be resized.")
+        root = self._root()
+        if root._closed:
+            raise ValueError("I/O operation on closed file")
+        if root._mode == "r":
+            raise PermissionError("Cannot resize dimension on a read-only file")
+
+        old_size = int(dim_obj.size)
+        if size == old_size:
+            return
+
+        owner_grp = dim_obj.group() if callable(getattr(dim_obj, "group", None)) else self
+        search_root = owner_grp if isinstance(owner_grp, Group) else self
+        ref_vars: list[tuple[Group, Variable]] = []
+        stack: list[Group] = [search_root]
+        while stack:
+            grp = stack.pop()
+            for raw_var in grp.variables.values():
+                if dimname in raw_var.dimensions and grp._lookup_dimension(dimname) is dim_obj:
+                    ref_vars.append((grp, raw_var))
+            stack.extend(grp.groups.values())
+
+        if root._editor is not None:
+            if ref_vars:
+                dim_obj.size = size
+                for grp, raw_var in ref_vars:
+                    root._editor.resize_dataset(
+                        _qualify_path(grp.path, raw_var.name),
+                        list(raw_var.shape),
+                    )
+            else:
+                dim_path = _qualify_path(search_root.path, dimname)
+                if size > old_size:
+                    root._editor.append_along_dim(dim_path, size - old_size, [])
+                    root._editor.set_attribute(
+                        dim_path,
+                        "NAME",
+                        f"This is a netCDF dimension but not a netCDF variable.{size:>10}",
+                        dtype_tag="chars",
+                    )
+                    dim_obj.size = size
+                else:
+                    raise NotImplementedError(
+                        f"Shrinking unreferenced unlimited dimension {dimname!r} in place is not supported"
+                    )
+        else:
+            dim_obj.size = size
+            for _grp, raw_var in ref_vars:
+                staged = getattr(raw_var, "_staged_data", None)
+                if staged is None or tuple(staged.shape) == raw_var.shape:
+                    continue
+                resized = raw_var._init_staged_buffer(raw_var.shape)
+                overlap = tuple(slice(0, min(o, n)) for o, n in zip(staged.shape, raw_var.shape, strict=True))
+                if all(s.stop > 0 for s in overlap):
+                    resized[overlap] = staged[overlap]
+                object.__setattr__(raw_var, "_staged_data", resized)
+
+        object.__setattr__(root, "_dirty", True)
 
     def createGroup(self, groupname: str) -> Group:
         root = self._require_writable_root()
@@ -2529,6 +2611,49 @@ class Group(_AttrObject):
         deflate_profile: Any = None,
         **kwargs: Any,
     ) -> Variable:
+        return self._create_variable(
+            varname,
+            datatype,
+            dimensions,
+            zlib=zlib,
+            complevel=complevel,
+            shuffle=shuffle,
+            fletcher32=fletcher32,
+            contiguous=contiguous,
+            chunksizes=chunksizes,
+            endian=endian,
+            least_significant_digit=least_significant_digit,
+            significant_digits=significant_digits,
+            quantize_mode=quantize_mode,
+            fill_value=fill_value,
+            compression=compression,
+            deflate_profile=deflate_profile,
+            **kwargs,
+        )
+
+    def _create_variable(
+        self,
+        varname: str,
+        datatype: Any,
+        dimensions: str | Sequence[str] = (),
+        *,
+        zlib: bool = False,
+        complevel: int = 4,
+        shuffle: bool = True,
+        fletcher32: bool = False,
+        contiguous: bool = False,
+        chunksizes: Sequence[int] | None = None,
+        endian: str = "native",
+        least_significant_digit: int | None = None,
+        significant_digits: int | None = None,
+        quantize_mode: str | None = None,
+        fill_value: Any = None,
+        compression: str | None = None,
+        deflate_profile: Any = None,
+        raw_fill_value_le: bytes | None = None,
+        post_fill_attr: tuple[str, list[Any], Any] | None = None,
+        **kwargs: Any,
+    ) -> Variable:
         from .write import _normalize_deflate_profile_value
 
         _allowed_kwargs = {"blosc_shuffle", "blocksize"}
@@ -2551,7 +2676,7 @@ class Group(_AttrObject):
         if "/" in varname.strip("/"):
             gpath, leaf = varname.strip("/").rsplit("/", 1)
             target_group = self.createGroup(gpath) if not varname.startswith("/") else root.createGroup(gpath)
-            return target_group.createVariable(
+            return target_group._create_variable(
                 leaf,
                 datatype,
                 dimensions,
@@ -2568,6 +2693,8 @@ class Group(_AttrObject):
                 fill_value=fill_value,
                 compression=compression,
                 deflate_profile=deflate_profile,
+                raw_fill_value_le=raw_fill_value_le,
+                post_fill_attr=post_fill_attr,
                 **kwargs,
             )
         eff_deflate_profile = _normalize_deflate_profile_value(varname, deflate_profile)
@@ -2599,10 +2726,14 @@ class Group(_AttrObject):
             None if contiguous else ([int(c) for c in chunksizes] if chunksizes is not None else None)
         )
         eff_digits = significant_digits if significant_digits is not None else least_significant_digit
-        no_fill = fill_value is False or (fill_value is None and root._fill_mode == NC_NOFILL)
-        fill_le: bytes | None = None
+        no_fill = (
+            False
+            if raw_fill_value_le is not None
+            else (fill_value is False or (fill_value is None and root._fill_mode == NC_NOFILL))
+        )
+        fill_le: bytes | None = raw_fill_value_le
         attrs: dict[str, Any] = {}
-        if fill_value is not None and fill_value is not False:
+        if raw_fill_value_le is None and fill_value is not None and fill_value is not False:
             if isinstance(datatype, EnumType) or dtype_tag not in {"string", "object"}:
                 attrs["_FillValue"] = np_dtype.type(fill_value)
             else:
@@ -2703,6 +2834,17 @@ class Group(_AttrObject):
                 endian=endian,
                 deflate_profile=eff_deflate_profile,
             )
+            if post_fill_attr is not None:
+                pf_tag, pf_vals, pf_py = post_fill_attr
+                root._editor.set_attribute(
+                    _qualify_path(self.path, varname),
+                    "_FillValue",
+                    pf_vals,
+                    dtype_tag=pf_tag,
+                )
+                attrs["_FillValue"] = pf_py
+        elif post_fill_attr is not None:
+            attrs["_FillValue"] = post_fill_attr[2]
         if write_spec["quantize_digits"] is not None:
             q_mode_key = (quantize_mode or "bitgroom").strip().lower()
             q_attr_name = _QUANTIZE_MODE_ATTRS.get(q_mode_key)
@@ -3026,7 +3168,13 @@ class Group(_AttrObject):
                     var.dtype,
                     fill_value=vattrs.get("_FillValue"),
                 )
-            var_attrs = _var_attr_tuples(vattrs, dtype_spec, spec.get("fill_value_le"))
+            spec_fill_le = None if isinstance(dtype_spec, dict) else spec.get("fill_value_le")
+            vattrs_for_spec = (
+                {k: v for k, v in vattrs.items() if k != "_FillValue"}
+                if isinstance(dtype_spec, dict)
+                else vattrs
+            )
+            var_attrs = _var_attr_tuples(vattrs_for_spec, dtype_spec, spec_fill_le)
             dim_paths = [_qualify_path(self._lookup_dimension(dn).group().path, dn) for dn in var.dimensions]
             vars_out.append(
                 {
@@ -3040,7 +3188,7 @@ class Group(_AttrObject):
                     "shuffle": spec.get("shuffle"),
                     "fletcher32": spec.get("fletcher32"),
                     "no_fill": spec.get("no_fill"),
-                    "fill_value_le": spec.get("fill_value_le"),
+                    "fill_value_le": spec_fill_le,
                     "quantize_digits": spec.get("quantize_digits"),
                     "quantize_mode": spec.get("quantize_mode"),
                     "compression": spec.get("compression"),

@@ -28,6 +28,7 @@ from .dataset import (
     _resolve_open_options_with_limits,
     _validate_optional_non_negative_int,
     dtype_from_tag,
+    encode_vlen_strings_as_bytes,
     normalize_basic_key,
     normalize_phony_dims,
     read_var_slice,
@@ -542,21 +543,6 @@ def _validate_h5netcdf_kwargs(
     return decode_vlen_strings, invalid_netcdf, auto_complex
 
 
-def _encode_vlen_strings_as_bytes(arr: np.ndarray) -> np.ndarray:
-    if arr.dtype != object:
-        return arr
-    if arr.ndim == 0:
-        val = arr.item()
-        if isinstance(val, str):
-            out = np.empty((), dtype=object)
-            out[()] = val.encode("utf-8")
-            return out
-        return arr
-    out = np.empty(arr.shape, dtype=object)
-    out.flat = [v.encode("utf-8") if isinstance(v, str) else v for v in arr.flat]
-    return out
-
-
 def _resolve_backend_dtype(
     dtype_tag: str,
     *,
@@ -829,7 +815,7 @@ class NetcdfRustBackendArray(BackendArray):
 
     def _postprocess(self, out: np.ndarray) -> np.ndarray:
         if self._is_vlen_string and not self.datastore._decode_vlen_strings:
-            return _encode_vlen_strings_as_bytes(out)
+            return encode_vlen_strings_as_bytes(out)
         return out
 
     def __getitem__(self, key: xr.core.indexing.ExplicitIndexer) -> np.ndarray:

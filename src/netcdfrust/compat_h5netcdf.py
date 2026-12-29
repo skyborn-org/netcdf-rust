@@ -9,6 +9,7 @@ Provides the modern ``h5netcdf`` API (``File``, ``Group``, ``Variable``,
 from __future__ import annotations
 
 import importlib as _importlib
+import os
 import sys
 import types
 from collections.abc import Iterator, Mapping, MutableMapping, Sequence
@@ -20,10 +21,16 @@ else:
     np = _importlib.import_module("numpy")
 
 from . import compat as _compat
-from .compat_h5py import check_string_dtype
+from .compat_h5py import _BOOL_ENUM_SPEC, check_string_dtype
+from .dataset import encode_vlen_strings_as_bytes
 
 _VALID_FILE_MODES = frozenset({"r", "r+", "w", "w-", "x", "a"})
-_BOOL_ENUM_MEMBERS: dict[str, int] = {"FALSE": 0, "TRUE": 1}
+_BOOL_ENUM_MEMBERS: dict[str, int] = dict(_BOOL_ENUM_SPEC["members"])
+_COMPLEX_FIELD_PAIRS: tuple[tuple[str, str], ...] = (
+    ("r", "i"),
+    ("real", "imag"),
+    ("re", "im"),
+)
 
 
 class CompatibilityError(Exception):
@@ -65,31 +72,65 @@ def _is_vlen_string_var(var: _compat.Variable) -> bool:
     return isinstance(udt, Mapping) and udt.get("kind") == "string"
 
 
-def _encode_strings_to_bytes(value: Any) -> Any:
-    if isinstance(value, str):
-        return value.encode("utf-8")
-    if isinstance(value, np.ndarray) and value.dtype == object:
-        if value.ndim == 0:
-            item = value.item()
-            if isinstance(item, str):
-                out = np.empty((), dtype=object)
-                out[()] = item.encode("utf-8")
-                return out
-            return value
-        out_nd: np.ndarray = np.empty(value.shape, dtype=object)
-        out_nd.flat = [v.encode("utf-8") if isinstance(v, str) else v for v in value.flat]
-        return out_nd
+def _decode_bytes_to_strings(value: Any) -> Any:
+    if isinstance(value, (bytes, bytearray, np.bytes_)):
+        return bytes(value).decode("utf-8")
+    if isinstance(value, str) or value is None:
+        return value
+    if isinstance(value, np.ndarray):
+        if value.dtype.kind == "S":
+            if value.ndim == 0:
+                return bytes(value.item()).decode("utf-8")
+            out_s = np.empty(value.shape, dtype=object)
+            out_s.flat = [bytes(v).decode("utf-8") for v in value.flat]
+            return out_s
+        if value.dtype == object:
+            if value.ndim == 0:
+                item = value.item()
+                if isinstance(item, (bytes, bytearray, np.bytes_)):
+                    out0 = np.empty((), dtype=object)
+                    out0[()] = bytes(item).decode("utf-8")
+                    return out0
+                return value
+            if any(isinstance(v, (bytes, bytearray, np.bytes_)) for v in value.flat):
+                out_nd = np.empty(value.shape, dtype=object)
+                out_nd.flat = [
+                    bytes(v).decode("utf-8") if isinstance(v, (bytes, bytearray, np.bytes_)) else v
+                    for v in value.flat
+                ]
+                return out_nd
+        return value
+    if isinstance(value, (list, tuple)):
+        decoded = [_decode_bytes_to_strings(v) for v in value]
+        return type(value)(decoded)
     return value
 
 
+def _resolve_complex_field_names(names: Sequence[str]) -> tuple[str, str]:
+    lower_map = {str(n).lower(): str(n) for n in names}
+    for r_key, i_key in _COMPLEX_FIELD_PAIRS:
+        if r_key in lower_map and i_key in lower_map:
+            return lower_map[r_key], lower_map[i_key]
+    return str(names[0]), str(names[1])
+
+
+def _mapping_to_complex(elem: Mapping[str, Any]) -> complex:
+    r_name, i_name = _resolve_complex_field_names(tuple(str(k) for k in elem.keys()))
+    return complex(elem[r_name], elem[i_name])
+
+
 def _compound_to_complex(value: Any, complex_dtype: np.dtype[Any]) -> Any:
+    if isinstance(value, Mapping):
+        if len(value) == 2:
+            return complex_dtype.type(_mapping_to_complex(value))
+        return value
     arr = np.asarray(value)
     if arr.dtype == complex_dtype:
-        return arr
+        return arr.item() if np.ndim(value) == 0 else arr
     if arr.dtype.names is not None and len(arr.dtype.names) == 2:
-        f0, f1 = arr.dtype.names
-        real = arr[f0]
-        imag = arr[f1]
+        r_name, i_name = _resolve_complex_field_names(arr.dtype.names)
+        real = arr[r_name]
+        imag = arr[i_name]
         out = (real + 1j * imag).astype(complex_dtype, copy=False)
         if np.ndim(value) == 0:
             return out.item()
@@ -97,16 +138,13 @@ def _compound_to_complex(value: Any, complex_dtype: np.dtype[Any]) -> Any:
     if arr.dtype == object:
         if arr.ndim == 0:
             item = arr.item()
-            if isinstance(item, Mapping):
-                vals = list(item.values())
-                if len(vals) == 2:
-                    return complex_dtype.type(complex(vals[0], vals[1]))
+            if isinstance(item, Mapping) and len(item) == 2:
+                return complex_dtype.type(_mapping_to_complex(item))
             return value
         flat = []
         for elem in arr.flat:
-            if isinstance(elem, Mapping):
-                vals = list(elem.values())
-                flat.append(complex(vals[0], vals[1]))
+            if isinstance(elem, Mapping) and len(elem) == 2:
+                flat.append(_mapping_to_complex(elem))
             else:
                 flat.append(elem)
         return np.asarray(flat, dtype=complex_dtype).reshape(arr.shape)
@@ -121,34 +159,133 @@ def _complex_to_structured(value: Any, comp_dtype: np.dtype[Any]) -> np.ndarray:
     return out
 
 
+def _is_bool_attr_value(value: Any) -> bool:
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if isinstance(value, np.ndarray):
+        return value.dtype == np.dtype(np.bool_)
+    if isinstance(value, (list, tuple)):
+        if any(_is_bool_attr_value(v) for v in value):
+            return True
+    return False
+
+
+def _is_complex_attr_value(value: Any) -> bool:
+    if isinstance(value, (complex, np.complexfloating)):
+        return True
+    if isinstance(value, np.ndarray):
+        return bool(np.issubdtype(value.dtype, np.complexfloating))
+    if isinstance(value, (list, tuple)):
+        return any(_is_complex_attr_value(v) for v in value)
+    return False
+
+
 class Attributes(MutableMapping[str, Any]):
     """Mutable mapping view over attributes on a ``File``, ``Group``, or ``Variable``."""
 
-    def __init__(self, target: _compat.Group | _compat.Variable) -> None:
+    def __init__(self, target: _compat.Group | _compat.Variable, root: File) -> None:
         self._target = target
+        self._root = root
+
+    def _udt_fill_value(self) -> tuple[bool, Any]:
+        if not isinstance(self._target, _compat.Variable):
+            return False, None
+        udt = getattr(self._target, "_udt_info", None)
+        is_bool = _is_bool_enum_udt(udt)
+        complex_dt = _complex_dtype_from_udt(udt)
+        if not is_bool and complex_dt is None:
+            return False, None
+        cached = getattr(self._target, "_h5nc_udt_fill_cache", None)
+        if cached is not None:
+            return cached
+
+        raw_bytes: bytes | None = None
+        bo = "<"
+        spec = getattr(self._target, "_write_spec", None)
+        if isinstance(spec, Mapping):
+            fv_le = spec.get("fill_value_le")
+            if isinstance(fv_le, (bytes, bytearray)):
+                raw_bytes = bytes(fv_le)
+        else:
+            fname = self._root._ds.filepath()
+            if fname and os.path.exists(fname):
+                from ._netcdfrust_rs import extract_chunk_manifests
+
+                vpath = self._target._full_path()
+                try:
+                    manifests = extract_chunk_manifests([fname], variables=[vpath], parallel=False)
+                except OSError:
+                    manifests = []
+                if manifests:
+                    mf_map = manifests[0][1]
+                    entry = mf_map.get(vpath) or mf_map.get(vpath.lstrip("/"))
+                    if isinstance(entry, Mapping):
+                        fv = entry.get("fill_value")
+                        if isinstance(fv, (bytes, bytearray)):
+                            raw_bytes = bytes(fv)
+                        entry_bo = entry.get("byte_order")
+                        if entry_bo in {"<", ">"}:
+                            bo = entry_bo
+
+        res: tuple[bool, Any] = (False, None)
+        if raw_bytes is not None:
+            if is_bool and len(raw_bytes) == 1:
+                res = (True, np.bool_(raw_bytes[0] != 0))
+            elif complex_dt is not None and len(raw_bytes) == complex_dt.itemsize:
+                f_dt = np.dtype(f"{bo}f4" if complex_dt == np.dtype(np.complex64) else f"{bo}f8")
+                r_v, i_v = np.frombuffer(raw_bytes, dtype=f_dt)
+                res = (True, complex_dt.type(complex(float(r_v), float(i_v))))
+        object.__setattr__(self._target, "_h5nc_udt_fill_cache", res)
+        return res
+
+    def _all_keys(self) -> list[str]:
+        keys = list(self._target.ncattrs())
+        if "_FillValue" not in keys and self._udt_fill_value()[0]:
+            keys.append("_FillValue")
+        return keys
 
     def __getitem__(self, key: str) -> Any:
         try:
-            return self._target.getncattr(key)
+            raw = self._target.getncattr(key)
         except AttributeError as exc:
+            if key == "_FillValue":
+                has_fv, fv_val = self._udt_fill_value()
+                if has_fv:
+                    return fv_val
             raise KeyError(key) from exc
+        if key == "_FillValue" and isinstance(self._target, _compat.Variable):
+            udt = getattr(self._target, "_udt_info", None)
+            if _is_bool_enum_udt(udt):
+                return np.bool_(bool(raw))
+            complex_dt = _complex_dtype_from_udt(udt)
+            if complex_dt is not None:
+                return _compound_to_complex(raw, complex_dt)
+        return raw
 
     def __setitem__(self, key: str, value: Any) -> None:
+        if _is_bool_attr_value(value):
+            _invalid_netcdf_feature("boolean attributes", self._root.invalid_netcdf)
+            if isinstance(value, (list, tuple, np.ndarray)):
+                value = np.asarray(value, dtype=np.bool_).astype(np.int8)
+        elif _is_complex_attr_value(value):
+            _invalid_netcdf_feature("complex attributes", self._root.invalid_netcdf)
         self._target.setncattr(key, value)
 
     def __delitem__(self, key: str) -> None:
         if key not in self._target.ncattrs():
             raise KeyError(key)
         self._target.delncattr(key)
+        if key == "_FillValue" and isinstance(self._target, _compat.Variable):
+            object.__setattr__(self._target, "_h5nc_udt_fill_cache", (False, None))
 
     def __iter__(self) -> Iterator[str]:
-        return iter(self._target.ncattrs())
+        return iter(self._all_keys())
 
     def __len__(self) -> int:
-        return len(self._target.ncattrs())
+        return len(self._all_keys())
 
     def __contains__(self, key: object) -> bool:
-        return isinstance(key, str) and key in self._target.ncattrs()
+        return isinstance(key, str) and key in self._all_keys()
 
     def __repr__(self) -> str:
         items = ", ".join(f"{k!r}: {self[k]!r}" for k in self)
@@ -206,7 +343,7 @@ class Dimensions(MutableMapping[str, Dimension]):
             if size_val is not None and not existing.isunlimited() and existing.size == int(size_val):
                 return
             raise ValueError(f"Dimension {key!r} already exists in group {self._group.name!r}")
-        self._group._group.createDimension(key, size_val)
+        self._group._group._create_dimension(key, size_val, zero_is_unlimited=False)
 
     def add(self, dim: str, size: int | None = None) -> Dimension:
         """Create and return a new dimension on the owning group."""
@@ -275,7 +412,7 @@ class Variable:
 
     @property
     def attrs(self) -> Attributes:
-        return Attributes(self._var)
+        return Attributes(self._var, self._parent._root)
 
     @property
     def chunks(self) -> tuple[int, ...] | None:
@@ -330,7 +467,7 @@ class Variable:
             if self.ndim == 0 and isinstance(raw, np.ndarray) and raw.ndim == 0:
                 raw = raw.item()
             if not self._parent._root.decode_vlen_strings:
-                return _encode_strings_to_bytes(raw)
+                return encode_vlen_strings_as_bytes(raw)
         return raw
 
     def __setitem__(self, key: Any, value: Any) -> None:
@@ -344,6 +481,8 @@ class Variable:
             comp_dt = np.dtype([("r", base), ("i", base)])
             self._var[key] = _complex_to_structured(value, comp_dt)
             return
+        if _is_vlen_string_var(self._var):
+            value = _decode_bytes_to_strings(value)
         self._var[key] = value
 
     def __array__(self, dtype: Any = None, copy: bool | None = None) -> np.ndarray:
@@ -359,23 +498,6 @@ class Variable:
         )
 
 
-def _resize_staged_variable_buffer(var: _compat.Variable, new_shape: tuple[int, ...]) -> None:
-    staged = getattr(var, "_staged_data", None)
-    if staged is None or tuple(staged.shape) == new_shape:
-        return
-    resized = var._init_staged_buffer(new_shape)
-    overlap = tuple(slice(0, min(o, n)) for o, n in zip(staged.shape, new_shape, strict=True))
-    if all(s.stop > 0 for s in overlap):
-        resized[overlap] = staged[overlap]
-    object.__setattr__(var, "_staged_data", resized)
-
-
-def _iter_group_tree(grp: _compat.Group) -> Iterator[_compat.Group]:
-    yield grp
-    for sub in grp.groups.values():
-        yield from _iter_group_tree(sub)
-
-
 def _normalize_create_var_dtype(
     group: Group,
     dtype: Any,
@@ -389,10 +511,12 @@ def _normalize_create_var_dtype(
             return np.dtype(np.float64), None
         arr = np.asarray(data)
         dtype = arr.dtype
-        if dtype.kind == "U" or (
-            dtype.kind == "O" and arr.size > 0 and isinstance(arr.flat[0], (str, bytes))
-        ):
+        if dtype.kind == "U":
             return str, None
+        if dtype.kind == "O":
+            first_non_none = next((el for el in arr.flat if el is not None), None)
+            if isinstance(first_non_none, (str, bytes, bytearray, np.bytes_)):
+                return str, None
 
     if dtype is str or dtype == "str":
         return str, None
@@ -449,7 +573,7 @@ class Group(Mapping[str, Any]):
 
     @property
     def attrs(self) -> Attributes:
-        return Attributes(self._group)
+        return Attributes(self._group, self._root)
 
     @property
     def dimensions(self) -> Dimensions:
@@ -583,7 +707,7 @@ class Group(Mapping[str, Any]):
                 try:
                     self._group._lookup_dimension(dim_name)
                 except KeyError:
-                    self._group.createDimension(dim_name, int(dim_len))
+                    self._group._create_dimension(dim_name, int(dim_len), zero_is_unlimited=False)
 
         compat_dtype, special_kind = _normalize_create_var_dtype(
             self,
@@ -620,12 +744,34 @@ class Group(Mapping[str, Any]):
             "shuffle": bool(shuffle),
             "fletcher32": bool(fletcher32),
             "chunksizes": chunksizes,
-            "fill_value": fillvalue if fillvalue is not None else False,
         }
         if extra_comp is not None:
             create_kwargs["compression"] = extra_comp
 
-        raw_var = self._group.createVariable(name, compat_dtype, dim_tuple, **create_kwargs)
+        if fillvalue is None:
+            create_kwargs["fill_value"] = False
+        elif special_kind == "bool":
+            fv_int = np.int8(1 if bool(fillvalue) else 0)
+            create_kwargs["fill_value"] = None
+            create_kwargs["raw_fill_value_le"] = np.asarray(fv_int, dtype="<i1").tobytes()
+            create_kwargs["post_fill_attr"] = ("i1", [int(fv_int)], fv_int)
+        elif special_kind in {"c64", "c128"}:
+            fv_c = np.complex64(fillvalue) if special_kind == "c64" else np.complex128(fillvalue)
+            base = "<f4" if special_kind == "c64" else "<f8"
+            comp_dt = np.dtype([("r", base), ("i", base)])
+            fv_struct = np.empty((), dtype=comp_dt)
+            fv_struct["r"] = fv_c.real
+            fv_struct["i"] = fv_c.imag
+            create_kwargs["fill_value"] = None
+            create_kwargs["raw_fill_value_le"] = fv_struct.tobytes()
+        elif compat_dtype is str:
+            create_kwargs["fill_value"] = _decode_bytes_to_strings(fillvalue)
+        elif fillvalue is False and isinstance(compat_dtype, np.dtype):
+            create_kwargs["fill_value"] = compat_dtype.type(fillvalue)
+        else:
+            create_kwargs["fill_value"] = fillvalue
+
+        raw_var = self._group._create_variable(name, compat_dtype, dim_tuple, **create_kwargs)
         raw_var.set_auto_maskandscale(False)
         if special_kind in {"c64", "c128"}:
             udt = dict(getattr(raw_var, "_udt_info", None) or {})
@@ -639,41 +785,7 @@ class Group(Mapping[str, Any]):
 
     def resize_dimension(self, dim: str, size: int) -> None:
         """Resize an unlimited dimension and all variables referencing it."""
-        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
-            raise ValueError(f"Dimension size must be a non-negative integer, got {size!r}")
-        dim_obj = self._group._lookup_dimension(dim)
-        if not dim_obj.isunlimited():
-            raise ValueError(f"Dimension {dim!r} is not unlimited and thus cannot be resized.")
-
-        root_ds = self._root._ds
-        if root_ds._closed:
-            raise ValueError("I/O operation on closed file")
-        if root_ds._mode == "r":
-            raise PermissionError("Cannot resize dimension on a read-only file")
-
-        old_size = int(dim_obj.size)
-        if size == old_size:
-            return
-
-        owner_grp = dim_obj.group() if callable(getattr(dim_obj, "group", None)) else self._group
-        search_root = owner_grp if isinstance(owner_grp, _compat.Group) else self._group
-
-        if root_ds._editor is not None:
-            dim_obj.size = size
-            for grp in _iter_group_tree(search_root):
-                for raw_var in grp.variables.values():
-                    if dim in raw_var.dimensions and grp._lookup_dimension(dim) is dim_obj:
-                        prefix = "" if grp.path == "/" else grp.path
-                        full_path = f"{prefix}/{raw_var.name}"
-                        root_ds._editor.resize_dataset(full_path, list(raw_var.shape))
-        else:
-            dim_obj.size = size
-            for grp in _iter_group_tree(search_root):
-                for raw_var in grp.variables.values():
-                    if dim in raw_var.dimensions and grp._lookup_dimension(dim) is dim_obj:
-                        _resize_staged_variable_buffer(raw_var, raw_var.shape)
-
-        object.__setattr__(root_ds, "_dirty", True)
+        self._group._resize_dimension(dim, size)
 
     def flush(self) -> None:
         """Flush buffered writes to storage."""

@@ -474,3 +474,135 @@ def test_backend_array_pickle_and_dask_with_h5netcdf_kwargs(tmp_path: pathlib.Pa
         assert computed_c64.dtype == np.dtype(np.complex64)
         np.testing.assert_array_equal(computed_c64.values, c64)
         assert list(computed_labels.values) == [b"a", b"b", b"c", "café".encode()]
+
+
+def test_h5netcdf_bytes_object_arrays_and_vlen_string_roundtrip(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "bytes_obj.nc"
+    raw_bytes = np.array([b"foo", b"bar", "café".encode()], dtype=object)
+    with compat_h5netcdf.File(path, "w") as f:
+        f.dimensions = {"x": 3}
+        f.create_variable("b_inferred", ("x",), data=raw_bytes)
+        v_explicit = f.create_variable("b_explicit", ("x",), dtype=str)
+        v_explicit[:] = [b"alpha", b"beta", b"gamma"]
+        f.create_variable("b_scalar", (), dtype=str, data=b"single")
+
+    with compat_h5netcdf.File(path, "r", decode_vlen_strings=True) as r:
+        assert list(r["b_inferred"][:]) == ["foo", "bar", "café"]
+        assert list(r["b_explicit"][:]) == ["alpha", "beta", "gamma"]
+        assert r["b_scalar"][()] == "single"
+
+    with compat_h5netcdf.File(path, "r", decode_vlen_strings=False) as r:
+        assert list(r["b_inferred"][:]) == [b"foo", b"bar", "café".encode()]
+        assert list(r["b_explicit"][:]) == [b"alpha", b"beta", b"gamma"]
+        assert r["b_scalar"][()] == b"single"
+
+
+def test_h5netcdf_resize_unused_unlimited_dimension_and_fixed_zero_dim(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "unused_and_zero_dims.nc"
+    with compat_h5netcdf.File(path, "w") as f:
+        f.dimensions["z0"] = 0
+        f.dimensions["u0"] = None
+        f.dimensions["unused_t"] = None
+        sub = f.create_group("sub")
+        sub.dimensions["sub_unused_t"] = None
+        assert f.dimensions["z0"].size == 0
+        assert f.dimensions["z0"].isunlimited() is False
+        assert f.dimensions["u0"].size == 0
+        assert f.dimensions["u0"].isunlimited() is True
+        with pytest.raises(ValueError, match="not unlimited"):
+            f.resize_dimension("z0", 3)
+
+    # Reopen in r+ and resize unreferenced unlimited dimensions on disk
+    with compat_h5netcdf.File(path, "r+") as rw:
+        assert rw.dimensions["z0"].size == 0
+        assert rw.dimensions["z0"].isunlimited() is False
+        rw.resize_dimension("unused_t", 5)
+        rw["sub"].resize_dimension("sub_unused_t", 4)
+        assert rw.dimensions["unused_t"].size == 5
+        assert rw["sub"].dimensions["sub_unused_t"].size == 4
+
+    # Reopen read-only and verify sizes and unlimited flags persisted on disk
+    with compat_h5netcdf.File(path, "r") as r:
+        assert r.dimensions["z0"].size == 0
+        assert r.dimensions["z0"].isunlimited() is False
+        assert r.dimensions["unused_t"].size == 5
+        assert r.dimensions["unused_t"].isunlimited() is True
+        assert r["sub"].dimensions["sub_unused_t"].size == 4
+        assert r["sub"].dimensions["sub_unused_t"].isunlimited() is True
+
+
+def test_h5netcdf_bool_complex_fillvalue_compound_order_and_bool_attrs(tmp_path: pathlib.Path) -> None:
+    # Field-name lookup in _compound_to_complex must not swap real/imag on key order
+    c_dict = compat_h5netcdf._compound_to_complex({"i": 2.0, "r": 1.0}, np.dtype(np.complex64))
+    assert c_dict == np.complex64(1.0 + 2.0j)
+    c_dict_long = compat_h5netcdf._compound_to_complex(
+        np.array([{"imag": -3.5, "real": 4.25}], dtype=object),
+        np.dtype(np.complex128),
+    )
+    np.testing.assert_array_equal(c_dict_long, np.array([4.25 - 3.5j], dtype=np.complex128))
+    rev_dt = np.dtype([("i", "<f4"), ("r", "<f4")])
+    rev_arr = np.empty(2, dtype=rev_dt)
+    rev_arr["r"] = [1.0, 3.0]
+    rev_arr["i"] = [2.0, 4.0]
+    np.testing.assert_array_equal(
+        compat_h5netcdf._compound_to_complex(rev_arr, np.dtype(np.complex64)),
+        np.array([1.0 + 2.0j, 3.0 + 4.0j], dtype=np.complex64),
+    )
+
+    # Boolean attributes rejected under invalid_netcdf=False
+    strict_path = tmp_path / "strict_attrs.nc"
+    with compat_h5netcdf.File(strict_path, "w", invalid_netcdf=False) as f:
+        f.dimensions = {"x": 2}
+        v = f.create_variable("val", ("x",), dtype="f4")
+        with pytest.raises(compat_h5netcdf.CompatibilityError):
+            f.attrs["flag"] = True
+        with pytest.raises(compat_h5netcdf.CompatibilityError):
+            v.attrs["mask_flags"] = np.array([True, False], dtype=bool)
+        with pytest.raises(compat_h5netcdf.CompatibilityError):
+            v.attrs["flag_list"] = [False, True]
+
+    # Boolean and complex fillvalue round-trip under invalid_netcdf=True
+    fv_path = tmp_path / "bool_complex_fillvalues.nc"
+    with compat_h5netcdf.File(fv_path, "w", invalid_netcdf=True) as f:
+        f.dimensions = {"x": 3}
+        f.attrs["flag"] = True
+        f.attrs["flag_arr"] = np.array([True, False], dtype=bool)
+        b_false = f.create_variable("b_false", ("x",), dtype=bool, fillvalue=False)
+        b_true = f.create_variable("b_true", ("x",), dtype=bool, fillvalue=True)
+        b_none = f.create_variable("b_none", ("x",), dtype=bool)
+        c64_fv = f.create_variable("c64_fv", ("x",), dtype=np.complex64, fillvalue=np.complex64(1.0 + 2.0j))
+        c128_fv = f.create_variable(
+            "c128_fv", ("x",), dtype=np.complex128, fillvalue=np.complex128(1.5 - 2.5j)
+        )
+        c64_none = f.create_variable("c64_none", ("x",), dtype=np.complex64)
+
+        assert "_FillValue" in b_false.attrs
+        assert b_false.attrs["_FillValue"] == np.bool_(False)
+        assert "_FillValue" in b_true.attrs
+        assert b_true.attrs["_FillValue"] == np.bool_(True)
+        assert "_FillValue" not in b_none.attrs
+        assert "_FillValue" in c64_fv.attrs
+        assert c64_fv.attrs["_FillValue"] == np.complex64(1.0 + 2.0j)
+        assert "_FillValue" in c128_fv.attrs
+        assert c128_fv.attrs["_FillValue"] == np.complex128(1.5 - 2.5j)
+        assert "_FillValue" not in c64_none.attrs
+
+    with compat_h5netcdf.File(fv_path, "r") as r:
+        assert "_FillValue" in r["b_false"].attrs
+        assert r["b_false"].attrs["_FillValue"] == np.bool_(False)
+        np.testing.assert_array_equal(r["b_false"][:], np.array([False, False, False], dtype=bool))
+        assert "_FillValue" in r["b_true"].attrs
+        assert r["b_true"].attrs["_FillValue"] == np.bool_(True)
+        np.testing.assert_array_equal(r["b_true"][:], np.array([True, True, True], dtype=bool))
+        assert "_FillValue" not in r["b_none"].attrs
+        assert "_FillValue" in r["c64_fv"].attrs
+        assert r["c64_fv"].attrs["_FillValue"] == np.complex64(1.0 + 2.0j)
+        np.testing.assert_array_equal(
+            r["c64_fv"][:], np.full(3, np.complex64(1.0 + 2.0j), dtype=np.complex64)
+        )
+        assert "_FillValue" in r["c128_fv"].attrs
+        assert r["c128_fv"].attrs["_FillValue"] == np.complex128(1.5 - 2.5j)
+        np.testing.assert_array_equal(
+            r["c128_fv"][:], np.full(3, np.complex128(1.5 - 2.5j), dtype=np.complex128)
+        )
+        assert "_FillValue" not in r["c64_none"].attrs
