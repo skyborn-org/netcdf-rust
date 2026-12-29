@@ -813,6 +813,24 @@ def encode_vectorized_axes(
     return axes, vec_shape
 
 
+def encode_vlen_strings_as_bytes(value: Any) -> Any:
+    """Encode UTF-8 ``str`` scalar or object ndarray elements to ``bytes`` for ``decode_vlen_strings=False``."""
+    if isinstance(value, str):
+        return value.encode("utf-8")
+    if isinstance(value, np.ndarray) and value.dtype == object:
+        if value.ndim == 0:
+            item = value.item()
+            if isinstance(item, str):
+                out = np.empty((), dtype=object)
+                out[()] = item.encode("utf-8")
+                return out
+            return value
+        out_nd = np.empty(value.shape, dtype=object)
+        out_nd.flat = [v.encode("utf-8") if isinstance(v, str) else v for v in value.flat]
+        return out_nd
+    return value
+
+
 def read_var_slice(
     handle: NcFileHandle,
     name: str,
@@ -820,14 +838,29 @@ def read_var_slice(
     dtype_tag: str,
     key: Any,
     group_path: str | None = None,
+    *,
+    decode_complex: bool = True,
 ) -> np.ndarray:
     """Read a basic or outer slice from ``NcFileHandle`` with Rust-native reversal/scatter."""
     if len(shape) == 0:
         _ = _expand_key_tuple(key, 0)
-        out = np.asarray(handle.read_variable(name, group_path=group_path))
+        out = np.asarray(
+            handle.read_variable(
+                name,
+                group_path=group_path,
+                decode_complex=decode_complex,
+            )
+        )
     else:
         axes = encode_outer_axes(key, shape)
-        out = np.asarray(handle.read_outer(name, axes, group_path=group_path))
+        out = np.asarray(
+            handle.read_outer(
+                name,
+                axes,
+                group_path=group_path,
+                decode_complex=decode_complex,
+            )
+        )
 
     if dtype_tag == "S1":
         out = out.view("S1")
