@@ -28,6 +28,7 @@ from .dataset import (
     _resolve_open_options_with_limits,
     _validate_optional_non_negative_int,
     dtype_from_tag,
+    encode_vlen_strings_as_bytes,
     normalize_basic_key,
     normalize_phony_dims,
     read_var_slice,
@@ -520,9 +521,39 @@ _StoreParams = tuple[
     int | None,
     Any,
     Any,
+    bool,
+    bool | None,
+    bool | None,
 ]
 _LAZY_STORES: weakref.WeakValueDictionary[_StoreParams, NetcdfRustDataStore] = weakref.WeakValueDictionary()
 _LAZY_STORES_LOCK = threading.Lock()
+
+
+def _validate_h5netcdf_kwargs(
+    decode_vlen_strings: bool,
+    invalid_netcdf: bool | None,
+    auto_complex: bool | None,
+) -> tuple[bool, bool | None, bool | None]:
+    if not isinstance(decode_vlen_strings, bool):
+        raise TypeError(f"decode_vlen_strings must be a bool, got {type(decode_vlen_strings).__name__}")
+    if invalid_netcdf is not None and not isinstance(invalid_netcdf, bool):
+        raise TypeError(f"invalid_netcdf must be a bool or None, got {type(invalid_netcdf).__name__}")
+    if auto_complex is not None and not isinstance(auto_complex, bool):
+        raise TypeError(f"auto_complex must be a bool or None, got {type(auto_complex).__name__}")
+    return decode_vlen_strings, invalid_netcdf, auto_complex
+
+
+def _resolve_backend_dtype(
+    dtype_tag: str,
+    *,
+    complex_kind: str | None = None,
+    decode_complex: bool = True,
+) -> np.dtype[Any]:
+    if decode_complex and complex_kind == "c64":
+        return np.dtype(np.complex64)
+    if decode_complex and complex_kind == "c128":
+        return np.dtype(np.complex128)
+    return dtype_from_tag(dtype_tag)
 
 
 def _lazy_store(
@@ -548,6 +579,9 @@ def _lazy_store(
     io_concurrency: int | None = None,
     io_prefetch_bytes: int | None = None,
     policy: Any = None,
+    decode_vlen_strings: bool = True,
+    invalid_netcdf: bool | None = None,
+    auto_complex: bool | None = None,
 ) -> NetcdfRustDataStore:
     """Shared metadata-free store for unpickled worker tasks (no file is opened here)."""
     policy_dict = dict(policy) if isinstance(policy, Mapping) else policy
@@ -584,6 +618,9 @@ def _lazy_store(
             handle_key=None,
             pinned_handle=None,
             source_spec=source_spec,
+            decode_vlen_strings=decode_vlen_strings,
+            invalid_netcdf=invalid_netcdf,
+            auto_complex=auto_complex,
         )
         return store
 
@@ -613,6 +650,9 @@ def _lazy_store(
         io_prefetch_bytes,
         _freeze_mapping_key(policy_dict),
         _freeze_mapping_key(security),
+        decode_vlen_strings,
+        invalid_netcdf,
+        auto_complex,
     )
     with _LAZY_STORES_LOCK:
         store = _LAZY_STORES.get(params)
@@ -622,33 +662,7 @@ def _lazy_store(
         return store
 
 
-_BackendArrayState = tuple[
-    _SourceSpec | None,
-    int,
-    int,
-    bool,
-    int | None,
-    int | None,
-    str,
-    float | None,
-    int | None,
-    int | None,
-    int | None,
-    bool,
-    bool,
-    bool,
-    str | None,
-    str | None,
-    _FileIdentity | None,
-    str,
-    tuple[int, ...],
-    str,
-    str | None,
-    Any,
-    int | None,
-    int | None,
-    Any,
-]
+_BackendArrayState = tuple[Any, ...]
 
 
 def _normalize_drop_variables(drop_variables: str | Iterable[str] | None) -> set[str]:
@@ -669,12 +683,21 @@ class NetcdfRustBackendArray(BackendArray):
         shape: tuple[int, ...],
         dtype_tag: str,
         group_path: str | None = None,
+        *,
+        is_vlen_string: bool = False,
+        complex_kind: str | None = None,
     ) -> None:
         self.datastore = datastore
         self.var_name = var_name
         self.shape = shape
         self.dtype_tag = dtype_tag
-        self.dtype = dtype_from_tag(dtype_tag)
+        self._is_vlen_string = bool(is_vlen_string)
+        self._complex_kind = complex_kind
+        self.dtype = _resolve_backend_dtype(
+            dtype_tag,
+            complex_kind=complex_kind,
+            decode_complex=datastore._decode_complex,
+        )
         self.group_path = group_path
 
     def __getstate__(self) -> _BackendArrayState:
@@ -706,6 +729,11 @@ class NetcdfRustBackendArray(BackendArray):
             self.datastore._io_concurrency,
             self.datastore._io_prefetch_bytes,
             self.datastore._policy,
+            self.datastore._decode_vlen_strings,
+            self.datastore._invalid_netcdf,
+            self.datastore._auto_complex,
+            self._is_vlen_string,
+            self._complex_kind,
         )
 
     def __setstate__(self, state: _BackendArrayState) -> None:
@@ -735,7 +763,13 @@ class NetcdfRustBackendArray(BackendArray):
             io_concurrency,
             io_prefetch_bytes,
             policy,
-        ) = state
+        ) = state[:25]
+        extra = state[25:]
+        decode_vlen_strings = bool(extra[0]) if len(extra) > 0 else True
+        invalid_netcdf = extra[1] if len(extra) > 1 else None
+        auto_complex = extra[2] if len(extra) > 2 else None
+        is_vlen_string = bool(extra[3]) if len(extra) > 3 else False
+        complex_kind = extra[4] if len(extra) > 4 else None
         if source_spec is None:
             raise RuntimeError("Cannot unpickle NetcdfRustBackendArray opened from in-memory bytes")
         if isinstance(source_spec, str):
@@ -763,34 +797,57 @@ class NetcdfRustBackendArray(BackendArray):
             io_concurrency=io_concurrency,
             io_prefetch_bytes=io_prefetch_bytes,
             policy=policy,
+            decode_vlen_strings=decode_vlen_strings,
+            invalid_netcdf=invalid_netcdf,
+            auto_complex=auto_complex,
         )
         self.var_name = var_name
         self.shape = shape
         self.dtype_tag = dtype_tag
-        self.dtype = dtype_from_tag(dtype_tag)
+        self._is_vlen_string = is_vlen_string
+        self._complex_kind = complex_kind
+        self.dtype = _resolve_backend_dtype(
+            dtype_tag,
+            complex_kind=complex_kind,
+            decode_complex=self.datastore._decode_complex,
+        )
         self.group_path = group_path
+
+    def _postprocess(self, out: np.ndarray) -> np.ndarray:
+        if self._is_vlen_string and not self.datastore._decode_vlen_strings:
+            return encode_vlen_strings_as_bytes(out)
+        return out
 
     def __getitem__(self, key: xr.core.indexing.ExplicitIndexer) -> np.ndarray:
         handle = self.datastore._pinned_handle
         if handle is None:
             handle = self.datastore._require_handle()
         if isinstance(key, (xr.core.indexing.BasicIndexer, xr.core.indexing.OuterIndexer)):
-            return read_var_slice(
-                handle,
-                self.var_name,
-                self.shape,
-                self.dtype_tag,
-                key.tuple,
-                group_path=self.group_path,
+            return self._postprocess(
+                read_var_slice(
+                    handle,
+                    self.var_name,
+                    self.shape,
+                    self.dtype_tag,
+                    key.tuple,
+                    group_path=self.group_path,
+                    decode_complex=self.datastore._decode_complex,
+                )
             )
-        if isinstance(key, xr.core.indexing.VectorizedIndexer) and hasattr(handle, "read_vectorized"):
-            return read_var_vectorized(
-                handle,
-                self.var_name,
-                self.shape,
-                self.dtype_tag,
-                key.tuple,
-                group_path=self.group_path,
+        if (
+            isinstance(key, xr.core.indexing.VectorizedIndexer)
+            and hasattr(handle, "read_vectorized")
+            and (self.datastore._decode_complex or self._complex_kind is None)
+        ):
+            return self._postprocess(
+                read_var_vectorized(
+                    handle,
+                    self.var_name,
+                    self.shape,
+                    self.dtype_tag,
+                    key.tuple,
+                    group_path=self.group_path,
+                )
             )
         return xr.core.indexing.explicit_indexing_adapter(
             key,
@@ -803,13 +860,16 @@ class NetcdfRustBackendArray(BackendArray):
         handle = self.datastore._pinned_handle
         if handle is None:
             handle = self.datastore._require_handle()
-        return read_var_slice(
-            handle,
-            self.var_name,
-            self.shape,
-            self.dtype_tag,
-            key,
-            group_path=self.group_path,
+        return self._postprocess(
+            read_var_slice(
+                handle,
+                self.var_name,
+                self.shape,
+                self.dtype_tag,
+                key,
+                group_path=self.group_path,
+                decode_complex=self.datastore._decode_complex,
+            )
         )
 
 
@@ -852,8 +912,16 @@ class NetcdfRustDataStore(AbstractDataStore):
         policy: Any = None,
         storage_options: Mapping[str, Any] | None = None,
         config: Any = None,
+        decode_vlen_strings: bool = True,
+        invalid_netcdf: bool | None = None,
+        auto_complex: bool | None = None,
     ) -> None:
         _ = lock  # Accepted for API parity with netcdf4/h5netcdf; netcdf-rust is lock-free.
+        eff_decode_vlen, eff_invalid_nc, eff_auto_complex = _validate_h5netcdf_kwargs(
+            decode_vlen_strings,
+            invalid_netcdf,
+            auto_complex,
+        )
         eff_phony = normalize_phony_dims(phony_dims)
         eff_cache, eff_slots, eff_lossy, eff_max_read, eff_threads, lim_chunk, lim_hdr = (
             _resolve_open_options_with_limits(
@@ -1039,6 +1107,9 @@ class NetcdfRustDataStore(AbstractDataStore):
             pinned_handle=handle,
             source_spec=source_spec,
             unpicklable_reason=unpicklable_reason,
+            decode_vlen_strings=eff_decode_vlen,
+            invalid_netcdf=eff_invalid_nc,
+            auto_complex=eff_auto_complex,
         )
         self._load_metadata(handle)
 
@@ -1073,6 +1144,9 @@ class NetcdfRustDataStore(AbstractDataStore):
         pinned_handle: NcFileHandle | None,
         source_spec: _SourceSpec | None = None,
         unpicklable_reason: str | None = None,
+        decode_vlen_strings: bool = True,
+        invalid_netcdf: bool | None = None,
+        auto_complex: bool | None = None,
     ) -> None:
         self._source_path = source_path
         self._source_spec: _SourceSpec | None = (
@@ -1112,6 +1186,13 @@ class NetcdfRustDataStore(AbstractDataStore):
         self._attrs: dict[str, Any] | None = None
         self._is_classic: bool = False
         self._closed = False
+        self._decode_vlen_strings: bool = bool(decode_vlen_strings)
+        self._invalid_netcdf: bool | None = invalid_netcdf
+        self._auto_complex: bool | None = auto_complex
+
+    @property
+    def _decode_complex(self) -> bool:
+        return True if self._auto_complex is None else self._auto_complex
 
     def _load_metadata(self, handle: NcFileHandle) -> None:
         dims_list, vars_list, attrs, _children = handle.group_metadata(
@@ -1152,6 +1233,12 @@ class NetcdfRustDataStore(AbstractDataStore):
             self._source_spec = ("local", self._source_path) if self._source_path is not None else None
         if not hasattr(self, "_unpicklable_reason"):
             self._unpicklable_reason = None
+        if not hasattr(self, "_decode_vlen_strings"):
+            self._decode_vlen_strings = True
+        if not hasattr(self, "_invalid_netcdf"):
+            self._invalid_netcdf = None
+        if not hasattr(self, "_auto_complex"):
+            self._auto_complex = None
         self._handle_lock = threading.Lock()
         if self._source_path is not None:
             self._pool = (
@@ -1430,14 +1517,20 @@ class NetcdfRustDataStore(AbstractDataStore):
         chunk_shape: Iterable[int] | None = None,
         *,
         storage: Mapping[str, Any] | None = None,
+        udt: Mapping[str, Any] | None = None,
     ) -> xr.Variable:
         shape_tuple = tuple(shape)
+        is_vlen_string = isinstance(udt, Mapping) and udt.get("kind") == "string" and dtype_tag == "object"
+        complex_kind_raw = udt.get("complex_kind") if isinstance(udt, Mapping) else None
+        complex_kind = complex_kind_raw if isinstance(complex_kind_raw, str) else None
         backend_array = NetcdfRustBackendArray(
             self,
             name,
             shape_tuple,
             dtype_tag,
             group_path=self._group_path,
+            is_vlen_string=is_vlen_string,
+            complex_kind=complex_kind,
         )
         data: Any = xr.core.indexing.LazilyIndexedArray(backend_array)
         encoding: dict[str, Any] = {
@@ -1496,6 +1589,9 @@ class NetcdfRustDataStore(AbstractDataStore):
         attrs: dict[str, Any],
         source_spec: _SourceSpec | None = None,
         unpicklable_reason: str | None = None,
+        decode_vlen_strings: bool = True,
+        invalid_netcdf: bool | None = None,
+        auto_complex: bool | None = None,
     ) -> NetcdfRustDataStore:
         """Build a subgroup store reusing an already-opened ``NcFileHandle`` and scanned metadata."""
         store = cls.__new__(cls)
@@ -1528,6 +1624,9 @@ class NetcdfRustDataStore(AbstractDataStore):
             pinned_handle=handle,
             source_spec=source_spec,
             unpicklable_reason=unpicklable_reason,
+            decode_vlen_strings=decode_vlen_strings,
+            invalid_netcdf=invalid_netcdf,
+            auto_complex=auto_complex,
         )
         store._dims = dims
         store._vars = vars_list
@@ -1557,6 +1656,7 @@ class NetcdfRustDataStore(AbstractDataStore):
                             entry["dtype"],
                             entry["attrs"],
                             storage=entry.get("storage"),
+                            udt=entry.get("udt"),
                         ),
                     )
                 )
@@ -1641,6 +1741,9 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         "policy",
         "storage_options",
         "config",
+        "decode_vlen_strings",
+        "invalid_netcdf",
+        "auto_complex",
     )
 
     def guess_can_open(self, filename_or_obj: Any) -> bool:
@@ -1840,6 +1943,9 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         policy: Any = None,
         storage_options: Mapping[str, Any] | None = None,
         config: Any = None,
+        decode_vlen_strings: bool = True,
+        invalid_netcdf: bool | None = None,
+        auto_complex: bool | None = None,
     ) -> xr.Dataset:
         store = NetcdfRustDataStore(
             filename_or_obj,
@@ -1869,6 +1975,9 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
             policy=policy,
             storage_options=storage_options,
             config=config,
+            decode_vlen_strings=decode_vlen_strings,
+            invalid_netcdf=invalid_netcdf,
+            auto_complex=auto_complex,
         )
         return self._decode_store(
             store,
@@ -1918,6 +2027,9 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         policy: Any = None,
         storage_options: Mapping[str, Any] | None = None,
         config: Any = None,
+        decode_vlen_strings: bool = True,
+        invalid_netcdf: bool | None = None,
+        auto_complex: bool | None = None,
     ) -> dict[str, xr.Dataset]:
         from xarray.core.treenode import NodePath
 
@@ -1949,6 +2061,9 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
             policy=policy,
             storage_options=storage_options,
             config=config,
+            decode_vlen_strings=decode_vlen_strings,
+            invalid_netcdf=invalid_netcdf,
+            auto_complex=auto_complex,
         )
         parent = NodePath("/") / NodePath(group) if group else NodePath("/")
         groups_dict: dict[str, xr.Dataset] = {}
@@ -1987,6 +2102,9 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
                     attrs=attrs,
                     source_spec=root_store._source_spec,
                     unpicklable_reason=root_store._unpicklable_reason,
+                    decode_vlen_strings=root_store._decode_vlen_strings,
+                    invalid_netcdf=root_store._invalid_netcdf,
+                    auto_complex=root_store._auto_complex,
                 )
                 ds = self._decode_store(
                     group_store,
@@ -2045,6 +2163,9 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         policy: Any = None,
         storage_options: Mapping[str, Any] | None = None,
         config: Any = None,
+        decode_vlen_strings: bool = True,
+        invalid_netcdf: bool | None = None,
+        auto_complex: bool | None = None,
     ) -> Any:
         from xarray.backends.common import datatree_from_dict_with_io_cleanup
 
@@ -2083,6 +2204,9 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
             policy=policy,
             storage_options=storage_options,
             config=config,
+            decode_vlen_strings=decode_vlen_strings,
+            invalid_netcdf=invalid_netcdf,
+            auto_complex=auto_complex,
         )
         return datatree_from_dict_with_io_cleanup(groups_dict)
 

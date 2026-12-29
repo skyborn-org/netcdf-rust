@@ -2,8 +2,8 @@
 
 ``netcdfrust`` is the canonical Python package (paired with xarray
 ``engine="netcdf-rust"`` and the ``netcdf-rust`` CLI). Public symbols and
-compatibility modules (``compat``, ``compat_h5py``) are resolved lazily so that
-``import netcdfrust`` never eagerly imports NumPy or xarray.
+compatibility modules (``compat``, ``compat_h5netcdf``, ``compat_h5py``) are
+resolved lazily so that ``import netcdfrust`` never eagerly imports NumPy or xarray.
 
 Internal Rust handles, memory governors, and backend classes live in
 ``netcdfrust.internals`` (and their domain submodules such as
@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from . import compat as compat
+    from . import compat_h5netcdf as compat_h5netcdf
     from . import compat_h5py as compat_h5py
     from ._netcdfrust_rs import (
         AttributeNotFoundError,
@@ -165,6 +166,7 @@ if TYPE_CHECKING:
 
 _LAZY_MODULES: dict[str, str] = {
     "compat": ".compat",
+    "compat_h5netcdf": ".compat_h5netcdf",
     "compat_h5py": ".compat_h5py",
 }
 
@@ -425,6 +427,7 @@ __all__ = [
     "commit_to_icechunk",
     "compare_netcdf",
     "compat",
+    "compat_h5netcdf",
     "compat_h5py",
     "compile_cdl",
     "concat_netcdf",
