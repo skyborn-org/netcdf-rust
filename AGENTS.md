@@ -109,5 +109,10 @@ CI enforces this with two Clippy tiers (see `.github/workflows/ci.yml`) and
 ## Documentation & diagnostics
 
 - See `ARCHITECTURE.md`, `CONTRIBUTING.md`, `llms.txt`, and `docs/index.md`.
+- Local documentation build (mirrors CI `docs-build` and `.readthedocs.yaml` without compiling Rust):
+  ```bash
+  python3 -B -m pip install -r docs/requirements.txt
+  PYTHONDONTWRITEBYTECODE=1 python3 -B tools/build_docs.py --output "${TMPDIR:-/tmp}/netcdf-rust-docs-html"
+  ```
 - Run `netcdf-rust doctor --json` (or `netcdfrust.doctor()`) to inspect
   linkage, active `resource_budget`, CPU/NUMA/memory probes, and xarray setup.

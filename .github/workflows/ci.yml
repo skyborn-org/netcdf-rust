@@ -41,6 +41,7 @@ jobs:
       oracle_parity: ${{ steps.filter.outputs.oracle_parity }}
       regression_gate: ${{ steps.filter.outputs.regression_gate }}
       free_threaded_test: ${{ steps.filter.outputs.free_threaded_test }}
+      docs_build: ${{ steps.filter.outputs.docs_build }}
       full_ci: ${{ steps.filter.outputs.full_ci }}
       rust_os_matrix: ${{ steps.filter.outputs.rust_os_matrix }}
       python_matrix: ${{ steps.filter.outputs.python_matrix }}
@@ -463,6 +464,39 @@ jobs:
           python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
           python -B tools/check_regression.py --require-oracle --writer-dir "$WRITER_DIR"
 
+  docs-build:
+    needs: changes
+    if: needs.changes.outputs.docs_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: docs/requirements.txt
+
+      - name: Build strict MkDocs site and verify outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B -m pip install -r docs/requirements.txt
+          PYTHONDONTWRITEBYTECODE=1 python3 -B tools/build_docs.py --output "$RUNNER_TEMP/docs-html"
+          test -f "$RUNNER_TEMP/docs-html/index.html"
+          test -f "$RUNNER_TEMP/docs-html/atlas.html"
+          test -f "$RUNNER_TEMP/docs-html/assets/netcdf-rust-logo.svg"
+          test -f "$RUNNER_TEMP/docs-html/assets/netcdf-rust-wordmark.svg"
+          test -f "$RUNNER_TEMP/docs-html/assets/netcdf-rust-promo.mp4"
+          test -f "$RUNNER_TEMP/docs-html/assets/netcdf-rust-promo-poster.jpg"
+          test -f "$RUNNER_TEMP/docs-html/reference/index.html"
+          test -f "$RUNNER_TEMP/docs-html/reference/search/search_index.json"
+          test -f "$RUNNER_TEMP/docs-html/reference/api/index.html"
+          test -f "$RUNNER_TEMP/docs-html/reference/cli/index.html"
+
   ci-gate:
     name: CI Gate
     needs:
@@ -474,6 +508,7 @@ jobs:
       - free-threaded-test
       - hygiene-check
       - regression-gate
+      - docs-build
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -491,6 +526,7 @@ jobs:
           RESULT_FREE_THREADED_TEST: ${{ needs.free-threaded-test.result }}
           RESULT_HYGIENE_CHECK: ${{ needs.hygiene-check.result }}
           RESULT_REGRESSION_GATE: ${{ needs.regression-gate.result }}
+          RESULT_DOCS_BUILD: ${{ needs.docs-build.result }}
         run: |
           set -euo pipefail
 
@@ -533,6 +569,7 @@ jobs:
           check_job "oracle-parity" "conditional" "$RESULT_ORACLE_PARITY"
           check_job "free-threaded-test" "conditional" "$RESULT_FREE_THREADED_TEST"
           check_job "regression-gate" "conditional" "$RESULT_REGRESSION_GATE"
+          check_job "docs-build" "conditional" "$RESULT_DOCS_BUILD"
 
           if [ "$failed" -ne 0 ]; then
             echo "CI Gate failed: one or more upstream jobs did not meet policy." >&2
