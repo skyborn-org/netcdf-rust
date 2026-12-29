@@ -67,13 +67,17 @@ virtualizarr = ["virtualizarr>=2.0", "zarr>=3.0"]
 "Issues" = "https://github.com/skyborn-org/netcdf-rust/issues"
 
 [project.entry-points."xarray.backends"]
+# Canonical xarray engine name:
 netcdf-rust = "netcdfrust.xarray_plugin:NetcdfRustBackendEntrypoint"
+# Compatibility aliases:
 netcdfrust = "netcdfrust.xarray_plugin:NetcdfRustBackendEntrypoint"
 netcdfx = "netcdfrust.xarray_plugin:NetcdfRustBackendEntrypoint"
 
 [project.scripts]
-ncx = "netcdfrust.cli:main"
+# Primary CLI command:
 netcdf-rust = "netcdfrust.cli:main"
+# Compatibility aliases:
+ncx = "netcdfrust.cli:main"
 netcdfx = "netcdfrust.cli:main"
 
 [tool.maturin]

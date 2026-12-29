@@ -1,4 +1,4 @@
-"""Live read-only SWMR and chunk-throughput inspector (``netcdfx watch``)."""
+"""Live read-only SWMR and chunk-throughput inspector (``netcdf-rust watch``)."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ _SPARK_ASCII = "._-=+*#%"
 
 @dataclass(frozen=True)
 class WatchConfig:
-    """Typed configuration for ``netcdfx watch`` polling, telemetry, and display."""
+    """Typed configuration for ``netcdf-rust watch`` polling, telemetry, and display."""
 
     path: str
     interval: float = 1.0
