@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import inspect
+import io
 import math
 import os
 import threading
@@ -248,8 +249,9 @@ def open_dap(
     """Open a DAP2 or DAP4 endpoint via pure-Rust ``DapDatasetHandle``."""
     from ._netcdfrust_rs import DapDatasetHandle
 
-    cfg = config or RemoteRangeConfig()
-    eff_cfg, _extra = _prepare_http_storage_options(cfg, storage_options)
+    cfg = _deserialize_remote_config(config)
+    so_dict = _normalize_storage_options(storage_options)
+    eff_cfg, _extra = _prepare_http_storage_options(cfg, so_dict)
     headers_list = list(eff_cfg.headers.items()) if eff_cfg.headers else None
     eff_ver = version if version is not None else dap_version_hint(url)
     return DapDatasetHandle.open(
@@ -280,7 +282,7 @@ def open_nczarr(
     max_metadata_cache_bytes: int | None = None,
     max_archive_bytes: int | None = None,
     num_threads: int | None = None,
-    config: RemoteRangeConfig | None = None,
+    config: RemoteRangeConfig | Mapping[str, Any] | None = None,
     storage_options: Mapping[str, Any] | None = None,
     security: Any = None,
 ) -> Any:
@@ -288,8 +290,8 @@ def open_nczarr(
     from ._netcdfrust_rs import NczarrDatasetHandle
 
     raw = os.fspath(uri_or_path)
-    cfg = config or RemoteRangeConfig()
-    so_dict = dict(storage_options) if storage_options is not None else None
+    cfg = _deserialize_remote_config(config)
+    so_dict = _normalize_storage_options(storage_options)
     return NczarrDatasetHandle.open_uri(
         raw,
         try_consolidated=try_consolidated,
@@ -303,9 +305,140 @@ def open_nczarr(
     )
 
 
+def _normalize_storage_options(storage_options: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if storage_options is None:
+        return None
+    if not isinstance(storage_options, Mapping):
+        raise TypeError(
+            f"storage_options must be a mapping or None, got {type(storage_options).__name__!r}"
+        )
+    return dict(storage_options)
+
+
 def is_range_reader_obj(value: Any) -> bool:
     """Return ``True`` if ``value`` provides a callable ``read_range(offset, length)`` method."""
     return callable(getattr(value, "read_range", None))
+
+
+def _extract_fsspec_file(value: Any) -> tuple[Any, str, int | None] | None:
+    """Extract ``(fs, path, known_size)`` from an fsspec open file or ``OpenFile`` wrapper."""
+    if isinstance(value, (str, bytes, bytearray, memoryview, os.PathLike)):
+        return None
+    fs = getattr(value, "fs", None)
+    path = getattr(value, "path", None)
+    if fs is None or not isinstance(path, str) or not path:
+        return None
+    if not callable(getattr(fs, "cat_file", None)):
+        return None
+    raw_size = getattr(value, "size", None)
+    known_size = raw_size if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0 else None
+    return fs, path, known_size
+
+
+def is_fsspec_open_file(value: Any) -> bool:
+    """Return ``True`` if ``value`` is an fsspec open file or ``OpenFile`` exposing ``.fs`` and ``.path``."""
+    return _extract_fsspec_file(value) is not None
+
+
+class _SeekableStreamRangeAdapter:
+    """Thread-safe seek-and-read byte-range adapter for generic seekable binary streams."""
+
+    def __init__(self, stream: Any, base_offset: int, total_len: int) -> None:
+        self._stream = stream
+        self._base_offset = base_offset
+        self._total_len = total_len
+        self._lock = threading.Lock()
+
+    @property
+    def total_len(self) -> int:
+        return self._total_len
+
+    def read_range(self, offset: int, length: int) -> bytes:
+        if length == 0:
+            return b""
+        if offset < 0 or length < 0 or offset + length > self._total_len:
+            raise OSError(
+                f"range [{offset}, {offset + length}) out of bounds for stream of length {self._total_len}"
+            )
+        with self._lock:
+            prev_pos: int | None = None
+            try:
+                prev_pos = self._stream.tell()
+            except (io.UnsupportedOperation, OSError):
+                prev_pos = None
+            try:
+                self._stream.seek(self._base_offset + offset)
+                chunks: list[bytes] = []
+                remaining = length
+                while remaining > 0:
+                    chunk = self._stream.read(remaining)
+                    if not isinstance(chunk, (bytes, bytearray, memoryview)):
+                        raise TypeError(
+                            "NetCDF stream must be opened in binary mode and return bytes, "
+                            f"got {type(chunk).__name__!r} from read()"
+                        )
+                    if not chunk:
+                        break
+                    buf = chunk if isinstance(chunk, bytes) else bytes(chunk)
+                    chunks.append(buf)
+                    remaining -= len(buf)
+            finally:
+                if prev_pos is not None:
+                    try:
+                        self._stream.seek(prev_pos)
+                    except (io.UnsupportedOperation, OSError):
+                        pass
+        data = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+        return _validate_exact_length(data, offset, length)
+
+
+def _try_wrap_seekable_stream(stream: Any) -> _SeekableStreamRangeAdapter | None:
+    """Wrap a generic seekable binary file-like object in a lock-guarded range adapter.
+
+    Returns ``None`` if the stream is not seekable or does not support ``SEEK_END``.
+    Raises ``TypeError`` immediately if the stream is opened in text mode.
+    """
+    if isinstance(stream, io.TextIOBase):
+        raise TypeError("NetCDF stream must be opened in binary mode and return bytes, got 'str' from read()")
+    seekable_fn = getattr(stream, "seekable", None)
+    if callable(seekable_fn):
+        try:
+            if not seekable_fn():
+                return None
+        except (io.UnsupportedOperation, OSError):
+            return None
+    if not (callable(getattr(stream, "seek", None)) and callable(getattr(stream, "tell", None))):
+        return None
+    try:
+        pos = int(stream.tell())
+    except (io.UnsupportedOperation, OSError, TypeError, ValueError):
+        return None
+    try:
+        sample = stream.read(0)
+    except (io.UnsupportedOperation, OSError, TypeError):
+        sample = None
+    else:
+        if not isinstance(sample, (bytes, bytearray, memoryview)):
+            raise TypeError(
+                "NetCDF stream must be opened in binary mode and return bytes, "
+                f"got {type(sample).__name__!r} from read()"
+            )
+    try:
+        stream.seek(0, io.SEEK_END)
+        end_pos = int(stream.tell())
+    except (io.UnsupportedOperation, OSError, TypeError, ValueError):
+        try:
+            stream.seek(pos)
+        except (io.UnsupportedOperation, OSError):
+            pass
+        return None
+    finally:
+        try:
+            stream.seek(pos)
+        except (io.UnsupportedOperation, OSError):
+            pass
+    total_len = max(0, end_pos - pos)
+    return _SeekableStreamRangeAdapter(stream, pos, total_len)
 
 
 def _is_real_obstore(obj: Any) -> bool:
@@ -1002,8 +1135,13 @@ def _obstore_sync_read_range(store: Any, path: str, offset: int, length: int) ->
 
 
 def _fsspec_sync_size(fs: Any, path: str) -> int:
-    info = fs.info(path)
-    return int(info["size"])
+    if callable(getattr(fs, "info", None)):
+        info = fs.info(path)
+        if isinstance(info, Mapping) and "size" in info and info["size"] is not None:
+            return int(info["size"])
+    if callable(getattr(fs, "size", None)):
+        return int(fs.size(path))
+    raise TypeError(f"fsspec filesystem {type(fs).__name__!r} must provide 'info(path)' or 'size(path)'")
 
 
 def _fsspec_sync_read_range(fs: Any, path: str, offset: int, length: int) -> bytes:
@@ -1483,7 +1621,7 @@ def open_remote(
     source: Any,
     *,
     path: str | None = None,
-    config: RemoteRangeConfig | None = None,
+    config: RemoteRangeConfig | Mapping[str, Any] | None = None,
     storage_options: Mapping[str, Any] | None = None,
     chunk_cache_bytes: int = _DEFAULT_CHUNK_CACHE_BYTES,
     chunk_cache_slots: int = 521,
@@ -1513,7 +1651,8 @@ def open_remote(
     """
     from ._netcdfrust_rs import NcFileHandle
 
-    cfg = config or RemoteRangeConfig()
+    cfg = _deserialize_remote_config(config)
+    so_dict = _normalize_storage_options(storage_options)
     safety_kwargs: dict[str, Any] = {
         "max_chunk_bytes": max_chunk_bytes,
         "max_object_header_bytes": max_object_header_bytes,
@@ -1548,7 +1687,7 @@ def open_remote(
             return open_nczarr(
                 source,
                 config=cfg,
-                storage_options=storage_options,
+                storage_options=so_dict,
                 max_chunk_bytes=max_chunk_bytes,
                 max_metadata_cache_bytes=max_metadata_cache_bytes,
                 max_archive_bytes=max_archive_bytes,
@@ -1559,13 +1698,13 @@ def open_remote(
             return open_dap(
                 source,
                 config=cfg,
-                storage_options=storage_options,
+                storage_options=so_dict,
                 max_read_bytes=max_read_bytes,
                 security=security,
             )
         scheme = _url_scheme(source)
         if scheme == "http":
-            eff_cfg, extra_opts = _prepare_http_storage_options(cfg, storage_options)
+            eff_cfg, extra_opts = _prepare_http_storage_options(cfg, so_dict)
             if extra_opts is None:
                 headers_list = list(eff_cfg.headers.items()) if eff_cfg.headers else None
                 return NcFileHandle.open_http(
@@ -1593,7 +1732,7 @@ def open_remote(
                     max_archive_bytes=max_archive_bytes,
                     **safety_kwargs,
                 )
-        total_len, reader, closable = _open_url_range_reader(source, cfg, storage_options)
+        total_len, reader, closable = _open_url_range_reader(source, cfg, so_dict)
         try:
             handle = _open_cb(total_len, reader)
         except BaseException:
@@ -1614,7 +1753,16 @@ def open_remote(
             lambda off, ln: _obstore_sync_read_range(source, obj_path, off, ln),
         )
 
-    if _is_fsspec_fs(source):
+    fsspec_file = _extract_fsspec_file(source)
+    if fsspec_file is not None:
+        fs, obj_path, known_size = fsspec_file
+        total_len = known_size if known_size is not None else _fsspec_sync_size(fs, obj_path)
+        return _open_cb(
+            total_len,
+            lambda off, ln: _fsspec_sync_read_range(fs, obj_path, off, ln),
+        )
+
+    if _is_fsspec_fs(source) or (path is not None and callable(getattr(source, "cat_file", None))):
         if path is None:
             raise ValueError("path is required when passing an fsspec filesystem object")
         return _open_cb(
@@ -1653,6 +1801,8 @@ def _deserialize_remote_config(raw: Mapping[str, Any] | RemoteRangeConfig | None
         return RemoteRangeConfig()
     if isinstance(raw, RemoteRangeConfig):
         return raw
+    if not isinstance(raw, Mapping):
+        raise TypeError(f"config must be a RemoteRangeConfig or mapping, got {type(raw)!r}")
     valid = {f.name for f in dataclasses.fields(RemoteRangeConfig)}
     kwargs = {k: v for k, v in raw.items() if k in valid}
     return RemoteRangeConfig(**kwargs)
@@ -1905,6 +2055,7 @@ __all__ = [
     "_is_dask_array",
     "dap_version_hint",
     "is_dap_url",
+    "is_fsspec_open_file",
     "is_nczarr_mode_uri",
     "is_nczarr_uri_or_path",
     "is_nczarr_write_target",

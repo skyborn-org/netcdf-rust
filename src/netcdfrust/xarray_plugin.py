@@ -444,8 +444,67 @@ def clear_file_cache() -> None:
     _POOL.clear()
 
 
+_SourceSpec = tuple[Any, ...]
+
+
+def _freeze_source_spec_key(source_spec: _SourceSpec) -> tuple[Any, ...] | None:
+    """Convert a serializable source descriptor into a hashable cache key, or ``None`` if unhashable."""
+    kind = source_spec[0]
+    frozen: tuple[Any, ...]
+    if kind in ("local", "archive"):
+        frozen = source_spec
+    elif kind == "remote":
+        _, url, so_dict, cfg_dict, member, max_archive_bytes = source_spec
+        frozen = (
+            kind,
+            url,
+            _freeze_mapping_key(so_dict),
+            _freeze_mapping_key(cfg_dict),
+            member,
+            max_archive_bytes,
+        )
+    elif kind == "nczarr":
+        _, uri, so_dict, cfg_dict, max_archive_bytes = source_spec
+        frozen = (
+            kind,
+            uri,
+            _freeze_mapping_key(so_dict),
+            _freeze_mapping_key(cfg_dict),
+            max_archive_bytes,
+        )
+    elif kind == "fsspec":
+        _, fs, fsspec_path, cfg_dict, member, max_archive_bytes = source_spec
+        frozen = (
+            kind,
+            fs,
+            fsspec_path,
+            _freeze_mapping_key(cfg_dict),
+            member,
+            max_archive_bytes,
+        )
+    else:
+        return None
+    try:
+        hash(frozen)
+    except TypeError:
+        return None
+    return frozen
+
+
+def _describe_unpicklable_source(filename_or_obj: Any) -> str:
+    if isinstance(filename_or_obj, (bytes, bytearray, memoryview)):
+        return "in-memory bytes"
+    if isinstance(filename_or_obj, io.BytesIO):
+        return "in-memory BytesIO"
+    if callable(getattr(filename_or_obj, "read_range", None)):
+        return "a non-picklable custom range reader object"
+    if callable(getattr(filename_or_obj, "read", None)):
+        return "a non-picklable stream object"
+    return "an in-memory or non-picklable source"
+
+
 _StoreParams = tuple[
-    str,
+    tuple[Any, ...],
     str | None,
     int,
     int,
@@ -475,7 +534,7 @@ _LAZY_STORES_LOCK = threading.Lock()
 
 
 def _lazy_store(
-    source_path: str,
+    source_spec: _SourceSpec,
     group_path: str | None,
     chunk_cache_bytes: int,
     chunk_cache_slots: int,
@@ -500,8 +559,47 @@ def _lazy_store(
 ) -> NetcdfRustDataStore:
     """Shared metadata-free store for unpickled worker tasks (no file is opened here)."""
     policy_dict = dict(policy) if isinstance(policy, Mapping) else policy
+    source_path = str(source_spec[1]) if source_spec[0] == "local" else None
+    pool = _POOL if source_path is not None else None
+
+    def _build_store() -> NetcdfRustDataStore:
+        store = NetcdfRustDataStore.__new__(NetcdfRustDataStore)
+        store._init_fields(
+            source_path,
+            group_path,
+            chunk_cache_bytes,
+            chunk_cache_slots,
+            lossy_metadata,
+            max_read_bytes=max_read_bytes,
+            num_threads=num_threads,
+            max_open_files=None,
+            storage_mode=storage_mode,
+            chunk_cache_preemption=chunk_cache_preemption,
+            max_chunk_bytes=max_chunk_bytes,
+            max_object_header_bytes=max_object_header_bytes,
+            max_metadata_cache_bytes=max_metadata_cache_bytes,
+            evict_on_close=evict_on_close,
+            allow_external_files=allow_external_files,
+            allow_external_links=allow_external_links,
+            external_base_dir=external_base_dir,
+            phony_dims=phony_dims,
+            security=security,
+            io_concurrency=io_concurrency,
+            io_prefetch_bytes=io_prefetch_bytes,
+            policy=policy_dict,
+            pool=pool,
+            file_identity=file_identity,
+            handle_key=None,
+            pinned_handle=None,
+            source_spec=source_spec,
+        )
+        return store
+
+    spec_key = _freeze_source_spec_key(source_spec)
+    if spec_key is None:
+        return _build_store()
     params: _StoreParams = (
-        source_path,
+        spec_key,
         group_path,
         chunk_cache_bytes,
         chunk_cache_slots,
@@ -527,41 +625,13 @@ def _lazy_store(
     with _LAZY_STORES_LOCK:
         store = _LAZY_STORES.get(params)
         if store is None:
-            store = NetcdfRustDataStore.__new__(NetcdfRustDataStore)
-            store._init_fields(
-                source_path,
-                group_path,
-                chunk_cache_bytes,
-                chunk_cache_slots,
-                lossy_metadata,
-                max_read_bytes=max_read_bytes,
-                num_threads=num_threads,
-                max_open_files=None,
-                storage_mode=storage_mode,
-                chunk_cache_preemption=chunk_cache_preemption,
-                max_chunk_bytes=max_chunk_bytes,
-                max_object_header_bytes=max_object_header_bytes,
-                max_metadata_cache_bytes=max_metadata_cache_bytes,
-                evict_on_close=evict_on_close,
-                allow_external_files=allow_external_files,
-                allow_external_links=allow_external_links,
-                external_base_dir=external_base_dir,
-                phony_dims=phony_dims,
-                security=security,
-                io_concurrency=io_concurrency,
-                io_prefetch_bytes=io_prefetch_bytes,
-                policy=policy_dict,
-                pool=_POOL,
-                file_identity=file_identity,
-                handle_key=None,
-                pinned_handle=None,
-            )
+            store = _build_store()
             _LAZY_STORES[params] = store
         return store
 
 
 _BackendArrayState = tuple[
-    str | None,
+    _SourceSpec | None,
     int,
     int,
     bool,
@@ -616,10 +686,10 @@ class NetcdfRustBackendArray(BackendArray):
         self.group_path = group_path
 
     def __getstate__(self) -> _BackendArrayState:
-        if self.datastore._source_path is None:
-            raise TypeError("Cannot pickle NetcdfRustBackendArray opened from in-memory bytes")
+        if self.datastore._source_spec is None:
+            raise TypeError(self.datastore._unpicklable_error_message("NetcdfRustBackendArray"))
         return (
-            self.datastore._source_path,
+            self.datastore._source_spec,
             self.datastore._chunk_cache_bytes,
             self.datastore._chunk_cache_slots,
             self.datastore._lossy_metadata,
@@ -648,7 +718,7 @@ class NetcdfRustBackendArray(BackendArray):
 
     def __setstate__(self, state: _BackendArrayState) -> None:
         (
-            source_path,
+            source_spec,
             chunk_cache_bytes,
             chunk_cache_slots,
             lossy_metadata,
@@ -674,10 +744,12 @@ class NetcdfRustBackendArray(BackendArray):
             io_prefetch_bytes,
             policy,
         ) = state
-        if source_path is None:
+        if source_spec is None:
             raise RuntimeError("Cannot unpickle NetcdfRustBackendArray opened from in-memory bytes")
+        if isinstance(source_spec, str):
+            source_spec = ("local", source_spec)
         self.datastore = _lazy_store(
-            source_path,
+            source_spec,
             group_path,
             chunk_cache_bytes,
             chunk_cache_slots,
@@ -788,6 +860,8 @@ class NetcdfRustDataStore(AbstractDataStore):
         io_concurrency: int | None = None,
         io_prefetch_bytes: int | float | str | None = None,
         policy: Any = None,
+        storage_options: Mapping[str, Any] | None = None,
+        config: Any = None,
     ) -> None:
         _ = lock  # Accepted for API parity with netcdf4/h5netcdf; netcdf-rust is lock-free.
         eff_phony = normalize_phony_dims(phony_dims)
@@ -816,12 +890,15 @@ class NetcdfRustDataStore(AbstractDataStore):
             active_budget=get_active_resource_budget(),
         )
         source_path: str | None
+        source_spec: _SourceSpec | None = None
+        unpicklable_reason: str | None = None
         pool: FileHandlePool | None
         identity: _FileIdentity | None
         handle_key: _HandleKey | None
         is_archive_spec = False
         is_remote = False
         is_nczarr = False
+        path_cand: str | None = None
         if isinstance(filename_or_obj, (str, os.PathLike)):
             from .remote import is_nczarr_uri_or_path, is_remote_url
 
@@ -850,6 +927,7 @@ class NetcdfRustDataStore(AbstractDataStore):
             and not is_nczarr
         ):
             source_path = os.fspath(filename_or_obj)
+            source_spec = ("local", source_path)
             pool = FileHandlePool(max_open_files=max_open_files) if max_open_files is not None else _POOL
             handle, identity, handle_key = pool.acquire_pinned(
                 source_path,
@@ -900,9 +978,50 @@ class NetcdfRustDataStore(AbstractDataStore):
                 io_concurrency=eff_io_conc,
                 io_prefetch_bytes=eff_io_prefetch,
                 policy=eff_policy,
+                storage_options=storage_options,
+                config=config,
             )
             if is_archive_spec:
                 source_path = None
+            if is_remote and path_cand is not None:
+                from .remote import _normalize_storage_options, _serialize_remote_config
+
+                source_spec = (
+                    "remote",
+                    path_cand,
+                    _normalize_storage_options(storage_options),
+                    _serialize_remote_config(config),
+                    member,
+                    max_archive_bytes,
+                )
+            elif is_nczarr and path_cand is not None:
+                from .remote import _normalize_storage_options, _serialize_remote_config
+
+                source_spec = (
+                    "nczarr",
+                    path_cand,
+                    _normalize_storage_options(storage_options),
+                    _serialize_remote_config(config),
+                    max_archive_bytes,
+                )
+            elif is_archive_spec and path_cand is not None:
+                source_spec = ("archive", path_cand, member, max_archive_bytes)
+            else:
+                from .remote import _extract_fsspec_file, _serialize_remote_config
+
+                fsspec_file = _extract_fsspec_file(filename_or_obj)
+                if fsspec_file is not None:
+                    fs_obj, fsspec_path, _known_size = fsspec_file
+                    source_spec = (
+                        "fsspec",
+                        fs_obj,
+                        fsspec_path,
+                        _serialize_remote_config(config),
+                        member,
+                        max_archive_bytes,
+                    )
+                else:
+                    unpicklable_reason = _describe_unpicklable_source(filename_or_obj)
             pool = None
             identity = None
             handle_key = None
@@ -933,6 +1052,8 @@ class NetcdfRustDataStore(AbstractDataStore):
             file_identity=identity,
             handle_key=handle_key,
             pinned_handle=handle,
+            source_spec=source_spec,
+            unpicklable_reason=unpicklable_reason,
         )
         self._load_metadata(handle)
 
@@ -965,8 +1086,16 @@ class NetcdfRustDataStore(AbstractDataStore):
         file_identity: _FileIdentity | None,
         handle_key: _HandleKey | None,
         pinned_handle: NcFileHandle | None,
+        source_spec: _SourceSpec | None = None,
+        unpicklable_reason: str | None = None,
     ) -> None:
         self._source_path = source_path
+        self._source_spec: _SourceSpec | None = (
+            source_spec
+            if source_spec is not None
+            else (("local", source_path) if source_path is not None else None)
+        )
+        self._unpicklable_reason = unpicklable_reason
         self._group_path = group
         self._chunk_cache_bytes = chunk_cache_bytes
         self._chunk_cache_slots = chunk_cache_slots
@@ -1015,9 +1144,16 @@ class NetcdfRustDataStore(AbstractDataStore):
         assert self._dims is not None and self._vars is not None and self._attrs is not None
         return self._dims, self._vars, self._attrs
 
+    def _unpicklable_error_message(self, cls_name: str) -> str:
+        reason = self._unpicklable_reason or "in-memory bytes"
+        return (
+            f"Cannot pickle {cls_name} opened from {reason}; open from a file path, "
+            "remote URL, NCZarr URI, archive, or picklable fsspec file instead"
+        )
+
     def __getstate__(self) -> dict[str, Any]:
-        if self._source_path is None:
-            raise TypeError("Cannot pickle NetcdfRustDataStore opened from in-memory bytes")
+        if self._source_spec is None:
+            raise TypeError(self._unpicklable_error_message("NetcdfRustDataStore"))
         state = dict(self.__dict__)
         state["_pinned_handle"] = None
         state["_handle_key"] = None
@@ -1027,6 +1163,10 @@ class NetcdfRustDataStore(AbstractDataStore):
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
+        if not hasattr(self, "_source_spec"):
+            self._source_spec = ("local", self._source_path) if self._source_path is not None else None
+        if not hasattr(self, "_unpicklable_reason"):
+            self._unpicklable_reason = None
         self._handle_lock = threading.Lock()
         if self._source_path is not None:
             self._pool = (
@@ -1035,8 +1175,75 @@ class NetcdfRustDataStore(AbstractDataStore):
                 else _POOL
             )
 
+    def _reopen_non_local_handle(self, source_spec: _SourceSpec) -> NcFileHandle:
+        kind = source_spec[0]
+        if kind in ("remote", "nczarr", "archive"):
+            if kind == "remote":
+                _, target, so_dict, cfg_dict, member, max_archive_bytes = source_spec
+            elif kind == "nczarr":
+                _, target, so_dict, cfg_dict, max_archive_bytes = source_spec
+                member = None
+            else:
+                _, target, member, max_archive_bytes = source_spec
+                so_dict, cfg_dict = None, None
+            handle, _ = _open_handle_resolved(
+                target,
+                eff_cache=self._chunk_cache_bytes,
+                eff_slots=self._chunk_cache_slots,
+                eff_lossy=self._lossy_metadata,
+                eff_max_read=self._max_read_bytes,
+                eff_threads=self._num_threads,
+                eff_mode=self._storage_mode,
+                eff_w0=self._chunk_cache_preemption,
+                member=member,
+                max_archive_bytes=max_archive_bytes,
+                eff_max_chunk=self._max_chunk_bytes,
+                eff_max_hdr=self._max_object_header_bytes,
+                eff_max_meta=self._max_metadata_cache_bytes,
+                evict_on_close=self._evict_on_close,
+                allow_external_files=self._allow_external_files,
+                allow_external_links=self._allow_external_links,
+                eff_ext_dir=self._external_base_dir,
+                eff_phony=self._phony_dims,
+                security=self._security,
+                io_concurrency=self._io_concurrency,
+                io_prefetch_bytes=self._io_prefetch_bytes,
+                policy=self._policy,
+                storage_options=so_dict,
+                config=cfg_dict,
+            )
+            return handle
+        if kind == "fsspec":
+            from .remote import open_remote
+
+            _, fs_obj, fsspec_path, cfg_dict, member, max_archive_bytes = source_spec
+            return open_remote(
+                fs_obj,
+                path=fsspec_path,
+                config=cfg_dict,
+                chunk_cache_bytes=self._chunk_cache_bytes,
+                chunk_cache_slots=self._chunk_cache_slots,
+                lossy_metadata=self._lossy_metadata,
+                max_read_bytes=self._max_read_bytes,
+                num_threads=self._num_threads,
+                chunk_cache_preemption=self._chunk_cache_preemption,
+                member=member,
+                max_archive_bytes=max_archive_bytes,
+                max_chunk_bytes=self._max_chunk_bytes,
+                max_object_header_bytes=self._max_object_header_bytes,
+                max_metadata_cache_bytes=self._max_metadata_cache_bytes,
+                evict_on_close=self._evict_on_close,
+                allow_external_files=self._allow_external_files,
+                allow_external_links=self._allow_external_links,
+                external_base_dir=self._external_base_dir,
+                phony_dims=self._phony_dims,
+                security=self._security,
+            )
+        raise RuntimeError(f"Unsupported NetcdfRustDataStore source descriptor kind: {kind!r}")
+
     def _reopen_handle(self) -> NcFileHandle:
-        if self._source_path is None:
+        source_spec = self._source_spec
+        if source_spec is None:
             raise RuntimeError("NetcdfRustDataStore is closed")
         with self._handle_lock:
             if self._closed:
@@ -1045,35 +1252,44 @@ class NetcdfRustDataStore(AbstractDataStore):
             if existing is not None:
                 return existing
             pool = self._pool if self._pool is not None else _POOL
-        handle, _identity, _handle_key = pool.acquire_pinned(
-            self._source_path,
-            owner=self,
-            chunk_cache_bytes=self._chunk_cache_bytes,
-            chunk_cache_slots=self._chunk_cache_slots,
-            lossy_metadata=self._lossy_metadata,
-            max_read_bytes=self._max_read_bytes,
-            num_threads=self._num_threads,
-            storage_mode=self._storage_mode,
-            chunk_cache_preemption=self._chunk_cache_preemption,
-            max_chunk_bytes=self._max_chunk_bytes,
-            max_object_header_bytes=self._max_object_header_bytes,
-            max_metadata_cache_bytes=self._max_metadata_cache_bytes,
-            evict_on_close=self._evict_on_close,
-            allow_external_files=self._allow_external_files,
-            allow_external_links=self._allow_external_links,
-            external_base_dir=self._external_base_dir,
-            phony_dims=self._phony_dims,
-            security=self._security,
-            io_concurrency=self._io_concurrency,
-            io_prefetch_bytes=self._io_prefetch_bytes,
-            policy=self._policy,
-            expected_identity=self._file_identity,
-            bind_owner=True,
-        )
+        if source_spec[0] == "local" and self._source_path is not None:
+            handle, _identity, _handle_key = pool.acquire_pinned(
+                self._source_path,
+                owner=self,
+                chunk_cache_bytes=self._chunk_cache_bytes,
+                chunk_cache_slots=self._chunk_cache_slots,
+                lossy_metadata=self._lossy_metadata,
+                max_read_bytes=self._max_read_bytes,
+                num_threads=self._num_threads,
+                storage_mode=self._storage_mode,
+                chunk_cache_preemption=self._chunk_cache_preemption,
+                max_chunk_bytes=self._max_chunk_bytes,
+                max_object_header_bytes=self._max_object_header_bytes,
+                max_metadata_cache_bytes=self._max_metadata_cache_bytes,
+                evict_on_close=self._evict_on_close,
+                allow_external_files=self._allow_external_files,
+                allow_external_links=self._allow_external_links,
+                external_base_dir=self._external_base_dir,
+                phony_dims=self._phony_dims,
+                security=self._security,
+                io_concurrency=self._io_concurrency,
+                io_prefetch_bytes=self._io_prefetch_bytes,
+                policy=self._policy,
+                expected_identity=self._file_identity,
+                bind_owner=True,
+            )
+            with self._handle_lock:
+                if self._closed:
+                    raise RuntimeError("NetcdfRustDataStore is closed")
+            return handle
+        handle = self._reopen_non_local_handle(source_spec)
         with self._handle_lock:
             if self._closed:
+                del handle
                 raise RuntimeError("NetcdfRustDataStore is closed")
-        return handle
+            if self._pinned_handle is None:
+                self._pinned_handle = handle
+            return self._pinned_handle
 
     def _require_handle(self) -> NcFileHandle:
         with self._handle_lock:
@@ -1293,6 +1509,8 @@ class NetcdfRustDataStore(AbstractDataStore):
         dims: list[Any],
         vars_list: list[Any],
         attrs: dict[str, Any],
+        source_spec: _SourceSpec | None = None,
+        unpicklable_reason: str | None = None,
     ) -> NetcdfRustDataStore:
         """Build a subgroup store reusing an already-opened ``NcFileHandle`` and scanned metadata."""
         store = cls.__new__(cls)
@@ -1323,6 +1541,8 @@ class NetcdfRustDataStore(AbstractDataStore):
             file_identity=file_identity,
             handle_key=None,
             pinned_handle=handle,
+            source_spec=source_spec,
+            unpicklable_reason=unpicklable_reason,
         )
         store._dims = dims
         store._vars = vars_list
@@ -1436,6 +1656,8 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         "io_concurrency",
         "io_prefetch_bytes",
         "policy",
+        "storage_options",
+        "config",
     )
 
     def guess_can_open(self, filename_or_obj: Any) -> bool:
@@ -1452,6 +1674,25 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
             return _has_hdf5_user_block_magic(
                 filename_or_obj.nbytes, lambda off: filename_or_obj[off : off + 8].tobytes()
             )
+        from .remote import _extract_fsspec_file, _fsspec_sync_size
+
+        fsspec_file = _extract_fsspec_file(filename_or_obj)
+        if fsspec_file is not None:
+            fs_obj, fsspec_path, known_size = fsspec_file
+            try:
+                total_len = known_size if known_size is not None else _fsspec_sync_size(fs_obj, fsspec_path)
+                if total_len <= 0:
+                    return False
+                fsspec_head = bytes(fs_obj.cat_file(fsspec_path, start=0, end=min(264, total_len)))
+                if _is_supported_magic(fsspec_head):
+                    return True
+
+                def _read_fsspec_at(off: int) -> bytes:
+                    return bytes(fs_obj.cat_file(fsspec_path, start=off, end=off + 8))
+
+                return _has_hdf5_user_block_magic(total_len, _read_fsspec_at)
+            except Exception:
+                return False
         if isinstance(filename_or_obj, io.BytesIO):
             if filename_or_obj.closed:
                 return False
@@ -1468,24 +1709,31 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
             if callable(getattr(filename_or_obj, "seek", None)) and callable(
                 getattr(filename_or_obj, "tell", None)
             ):
+                pos_saved: int | None = None
                 try:
-                    pos = filename_or_obj.tell()
+                    pos_saved = filename_or_obj.tell()
                     head = filename_or_obj.read(264)
+                    if not isinstance(head, (bytes, bytearray, memoryview)):
+                        return False
                     if _is_supported_magic(bytes(head)):
-                        filename_or_obj.seek(pos)
                         return True
                     filename_or_obj.seek(0, io.SEEK_END)
-                    total_len = filename_or_obj.tell() - pos
+                    total_len = filename_or_obj.tell() - pos_saved
 
                     def _read_stream_at(off: int) -> bytes:
-                        filename_or_obj.seek(pos + off)
+                        assert pos_saved is not None
+                        filename_or_obj.seek(pos_saved + off)
                         return bytes(filename_or_obj.read(8))
 
-                    matched = _has_hdf5_user_block_magic(total_len, _read_stream_at)
-                    filename_or_obj.seek(pos)
-                    return matched
+                    return _has_hdf5_user_block_magic(total_len, _read_stream_at)
                 except Exception:
                     return False
+                finally:
+                    if pos_saved is not None:
+                        try:
+                            filename_or_obj.seek(pos_saved)
+                        except Exception:
+                            pass
             return False
         if not isinstance(filename_or_obj, (str, os.PathLike)):
             return False
@@ -1607,6 +1855,8 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         io_concurrency: int | None = None,
         io_prefetch_bytes: int | float | str | None = None,
         policy: Any = None,
+        storage_options: Mapping[str, Any] | None = None,
+        config: Any = None,
     ) -> xr.Dataset:
         store = NetcdfRustDataStore(
             filename_or_obj,
@@ -1634,6 +1884,8 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
             io_concurrency=io_concurrency,
             io_prefetch_bytes=io_prefetch_bytes,
             policy=policy,
+            storage_options=storage_options,
+            config=config,
         )
         return self._decode_store(
             store,
@@ -1663,6 +1915,7 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         external_base_dir: str | os.PathLike[str] | None = None, phony_dims: str | None = None,
         security: Any = None, io_concurrency: int | None = None,
         io_prefetch_bytes: int | float | str | None = None, policy: Any = None,
+        storage_options: Mapping[str, Any] | None = None, config: Any = None,
     ) -> dict[str, xr.Dataset]:
         from xarray.core.treenode import NodePath
 
@@ -1677,6 +1930,7 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
             allow_external_files=allow_external_files, allow_external_links=allow_external_links,
             external_base_dir=external_base_dir, phony_dims=phony_dims, security=security,
             io_concurrency=io_concurrency, io_prefetch_bytes=io_prefetch_bytes, policy=policy,
+            storage_options=storage_options, config=config,
         )
         parent = NodePath("/") / NodePath(group) if group else NodePath("/")
         groups_dict: dict[str, xr.Dataset] = {}
@@ -1713,6 +1967,8 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
                     dims=dims_list,
                     vars_list=vars_list,
                     attrs=attrs,
+                    source_spec=root_store._source_spec,
+                    unpicklable_reason=root_store._unpicklable_reason,
                 )
                 ds = self._decode_store(
                     group_store,
@@ -1751,6 +2007,7 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         external_base_dir: str | os.PathLike[str] | None = None, phony_dims: str | None = None,
         security: Any = None, io_concurrency: int | None = None,
         io_prefetch_bytes: int | float | str | None = None, policy: Any = None,
+        storage_options: Mapping[str, Any] | None = None, config: Any = None,
     ) -> Any:
         from xarray.backends.common import datatree_from_dict_with_io_cleanup
 
@@ -1768,6 +2025,7 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
             allow_external_files=allow_external_files, allow_external_links=allow_external_links,
             external_base_dir=external_base_dir, phony_dims=phony_dims, security=security,
             io_concurrency=io_concurrency, io_prefetch_bytes=io_prefetch_bytes, policy=policy,
+            storage_options=storage_options, config=config,
         )
         return datatree_from_dict_with_io_cleanup(groups_dict)
 
