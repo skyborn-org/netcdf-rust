@@ -1,4 +1,4 @@
-"""``netcdfx optimize`` command-line interface and terminal summary rendering."""
+"""``netcdf-rust optimize`` command-line interface and terminal summary rendering."""
 
 from __future__ import annotations
 
@@ -8,7 +8,16 @@ import sys
 from typing import Any
 
 from ._console import Column, Console, Panel, Table, Text
-from .cli import _add_security_args, _emit_output, _format_byte_size, _parse_csv, _security_from_args
+from .cli import (
+    _add_jobs_arg,
+    _add_max_mem_arg,
+    _add_security_args,
+    _add_vars_arg,
+    _emit_output,
+    _format_byte_size,
+    _parse_csv,
+    _security_from_args,
+)
 
 _BYTES_PER_MIB = 1024 * 1024
 
@@ -24,7 +33,7 @@ def add_optimize_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]
     p.add_argument("--target-chunk-mb", type=float, default=None, help="Target uncompressed chunk size in MiB.")
     p.add_argument("--quantize", default=None, metavar="MODE:N", help="Explicit lossy opt-in: bitround:N or granular:N (default: lossless).")
     p.add_argument("-o", "--output", default=None, help="Repack with the recommended layout into this new NetCDF-4 file.")
-    p.add_argument("-v", "--vars", dest="variables", default=None, help="Comma-separated variable names/paths to analyse.")
+    _add_vars_arg(p, help="Comma-separated variable names/paths to analyse.")
     p.add_argument("--codec", action="append", dest="codecs", default=None, metavar="SPEC", help="Candidate codec preset such as 'shuffle+deflate:4' (repeatable; replaces the defaults).")
     p.add_argument("--sample-budget-mb", type=float, default=None, help="Per-variable benchmark sample budget in MiB.")
     p.add_argument("--time-dim", default=None, help="Name of the time dimension.")
@@ -34,9 +43,9 @@ def add_optimize_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]
     p.add_argument("--no-current-layout", action="store_true", help="Do not include the file's current chunk layout as a candidate.")
     p.add_argument("--no-convert", action="store_true", help="Refuse to convert classic inputs to NetCDF-4 when repacking.")
     p.add_argument("--no-verify", action="store_true", help="Skip the bit-exact round-trip check after a lossless repack.")
-    p.add_argument("--max-mem", type=int, default=None, help="Repack memory budget in bytes.")
+    _add_max_mem_arg(p, help="Repack memory budget (bytes or IEC size string like 64MiB).")
     p.add_argument("--temp-dir", default=None, help="Staging directory for two-stage spill during repack.")
-    p.add_argument("--jobs", type=int, default=None, help="Worker thread count.")
+    _add_jobs_arg(p)
     p.add_argument("--no-history", action="store_true", help="Do not append a CF history entry.")
     p.add_argument("--json", action="store_true", help="Emit the JSON advisor report.")
     p.add_argument("--plain", action="store_true", help="Render plain ASCII output without ANSI or Unicode boxes.")
@@ -174,7 +183,7 @@ def render_optimize_report(report: dict[str, Any], console: Console) -> str:
 
 
 def cmd_optimize(args: argparse.Namespace) -> int:
-    """Run ``netcdfx optimize`` and return the process exit code."""
+    """Run ``netcdf-rust optimize`` and return the process exit code."""
     from .optimize import optimize_netcdf
 
     try:

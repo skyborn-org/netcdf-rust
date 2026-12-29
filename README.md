@@ -15,7 +15,7 @@
 <h1 align="center">netcdf-rust</h1>
 
 <p align="center">
-  <strong>Pure-Rust NetCDF-3 (<code>CDF-1</code> / <code>CDF-2</code> / <code>CDF-5</code>) and NetCDF-4 (HDF5) reader, writer, CLI, and <code>xarray</code> backend for Python (<code>import netcdfrust</code> / <code>import netcdfx</code>).</strong><br />
+  <strong>Pure-Rust NetCDF-3 (<code>CDF-1</code> / <code>CDF-2</code> / <code>CDF-5</code>) and NetCDF-4 (HDF5) reader, writer, CLI, and <code>xarray</code> backend for Python (<code>import netcdfrust</code>).</strong><br />
   <sub>Zero <code>libnetcdf</code> or <code>libhdf5</code> runtime dependencies, lock-free parallel chunk decoding, 16 built-in codecs, and bit-exact C-oracle parity.</sub>
 </p>
 
@@ -57,12 +57,12 @@
 - **Zero C runtime dependencies & PEP 561 typed**: Self-contained prebuilt wheels (`~5.84 MiB` `[profile.dist]` wheel) for **Linux (`manylinux2014 x86_64 / aarch64`)**, **macOS (`arm64 / x86_64`)**, and **Windows (`win_amd64`)** across **Python `3.10–3.15` and free-threaded `3.14t`**. Requires only `numpy` and `xarray`, ships `py.typed` and `_netcdfrust_rs.pyi` stubs, and passes zero-C checks via `netcdfrust.doctor()` (`ldd` on Linux, `otool -L` on macOS, pure-Python `pe_imports` on Windows).
 - **Lazy imports, lazy payload reads & GIL-free parallel I/O**: `import netcdfrust`, `import netcdfx`, `netcdf-rust --version`, and `netcdfx --version` do not import NumPy or xarray. Opening a file parses metadata headers lazily without pre-reading variable payloads—a file truncated past its metadata headers opens cleanly and raises `OSError` on slice read, enabling `scan_file` / `recover_file` inspection and salvage. Heavy reads release the Python GIL and decode HDF5 chunks concurrently via Rayon without `libhdf5` global mutex serialization, supporting `auto`, `file` (`pread`/`seek_read`), `mmap`, `block_cache`, Linux `io_uring` `SolidState` async chunk prefetch, and zero-copy in-memory `bytes` storage modes.
 - **Full format, archival profile & pure-Rust codec stack**: Reads and writes Classic `CDF-1`, `CDF-2` (64-bit offset), `CDF-5` (64-bit data), `NETCDF4`, and `NETCDF4_CLASSIC` (including the deterministic `archival_nc4_classic` profile with `atomic=True` and `verify_on_close=True`) with pure-Rust `Deflate` (with `DeflateProfile`: `balanced` default / `fast` / `compact`), `Shuffle`, `Fletcher32`, `Zstd`, `LZ4`, `Blosc1`/`Blosc2`, `Bitshuffle`, `BZip2`, `SZIP`/CCSDS, `N-Bit`, `ScaleOffset`, `LZF` (`32000`), `FCIDECOMP` (`32011`, read-only), `ZFP` (`32013`), and `SZ3` (`32024`) codecs, plus `BitGroom` / `GranularBitRound` / `BitRound` quantization and cloud-optimized paged file-space allocation.
-- **Drop-in `xarray`, `DataTree`, `netCDF4` & `h5py` compatibility**: Registers `engine="netcdf-rust"` (aliases `"netcdfrust"`, `"netcdfx"`) via `xarray.backends` entrypoints alongside `open_mfdataset`, `open_datatree`, `open_mfdatatree` (with optional coalesced Dask HLG fusion), a `netCDF4`-style `compat` API (`Dataset`, `Group`, `MFDataset`, `createCompoundType`, `createEnumType`, `createVLType`, `num2date`/`date2num`, `chartostring`/`stringtoarr`), and a pure-Rust `compat.h5py` adapter.
+- **Drop-in `xarray`, `DataTree`, `netCDF4` & `h5py` compatibility**: Registers canonical `engine="netcdf-rust"` (compatibility aliases `"netcdfrust"`, `"netcdfx"`) via `xarray.backends` entrypoints alongside `open_mfdataset`, `open_datatree`, `open_mfdatatree` (with optional coalesced Dask HLG fusion), a `netCDF4`-style `netcdfrust.compat` API (`Dataset`, `Group`, `MFDataset`, `createCompoundType`, `createEnumType`, `createVLType`, `num2date`/`date2num`, `chartostring`/`stringtoarr`), and a pure-Rust `netcdfrust.compat_h5py` (also `netcdfrust.compat.h5py`) adapter.
 - **Zero-copy Arrow, Parquet/GeoParquet, Polars, DuckDB & DLPack**: Streams bounded-memory Arrow C Stream / C Data capsules (`to_arrow_stream`, `to_arrow_table`), chunk-pruning sparse extraction (`extract_points`, `extract_trajectory`, `extract_mask`), atomic Parquet / GeoParquet exports (`to_parquet`), `polars.DataFrame` ingestion (`to_polars`), zero-copy SQL views (`register_duckdb`), and DLPack v1.0 / PEP 3118 CPU & CUDA chunk-DMA staging (`read_tensor`, `read_dlpack`, `plan_chunk_dma`, `to_dlpack_capsule`).
 - **Cloud range reads, VirtualiZarr v2, Kerchunk & Icechunk**: Streams over `http://`, `https://`, `s3://`, `gs://`, `az://`, `obstore`, `fsspec`, and custom `read_range` adapters (`open_remote`, `RemoteRangeConfig`), plus standalone `netcdf-wasm` browser HTTP Range inspection. Extracts metadata-only manifests without reading payloads via `chunk_manifest`, `to_kerchunk_refs`, `scan_manifests_parallel`, `NetcdfRustVirtualiZarrParser`, `to_zarr_manifest_store`, `build_zarr_v3_codecs`, and `commit_to_icechunk`.
 - **Transparent compressed streams & archives**: Opens `.nc.gz`, `.nc.zst`, random-access Zstd Seekable Format, ZIP32/ZIP64 (`STORE` / `DEFLATE`), TAR (`USTAR` / `PAX` / `GNU`), and `.tar.gz`/`.tar.zst` archives directly through magic-byte detection with bounded decompression limits.
 - **Persistent SQLite/Lakehouse catalog & scoped resource planner**: Opt-in WAL-mode `NetcdfCatalog` (`build`, `update`, `query`, `to_stac_collection`, `to_geoparquet`, `to_iceberg`) keeps read-only data directories clean while `resource_budget(...)` scopes `max_mem`, `num_threads`, `auto_stream`, and planner policies across threads and `asyncio` tasks via `contextvars`.
-- **25-command CLI, archival linting & hardened security**: Ships pure-Rust `netcdf-rust` / `netcdfx` CLI (`info`, `stats`, `dump`, `gen`, `diff`, `cf-check`, `validate` with `--archival`, `copy`, `repack`, `optimize`, `cat`, `subset`, `convert`, `rechunk`, `extract`, `ensemble-mean`, `ensemble-diff`, `scan`, `recover`, `trace`, `watch`, `export-parquet`, `catalog`, `capabilities`, `doctor`). Untrusted files are gated by unified `SecurityLimits` with `cargo-fuzz` differential targets, CF-1.8–1.13 / ACDD-1.3 archival linting (`netcdfrust.cflint`), and verified C-oracle parity (`175/175` checks, `max_abs = 0.0`, `nan = 0`, `sha256 = 0`).
+- **25-command CLI, archival linting & hardened security**: Ships pure-Rust `netcdf-rust` CLI (with `ncx` and `netcdfx` retained as compatibility aliases; commands: `info`, `stats`, `dump`, `gen`, `diff`, `cf-check`, `validate` with `--archival`, `copy`, `repack`, `optimize`, `cat`, `subset`, `convert`, `rechunk`, `extract`, `ensemble-mean`, `ensemble-diff`, `scan`, `recover`, `trace`, `watch`, `export-parquet`, `catalog`, `capabilities`, `doctor`). Untrusted files are gated by unified `SecurityLimits` with `cargo-fuzz` differential targets, CF-1.8–1.13 / ACDD-1.3 archival linting (`netcdfrust.cflint`), and verified C-oracle parity (`175/175` checks, `max_abs = 0.0`, `nan = 0`, `sha256 = 0`).
 
 ---
 
@@ -113,10 +113,10 @@ pip install "netcdf-rust[virtualizarr]" # VirtualiZarr v2 + Zarr v3 ManifestStor
 ### `xarray`, `DataTree` & Writing
 
 ```python
-import netcdfrust as ncr  # or concise alias: import netcdfx as ncr
+import netcdfrust as ncr  # canonical Python package (netcdfx is a compatibility alias)
 import xarray as xr
 
-# Drop-in xarray backend (also registered under engine="netcdfrust" and engine="netcdfx")
+# Drop-in xarray backend (canonical engine="netcdf-rust"; compatibility aliases: "netcdfrust", "netcdfx")
 with xr.open_dataset("sample.nc", engine="netcdf-rust") as ds:
     t2m = ds["t2m"].isel(time=slice(0, 12)).load()
 
@@ -267,35 +267,36 @@ diag = ncr.doctor()
 
 ```bash
 # Inspect, dump, compile, diff, and CF-check (ncdump / ncgen / nccopy / nco parity)
-# All commands are also available via the concise `netcdfx` CLI alias.
+# Primary CLI command: `netcdf-rust` (`ncx` and `netcdfx` are retained as compatibility aliases).
 netcdf-rust info sample.nc --values
 netcdf-rust stats sample.nc -v t2m --json
 netcdf-rust dump sample.nc -s -h
+netcdf-rust dump sample.nc --print-kind
 netcdf-rust gen model.cdl -k netCDF-4 -o model.nc
-netcdf-rust diff left.nc right.nc --atol 1e-6 --stats
+netcdf-rust diff left.nc right.nc --atol 1e-6 --jobs 4 --stats
 netcdf-rust cf-check sample.nc --cf-version 1.12 --format sarif
 netcdf-rust validate sample.nc --archival --strict --check-coord-monotonic
 
 # Repack, optimize, concatenate, subset, extract, ensemble ops, scan & recover
 netcdf-rust copy in.nc -o out.nc -k nc4 -d 4 -s --fletcher32
-netcdf-rust repack in.nc -o packed.nc -k nc4 -c 16,64,64 -d 4 -s --jobs 4
-netcdf-rust optimize in.nc --apply -o optimized.nc
-netcdf-rust cat day1.nc day2.nc -o merged.nc --dim time --append-history
+netcdf-rust repack in.nc -o packed.nc -k nc4 -c 16,64,64 -d 4 -s --max-mem 256MiB --jobs 4
+netcdf-rust optimize in.nc -o optimized.nc --max-mem 256MiB --jobs 4
+netcdf-rust cat day1.nc day2.nc -o merged.nc --dim time --max-mem 256MiB --append-history
 netcdf-rust subset sample.nc -o sub.nc -v t2m -d time,0,24,1
-netcdf-rust extract sample.nc --points stations.csv -v t2m -o stations.parquet
-netcdf-rust ensemble-mean runs/model_*.nc -o clim.nc
-netcdf-rust ensemble-diff exp.nc ctrl.nc -o anom.nc
+netcdf-rust extract points sample.nc --points-csv stations.csv -v t2m --max-mem 64MiB -o stations.parquet
+netcdf-rust ensemble-mean runs/model_*.nc -o clim.nc --max-mem 64MiB --jobs 4
+netcdf-rust ensemble-diff exp.nc ctrl.nc -o anom.nc --max-mem 64MiB --jobs 4
 netcdf-rust convert classic.nc -o modern.nc -k nc4 -d 4 -s
-netcdf-rust rechunk in.nc -o out.nc -c 1,128,128 --max-mem 1073741824 -d 4 -s
+netcdf-rust rechunk in.nc -o out.nc -c 1,128,128 --max-mem 1GiB -d 4 -s
 netcdf-rust scan suspect.nc --json
 netcdf-rust recover damaged.nc -o salvaged.nc --report damage.json
 netcdf-rust watch sim_swmr.nc --interval 1.0
 
 # Telemetry, Parquet export, SQLite catalog, capabilities & diagnostics
 netcdf-rust trace sample.nc -v t2m --chrome-trace io.jsonl
-netcdf-rust export-parquet sample.nc -o sample.parquet --compression zstd --bbox 100,20,130,45
-netcdf-rust catalog build catalog.sqlite runs/
-netcdf-rust catalog query catalog.sqlite --var t2m --time-start 2024-01-01 --time-end 2024-12-31
+netcdf-rust export-parquet sample.nc -o sample.parquet --max-mem 256MiB --compression zstd --bbox 100,20,130,45
+netcdf-rust catalog build catalog.sqlite runs/ --jobs 4
+netcdf-rust catalog query catalog.sqlite -v t2m --time-start 2024-01-01 --time-end 2024-12-31
 netcdf-rust capabilities --json
 netcdf-rust doctor --json
 ```

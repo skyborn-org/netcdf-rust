@@ -1,4 +1,4 @@
-"""``netcdfx extract`` CLI: chunk-pruning sparse points, trajectories, and mask reductions."""
+"""``netcdf-rust extract`` CLI: chunk-pruning sparse points, trajectories, and mask reductions."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ _SUFFIX_FORMATS = {".csv": "csv", ".json": "json", ".npz": "npz", ".parquet": "p
 
 
 def _add_common_args(parser: argparse.ArgumentParser) -> None:
-    from .cli import _add_security_args
+    from .cli import _add_max_mem_arg, _add_security_args
 
     parser.add_argument("files", nargs="+", help="Input NetCDF files (time concatenated in the given order).")
     parser.add_argument("-v", "--var", required=True, help="Variable to extract.")
@@ -42,7 +42,7 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--nearest-tolerance", type=float, default=None, help="Maximum nearest-cell distance (axis units).")
     parser.add_argument("--time-tolerance", type=float, default=None, help="Maximum nearest time-step distance (axis units).")
     parser.add_argument("--out-of-bounds", choices=("nan", "error"), default=None, help="Out-of-grid query policy.")
-    parser.add_argument("--max-mem", default=None, help="Memory budget (bytes or IEC size string like 64MiB).")
+    _add_max_mem_arg(parser)
     parser.add_argument("--auto-stream", choices=("auto", "always", "never"), default=None, help="Wavefront streaming mode.")
     parser.add_argument(
         "--offline-policy",
@@ -336,7 +336,7 @@ class _Sink:
 
 
 def cmd_extract(args: argparse.Namespace) -> int:
-    """Execute ``netcdfx extract <kind>`` and stream batches to the selected sink."""
+    """Execute ``netcdf-rust extract <kind>`` and stream batches to the selected sink."""
     from .extract import (
         batch_columns,
         iter_extract_mask,
