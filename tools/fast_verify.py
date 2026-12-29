@@ -137,6 +137,19 @@ DOCS_ONLY_GLOBS: tuple[str, ...] = (
     "fuzz/README.md",
 )
 
+DOCS_BUILD_GLOBS: tuple[str, ...] = (
+    "docs/*",
+    "docs/**",
+    "*.md",
+    ".readthedocs.yaml",
+    "tools/build_docs.py",
+    "tools/check_*contrast.py",
+    "src/*",
+    "src/**",
+    "Cargo.toml",
+    ".github/workflows/ci.yml",
+)
+
 GLOBAL_TRIGGER_GLOBS: tuple[str, ...] = (
     "Cargo.toml",
     "Cargo.lock",
@@ -274,6 +287,7 @@ class VerificationPlan:
     oracle_parity: bool
     regression_gate: bool
     free_threaded_test: bool
+    docs_build: bool
     full_ci: bool
     use_full_matrix: bool
     rust_os_matrix: tuple[str, ...]
@@ -295,6 +309,7 @@ class VerificationPlan:
             "oracle_parity": _bool_str(self.oracle_parity),
             "regression_gate": _bool_str(self.regression_gate),
             "free_threaded_test": _bool_str(self.free_threaded_test),
+            "docs_build": _bool_str(self.docs_build),
             "full_ci": _bool_str(self.full_ci),
             "use_full_matrix": _bool_str(self.use_full_matrix),
             "rust_os_matrix": json.dumps(list(self.rust_os_matrix), separators=(",", ":")),
@@ -317,6 +332,7 @@ class VerificationPlan:
             "oracle_parity": self.oracle_parity,
             "regression_gate": self.regression_gate,
             "free_threaded_test": self.free_threaded_test,
+            "docs_build": self.docs_build,
             "full_ci": self.full_ci,
             "use_full_matrix": self.use_full_matrix,
             "rust_os_matrix": list(self.rust_os_matrix),
@@ -392,6 +408,7 @@ def build_verification_plan(
             oracle_parity=True,
             regression_gate=True,
             free_threaded_test=True,
+            docs_build=True,
             full_ci=full_ci,
             use_full_matrix=use_full_matrix,
             rust_os_matrix=rust_os_matrix,
@@ -415,6 +432,7 @@ def build_verification_plan(
             oracle_parity=True,
             regression_gate=True,
             free_threaded_test=True,
+            docs_build=True,
             full_ci=full_ci,
             use_full_matrix=use_full_matrix,
             rust_os_matrix=rust_os_matrix,
@@ -433,11 +451,15 @@ def build_verification_plan(
     oracle_parity = False
     regression_gate = False
     free_threaded_test = False
+    docs_build = event_name in {"push", "schedule", "workflow_dispatch"} or (
+        event_name == "pull_request" and pr_has_full_ci_label
+    )
     has_non_doc = False
 
     def _enable_all() -> None:
         nonlocal rust_quality, rust_test, standalone_c_abi, standalone_wasm
         nonlocal type_check, python_test, oracle_parity, regression_gate, free_threaded_test
+        nonlocal docs_build
         pure_set.update(PURE_RUST_CRATES)
         clippy_set.update(PURE_RUST_CRATES)
         rust_quality = True
@@ -449,6 +471,7 @@ def build_verification_plan(
         oracle_parity = True
         regression_gate = True
         free_threaded_test = True
+        docs_build = True
 
     def _enable_python_suite() -> None:
         nonlocal type_check, python_test, oracle_parity, regression_gate, free_threaded_test
@@ -459,6 +482,8 @@ def build_verification_plan(
         free_threaded_test = True
 
     for path in normalized:
+        if _matches_any(path, DOCS_BUILD_GLOBS):
+            docs_build = True
         if _matches_any(path, DOCS_ONLY_GLOBS):
             continue
         has_non_doc = True
@@ -545,6 +570,7 @@ def build_verification_plan(
         oracle_parity=oracle_parity,
         regression_gate=regression_gate,
         free_threaded_test=free_threaded_test,
+        docs_build=docs_build,
         full_ci=full_ci,
         use_full_matrix=use_full_matrix,
         rust_os_matrix=rust_os_matrix,
