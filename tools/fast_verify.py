@@ -7,6 +7,7 @@ import argparse
 from collections.abc import Sequence
 from dataclasses import dataclass
 import fnmatch
+import importlib.util
 import json
 import os
 import pathlib
@@ -167,6 +168,97 @@ FULL_PYTHON_MATRIX: tuple[dict[str, str], ...] = (
 FAST_PYTHON_MATRIX: tuple[dict[str, str], ...] = (
     {"os": "ubuntu-24.04", "python-version": "3.12"},
 )
+
+RUFF_TARGETS: tuple[str, ...] = ("src", "tests", "tools", "benchmarks")
+MYPY_TARGETS: tuple[str, ...] = ("src/netcdfrust", "src/netcdfx")
+MYPY_PYTHON_VERSIONS: tuple[str, ...] = ("3.10", "3.12")
+CPD_THRESHOLD: str = "0.2"
+
+NO_DEFAULT_FEATURES_CRATES: tuple[str, ...] = (
+    "hdf5-reader",
+    "hdf5-writer",
+    "netcdf-reader",
+    "netcdf-writer",
+    "netcdf-cdl",
+    "netcdf-ops",
+    "netcdf-nczarr",
+)
+
+TIER1_CLIPPY_FLAGS: tuple[str, ...] = (
+    "-A",
+    "clippy::all",
+    "-D",
+    "clippy::correctness",
+    "-D",
+    "clippy::suspicious",
+    "-D",
+    "clippy::todo",
+    "-D",
+    "clippy::unimplemented",
+    "-D",
+    "clippy::disallowed_methods",
+    "-D",
+    "clippy::undocumented_unsafe_blocks",
+    "-D",
+    "warnings",
+)
+TIER2_CLIPPY_FLAGS: tuple[str, ...] = (
+    "-A",
+    "clippy::all",
+    "-D",
+    "clippy::correctness",
+    "-D",
+    "clippy::suspicious",
+    "-D",
+    "clippy::perf",
+    "-D",
+    "clippy::panic",
+    "-D",
+    "clippy::panic_in_result_fn",
+    "-D",
+    "clippy::unwrap_used",
+    "-D",
+    "clippy::expect_used",
+    "-D",
+    "clippy::checked_conversions",
+    "-D",
+    "clippy::undocumented_unsafe_blocks",
+    "-D",
+    "clippy::todo",
+    "-D",
+    "clippy::unimplemented",
+    "-D",
+    "clippy::disallowed_methods",
+    "-D",
+    "warnings",
+)
+
+
+@dataclass(frozen=True)
+class CommandSpec:
+    """Single subprocess command with optional working directory and env overrides."""
+
+    argv: tuple[str, ...]
+    cwd: pathlib.Path | None = None
+    env: tuple[tuple[str, str], ...] = ()
+
+    def format_display(self) -> str:
+        """Render a readable shell-escaped summary string."""
+        prefix_parts: list[str] = []
+        if self.cwd is not None and self.cwd != REPO_ROOT:
+            try:
+                rel = self.cwd.relative_to(REPO_ROOT)
+            except ValueError:
+                rel = self.cwd
+            prefix_parts.append(f"(cd {shlex.quote(str(rel))} &&")
+        for key, value in self.env:
+            prefix_parts.append(f"{key}={shlex.quote(value)}")
+        cmd_str = shlex.join(self.argv)
+        if self.cwd is not None and self.cwd != REPO_ROOT:
+            return f"{' '.join(prefix_parts)} {cmd_str})"
+        if prefix_parts:
+            return f"{' '.join(prefix_parts)} {cmd_str}"
+        return cmd_str
 
 
 @dataclass(frozen=True)
@@ -552,6 +644,340 @@ def _pkg_flags(targets: Sequence[str]) -> list[str]:
     return flags
 
 
+def _git_ref_exists(root: pathlib.Path, ref: str) -> bool:
+    if not ref:
+        return False
+    return (
+        subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", ref],
+            cwd=root,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        ).returncode
+        == 0
+    )
+
+
+def _mypy_prefix(py_exe: str) -> list[str]:
+    if importlib.util.find_spec("mypy") is not None:
+        return [py_exe, "-B", "-m", "mypy"]
+    return ["mypy"]
+
+
+def build_hygiene_commands(
+    *,
+    base_ref: str | None = None,
+    include_actionlint: bool = True,
+    require_actionlint: bool = False,
+    cpd_summary: pathlib.Path | None = None,
+    root: pathlib.Path = REPO_ROOT,
+) -> list[CommandSpec]:
+    """Build the canonical CI & pre-commit hygiene gate commands."""
+    py_exe = sys.executable
+    mypy_cmd = _mypy_prefix(py_exe)
+    specs: list[CommandSpec] = [
+        CommandSpec(argv=("ruff", "check", "--no-cache", *RUFF_TARGETS)),
+    ]
+    for py_ver in MYPY_PYTHON_VERSIONS:
+        specs.append(
+            CommandSpec(
+                argv=(
+                    *mypy_cmd,
+                    "--config-file",
+                    "pyproject.toml",
+                    "--python-version",
+                    py_ver,
+                    "--no-incremental",
+                    "--cache-dir",
+                    "/dev/null",
+                    *MYPY_TARGETS,
+                )
+            )
+        )
+
+    if include_actionlint and (require_actionlint or shutil.which("actionlint") is not None):
+        specs.append(CommandSpec(argv=("actionlint",)))
+
+    guardrail_argv: list[str] = [
+        py_exe,
+        "-B",
+        "tools/check_ci_guardrails.py",
+        "--cpd",
+        "--cpd-threshold",
+        CPD_THRESHOLD,
+        "--jscpd",
+    ]
+    if base_ref and _git_ref_exists(root, base_ref):
+        guardrail_argv.extend(["--base-ref", base_ref])
+    if cpd_summary is not None:
+        guardrail_argv.extend(["--cpd-summary", str(cpd_summary)])
+    specs.append(CommandSpec(argv=tuple(guardrail_argv)))
+    return specs
+
+
+def build_rust_quality_commands(
+    *,
+    use_ramdisk: bool = False,
+    root: pathlib.Path = REPO_ROOT,
+) -> list[CommandSpec]:
+    """Build the canonical CI rust-quality gate commands."""
+    prefix = ("./tools/with_ramdisk.sh",) if use_ramdisk and sys.platform == "darwin" else ()
+    specs: list[CommandSpec] = [
+        CommandSpec(argv=(*prefix, "cargo", "fmt", "--all", "--", "--check")),
+        CommandSpec(
+            argv=("cargo", "fmt", "--all", "--", "--check"),
+            cwd=root / "rust" / "netcdf-c-abi",
+        ),
+        CommandSpec(
+            argv=("cargo", "fmt", "--all", "--", "--check"),
+            cwd=root / "rust" / "netcdf-wasm",
+        ),
+        CommandSpec(
+            argv=("cargo", "fmt", "--all", "--", "--check"),
+            cwd=root / "fuzz",
+        ),
+        CommandSpec(
+            argv=(
+                *prefix,
+                "cargo",
+                "doc",
+                "--workspace",
+                "--exclude",
+                PYTHON_EXT_CRATE,
+                "--all-features",
+                "--no-deps",
+            ),
+            env=(("RUSTDOCFLAGS", "-D warnings"),),
+        ),
+        CommandSpec(
+            argv=(
+                *prefix,
+                "cargo",
+                "doc",
+                "--manifest-path",
+                "rust/netcdf-c-abi/Cargo.toml",
+                "--all-features",
+                "--no-deps",
+            ),
+            env=(("RUSTDOCFLAGS", "-D warnings"),),
+        ),
+        CommandSpec(
+            argv=(
+                *prefix,
+                "cargo",
+                "doc",
+                "--manifest-path",
+                "rust/netcdf-wasm/Cargo.toml",
+                "--all-features",
+                "--no-deps",
+            ),
+            env=(("RUSTDOCFLAGS", "-D warnings"),),
+        ),
+    ]
+    # 1-2. Workspace default & all features
+    for feature_flags in ((), ("--all-features",)):
+        specs.append(
+            CommandSpec(
+                argv=(
+                    *prefix,
+                    "cargo",
+                    "clippy",
+                    "--workspace",
+                    *feature_flags,
+                    "--all-targets",
+                    "--profile",
+                    "fast-test",
+                    "--",
+                    *TIER1_CLIPPY_FLAGS,
+                )
+            )
+        )
+        specs.append(
+            CommandSpec(
+                argv=(
+                    *prefix,
+                    "cargo",
+                    "clippy",
+                    "--workspace",
+                    *feature_flags,
+                    "--lib",
+                    "--bins",
+                    "--profile",
+                    "fast-test",
+                    "--",
+                    *TIER2_CLIPPY_FLAGS,
+                )
+            )
+        )
+    # 3. Feature-bearing workspace crates with --no-default-features
+    for crate in NO_DEFAULT_FEATURES_CRATES:
+        specs.append(
+            CommandSpec(
+                argv=(
+                    *prefix,
+                    "cargo",
+                    "clippy",
+                    "-p",
+                    crate,
+                    "--no-default-features",
+                    "--lib",
+                    "--profile",
+                    "fast-test",
+                    "--",
+                    *TIER2_CLIPPY_FLAGS,
+                )
+            )
+        )
+    # 4. Standalone rust/netcdf-c-abi (default, all-features, no-default-features)
+    for feature_flags in ((), ("--all-features",)):
+        specs.append(
+            CommandSpec(
+                argv=(
+                    *prefix,
+                    "cargo",
+                    "clippy",
+                    "--manifest-path",
+                    "rust/netcdf-c-abi/Cargo.toml",
+                    *feature_flags,
+                    "--all-targets",
+                    "--profile",
+                    "fast-test",
+                    "--",
+                    *TIER1_CLIPPY_FLAGS,
+                )
+            )
+        )
+        specs.append(
+            CommandSpec(
+                argv=(
+                    *prefix,
+                    "cargo",
+                    "clippy",
+                    "--manifest-path",
+                    "rust/netcdf-c-abi/Cargo.toml",
+                    *feature_flags,
+                    "--lib",
+                    "--bins",
+                    "--profile",
+                    "fast-test",
+                    "--",
+                    *TIER2_CLIPPY_FLAGS,
+                )
+            )
+        )
+    specs.append(
+        CommandSpec(
+            argv=(
+                *prefix,
+                "cargo",
+                "clippy",
+                "--manifest-path",
+                "rust/netcdf-c-abi/Cargo.toml",
+                "--no-default-features",
+                "--lib",
+                "--profile",
+                "fast-test",
+                "--",
+                *TIER2_CLIPPY_FLAGS,
+            )
+        )
+    )
+    # 5. Standalone rust/netcdf-wasm (host + wasm32-unknown-unknown)
+    specs.append(
+        CommandSpec(
+            argv=(
+                *prefix,
+                "cargo",
+                "clippy",
+                "--manifest-path",
+                "rust/netcdf-wasm/Cargo.toml",
+                "--all-targets",
+                "--profile",
+                "fast-test",
+                "--",
+                *TIER1_CLIPPY_FLAGS,
+            )
+        )
+    )
+    specs.append(
+        CommandSpec(
+            argv=(
+                *prefix,
+                "cargo",
+                "clippy",
+                "--manifest-path",
+                "rust/netcdf-wasm/Cargo.toml",
+                "--lib",
+                "--profile",
+                "fast-test",
+                "--",
+                *TIER2_CLIPPY_FLAGS,
+            )
+        )
+    )
+    specs.append(
+        CommandSpec(
+            argv=(
+                *prefix,
+                "cargo",
+                "clippy",
+                "--manifest-path",
+                "rust/netcdf-wasm/Cargo.toml",
+                "--target",
+                "wasm32-unknown-unknown",
+                "--lib",
+                "--",
+                *TIER2_CLIPPY_FLAGS,
+            )
+        )
+    )
+    # 6. Standalone fuzz crate
+    specs.append(
+        CommandSpec(
+            argv=(
+                *prefix,
+                "cargo",
+                "clippy",
+                "--manifest-path",
+                "fuzz/Cargo.toml",
+                "--all-targets",
+                "--",
+                *TIER1_CLIPPY_FLAGS,
+            )
+        )
+    )
+    specs.append(
+        CommandSpec(
+            argv=(
+                *prefix,
+                "cargo",
+                "clippy",
+                "--manifest-path",
+                "fuzz/Cargo.toml",
+                "--bins",
+                "--",
+                *TIER2_CLIPPY_FLAGS,
+            )
+        )
+    )
+    # 7. wasm32-unknown-unknown target check
+    specs.append(
+        CommandSpec(
+            argv=(
+                *prefix,
+                "cargo",
+                "check",
+                "--manifest-path",
+                "rust/netcdf-wasm/Cargo.toml",
+                "--target",
+                "wasm32-unknown-unknown",
+            )
+        )
+    )
+    return specs
+
+
 def build_local_commands(
     plan: VerificationPlan,
     *,
@@ -563,16 +989,14 @@ def build_local_commands(
     """Build ordered local verification commands matching the computed plan tier."""
     commands: list[list[str]] = []
     py_exe = sys.executable
+    mypy_cmd = _mypy_prefix(py_exe)
 
     if plan.type_check or plan.python_test:
-        commands.append(["ruff", "check", "--no-cache", "src", "tests", "tools", "benchmarks"])
-        for py_ver in ("3.10", "3.12"):
+        commands.append(["ruff", "check", "--no-cache", *RUFF_TARGETS])
+        for py_ver in MYPY_PYTHON_VERSIONS:
             commands.append(
                 [
-                    py_exe,
-                    "-B",
-                    "-m",
-                    "mypy",
+                    *mypy_cmd,
                     "--config-file",
                     "pyproject.toml",
                     "--python-version",
@@ -580,13 +1004,21 @@ def build_local_commands(
                     "--no-incremental",
                     "--cache-dir",
                     "/dev/null",
-                    "src/netcdfrust",
-                    "src/netcdfx",
+                    *MYPY_TARGETS,
                 ]
             )
-        commands.append(
-            [py_exe, "-B", "tools/check_ci_guardrails.py", "--base-ref", base_ref]
-        )
+        guardrail_cmd = [
+            py_exe,
+            "-B",
+            "tools/check_ci_guardrails.py",
+            "--cpd",
+            "--cpd-threshold",
+            CPD_THRESHOLD,
+            "--jscpd",
+        ]
+        if _git_ref_exists(REPO_ROOT, base_ref):
+            guardrail_cmd.extend(["--base-ref", base_ref])
+        commands.append(guardrail_cmd)
         if run_pytest and plan.tier == "L1" and (REPO_ROOT / "tests" / "test_fast_verify.py").is_file():
             commands.append(
                 [
@@ -616,18 +1048,7 @@ def build_local_commands(
                     "--profile",
                     "fast-test",
                     "--",
-                    "-A",
-                    "clippy::all",
-                    "-D",
-                    "clippy::correctness",
-                    "-D",
-                    "clippy::suspicious",
-                    "-D",
-                    "clippy::disallowed_methods",
-                    "-D",
-                    "clippy::todo",
-                    "-D",
-                    "clippy::unimplemented",
+                    *TIER1_CLIPPY_FLAGS,
                 ]
             )
             commands.append(
@@ -641,30 +1062,7 @@ def build_local_commands(
                     "--profile",
                     "fast-test",
                     "--",
-                    "-A",
-                    "clippy::all",
-                    "-D",
-                    "clippy::correctness",
-                    "-D",
-                    "clippy::suspicious",
-                    "-D",
-                    "clippy::disallowed_methods",
-                    "-D",
-                    "clippy::panic",
-                    "-D",
-                    "clippy::panic_in_result_fn",
-                    "-D",
-                    "clippy::unwrap_used",
-                    "-D",
-                    "clippy::expect_used",
-                    "-D",
-                    "clippy::checked_conversions",
-                    "-D",
-                    "clippy::undocumented_unsafe_blocks",
-                    "-D",
-                    "clippy::todo",
-                    "-D",
-                    "clippy::unimplemented",
+                    *TIER2_CLIPPY_FLAGS,
                 ]
             )
         if plan.rust_crates:
@@ -703,6 +1101,23 @@ def build_local_commands(
             )
 
     return commands
+
+
+def _run_command_specs(specs: Sequence[CommandSpec], base_env: dict[str, str]) -> int:
+    for spec in specs:
+        print(f"+ {spec.format_display()}", flush=True)
+        cmd_env = base_env.copy()
+        for key, value in spec.env:
+            cmd_env[key] = value
+        proc = subprocess.run(
+            list(spec.argv),
+            cwd=spec.cwd or REPO_ROOT,
+            env=cmd_env,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return proc.returncode
+    return 0
 
 
 def _write_github_outputs(path: pathlib.Path, outputs: dict[str, str]) -> None:
@@ -758,11 +1173,65 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Wrap local cargo commands with tools/with_ramdisk.sh on macOS.",
     )
     parser.add_argument(
+        "--hygiene",
+        action="store_true",
+        help="Run the canonical hygiene gate (Ruff, Mypy, actionlint, guardrails & CPD).",
+    )
+    parser.add_argument(
+        "--rust-quality",
+        action="store_true",
+        help="Run the canonical Rust quality gate (rustfmt, rustdoc, Clippy matrix, wasm, fuzz).",
+    )
+    parser.add_argument(
+        "--skip-actionlint",
+        action="store_true",
+        help="Skip actionlint inside --hygiene mode (e.g. when run by a dedicated hook).",
+    )
+    parser.add_argument(
+        "--require-actionlint",
+        action="store_true",
+        help="Require actionlint inside --hygiene mode (used in CI).",
+    )
+    parser.add_argument(
+        "--cpd-summary",
+        type=pathlib.Path,
+        default=None,
+        help="Optional Markdown CPD summary output path for --hygiene mode.",
+    )
+    parser.add_argument(
         "--no-pytest",
         action="store_true",
         help="Skip local pytest invocation in L1 mode.",
     )
     args = parser.parse_args(argv)
+
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["CARGO_PROFILE_TEST_DEBUG"] = "0"
+    env["CARGO_PROFILE_TEST_STRIP"] = "symbols"
+
+    if args.hygiene or args.rust_quality:
+        specs: list[CommandSpec] = []
+        if args.hygiene:
+            specs.extend(
+                build_hygiene_commands(
+                    base_ref=args.base_ref,
+                    include_actionlint=not args.skip_actionlint,
+                    require_actionlint=args.require_actionlint,
+                    cpd_summary=args.cpd_summary,
+                )
+            )
+        if args.rust_quality:
+            specs.extend(build_rust_quality_commands(use_ramdisk=args.ramdisk))
+        if args.plan_only:
+            print(
+                json.dumps(
+                    {"commands": [spec.format_display() for spec in specs]},
+                    indent=2,
+                )
+            )
+            return 0
+        return _run_command_specs(specs, env)
 
     if args.ci_plan:
         event_name = os.environ.get("EVENT_NAME", "pull_request")
@@ -825,11 +1294,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.plan_only:
         return 0
-
-    env = os.environ.copy()
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["CARGO_PROFILE_TEST_DEBUG"] = "0"
-    env["CARGO_PROFILE_TEST_STRIP"] = "symbols"
 
     for cmd in commands:
         print(f"+ {shlex.join(cmd)}", flush=True)
