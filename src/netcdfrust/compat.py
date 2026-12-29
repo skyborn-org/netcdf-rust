@@ -3449,6 +3449,23 @@ class _MFVariable:
         self._concat_axis = concat_axis
         self._file_lengths = file_lengths
         self._master_file_idx = master_file_idx
+        self._auto_mask = bool(mf._auto_mask)
+        self._auto_scale = bool(mf._auto_scale)
+        self._always_mask = bool(mf._always_mask)
+
+    def set_auto_mask(self, value: bool) -> None:
+        self._auto_mask = bool(value)
+
+    def set_auto_scale(self, value: bool) -> None:
+        self._auto_scale = bool(value)
+
+    def set_auto_maskandscale(self, value: bool) -> None:
+        flag = bool(value)
+        self._auto_mask = flag
+        self._auto_scale = flag
+
+    def set_always_mask(self, value: bool) -> None:
+        self._always_mask = bool(value)
 
     def ncattrs(self) -> list[str]:
         return list(self._attrs.keys())
@@ -3487,15 +3504,15 @@ class _MFVariable:
                 raw = np.asarray(store.read_file_slice(self._master_file_idx, self.name, axes))
         if self._dtype_tag == "S1":
             raw = raw.view("S1")
-        if not self._mf._auto_mask and not self._mf._auto_scale:
+        if not self._auto_mask and not self._auto_scale:
             return raw
         return _apply_mask_and_scale(
             raw,
             self._dtype_tag,
             self._attrs,
-            auto_mask=self._mf._auto_mask,
-            auto_scale=self._mf._auto_scale,
-            always_mask=self._mf._always_mask,
+            auto_mask=self._auto_mask,
+            auto_scale=self._auto_scale,
+            always_mask=self._always_mask,
         )
 
     def _repr_extra(self) -> list[tuple[str, Any]]:
@@ -3803,28 +3820,47 @@ class MFDataset(_AttrObject):
             store.close()
 
     def set_auto_mask(self, value: bool) -> None:
-        object.__setattr__(self, "_auto_mask", bool(value))
+        flag = bool(value)
+        object.__setattr__(self, "_auto_mask", flag)
+        for v in self.variables.values():
+            v.set_auto_mask(flag)
 
     def set_auto_scale(self, value: bool) -> None:
-        object.__setattr__(self, "_auto_scale", bool(value))
+        flag = bool(value)
+        object.__setattr__(self, "_auto_scale", flag)
+        for v in self.variables.values():
+            v.set_auto_scale(flag)
 
     def set_auto_maskandscale(self, value: bool) -> None:
         self.set_auto_mask(value)
         self.set_auto_scale(value)
 
     def set_always_mask(self, value: bool) -> None:
-        object.__setattr__(self, "_always_mask", bool(value))
+        flag = bool(value)
+        object.__setattr__(self, "_always_mask", flag)
+        for v in self.variables.values():
+            v.set_always_mask(flag)
 
-    def __getitem__(self, key: str) -> _MFVariable:
+    def _resolve_var_key(self, key: object) -> str | None:
+        if not isinstance(key, str):
+            return None
         if key in self.variables:
-            return self.variables[key]
+            return key
         stripped = key.strip("/")
         if stripped in self.variables:
-            return self.variables[stripped]
+            return stripped
+        return None
+
+    def __getitem__(self, key: str) -> _MFVariable:
+        if not isinstance(key, str):
+            raise KeyError(key)
+        resolved = self._resolve_var_key(key)
+        if resolved is not None:
+            return self.variables[resolved]
         raise IndexError(f"{key!r} not found in MFDataset")
 
     def __contains__(self, key: object) -> bool:
-        return key in self.variables
+        return self._resolve_var_key(key) is not None
 
     def __enter__(self) -> MFDataset:
         return self

@@ -750,8 +750,16 @@ def test_mfdataset_indexing_and_mask_scale_setters(tmp_path: pathlib.Path) -> No
         netCDF4.MFDataset([str(p) for p in mf_files]) as mf_nc,
     ):
         assert "temp" in mf_rs
+        assert "/temp" in mf_rs
+        assert "temp/" in mf_rs
+        assert "/temp/" in mf_rs
         assert "static" in mf_rs
+        assert "/static" in mf_rs
         assert "missing" not in mf_rs
+        assert "/missing" not in mf_rs
+        assert "/" not in mf_rs
+        assert "" not in mf_rs
+        assert 123 not in mf_rs
 
         # Direct indexing & Quick Start slice pattern + leading slash handling
         sub_rs = mf_rs["temp"][0:4, ::2, ::2]
@@ -759,11 +767,63 @@ def test_mfdataset_indexing_and_mask_scale_setters(tmp_path: pathlib.Path) -> No
         np.testing.assert_array_equal(np.ma.getmaskarray(sub_rs), np.ma.getmaskarray(sub_nc))
         np.testing.assert_allclose(sub_rs.compressed(), sub_nc.compressed())
         np.testing.assert_allclose(mf_rs["/temp"][:].compressed(), mf_nc["/temp"][:].compressed())
+        np.testing.assert_allclose(mf_rs["temp/"][:].compressed(), mf_nc["temp/"][:].compressed())
 
         with pytest.raises(IndexError):
             _ = mf_rs["missing"]
         with pytest.raises(IndexError):
             _ = mf_nc["missing"]
+        with pytest.raises(KeyError):
+            _ = mf_rs[123]  # type: ignore[index]
+
+        # Per-variable mask/scale overrides match netCDF4.MFDataset and do not affect siblings
+        v_temp_rs = mf_rs["temp"]
+        v_temp_nc = mf_nc["temp"]
+        v_static_rs = mf_rs["static"]
+        for setter_name in (
+            "set_auto_mask",
+            "set_auto_scale",
+            "set_auto_maskandscale",
+            "set_always_mask",
+        ):
+            assert callable(getattr(v_temp_rs, setter_name))
+            assert callable(getattr(v_temp_nc, setter_name))
+
+        v_temp_rs.set_auto_mask(False)
+        v_temp_nc.set_auto_mask(False)
+        assert not np.ma.isMaskedArray(mf_rs["temp"][:])
+        assert not np.ma.isMaskedArray(mf_nc["temp"][:])
+        # Dataset-level propagation overrides the per-variable setting
+        mf_rs.set_auto_mask(True)
+        mf_nc.set_auto_mask(True)
+        assert np.ma.isMaskedArray(mf_rs["temp"][:])
+        assert np.ma.isMaskedArray(mf_nc["temp"][:])
+
+        v_temp_rs.set_auto_scale(False)
+        v_temp_nc.set_auto_scale(False)
+        assert mf_rs["temp"][:].dtype == np.int16
+        assert mf_nc["temp"][:].dtype == np.int16
+        mf_rs.set_auto_scale(True)
+        mf_nc.set_auto_scale(True)
+        assert mf_rs["temp"][:].dtype == np.float64
+
+        v_temp_rs.set_auto_maskandscale(False)
+        v_temp_nc.set_auto_maskandscale(False)
+        raw_var_rs = mf_rs["temp"][:]
+        raw_var_nc = mf_nc["temp"][:]
+        assert not np.ma.isMaskedArray(raw_var_rs)
+        assert not np.ma.isMaskedArray(raw_var_nc)
+        assert raw_var_rs.dtype == np.int16
+        assert int(raw_var_rs[0, 0, 0]) == -999
+        # Sibling variable remains unaffected by per-variable always_mask override
+        v_static_rs.set_always_mask(True)
+        assert np.ma.isMaskedArray(mf_rs["static"][:])
+        assert not np.ma.isMaskedArray(mf_rs["temp"][:])
+        mf_rs.set_always_mask(False)
+        mf_rs.set_auto_maskandscale(True)
+        mf_nc.set_auto_maskandscale(True)
+        assert not np.ma.isMaskedArray(mf_rs["static"][:])
+        assert np.ma.isMaskedArray(mf_rs["temp"][:])
 
         # set_auto_mask(False) + set_auto_scale(True): unmasked, scaled
         mf_rs.set_auto_mask(False)
