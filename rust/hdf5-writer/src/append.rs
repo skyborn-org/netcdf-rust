@@ -40,8 +40,8 @@ use crate::{
     encode_dataset_header_raw, encode_global_heap, encode_superblock_with_version,
     expected_data_len, increment_row_major_index, pad_sink_to, parent_path, path_basename,
     plan_attribute_list, row_major_strides, validate_writer_filters_raw, AllocTime,
-    AttributeBuilder, ChunkLocation, HeaderMessage, HeapLayout, PlannedLayout, MSG_ATTRIBUTE_INFO,
-    MSG_FLAG_SHARED, SUPERBLOCK_V2_SIZE, UNDEFINED_ADDRESS,
+    AttributeBuilder, ChunkLocation, GlobalHeapObjectPlan, HeaderMessage, HeapLayout,
+    PlannedLayout, MSG_ATTRIBUTE_INFO, MSG_FLAG_SHARED, SUPERBLOCK_V2_SIZE, UNDEFINED_ADDRESS,
 };
 use crate::{Error, Result};
 
@@ -420,6 +420,33 @@ fn clone_file_storage(file: &File) -> Result<DynStorage> {
     }
 }
 
+/// Active global heap (`GCOL`) collection with remaining free space that can
+/// accept additional small objects (e.g. `DIMENSION_LIST` or vlen string
+/// attribute entries) without allocating a fresh 4 KiB collection per call.
+#[derive(Debug, Clone, Copy)]
+struct ActiveGlobalHeap {
+    address: u64,
+    collection_size: u64,
+    used_bytes: u64,
+    object_count: u16,
+}
+
+struct WrittenGlobalHeap {
+    address: u64,
+    collection_offsets: Vec<u64>,
+    index_offset: u16,
+}
+
+impl WrittenGlobalHeap {
+    fn layout(&self) -> HeapLayout<'_> {
+        HeapLayout {
+            address: self.address,
+            collection_offsets: &self.collection_offsets,
+            index_offset: self.index_offset,
+        }
+    }
+}
+
 /// Incremental updater over an existing HDF5 superblock v2/v3 file (with
 /// read-only metadata discovery for superblock v0/v1 files).
 pub struct Hdf5Appender<F: Read + Write + Seek> {
@@ -439,6 +466,7 @@ pub struct Hdf5Appender<F: Read + Write + Seek> {
     swmr_deferred_frees: Vec<(u64, u64)>,
     reader_state: ReaderState<F>,
     dataset_deflate_profiles: BTreeMap<String, DeflateProfile>,
+    active_global_heap: Option<ActiveGlobalHeap>,
 }
 
 impl Hdf5Appender<File> {
@@ -622,6 +650,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 swmr_deferred_frees: Vec::new(),
                 reader_state,
                 dataset_deflate_profiles: BTreeMap::new(),
+                active_global_heap: None,
             });
         }
 
@@ -662,6 +691,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             swmr_deferred_frees: Vec::new(),
             reader_state,
             dataset_deflate_profiles: BTreeMap::new(),
+            active_global_heap: None,
         })
     }
 
@@ -818,6 +848,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         self.write_superblock()?;
         self.flush_or_sync()?;
         self.swmr_active = true;
+        self.active_global_heap = None;
         Ok(())
     }
 
@@ -2920,18 +2951,8 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             let mut heap_objects = Vec::new();
             let planned_attrs =
                 plan_attribute_list(def.attributes.iter(), &targets, &mut heap_objects)?;
-            let global_heap = encode_global_heap(&heap_objects)?;
-            let heap_addr = if global_heap.bytes.is_empty() {
-                0
-            } else {
-                let len = u64::try_from(global_heap.bytes.len())
-                    .map_err(|_| Error::InvalidDefinition("global heap overflow".into()))?;
-                let addr = this.alloc_space(len)?;
-                this.file.seek(SeekFrom::Start(addr))?;
-                this.file.write_all(&global_heap.bytes)?;
-                addr
-            };
-            let heap = global_heap.layout(heap_addr);
+            let written_heap = this.write_global_heap_objects(&heap_objects)?;
+            let heap = written_heap.layout();
 
             let header_bytes = encode_dataset_header_raw(
                 &def.datatype,
@@ -3022,25 +3043,14 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         }
         let mut heap_objects = Vec::new();
         let planned = plan_attribute_list(std::iter::once(attr), &targets, &mut heap_objects)?;
-        let global_heap = encode_global_heap(&heap_objects)?;
         let target_name = attr.name().to_string();
         let preview_payload = encode_attribute_message(&planned[0], HeapLayout::PLACEHOLDER)?;
         let upsert_plan =
             self.plan_attribute_upsert(&header, &target_name, &preview_payload, &key)?;
 
         self.with_mutation_guard(|this| {
-            let heap_addr = if global_heap.bytes.is_empty() {
-                0
-            } else {
-                let len = u64::try_from(global_heap.bytes.len())
-                    .map_err(|_| Error::InvalidDefinition("global heap overflow".into()))?;
-                let addr = this.alloc_space(len)?;
-                this.file.seek(SeekFrom::Start(addr))?;
-                this.file.write_all(&global_heap.bytes)?;
-                addr
-            };
-            let attr_payload =
-                encode_attribute_message(&planned[0], global_heap.layout(heap_addr))?;
+            let written_heap = this.write_global_heap_objects(&heap_objects)?;
+            let attr_payload = encode_attribute_message(&planned[0], written_heap.layout())?;
             this.apply_attribute_upsert(&header, upsert_plan, attr_payload)?;
             this.reader_state.invalidate();
             if is_dataset {
@@ -3122,6 +3132,40 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             } else {
                 this.refresh_group(&key, obj_addr)?;
             }
+            Ok(())
+        })
+    }
+
+    /// Remove an existing dataset hard link from its parent group header by
+    /// overwriting the link message with `MSG_NIL` and dropping its cached entry.
+    pub fn remove_dataset_link(&mut self, path: &str) -> Result<()> {
+        self.ensure_writable()?;
+        let key = normalize_path(path);
+        if key.is_empty() {
+            return Err(Error::InvalidDefinition(
+                "cannot unlink root group '/'".into(),
+            ));
+        }
+        Self::validate_path_segments(&key, path)?;
+        if !self.datasets.contains_key(&key) {
+            return Err(Error::InvalidDefinition(format!(
+                "HDF5 dataset '{key}' not found"
+            )));
+        }
+        let parent_key = parent_path(&key).unwrap_or("").to_string();
+        let leaf = path_basename(&key).to_string();
+        let (parent_addr, parent_hdr) = {
+            let (addr, hdr) = self.editable_group_header(&parent_key)?;
+            (addr, hdr.clone())
+        };
+        let link_msg = find_hard_link_message(&parent_hdr, &leaf)?;
+        let nil_msg = encode_nil_header_message(link_msg.msg_total_len, parent_hdr.track_order)?;
+        self.with_mutation_guard(|this| {
+            this.file.seek(SeekFrom::Start(link_msg.msg_offset))?;
+            this.file.write_all(&nil_msg)?;
+            this.recompute_chunk_checksum(&parent_hdr.chunks[link_msg.chunk_index])?;
+            this.refresh_group(&parent_key, parent_addr)?;
+            this.datasets.remove(&key);
             Ok(())
         })
     }
@@ -4059,6 +4103,143 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         Ok(())
     }
 
+    fn write_global_heap_objects(
+        &mut self,
+        heap_objects: &[GlobalHeapObjectPlan],
+    ) -> Result<WrittenGlobalHeap> {
+        if heap_objects.is_empty() {
+            return Ok(WrittenGlobalHeap {
+                address: 0,
+                collection_offsets: Vec::new(),
+                index_offset: 0,
+            });
+        }
+
+        let mut encoded_len = 0u64;
+        for object in heap_objects {
+            let data_len = u64::try_from(object.data.len()).map_err(|_| {
+                Error::InvalidDefinition("global heap object length overflow".into())
+            })?;
+            let entry_len = checked_add_u64(16, align_u64(data_len, 8), "global heap entry size")?;
+            encoded_len = checked_add_u64(encoded_len, entry_len, "global heap objects size")?;
+        }
+
+        if !self.swmr_active
+            && heap_objects
+                .iter()
+                .all(|object| object.nested_refs.is_empty())
+        {
+            if let Some(active) = self.active_global_heap {
+                let new_count = usize::from(active.object_count).checked_add(heap_objects.len());
+                let new_used = active.used_bytes.checked_add(encoded_len);
+                let min_end = new_used.and_then(|u| u.checked_add(16));
+                if let (Some(count), Some(used), Some(end)) = (new_count, new_used, min_end) {
+                    if let Ok(new_count_u16) = u16::try_from(count) {
+                        if end <= active.collection_size {
+                            let buf_cap = checked_usize(
+                                checked_add_u64(encoded_len, 16, "global heap append buffer")?,
+                                "global heap append buffer",
+                            )?;
+                            let mut buf = Vec::with_capacity(buf_cap);
+                            for (pos, object) in heap_objects.iter().enumerate() {
+                                let idx = u16::try_from(
+                                    usize::from(active.object_count)
+                                        .checked_add(pos)
+                                        .and_then(|v| v.checked_add(1))
+                                        .ok_or_else(|| {
+                                            Error::InvalidDefinition(
+                                                "global heap index overflow".into(),
+                                            )
+                                        })?,
+                                )
+                                .map_err(|_| {
+                                    Error::InvalidDefinition("global heap index overflow".into())
+                                })?;
+                                let data_len = u64::try_from(object.data.len()).map_err(|_| {
+                                    Error::InvalidDefinition(
+                                        "global heap object length overflow".into(),
+                                    )
+                                })?;
+                                buf.extend_from_slice(&idx.to_le_bytes());
+                                buf.extend_from_slice(&object.reference_count.to_le_bytes());
+                                buf.extend_from_slice(&[0; 4]);
+                                buf.extend_from_slice(&data_len.to_le_bytes());
+                                buf.extend_from_slice(&object.data);
+                                let padded = checked_usize(
+                                    align_u64(data_len, 8),
+                                    "global heap padded length",
+                                )?;
+                                buf.resize(buf.len() + (padded - object.data.len()), 0);
+                            }
+                            let free_space =
+                                active.collection_size.checked_sub(used).ok_or_else(|| {
+                                    Error::InvalidDefinition(
+                                        "global heap free space underflow".into(),
+                                    )
+                                })?;
+                            buf.extend_from_slice(&0u16.to_le_bytes());
+                            buf.extend_from_slice(&0u16.to_le_bytes());
+                            buf.extend_from_slice(&[0; 4]);
+                            buf.extend_from_slice(&free_space.to_le_bytes());
+
+                            let write_off = checked_add_u64(
+                                active.address,
+                                active.used_bytes,
+                                "global heap append offset",
+                            )?;
+                            self.file.seek(SeekFrom::Start(write_off))?;
+                            self.file.write_all(&buf)?;
+                            self.active_global_heap =
+                                if new_count_u16 < u16::MAX && end < active.collection_size {
+                                    Some(ActiveGlobalHeap {
+                                        used_bytes: used,
+                                        object_count: new_count_u16,
+                                        ..active
+                                    })
+                                } else {
+                                    None
+                                };
+                            return Ok(WrittenGlobalHeap {
+                                address: active.address,
+                                collection_offsets: vec![0],
+                                index_offset: active.object_count,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut global_heap = encode_global_heap(heap_objects)?;
+        let len = u64::try_from(global_heap.bytes.len())
+            .map_err(|_| Error::InvalidDefinition("global heap overflow".into()))?;
+        let addr = self.alloc_space(len)?;
+        global_heap.patch_nested_refs(addr);
+        self.file.seek(SeekFrom::Start(addr))?;
+        self.file.write_all(&global_heap.bytes)?;
+
+        if !self.swmr_active && global_heap.collection_offsets.len() == 1 {
+            if let Ok(count_u16) = u16::try_from(heap_objects.len()) {
+                let used = checked_add_u64(16, encoded_len, "global heap used bytes")?;
+                if count_u16 < u16::MAX && used.checked_add(16).is_some_and(|min_end| min_end < len)
+                {
+                    self.active_global_heap = Some(ActiveGlobalHeap {
+                        address: addr,
+                        collection_size: len,
+                        used_bytes: used,
+                        object_count: count_u16,
+                    });
+                }
+            }
+        }
+
+        Ok(WrittenGlobalHeap {
+            address: addr,
+            collection_offsets: global_heap.collection_offsets,
+            index_offset: 0,
+        })
+    }
+
     fn alloc_space(&mut self, size: u64) -> Result<u64> {
         let (addr, reserved) = self.free_space.alloc(size, &mut self.eof)?;
         if self.free_space.is_enabled() && reserved > 0 {
@@ -4105,6 +4286,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             }
             Err(err) => {
                 self.mutation_failed = true;
+                self.active_global_heap = None;
                 Err(err)
             }
         }

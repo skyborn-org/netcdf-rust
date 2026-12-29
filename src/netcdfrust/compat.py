@@ -639,6 +639,17 @@ def _normalize_write_dtype(datatype: Any) -> tuple[str | dict[str, Any], np.dtyp
     raise TypeError(f"Unsupported NetCDF variable dtype: {datatype!r}")
 
 
+_NC4_CLASSIC_VAR_DTYPES: frozenset[str] = frozenset({"i1", "S1", "i2", "i4", "f4", "f8"})
+_NC4_CLASSIC_ATTR_DTYPES: frozenset[str] = frozenset({"str", "chars", "i1", "i2", "i4", "f4", "f8"})
+
+
+def _validate_nc4_classic_attr(root: Dataset, name: str, dt_tag: str | None) -> None:
+    if root._format == "NETCDF4_CLASSIC" and dt_tag not in _NC4_CLASSIC_ATTR_DTYPES:
+        raise ValueError(
+            f"attribute {name!r} with type {dt_tag!r} is incompatible with format='NETCDF4_CLASSIC'"
+        )
+
+
 def _attr_value_and_tag(value: Any) -> tuple[str | None, Any]:
     if isinstance(value, str):
         return "str", value
@@ -1322,6 +1333,7 @@ class Variable(_AttrObject):
     def _on_set_attr(self, name: str, value: Any) -> None:
         root = self._require_writable_root()
         dt_tag, norm_val = _attr_value_and_tag(value)
+        _validate_nc4_classic_attr(root, name, dt_tag)
         if root._editor is not None:
             root._editor.set_attribute(self._full_path(), name, norm_val, dtype_tag=dt_tag)
         self._attr_store()[name] = value
@@ -2357,6 +2369,7 @@ class Group(_AttrObject):
     def _on_set_attr(self, name: str, value: Any) -> None:
         root = self._require_writable_root()
         dt_tag, norm_val = _attr_value_and_tag(value)
+        _validate_nc4_classic_attr(root, name, dt_tag)
         if root._editor is not None:
             root._editor.set_attribute(self.path, name, norm_val, dtype_tag=dt_tag)
         self._attrs[name] = value
@@ -2416,6 +2429,9 @@ class Group(_AttrObject):
         if dimname in self.dimensions:
             raise RuntimeError(f"NetCDF: String match to name in use: {dimname!r}")
         is_unlim = size is None or size == 0
+        if root._format == "NETCDF4_CLASSIC" and is_unlim:
+            if any(d.isunlimited() for d in self.dimensions.values()):
+                raise ValueError("classic NetCDF supports at most one unlimited dimension")
         eff_size = 0 if (size is None or size == 0) else int(size)
         if root._editor is not None:
             root._editor.add_dimension(
@@ -2433,6 +2449,8 @@ class Group(_AttrObject):
         parts = [p for p in groupname.strip("/").split("/") if p]
         if not parts:
             return self
+        if root._format == "NETCDF4_CLASSIC":
+            raise ValueError("groups are not supported in NETCDF4_CLASSIC format")
         cur: Group = root if groupname.startswith("/") else self
         for part in parts:
             if part not in cur.groups:
@@ -2449,6 +2467,8 @@ class Group(_AttrObject):
         return cur
 
     def createCompoundType(self, datatype: Any, datatype_name: str) -> CompoundType:
+        if self._root()._format == "NETCDF4_CLASSIC":
+            raise ValueError("user-defined types are not supported in NETCDF4_CLASSIC format")
         ct = CompoundType(self, datatype, datatype_name)
         self.cmptypes[datatype_name] = ct
         return ct
@@ -2459,11 +2479,15 @@ class Group(_AttrObject):
         datatype_name: str,
         enum_dict: Mapping[str, int],
     ) -> EnumType:
+        if self._root()._format == "NETCDF4_CLASSIC":
+            raise ValueError("user-defined types are not supported in NETCDF4_CLASSIC format")
         et = EnumType(self, datatype, datatype_name, enum_dict)
         self.enumtypes[datatype_name] = et
         return et
 
     def createVLType(self, datatype: Any, datatype_name: str) -> VLType:
+        if self._root()._format == "NETCDF4_CLASSIC":
+            raise ValueError("user-defined types are not supported in NETCDF4_CLASSIC format")
         vt = VLType(self, datatype, datatype_name)
         self.vltypes[datatype_name] = vt
         return vt
@@ -2534,9 +2558,15 @@ class Group(_AttrObject):
         if varname in self.variables:
             raise RuntimeError(f"NetCDF: String match to name in use: {varname!r}")
         dim_tuple = (dimensions,) if isinstance(dimensions, str) else tuple(dimensions)
-        for dn in dim_tuple:
-            _ = self._lookup_dimension(dn)
+        dim_objs_checked = [self._lookup_dimension(dn) for dn in dim_tuple]
         dtype_spec, np_dtype = _normalize_write_dtype(datatype)
+        if root._format == "NETCDF4_CLASSIC":
+            if not isinstance(dtype_spec, str) or dtype_spec not in _NC4_CLASSIC_VAR_DTYPES:
+                raise ValueError(
+                    f"datatype {datatype!r} is incompatible with format='NETCDF4_CLASSIC'"
+                )
+            if any(d.isunlimited() for d in dim_objs_checked[1:]):
+                raise ValueError(f"record dimension must be first for variable {varname!r}")
         dtype_tag = dtype_spec if isinstance(dtype_spec, str) else "object"
 
         eff_deflate: int | None = None
@@ -3160,6 +3190,22 @@ class Dataset(Group):
                 self._stage_existing_variables(handle)
                 object.__setattr__(self, "_handle", None)
                 del handle
+        elif (
+            not diskless
+            and path_str
+            and fmt_norm in {"NETCDF4", "NETCDF4_CLASSIC"}
+            and mode in {"w", "x", "a"}
+        ):
+            if mkdir_parents:
+                parent = os.path.dirname(os.path.abspath(path_str))
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+            eff_clobber = bool(clobber) if mode == "w" else False
+            object.__setattr__(
+                self,
+                "_editor",
+                Nc4Editor.create(path_str, format=fmt_norm, clobber=eff_clobber),
+            )
 
     def _stage_existing_variables(self, handle: NcFileHandle) -> None:
         def _load(grp: Group) -> None:
@@ -3228,6 +3274,9 @@ class Dataset(Group):
 
             _prepend_history_attr(self._attrs, self._append_history_entry)
             object.__setattr__(self, "_history_applied", True)
+            if self._editor is not None:
+                dt_tag, norm_val = _attr_value_and_tag(self._attrs["history"])
+                self._editor.set_attribute("/", "history", norm_val, dtype_tag=dt_tag)
 
     def _build_write_spec(self) -> dict[str, Any]:
         self._apply_pending_history()
@@ -3261,6 +3310,7 @@ class Dataset(Group):
         if self._mode == "r":
             return
         if self._editor is not None:
+            self._apply_pending_history()
             self._editor.close()
             object.__setattr__(self, "_editor", Nc4Editor.open(self._filename))
             object.__setattr__(self, "_dirty", False)
@@ -3274,6 +3324,7 @@ class Dataset(Group):
         mem_out: bytes | None = None
         if self._mode != "r":
             if self._editor is not None:
+                self._apply_pending_history()
                 self._editor.close()
                 object.__setattr__(self, "_editor", None)
             elif self._dirty or self._mode in {"w", "x"}:
