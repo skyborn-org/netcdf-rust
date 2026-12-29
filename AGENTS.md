@@ -47,8 +47,9 @@ CI enforces this with two Clippy tiers (see `.github/workflows/ci.yml`) and
   `.github/dependabot.yml`), PR-diff hygiene, oversized-file growth advisories
   (>3000 LOC), and the built-in pure-Python copy-paste duplication gate
   (`--cpd-threshold 0.2 --jscpd`).
-- Standalone crate security checks (run locally before changing dependencies in
-  `rust/netcdf-c-abi`, `rust/netcdf-wasm`, or `fuzz`; mirrors
+- Standalone crate security checks (run on Linux/CI or dedicated compute
+  resources — or wrap with `./tools/with_ramdisk.sh` on macOS — before changing
+  dependencies in `rust/netcdf-c-abi`, `rust/netcdf-wasm`, or `fuzz`; mirrors
   `.github/workflows/security.yml` without committing standalone lockfiles):
   ```bash
   for dir in rust/netcdf-c-abi rust/netcdf-wasm fuzz; do

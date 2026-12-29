@@ -18,6 +18,12 @@ allow = [
 ]
 confidence-threshold = 0.8
 
+[[licenses.exceptions]]
+# libfuzzer-sys (standalone fuzz crate only, never shipped in wheels) uses
+# "(MIT OR Apache-2.0) AND NCSA" (University of Illinois/NCSA Open Source License).
+allow = ["NCSA"]
+crate = "libfuzzer-sys"
+
 [bans]
 multiple-versions = "warn"
 wildcards = "warn"
