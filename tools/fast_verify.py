@@ -248,7 +248,7 @@ class CommandSpec:
                 rel = self.cwd.relative_to(REPO_ROOT)
             except ValueError:
                 rel = self.cwd
-            prefix_parts.append(f"(cd {shlex.quote(str(rel))} &&")
+            prefix_parts.append(f"(cd {shlex.quote(rel.as_posix())} &&")
         for key, value in self.env:
             prefix_parts.append(f"{key}={shlex.quote(value)}")
         cmd_str = shlex.join(self.argv)
