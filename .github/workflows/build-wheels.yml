@@ -388,6 +388,7 @@ jobs:
     permissions:
       contents: write
       id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -440,6 +441,13 @@ jobs:
       - name: Generate SHA256SUMS.txt
         shell: bash
         run: (cd artifacts && sha256sum ./* > ../SHA256SUMS.txt)
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            artifacts/*.whl
+            SHA256SUMS.txt
 
       - name: Prepare release notes from CHANGELOG.md
         id: notes
