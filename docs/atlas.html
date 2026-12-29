@@ -138,10 +138,17 @@
     }
 
     body.mode-map {
-      overflow: hidden;
-      height: 100vh;
       display: flex;
       flex-direction: column;
+      min-height: 100vh;
+      overflow-x: hidden;
+    }
+
+    @media (min-width: 768px) {
+      body.mode-map {
+        overflow: hidden;
+        height: 100vh;
+      }
     }
 
     body.mode-matrix {
@@ -175,6 +182,12 @@
     .skip-link:focus,
     .skip-link:focus-visible {
       transform: translateY(0);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .skip-link {
+        transition: none;
+      }
     }
 
     :focus-visible {
@@ -1700,6 +1713,99 @@
       .search-input { width: 180px; }
     }
 
+    @media (max-width: 767px) {
+      .topbar {
+        position: static;
+        height: auto;
+        min-height: var(--topbar-h);
+        flex-wrap: wrap;
+        align-items: stretch;
+      }
+      .topbar-left, .topbar-right {
+        flex: 1 1 100%;
+        flex-wrap: wrap;
+        align-items: stretch;
+      }
+      .topbar-right { border-top: 1px solid var(--line); }
+      .brand-cell {
+        min-height: 44px;
+        padding: 6px 10px;
+        border-right: none;
+        flex: 1 1 auto;
+      }
+      .view-switch {
+        min-height: 40px;
+        border-right: none;
+        border-top: 1px solid var(--line);
+        flex: 1 1 100%;
+      }
+      .view-btn {
+        flex: 1 1 50%;
+        justify-content: center;
+        padding: 8px 10px;
+      }
+      .wishlist-btn, .seg-group, .tool-btn, .github-cta { min-height: 40px; }
+      .wishlist-btn {
+        border-left: none;
+        padding: 6px 10px;
+        flex: 1 1 auto;
+      }
+      .seg-btn { padding: 0 8px; }
+      .tool-btn { width: 40px; }
+      .github-cta {
+        padding: 6px 10px;
+        border-top: 1px solid var(--line);
+        flex: 1 1 auto;
+      }
+      .github-cta:first-of-type { border-left: none; }
+      .control-bar {
+        position: static;
+        padding: 8px 10px;
+        gap: 8px;
+      }
+      .ctrl-right {
+        width: 100%;
+        min-width: 0;
+      }
+      .origin-select {
+        max-width: 100%;
+        flex: 1 1 140px;
+        min-width: 0;
+      }
+      .search-box {
+        flex: 1 1 100%;
+        width: 100%;
+        min-width: 0;
+      }
+      .search-input {
+        width: 100%;
+        max-width: 100%;
+      }
+      .matrix-shell {
+        border-left: none;
+        border-right: none;
+      }
+      .matrix-eyebrow {
+        position: static;
+        height: auto;
+        min-height: 36px;
+        padding: 8px 12px;
+        flex-wrap: wrap;
+      }
+      .matrix-grid { grid-template-columns: minmax(0, 1fr); }
+      .m-card {
+        min-width: 0;
+        padding: 14px 12px 16px;
+        overflow-wrap: anywhere;
+      }
+      .wing-ribbon {
+        flex-wrap: wrap;
+        padding: 6px 10px;
+      }
+      .map-shell { min-height: 460px; }
+      .drawer { top: 0; }
+    }
+
     .atlas-main {
       flex: 1 1 auto;
       min-height: 0;
@@ -1721,7 +1827,7 @@
   </style>
 </head>
 <body class="mode-map">
-  <a class="skip-link" id="skip-to-main" href="#map-shell">Skip to main content</a>
+  <a class="skip-link" id="skip-to-main" href="#map-shell" data-i18n="skip.main">Skip to main content</a>
 
   <!-- Sticky 48px Liquid-Glass Topbar -->
   <header class="topbar">
@@ -1829,7 +1935,7 @@
   <div class="drawer-backdrop" id="drawer-backdrop"></div>
 
   <!-- Slide-Over Module Inspector Drawer -->
-  <aside class="drawer" id="inspector-drawer" role="dialog" aria-modal="true" aria-labelledby="insp-title" inert>
+  <aside class="drawer" id="inspector-drawer" role="dialog" aria-modal="true" aria-labelledby="insp-title" tabindex="-1" inert>
     <div class="drawer-head">
       <div style="min-width:0;">
         <div class="drawer-eyebrow" id="insp-eyebrow"></div>
@@ -1843,7 +1949,7 @@
   </aside>
 
   <!-- Slide-Over Wishlist Tray -->
-  <aside class="drawer" id="wishlist-drawer" role="dialog" aria-modal="true" aria-labelledby="wish-title" inert>
+  <aside class="drawer" id="wishlist-drawer" role="dialog" aria-modal="true" aria-labelledby="wish-title" tabindex="-1" inert>
     <div class="drawer-head">
       <div>
         <div class="drawer-eyebrow" data-i18n="wish.eyebrow">SKYBORN-ORG/NETCDF-RUST · ISSUE BUILDER</div>
@@ -1939,7 +2045,8 @@
         'aria.closeWishlist': '关闭清单面板',
         'status.filterFound': '匹配 {n} 个模块',
         'status.filterZero': '0 个匹配模块',
-        'status.filterAll': '显示全部 {n} 个模块'
+        'status.filterAll': '显示全部 {n} 个模块',
+        'skip.main': '跳至主要内容'
       },
       en: {
         'brand.tag': 'ATLAS',
@@ -2014,7 +2121,8 @@
         'aria.closeWishlist': 'Close wishlist',
         'status.filterFound': '{n} matching modules',
         'status.filterZero': '0 matching modules',
-        'status.filterAll': 'Showing all {n} modules'
+        'status.filterAll': 'Showing all {n} modules',
+        'skip.main': 'Skip to main content'
       }
     };
 
@@ -3896,109 +4004,54 @@
     }
 
     var drawerFocus = (function () {
-      var FOCUSABLE_SEL = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-      var BG_SELECTORS = ['#skip-to-main', 'header.topbar', 'section.control-bar', 'main.atlas-main', '#map-shell', '#matrix-shell'];
+      var BG_SELECTORS = ['#skip-to-main', 'header.topbar', 'section.control-bar', 'main.atlas-main'];
       var activeDrawer = null;
-      var lastFocusedElement = null;
+      var returnFocusEl = null;
 
-      function setBackgroundInert(isInert) {
+      function setBgInert(flag) {
         for (var i = 0; i < BG_SELECTORS.length; i++) {
           var el = document.querySelector(BG_SELECTORS[i]);
-          if (el) el.inert = isInert;
+          if (el) el.inert = flag;
         }
       }
 
-      function getFocusable(container) {
-        if (!container) return [];
-        var nodes = container.querySelectorAll(FOCUSABLE_SEL);
-        var out = [];
-        for (var i = 0; i < nodes.length; i++) {
-          var el = nodes[i];
-          if (el.getClientRects().length > 0 && !el.hasAttribute('disabled') && !el.inert) {
-            out.push(el);
-          }
-        }
-        return out;
+      function focusTarget(drawer, selector) {
+        var target = (selector && drawer.querySelector(selector)) || drawer;
+        if (target && typeof target.focus === 'function') target.focus();
       }
 
-      function activate(drawer, initialFocusSelector) {
+      function activate(drawer, selector) {
         if (!drawer) return;
         var insp = document.getElementById('inspector-drawer');
         var wish = document.getElementById('wishlist-drawer');
         var other = drawer === insp ? wish : insp;
-        var wasOpen = activeDrawer !== null;
-
-        if (!wasOpen) {
-          lastFocusedElement = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        if (!activeDrawer) {
+          returnFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
         }
-
         activeDrawer = drawer;
         drawer.inert = false;
         if (other) other.inert = true;
-        setBackgroundInert(true);
-
-        var target = initialFocusSelector ? drawer.querySelector(initialFocusSelector) : null;
-        if (!target) {
-          var list = getFocusable(drawer);
-          target = list.length ? list[0] : drawer;
-        }
-        if (target && typeof target.focus === 'function') {
-          target.focus();
-        }
+        setBgInert(true);
+        focusTarget(drawer, selector);
       }
 
-      function ensureInside(drawer, fallbackSelector) {
-        if (!drawer || activeDrawer !== drawer) return;
-        if (!drawer.contains(document.activeElement)) {
-          var target = fallbackSelector ? drawer.querySelector(fallbackSelector) : null;
-          if (!target) {
-            var list = getFocusable(drawer);
-            target = list.length ? list[0] : null;
-          }
-          if (target && typeof target.focus === 'function') target.focus();
+      function ensureInside(drawer, selector) {
+        if (drawer && activeDrawer === drawer && !drawer.contains(document.activeElement)) {
+          focusTarget(drawer, selector);
         }
       }
 
       function deactivate() {
         var insp = document.getElementById('inspector-drawer');
         var wish = document.getElementById('wishlist-drawer');
-        var wasOpen = activeDrawer !== null;
-        var returnTo = lastFocusedElement;
-
+        var prev = activeDrawer ? returnFocusEl : null;
         activeDrawer = null;
-        lastFocusedElement = null;
+        returnFocusEl = null;
         if (insp) insp.inert = true;
         if (wish) wish.inert = true;
-        setBackgroundInert(false);
-
-        if (wasOpen && returnTo && document.contains(returnTo) && typeof returnTo.focus === 'function') {
-          returnTo.focus();
-        }
+        setBgInert(false);
+        if (prev && document.contains(prev) && typeof prev.focus === 'function') prev.focus();
       }
-
-      function handleKeydown(e) {
-        if (!activeDrawer || e.key !== 'Tab') return;
-        var focusables = getFocusable(activeDrawer);
-        if (focusables.length === 0) {
-          e.preventDefault();
-          return;
-        }
-        var first = focusables[0];
-        var last = focusables[focusables.length - 1];
-        if (e.shiftKey) {
-          if (document.activeElement === first || !activeDrawer.contains(document.activeElement)) {
-            e.preventDefault();
-            last.focus();
-          }
-        } else {
-          if (document.activeElement === last || !activeDrawer.contains(document.activeElement)) {
-            e.preventDefault();
-            first.focus();
-          }
-        }
-      }
-
-      document.addEventListener('keydown', handleKeydown);
 
       return {
         activate: activate,
@@ -4274,6 +4327,12 @@
       drawerFocus.activate(wish, '#wish-close');
     }
 
+    var mapFitted = false;
+
+    function isMobileViewport() {
+      return !!(window.matchMedia && window.matchMedia('(max-width: 767px)').matches);
+    }
+
     function switchView(view, skipMinimapRaf) {
       state.view = view === 'matrix' ? 'matrix' : 'map';
       var isMap = state.view === 'map';
@@ -4303,6 +4362,11 @@
 
       if (state.view === 'matrix') {
         renderMatrixView();
+      } else if (!mapFitted) {
+        if (!skipMinimapRaf) {
+          fitToViewport(false);
+          mapFitted = true;
+        }
       } else if (!skipMinimapRaf) {
         window.requestAnimationFrame(function () { updateMinimapViewport(); });
       }
@@ -4369,9 +4433,15 @@
       applyTheme(state.theme);
       renderConduits();
       applyLanguage(state.lang);
-      switchView(state.view, true);
       bindCanvasEvents();
-      fitToViewport(false);
+      if (isMobileViewport()) {
+        state.view = 'matrix';
+        switchView('matrix', true);
+      } else {
+        switchView(state.view, true);
+        fitToViewport(false);
+        mapFitted = true;
+      }
 
       var viewTabs = [
         document.getElementById('btn-view-map'),
@@ -4401,10 +4471,18 @@
         })(viewTabs[vt], vt);
       }
       document.getElementById('brand-reset').addEventListener('click', function () {
-        resetFilters();
         closeDrawers();
-        switchView('map', true);
-        fitToViewport(true);
+        if (isMobileViewport()) {
+          resetFilters();
+          if (state.view !== 'matrix') {
+            switchView('matrix', true);
+          }
+        } else {
+          switchView('map', true);
+          resetFilters();
+          fitToViewport(true);
+          mapFitted = true;
+        }
       });
 
       document.getElementById('lang-zh').addEventListener('click', function () { applyLanguage('zh'); });
