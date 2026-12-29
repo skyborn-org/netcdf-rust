@@ -53,14 +53,14 @@
       </div>
 
       <div class="topbar-right">
-        <div class="seg-group" role="group" aria-label="Language switcher">
-          <button type="button" id="lang-en" class="seg-btn hud-label is-active" data-lang="en">EN</button>
-          <button type="button" id="lang-zh" class="seg-btn hud-label" data-lang="zh">中文</button>
+        <div class="seg-group" role="group" aria-label="Language switcher" data-i18n-aria="aria.langSwitch">
+          <button type="button" id="lang-en" class="seg-btn hud-label is-active" aria-pressed="true" data-lang="en">EN</button>
+          <button type="button" id="lang-zh" class="seg-btn hud-label" aria-pressed="false" data-lang="zh">中文</button>
         </div>
         <button type="button" id="contrast-toggle" class="tool-btn tool-btn--contrast" aria-label="Toggle high contrast mode" aria-pressed="false" title="Toggle high contrast">
           <span id="contrast-icon" aria-hidden="true">HC</span>
         </button>
-        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle theme">
+        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" data-i18n-aria="aria.themeToggle" aria-pressed="false" title="Toggle theme">
           <span id="theme-icon" aria-hidden="true">◐</span>
         </button>
         <a class="github-cta hud-label" href="atlas.html">
@@ -71,7 +71,7 @@
           <span>GITHUB</span>
           <span aria-hidden="true">↗</span>
         </a>
-        <button type="button" id="mobile-nav-toggle" class="tool-btn mobile-nav-toggle" aria-label="Toggle navigation menu" aria-expanded="false" aria-controls="primary-nav" title="Menu">
+        <button type="button" id="mobile-nav-toggle" class="tool-btn mobile-nav-toggle" aria-label="Toggle navigation menu" data-i18n-aria="aria.mobileNav" aria-expanded="false" aria-controls="primary-nav" title="Menu">
           <span aria-hidden="true">☰</span>
         </button>
       </div>
@@ -314,15 +314,15 @@
           <div class="explorer-shell" id="bench-explorer" data-reveal>
             <div class="explorer-bar">
               <span class="hud-label explorer-title" data-i18n="bexp.title">INTERACTIVE BENCHMARK EXPLORER</span>
-              <div class="seg-group" role="group" aria-label="Benchmark view mode">
-                <button type="button" class="seg-btn hud-label is-active" data-bench-mode="mf4d" data-i18n="bexp.mf4d">4D MULTI-FILE (11.7×–21.8×)</button>
-                <button type="button" class="seg-btn hud-label" data-bench-mode="micro" data-i18n="bexp.micro">MICROBENCHMARKS (2.8×–99×)</button>
+              <div class="seg-group" role="group" aria-label="Benchmark view mode" data-i18n-aria="aria.benchMode">
+                <button type="button" class="seg-btn hud-label is-active" aria-pressed="true" data-bench-mode="mf4d" data-i18n="bexp.mf4d">4D MULTI-FILE (11.7×–21.8×)</button>
+                <button type="button" class="seg-btn hud-label" aria-pressed="false" data-bench-mode="micro" data-i18n="bexp.micro">MICROBENCHMARKS (2.8×–99×)</button>
               </div>
             </div>
             <div id="bench-bars" class="bench-bars"></div>
           </div>
 
-          <div class="table-wrap" data-reveal>
+          <div class="table-wrap" tabindex="0" role="region" aria-label="Benchmark comparison table" data-i18n-aria="aria.benchTable" data-reveal>
             <table class="data-table">
               <thead>
                 <tr>
@@ -405,19 +405,21 @@
 
           <div class="code-shell" data-reveal>
             <div class="code-tabs-bar">
-              <div class="code-tabs" role="tablist" aria-label="Code examples">
-                <button type="button" class="code-tab hud-label is-active" role="tab" aria-selected="true" data-tab="quickstart" data-i18n="tab.quickstart">netcdfx Quick Start</button>
-                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="xarray" data-i18n="tab.xarray">xarray &amp; mfdataset</button>
-                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="compat" data-i18n="tab.compat">netCDF4 compat</button>
-                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="streaming" data-i18n="tab.streaming">Streaming to_netcdf</button>
-                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="remote" data-i18n="tab.remote">Remote &amp; SecurityLimits</button>
-                <button type="button" class="code-tab hud-label" role="tab" aria-selected="false" data-tab="cli" data-i18n="tab.cli">25 CLI Subcommands</button>
+              <div class="code-tabs" role="tablist" aria-label="Code examples" data-i18n-aria="aria.codeTabs">
+                <button type="button" id="code-tab-quickstart" class="code-tab hud-label is-active" role="tab" aria-selected="true" aria-controls="code-tabpanel" tabindex="0" data-tab="quickstart" data-i18n="tab.quickstart">netcdfx Quick Start</button>
+                <button type="button" id="code-tab-xarray" class="code-tab hud-label" role="tab" aria-selected="false" aria-controls="code-tabpanel" tabindex="-1" data-tab="xarray" data-i18n="tab.xarray">xarray &amp; mfdataset</button>
+                <button type="button" id="code-tab-compat" class="code-tab hud-label" role="tab" aria-selected="false" aria-controls="code-tabpanel" tabindex="-1" data-tab="compat" data-i18n="tab.compat">netCDF4 compat</button>
+                <button type="button" id="code-tab-streaming" class="code-tab hud-label" role="tab" aria-selected="false" aria-controls="code-tabpanel" tabindex="-1" data-tab="streaming" data-i18n="tab.streaming">Streaming to_netcdf</button>
+                <button type="button" id="code-tab-remote" class="code-tab hud-label" role="tab" aria-selected="false" aria-controls="code-tabpanel" tabindex="-1" data-tab="remote" data-i18n="tab.remote">Remote &amp; SecurityLimits</button>
+                <button type="button" id="code-tab-cli" class="code-tab hud-label" role="tab" aria-selected="false" aria-controls="code-tabpanel" tabindex="-1" data-tab="cli" data-i18n="tab.cli">25 CLI Subcommands</button>
               </div>
               <button type="button" id="copy-code-btn" class="copy-btn hud-label" data-i18n="btn.copy">COPY</button>
             </div>
 
-            <pre class="code-pre"><code id="code-display"></code></pre>
-            <div id="code-foot" class="code-foot"></div>
+            <div id="code-tabpanel" class="code-tabpanel" role="tabpanel" aria-labelledby="code-tab-quickstart">
+              <pre class="code-pre" tabindex="0"><code id="code-display"></code></pre>
+              <div id="code-foot" class="code-foot"></div>
+            </div>
           </div>
         </div>
       </div>
@@ -510,7 +512,7 @@
                 <code id="install-cmd" class="install-cmd">pip install netcdf-rust</code>
                 <button type="button" id="copy-install-btn" class="invert-block hud-label" data-i18n="btn.copy">COPY</button>
               </div>
-              <pre class="install-extras"><code>pip install "netcdf-rust[arrow]"        # pyarrow C Data / Stream
+              <pre class="install-extras" tabindex="0" role="region" aria-label="Optional installation commands" data-i18n-aria="aria.installExtras"><code>pip install "netcdf-rust[arrow]"        # pyarrow C Data / Stream
 pip install "netcdf-rust[parquet]"      # streaming Parquet / GeoParquet
 pip install "netcdf-rust[polars]"       # polars DataFrame bridge
 pip install "netcdf-rust[duckdb]"       # DuckDB zero-copy SQL views
@@ -579,6 +581,7 @@ pip install "netcdf-rust[virtualizarr]" # VirtualiZarr v2 + Zarr v3 ManifestStor
     </div>
   </div>
 
+  <div id="a11y-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
   <script src="app.js?v=0.3.2"></script>
 </body>
 </html>
