@@ -68,6 +68,168 @@ def test_typed_exception_hierarchy(tmp_path: Path) -> None:
         handle.group_metadata("missing_group")
 
 
+def _hdf5_jenkins_lookup3(data: bytes) -> int:
+    """Compute HDF5's Jenkins lookup3 metadata checksum."""
+    import struct
+
+    def _rot(x: int, k: int) -> int:
+        return ((x << k) | (x >> (32 - k))) & 0xFFFFFFFF
+
+    length = len(data)
+    a = b = c = (0xDEADBEEF + length) & 0xFFFFFFFF
+    i = 0
+    while length - i > 12:
+        a = (a + struct.unpack_from("<I", data, i)[0]) & 0xFFFFFFFF
+        b = (b + struct.unpack_from("<I", data, i + 4)[0]) & 0xFFFFFFFF
+        c = (c + struct.unpack_from("<I", data, i + 8)[0]) & 0xFFFFFFFF
+        a = (a - c) & 0xFFFFFFFF
+        a ^= _rot(c, 4)
+        c = (c + b) & 0xFFFFFFFF
+        b = (b - a) & 0xFFFFFFFF
+        b ^= _rot(a, 6)
+        a = (a + c) & 0xFFFFFFFF
+        c = (c - b) & 0xFFFFFFFF
+        c ^= _rot(b, 8)
+        b = (b + a) & 0xFFFFFFFF
+        a = (a - c) & 0xFFFFFFFF
+        a ^= _rot(c, 16)
+        c = (c + b) & 0xFFFFFFFF
+        b = (b - a) & 0xFFFFFFFF
+        b ^= _rot(a, 19)
+        a = (a + c) & 0xFFFFFFFF
+        c = (c - b) & 0xFFFFFFFF
+        c ^= _rot(b, 4)
+        b = (b + a) & 0xFFFFFFFF
+        i += 12
+    rem = data[i:]
+    if rem:
+        padded = rem + b"\x00" * (12 - len(rem))
+        a = (a + struct.unpack_from("<I", padded, 0)[0]) & 0xFFFFFFFF
+        b = (b + struct.unpack_from("<I", padded, 4)[0]) & 0xFFFFFFFF
+        c = (c + struct.unpack_from("<I", padded, 8)[0]) & 0xFFFFFFFF
+        c ^= b
+        c = (c - _rot(b, 14)) & 0xFFFFFFFF
+        a ^= c
+        a = (a - _rot(c, 11)) & 0xFFFFFFFF
+        b ^= a
+        b = (b - _rot(a, 25)) & 0xFFFFFFFF
+        c ^= b
+        c = (c - _rot(b, 16)) & 0xFFFFFFFF
+        a ^= c
+        a = (a - _rot(c, 4)) & 0xFFFFFFFF
+        b ^= a
+        b = (b - _rot(a, 14)) & 0xFFFFFFFF
+        c ^= b
+        c = (c - _rot(b, 24)) & 0xFFFFFFFF
+    return c
+
+
+def test_exception_recovery_hints(tmp_path: Path) -> None:
+    import struct
+    import xarray as xr
+    from netcdfrust.compat import h5py as ncr_h5py
+
+    # 1. Corrupt signature / invalid magic -> ValueError with scan_file & recover_file hints.
+    bad_magic = tmp_path / "corrupt_magic.nc"
+    bad_magic.write_bytes(b"NOT_A_VALID_NETCDF_OR_HDF5_FILE_HEADER")
+    with pytest.raises(ValueError) as magic_exc:
+        ncr.NcFileHandle.open(str(bad_magic))
+    magic_msg = str(magic_exc.value)
+    assert "scan_file" in magic_msg
+    assert "recover_file" in magic_msg
+
+    # 2. HDF5 fletcher32 checksum mismatch -> ChecksumError with scan_file & recover_file hints.
+    f32_path = tmp_path / "fletcher32_corrupt.h5"
+    with ncr_h5py.File(str(f32_path), "w") as f:
+        f.create_dataset(
+            "vals",
+            data=np.arange(16, dtype=np.float32),
+            chunks=(16,),
+            fletcher32=True,
+        )
+    raw = bytearray(f32_path.read_bytes())
+    h_f32 = ncr.NcFileHandle.open(str(f32_path))
+    manifest = h_f32.chunk_manifest("vals")
+    chunk_offset = int(manifest["first_offset"])
+    raw[chunk_offset] ^= 0xFF
+    with pytest.raises(ncr.ChecksumError) as cksum_exc:
+        ncr.NcFileHandle.from_bytes(bytes(raw)).read_variable("vals")
+    cksum_msg = str(cksum_exc.value)
+    assert "scan_file" in cksum_msg
+    assert "recover_file" in cksum_msg
+    assert "checksum mismatch" in cksum_msg
+
+    # 2b. Corrupt HDF5 B-tree signature -> ValueError with scan_file & recover_file hints.
+    btree_corrupt = bytearray(f32_path.read_bytes())
+    first_tree = btree_corrupt.find(b"TREE")
+    assert first_tree != -1
+    btree_corrupt[first_tree : first_tree + 4] = b"XXXX"
+    with pytest.raises(ValueError) as sig_exc:
+        ncr.NcFileHandle.from_bytes(bytes(btree_corrupt)).read_variable("vals")
+    sig_msg = str(sig_exc.value)
+    assert "scan_file" in sig_msg
+    assert "recover_file" in sig_msg
+    assert "B-tree signature" in sig_msg
+
+    # 3. Unsupported filters (scaleoffset float E-scale & unknown filter ID) ->
+    #    UnsupportedFilterError with supported_filters & FilterRegistry guidance and no C source path.
+    so_path = tmp_path / "scaleoffset_float.nc"
+    ds = xr.Dataset({"so_vals": ("x", np.linspace(0.0, 10.0, 16, dtype=np.float32))})
+    ncr.to_netcdf(
+        ds,
+        str(so_path),
+        encoding={"so_vals": {"compression": "scaleoffset", "complevel": 2, "chunksizes": (16,)}},
+    )
+    so_base = so_path.read_bytes()
+    cd = struct.pack("<IIIII", 0, 2, 16, 1, 4)
+    pos = so_base.find(cd)
+    assert pos != -1, "expected scaleoffset filter client_data in written HDF5 file"
+    ohdr = so_base.rfind(b"OHDR", 0, pos)
+    assert ohdr != -1
+    flags = so_base[ohdr + 5]
+    sz_len = 1 << (flags & 0x03)
+    cur = ohdr + 6
+    if flags & 0x20:
+        cur += 16
+    if flags & 0x10:
+        cur += 4
+    chunk0_sz = int.from_bytes(so_base[cur : cur + sz_len], "little")
+    cksum_pos = cur + sz_len + chunk0_sz
+    assert struct.unpack_from("<I", so_base, cksum_pos)[0] == _hdf5_jenkins_lookup3(so_base[ohdr:cksum_pos])
+
+    escale_raw = bytearray(so_base)
+    struct.pack_into("<I", escale_raw, pos, 1)  # SCALE_FLOAT_ESCALE
+    struct.pack_into("<I", escale_raw, cksum_pos, _hdf5_jenkins_lookup3(bytes(escale_raw[ohdr:cksum_pos])))
+    with pytest.raises(ncr.UnsupportedFilterError) as escale_exc:
+        ncr.NcFileHandle.from_bytes(bytes(escale_raw)).read_variable("so_vals")
+    escale_msg = str(escale_exc.value)
+    assert "supported_filters" in escale_msg
+    assert "FilterRegistry" in escale_msg
+    assert "H5Zscaleoffset.c" not in escale_msg
+    assert "scaleoffset float E-scale" in escale_msg
+
+    unknown_raw = bytearray(so_base)
+    assert struct.unpack_from("<H", unknown_raw, pos - 6)[0] == 6
+    struct.pack_into("<H", unknown_raw, pos - 6, 65000)
+    struct.pack_into("<I", unknown_raw, cksum_pos, _hdf5_jenkins_lookup3(bytes(unknown_raw[ohdr:cksum_pos])))
+    with pytest.raises(ncr.UnsupportedFilterError) as unknown_exc:
+        ncr.NcFileHandle.from_bytes(bytes(unknown_raw)).read_variable("so_vals")
+    unknown_msg = str(unknown_exc.value)
+    assert "supported_filters" in unknown_msg
+    assert "FilterRegistry" in unknown_msg
+    assert "65000" in unknown_msg
+
+    # 4. ResourceLimitError -> includes measured/limit values and SecurityLimits guidance.
+    with pytest.raises(ncr.ResourceLimitError) as lim_exc:
+        ncr.NcFileHandle.open(
+            str(f32_path),
+            security=ncr.SecurityLimits(max_chunk_bytes=16),
+        ).read_variable("vals")
+    lim_msg = str(lim_exc.value)
+    assert "SecurityLimits" in lim_msg
+    assert "16" in lim_msg
+
+
 def test_backend_info_and_capabilities() -> None:
     info = ncr.backend_info()
     assert info["name"] == "netcdf-rust"

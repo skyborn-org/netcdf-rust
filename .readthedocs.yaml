@@ -7,11 +7,15 @@ build:
   tools:
     python: "3.12"
   commands:
-    - mkdir -p "$READTHEDOCS_OUTPUT/html"
-    - cp -r docs/. "$READTHEDOCS_OUTPUT/html/"
+    - python3 -m pip install --no-cache-dir -r docs/requirements.txt
+    - PYTHONDONTWRITEBYTECODE=1 python3 -B tools/build_docs.py --output "$READTHEDOCS_OUTPUT/html"
     - test -f "$READTHEDOCS_OUTPUT/html/index.html"
     - test -f "$READTHEDOCS_OUTPUT/html/atlas.html"
     - test -f "$READTHEDOCS_OUTPUT/html/assets/netcdf-rust-logo.svg"
     - test -f "$READTHEDOCS_OUTPUT/html/assets/netcdf-rust-wordmark.svg"
     - test -f "$READTHEDOCS_OUTPUT/html/assets/netcdf-rust-promo.mp4"
     - test -f "$READTHEDOCS_OUTPUT/html/assets/netcdf-rust-promo-poster.jpg"
+    - test -f "$READTHEDOCS_OUTPUT/html/reference/index.html"
+    - test -f "$READTHEDOCS_OUTPUT/html/reference/search/search_index.json"
+    - test -f "$READTHEDOCS_OUTPUT/html/reference/api/index.html"
+    - test -f "$READTHEDOCS_OUTPUT/html/reference/cli/index.html"

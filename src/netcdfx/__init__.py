@@ -1,8 +1,10 @@
-"""Concise canonical alias package for ``netcdfrust``.
+"""Compatibility alias package forwarding to the canonical ``netcdfrust`` package.
 
-Public symbols and submodules resolve directly to the canonical ``netcdfrust``
-objects without duplicating code or eagerly importing NumPy, xarray, Dask, or
-pandas.
+``netcdfrust`` is the canonical Python package name (with ``engine="netcdf-rust"``
+for xarray and ``netcdf-rust`` as the primary CLI command). ``netcdfx`` is
+retained as a lightweight compatibility alias whose public symbols and submodules
+resolve directly to ``netcdfrust`` without duplicating code or eagerly importing
+NumPy, xarray, Dask, or pandas.
 """
 
 from __future__ import annotations
@@ -116,7 +118,8 @@ def __getattr__(name: str) -> _Any:
             globals()[name] = value
             return value
         raise
-    globals()[name] = value
+    if name in __all__:
+        globals()[name] = value
     return value
 
 

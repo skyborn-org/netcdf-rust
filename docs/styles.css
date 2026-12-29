@@ -77,15 +77,6 @@ html {
   scroll-padding-top: calc(var(--topbar-h) + var(--eyebrow-h) + 8px);
 }
 
-html[data-ruler="on"] {
-  scrollbar-width: none;
-  -ms-overflow-style: none;
-}
-
-html[data-ruler="on"]::-webkit-scrollbar {
-  display: none;
-}
-
 body {
   margin: 0;
   background-color: var(--bg);
@@ -986,12 +977,22 @@ pre {
 }
 
 .cli-chip {
+  display: inline-flex;
+  align-items: center;
   padding: 4px 8px;
   border: 1px solid var(--line);
   background: var(--bg);
   font-family: var(--font-mono);
   font-size: 11.5px;
   color: var(--ink);
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+a.cli-chip:hover,
+a.cli-chip:focus-visible {
+  background: var(--invert-bg);
+  color: var(--invert-fg);
+  border-color: var(--invert-bg);
 }
 
 .install-box {
@@ -1431,8 +1432,50 @@ html[data-ruler-scrub="on"] {
   }
 }
 
+.mobile-nav-toggle {
+  display: none;
+  font-size: 16px;
+}
+
 @media (max-width: 680px) {
-  .topbar-nav { display: none; }
+  .mobile-nav-toggle {
+    display: inline-flex;
+  }
+
+  .topbar-right .github-cta {
+    display: none;
+  }
+
+  .topbar-nav {
+    display: none;
+  }
+
+  .topbar-nav.is-open {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+    position: fixed;
+    top: var(--topbar-h);
+    left: 0;
+    right: 0;
+    padding: 6px 16px 12px;
+    background: var(--bg);
+    border-bottom: 1px solid var(--line-strong);
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.14);
+    z-index: 59;
+    overflow-x: visible;
+  }
+
+  .topbar-nav.is-open .nav-link {
+    height: 40px;
+    padding: 0 10px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .topbar-nav.is-open .nav-link:last-child {
+    border-bottom: none;
+  }
 
   .hero-emblem {
     width: 96px;
@@ -1454,8 +1497,4 @@ html[data-ruler-scrub="on"] {
   }
 
   .eyebrow-bar__right { display: none; }
-}
-
-readthedocs-flyout {
-  display: none !important;
 }

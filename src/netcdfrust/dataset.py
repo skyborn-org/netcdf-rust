@@ -1055,8 +1055,39 @@ class NetcdfVariable:
             group_path=self._group_path,
         )
 
+    def _repr_extra(self) -> list[tuple[str, Any]]:
+        extra: list[tuple[str, Any]] = []
+        if self.chunk_shape is not None:
+            extra.append(("chunks", self.chunk_shape))
+        if self._group_path:
+            extra.append(("group", f"/{self._group_path}"))
+        return extra
+
     def __repr__(self) -> str:
-        return f"<NetcdfVariable {self.name!r} dims={self.dimensions} shape={self.shape} dtype={self.dtype}>"
+        from ._repr import render_variable_text
+
+        return render_variable_text(
+            "netcdfrust.NetcdfVariable",
+            self.name,
+            dims=self.dimensions,
+            shape=self.shape,
+            dtype=str(self.dtype),
+            extra=self._repr_extra(),
+            attrs=self.attrs,
+        )
+
+    def _repr_html_(self) -> str:
+        from ._repr import render_variable_html
+
+        return render_variable_html(
+            "netcdfrust.NetcdfVariable",
+            self.name,
+            dims=self.dimensions,
+            shape=self.shape,
+            dtype=str(self.dtype),
+            extra=self._repr_extra(),
+            attrs=self.attrs,
+        )
 
 
 class _VariableMapping(Mapping[str, NetcdfVariable]):
@@ -1488,9 +1519,58 @@ class NetcdfDataset:
     def __exit__(self, *args: object) -> None:
         self.close()
 
+    def _repr_payload(
+        self,
+    ) -> tuple[
+        str | None,
+        list[str],
+        list[tuple[str, int, bool]],
+        list[tuple[str, tuple[str, ...], tuple[int, ...], str]],
+        list[str],
+    ]:
+        from ._repr import display_source_name
+
+        subtitle = display_source_name(self._source_path)
+        if self.path != "/":
+            subtitle = f"{subtitle}:{self.path}" if subtitle else self.path
+        badges = [str(self._handle.format)] if self._handle is not None else []
+        dims = [(name, int(dim.size), bool(dim.isunlimited())) for name, dim in self.dimensions.items()]
+        variables = [
+            (name, var.dimensions, var.shape, str(var.dtype)) for name, var in self._variables.items()
+        ]
+        return subtitle, badges, dims, variables, list(self.groups.keys())
+
     def __repr__(self) -> str:
-        fmt = self._handle.format if self._handle is not None else "CLOSED"
-        return f"<NetcdfDataset format={fmt!r} dims={len(self.dimensions)} vars={len(self._variables)}>"
+        from ._repr import display_source_name, render_closed_text, render_schema_text
+
+        if self._handle is None:
+            return render_closed_text("netcdfrust.NetcdfDataset", display_source_name(self._source_path))
+        subtitle, badges, dims, variables, groups = self._repr_payload()
+        return render_schema_text(
+            "netcdfrust.NetcdfDataset",
+            subtitle=subtitle,
+            badges=badges,
+            dims=dims,
+            variables=variables,
+            groups=groups,
+            attrs=self.attrs,
+        )
+
+    def _repr_html_(self) -> str:
+        from ._repr import display_source_name, render_closed_html, render_schema_html
+
+        if self._handle is None:
+            return render_closed_html("netcdfrust.NetcdfDataset", display_source_name(self._source_path))
+        subtitle, badges, dims, variables, groups = self._repr_payload()
+        return render_schema_html(
+            "netcdfrust.NetcdfDataset",
+            subtitle=subtitle,
+            badges=badges,
+            dims=dims,
+            variables=variables,
+            groups=groups,
+            attrs=self.attrs,
+        )
 
 
 if TYPE_CHECKING:
