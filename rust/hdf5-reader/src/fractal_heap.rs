@@ -1181,7 +1181,10 @@ impl FractalHeap {
     }
 
     /// Traverse an indirect block to find the direct block for a given offset.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal fractal heap indirect block traversal"
+    )]
     fn find_direct_block_via_indirect(
         &self,
         indirect_address: u64,
@@ -1378,7 +1381,10 @@ impl FractalHeap {
         )))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal storage-backed indirect block traversal"
+    )]
     fn find_direct_block_via_indirect_storage(
         &self,
         indirect_address: u64,

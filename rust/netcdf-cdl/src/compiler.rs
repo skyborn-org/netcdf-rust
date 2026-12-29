@@ -178,7 +178,7 @@ fn build_nc_file(
     Ok((builder, format))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "recursive CDL group compiler")]
 fn compile_group(
     group: &CdlGroup,
     group_path: &str,
@@ -831,7 +831,10 @@ fn add_typed_variable(
     Ok(id)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal CDL virtual variable attribute handler"
+)]
 fn apply_virtual_var_attr(
     builder: &mut NcFileBuilder,
     var_id: VariableId,
@@ -1895,7 +1898,7 @@ fn shift_selection_origin(mut sel: NcSliceInfo, origin: Option<&[u64]>) -> NcSli
     sel
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "internal CDL fill-region writer")]
 fn write_fill_region(
     builder: &mut NcFileBuilder,
     var_id: VariableId,

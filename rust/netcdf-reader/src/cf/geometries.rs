@@ -416,7 +416,10 @@ fn build_offsets(
 impl CfGeometryCollection {
     /// Validate and construct a flat CF §7.5 geometry collection from coordinate
     /// vectors and exact integer topology arrays.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public CF geometry collection constructor"
+    )]
     pub fn from_parts(
         geometry_type: CfGeometryType,
         x: Vec<f64>,
