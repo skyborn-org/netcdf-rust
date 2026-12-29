@@ -485,16 +485,34 @@ def test_h5netcdf_bytes_object_arrays_and_vlen_string_roundtrip(tmp_path: pathli
         v_explicit = f.create_variable("b_explicit", ("x",), dtype=str)
         v_explicit[:] = [b"alpha", b"beta", b"gamma"]
         f.create_variable("b_scalar", (), dtype=str, data=b"single")
+        s_fv = f.create_variable("s_fill_str", ("x",), dtype=str, fillvalue="missing")
+        s_fv[0] = "present"
+        s_fv_bytes = f.create_variable("s_fill_bytes", ("x",), dtype=str, fillvalue=b"missing", chunks=(2,))
+        s_fv_bytes[1] = b"ok"
+        assert s_fv.attrs["_FillValue"] == "missing"
+        assert s_fv_bytes.attrs["_FillValue"] == "missing"
+
+    with compat_h5netcdf.File(path, "r+", decode_vlen_strings=True) as rw:
+        s_rw = rw.create_variable("s_fill_rplus", ("x",), dtype=str, fillvalue=b"na")
+        assert s_rw.attrs["_FillValue"] == "na"
 
     with compat_h5netcdf.File(path, "r", decode_vlen_strings=True) as r:
         assert list(r["b_inferred"][:]) == ["foo", "bar", "café"]
         assert list(r["b_explicit"][:]) == ["alpha", "beta", "gamma"]
         assert r["b_scalar"][()] == "single"
+        assert r["s_fill_str"].attrs["_FillValue"] == "missing"
+        assert list(r["s_fill_str"][:]) == ["present", "missing", "missing"]
+        assert r["s_fill_bytes"].attrs["_FillValue"] == "missing"
+        assert list(r["s_fill_bytes"][:]) == ["missing", "ok", "missing"]
+        assert r["s_fill_rplus"].attrs["_FillValue"] == "na"
+        assert list(r["s_fill_rplus"][:]) == ["na", "na", "na"]
 
     with compat_h5netcdf.File(path, "r", decode_vlen_strings=False) as r:
         assert list(r["b_inferred"][:]) == [b"foo", b"bar", "café".encode()]
         assert list(r["b_explicit"][:]) == [b"alpha", b"beta", b"gamma"]
         assert r["b_scalar"][()] == b"single"
+        assert list(r["s_fill_str"][:]) == [b"present", b"missing", b"missing"]
+        assert list(r["s_fill_bytes"][:]) == [b"missing", b"ok", b"missing"]
 
 
 def test_h5netcdf_resize_unused_unlimited_dimension_and_fixed_zero_dim(tmp_path: pathlib.Path) -> None:

@@ -714,6 +714,10 @@ def _var_attr_tuples(
             char_val = av.decode("latin-1") if isinstance(av, (bytes, np.bytes_)) else str(av)
             out.append((ak, "chars", char_val))
             continue
+        if ak == "_FillValue" and dtype_spec == "string":
+            str_val = bytes(av).decode("utf-8") if isinstance(av, (bytes, bytearray, np.bytes_)) else str(av)
+            out.append((ak, "strings", [str_val]))
+            continue
         at, aval = _attr_value_and_tag(av)
         out.append((ak, at, aval))
     return out
@@ -1642,7 +1646,10 @@ class Variable(_AttrObject):
             return np.full(shape, fill, dtype=self.dtype)
         if self._dtype_tag in {"object", "string"}:
             arr = np.empty(shape, dtype=object)
-            arr.fill("" if (self._udt_kind() == "string" or self._dtype_tag == "string") else None)
+            if self._udt_kind() == "string" or self._dtype_tag == "string":
+                arr.fill(self._attr_store().get("_FillValue", ""))
+            else:
+                arr.fill(None)
             return arr
         fill = self._attr_store().get("_FillValue", default_fillvals.get(self._dtype_tag, 0))
         if self._dtype_tag == "S1" and isinstance(fill, str):
@@ -2798,7 +2805,8 @@ class Group(_AttrObject):
                     total_elems *= len(d)
                 if total_elems > 0:
                     if is_vlen_or_str:
-                        init_raw = bytes(16 * total_elems)
+                        if not (dtype_spec == "string" and "_FillValue" in attrs and not no_fill):
+                            init_raw = bytes(16 * total_elems)
                     elif isinstance(dtype_spec, str):
                         if fill_le is not None:
                             elem_fill = fill_le
