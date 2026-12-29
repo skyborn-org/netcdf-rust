@@ -686,16 +686,39 @@
         btn.className = 'ruler-anchor';
         btn.setAttribute('data-section-target', sec.id);
         btn.textContent = state.lang === 'zh' ? sec.zh : sec.en;
+        var suppressClick = false;
+        var suppressClickTimer = 0;
+
+        btn.addEventListener('click', function () {
+          if (suppressClick) {
+            suppressClick = false;
+            if (suppressClickTimer) {
+              window.clearTimeout(suppressClickTimer);
+              suppressClickTimer = 0;
+            }
+            return;
+          }
+          var target = document.getElementById(sec.id);
+          if (target) {
+            target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }
+        });
+
         btn.addEventListener('pointerdown', function (e) {
           if (e.button !== 0) {
             return;
           }
-          e.preventDefault();
+          suppressClick = false;
+          if (suppressClickTimer) {
+            window.clearTimeout(suppressClickTimer);
+            suppressClickTimer = 0;
+          }
           var startY = e.clientY;
           var promoted = false;
           var rulerEl = document.getElementById('scroll-ruler');
           var holdTimer = window.setTimeout(function () {
             promoted = true;
+            suppressClick = true;
             enterScrubMode(e.pointerId, rulerEl || btn);
             scrollFromPointer(startY);
           }, 180);
@@ -703,6 +726,7 @@
           function onMove(ev) {
             if (!promoted && Math.abs(ev.clientY - startY) >= 5) {
               promoted = true;
+              suppressClick = true;
               window.clearTimeout(holdTimer);
               enterScrubMode(ev.pointerId, rulerEl || btn);
             }
@@ -717,12 +741,11 @@
             window.removeEventListener('pointerup', onUp);
             window.removeEventListener('pointercancel', onUp);
             if (promoted) {
-              exitScrubMode();
-            } else {
-              var target = document.getElementById(sec.id);
-              if (target) {
-                target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-              }
+              exitScrubMode(rulerEl || btn);
+              suppressClickTimer = window.setTimeout(function () {
+                suppressClick = false;
+                suppressClickTimer = 0;
+              }, 0);
             }
           }
 
@@ -806,8 +829,14 @@
 
     for (var b = 0; b < rulerState.anchorBtns.length; b++) {
       var btn = rulerState.anchorBtns[b];
-      btn.classList.toggle('is-active', b === activeIdx);
+      var isActive = b === activeIdx;
+      btn.classList.toggle('is-active', isActive);
       btn.classList.toggle('is-split-bottom', b === activeIdx + 1);
+      if (isActive) {
+        btn.setAttribute('aria-current', 'location');
+      } else {
+        btn.removeAttribute('aria-current');
+      }
     }
   }
 

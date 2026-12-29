@@ -964,6 +964,216 @@ def scan_workflow_pinning(root: pathlib.Path) -> list[str]:
     return errors
 
 
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Convert a GitHub Actions path glob pattern (supporting **, *, ?) to a regex."""
+    parts: list[str] = ["^"]
+    i = 0
+    n = len(pattern)
+    while i < n:
+        if pattern[i : i + 3] == "**/":
+            parts.append("(?:.*/)?")
+            i += 3
+        elif pattern[i : i + 2] == "**":
+            parts.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            parts.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            parts.append("[^/]")
+            i += 1
+        else:
+            parts.append(re.escape(pattern[i]))
+            i += 1
+    parts.append("$")
+    return re.compile("".join(parts))
+
+
+def _parse_workspace_excludes(cargo_text: str) -> list[str]:
+    """Extract normalized [workspace].exclude entries from root Cargo.toml text."""
+    cargo = tomllib.loads(cargo_text)
+    raw = cargo.get("workspace", {}).get("exclude", [])
+    if not isinstance(raw, list):
+        return []
+    return [item.strip().strip("/") for item in raw if isinstance(item, str) and item.strip()]
+
+
+def _extract_security_workflow_coverage(source: str) -> tuple[dict[str, list[str]], str]:
+    """Extract on.{push,pull_request}.paths globs and non-comment jobs text from security.yml."""
+    trigger_paths: dict[str, list[str]] = {"push": [], "pull_request": []}
+    in_on = False
+    current_event: str | None = None
+    in_paths = False
+    paths_indent = 0
+    in_jobs = False
+    jobs_lines: list[str] = []
+
+    for raw_line in source.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if indent == 0:
+            in_on = stripped == "on:"
+            current_event = None
+            in_paths = False
+            if stripped == "jobs:":
+                in_jobs = True
+            elif in_jobs and stripped.endswith(":"):
+                in_jobs = False
+            continue
+        if in_jobs:
+            jobs_lines.append(raw_line)
+            continue
+        if not in_on:
+            continue
+        if indent == 2 and stripped in {"push:", "pull_request:"}:
+            current_event = stripped[:-1]
+            in_paths = False
+            continue
+        if indent == 2:
+            current_event = None
+            in_paths = False
+            continue
+        if current_event is not None:
+            if stripped == "paths:":
+                in_paths = True
+                paths_indent = indent
+                continue
+            if in_paths:
+                if indent <= paths_indent:
+                    in_paths = False
+                elif stripped.startswith("- "):
+                    val = stripped[2:].split("#", 1)[0].strip().strip("\"'")
+                    if val:
+                        trigger_paths[current_event].append(val)
+    return trigger_paths, "\n".join(jobs_lines)
+
+
+def _extract_dependabot_cargo_dirs(source: str) -> set[str]:
+    """Extract normalized directories configured for package-ecosystem: cargo in dependabot.yml."""
+    cargo_dirs: set[str] = set()
+    in_updates = False
+    item_indent: int | None = None
+    cur_ecosystem: str | None = None
+    cur_dirs: list[str] = []
+    in_dirs_list = False
+    dirs_indent = 0
+
+    def _flush() -> None:
+        if cur_ecosystem == "cargo":
+            for d in cur_dirs:
+                cargo_dirs.add(d.strip().strip("/"))
+
+    for raw_line in source.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if indent == 0:
+            if in_updates:
+                _flush()
+                cur_ecosystem = None
+                cur_dirs = []
+                in_dirs_list = False
+            in_updates = stripped == "updates:"
+            item_indent = None
+            continue
+        if not in_updates:
+            continue
+        if stripped.startswith("- ") and (item_indent is None or indent == item_indent):
+            _flush()
+            item_indent = indent
+            cur_ecosystem = None
+            cur_dirs = []
+            in_dirs_list = False
+            entry_rest = stripped[2:].strip()
+            if ":" in entry_rest:
+                key, val = entry_rest.split(":", 1)
+                key = key.strip()
+                val = val.split("#", 1)[0].strip().strip("\"'")
+                if key == "package-ecosystem":
+                    cur_ecosystem = val
+                elif key == "directory" and val:
+                    cur_dirs.append(val)
+            continue
+        if in_dirs_list:
+            if indent <= dirs_indent:
+                in_dirs_list = False
+            elif stripped.startswith("- "):
+                val = stripped[2:].split("#", 1)[0].strip().strip("\"'")
+                if val:
+                    cur_dirs.append(val)
+                continue
+        if item_indent is not None and indent == item_indent + 2 and ":" in stripped:
+            key, val = stripped.split(":", 1)
+            key = key.strip()
+            val_clean = val.split("#", 1)[0].strip().strip("\"'")
+            if key == "package-ecosystem":
+                cur_ecosystem = val_clean
+            elif key == "directory" and val_clean:
+                cur_dirs.append(val_clean)
+            elif key == "directories":
+                in_dirs_list = True
+                dirs_indent = indent
+    _flush()
+    return cargo_dirs
+
+
+def scan_standalone_manifest_coverage(root: pathlib.Path) -> list[str]:
+    """Fail if any [workspace].exclude directory with a Cargo.toml lacks security.yml or dependabot.yml coverage."""
+    cargo_toml = root / "Cargo.toml"
+    if not cargo_toml.is_file():
+        return []
+    excluded_dirs = _parse_workspace_excludes(cargo_toml.read_text(encoding="utf-8"))
+    standalone_dirs = [d for d in excluded_dirs if (root / d / "Cargo.toml").is_file()]
+    if not standalone_dirs:
+        return []
+
+    errors: list[str] = []
+    security_path = root / ".github" / "workflows" / "security.yml"
+    if not security_path.is_file():
+        for d in standalone_dirs:
+            errors.append(
+                f"standalone crate '{d}/Cargo.toml' is excluded in Cargo.toml but "
+                ".github/workflows/security.yml is missing"
+            )
+    else:
+        trigger_paths, jobs_body = _extract_security_workflow_coverage(
+            security_path.read_text(encoding="utf-8")
+        )
+        for d in standalone_dirs:
+            manifest_rel = f"{d}/Cargo.toml"
+            for event in ("push", "pull_request"):
+                patterns = trigger_paths[event]
+                if patterns and not any(_glob_to_regex(pat).match(manifest_rel) for pat in patterns):
+                    errors.append(
+                        f"standalone crate '{manifest_rel}' is not matched by on.{event}.paths in "
+                        ".github/workflows/security.yml — add it to the workflow path filters"
+                    )
+            if manifest_rel not in jobs_body:
+                errors.append(
+                    f"standalone crate '{manifest_rel}' is excluded in Cargo.toml but not audited in "
+                    ".github/workflows/security.yml — add cargo audit and cargo deny steps for it"
+                )
+
+    dependabot_path = root / ".github" / "dependabot.yml"
+    if not dependabot_path.is_file():
+        for d in standalone_dirs:
+            errors.append(
+                f"standalone crate '/{d}' is excluded in Cargo.toml but .github/dependabot.yml is missing"
+            )
+    else:
+        cargo_dirs = _extract_dependabot_cargo_dirs(dependabot_path.read_text(encoding="utf-8"))
+        for d in standalone_dirs:
+            if d not in cargo_dirs:
+                errors.append(
+                    f"standalone crate '/{d}' is excluded in Cargo.toml but missing a cargo entry in "
+                    f'.github/dependabot.yml — add package-ecosystem: "cargo" with directory: "/{d}"'
+                )
+    return errors
+
+
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     """Run all non-CPD guardrail checks and return diagnostic messages."""
     errors: list[str] = []
@@ -973,6 +1183,7 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_test_naming(root))
     errors.extend(scan_fuzz_coverage(root))
     errors.extend(scan_workflow_pinning(root))
+    errors.extend(scan_standalone_manifest_coverage(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
     return errors

@@ -1,0 +1,9 @@
+# Pinned Python dependencies for .github/workflows/external-oracle.yml.
+# Kept up to date via Dependabot (.github/dependabot.yml).
+h5netcdf==1.9.0
+h5py==3.16.0
+maturin==1.17.3
+netCDF4==1.7.6
+numpy==2.6.0
+pytest==9.2.0
+xarray==2026.12.0
