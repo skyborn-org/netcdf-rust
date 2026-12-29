@@ -84,6 +84,41 @@
     button { font: inherit; color: inherit; background: none; border: none; padding: 0; cursor: pointer; }
     code, pre { font-family: var(--font-mono); }
 
+    .skip-link {
+      position: fixed;
+      top: 8px;
+      left: 8px;
+      z-index: 200;
+      padding: 8px 14px;
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      border: 2px solid var(--accent);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-decoration: none;
+      transform: translateY(-200%);
+      transition: transform 120ms ease;
+    }
+
+    .skip-link:focus,
+    .skip-link:focus-visible {
+      transform: translateY(0);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .skip-link {
+        transition: none;
+      }
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--accent-ink);
+      outline-offset: 2px;
+      box-shadow: 0 0 0 2px var(--bg);
+    }
+
     .hud-label {
       font-family: var(--font-mono);
       font-size: 11px;
@@ -404,7 +439,7 @@
       cursor: pointer;
     }
 
-    .origin-select:focus { outline: none; border-color: var(--accent); }
+    .origin-select:focus { border-color: var(--accent); }
 
     .search-box {
       position: relative;
@@ -425,7 +460,6 @@
     }
 
     .search-input:focus {
-      outline: none;
       border-color: var(--accent);
       background: var(--bg-raised);
     }
@@ -1720,6 +1754,7 @@
   </style>
 </head>
 <body class="mode-map">
+  <a class="skip-link" id="skip-to-main" href="#map-shell" data-i18n="skip.main">Skip to main content</a>
 
   <!-- Sticky 48px Liquid-Glass Topbar -->
   <header class="topbar">
@@ -1786,7 +1821,7 @@
 
   <main class="atlas-main">
   <!-- VIEW 1: Interactive God's-Eye Architectural Maze Map -->
-  <div class="map-shell" id="map-shell" role="tabpanel" aria-labelledby="btn-view-map">
+  <div class="map-shell" id="map-shell" role="tabpanel" aria-labelledby="btn-view-map" tabindex="-1">
     <div class="wing-ribbon">
       <div class="wing-tabs" id="wing-tabs"></div>
       <div class="canvas-controls">
@@ -1824,14 +1859,14 @@
   </div>
 
   <!-- VIEW 2: Architectural Matrix Directory -->
-  <div class="matrix-shell" id="matrix-shell" role="tabpanel" aria-labelledby="btn-view-matrix" hidden></div>
+  <div class="matrix-shell" id="matrix-shell" role="tabpanel" aria-labelledby="btn-view-matrix" tabindex="-1" hidden></div>
   </main>
 
   <!-- Backdrop -->
   <div class="drawer-backdrop" id="drawer-backdrop"></div>
 
   <!-- Slide-Over Module Inspector Drawer -->
-  <aside class="drawer" id="inspector-drawer" aria-label="Module detail inspector">
+  <aside class="drawer" id="inspector-drawer" role="dialog" aria-modal="true" aria-labelledby="insp-title" tabindex="-1" inert>
     <div class="drawer-head">
       <div style="min-width:0;">
         <div class="drawer-eyebrow" id="insp-eyebrow"></div>
@@ -1845,11 +1880,11 @@
   </aside>
 
   <!-- Slide-Over Wishlist Tray -->
-  <aside class="drawer" id="wishlist-drawer" aria-label="Issue wishlist tray">
+  <aside class="drawer" id="wishlist-drawer" role="dialog" aria-modal="true" aria-labelledby="wish-title" tabindex="-1" inert>
     <div class="drawer-head">
       <div>
         <div class="drawer-eyebrow" data-i18n="wish.eyebrow">SKYBORN-ORG/NETCDF-RUST · ISSUE BUILDER</div>
-        <h2 class="drawer-title" data-i18n="wish.title">Issue Wishlist Tray</h2>
+        <h2 class="drawer-title" id="wish-title" data-i18n="wish.title">Issue Wishlist Tray</h2>
         <div class="drawer-subtitle" id="wish-sub"></div>
       </div>
       <button type="button" class="drawer-close" id="wish-close" aria-label="Close wishlist" data-i18n-aria="aria.closeWishlist">×</button>
@@ -1941,7 +1976,8 @@
         'aria.closeWishlist': '关闭清单面板',
         'status.filterFound': '匹配 {n} 个模块',
         'status.filterZero': '0 个匹配模块',
-        'status.filterAll': '显示全部 {n} 个模块'
+        'status.filterAll': '显示全部 {n} 个模块',
+        'skip.main': '跳至主要内容'
       },
       en: {
         'brand.tag': 'ATLAS',
@@ -2016,7 +2052,8 @@
         'aria.closeWishlist': 'Close wishlist',
         'status.filterFound': '{n} matching modules',
         'status.filterZero': '0 matching modules',
-        'status.filterAll': 'Showing all {n} modules'
+        'status.filterAll': 'Showing all {n} modules',
+        'skip.main': 'Skip to main content'
       }
     };
 
@@ -3898,10 +3935,69 @@
       }
     }
 
+    var drawerFocus = (function () {
+      var BG_SELECTORS = ['#skip-to-main', 'header.topbar', 'section.control-bar', 'main.atlas-main'];
+      var activeDrawer = null;
+      var returnFocusEl = null;
+
+      function setBgInert(flag) {
+        for (var i = 0; i < BG_SELECTORS.length; i++) {
+          var el = document.querySelector(BG_SELECTORS[i]);
+          if (el) el.inert = flag;
+        }
+      }
+
+      function focusTarget(drawer, selector) {
+        var target = (selector && drawer.querySelector(selector)) || drawer;
+        if (target && typeof target.focus === 'function') target.focus();
+      }
+
+      function activate(drawer, selector) {
+        if (!drawer) return;
+        var insp = document.getElementById('inspector-drawer');
+        var wish = document.getElementById('wishlist-drawer');
+        var other = drawer === insp ? wish : insp;
+        if (!activeDrawer) {
+          returnFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        }
+        activeDrawer = drawer;
+        drawer.inert = false;
+        if (other) other.inert = true;
+        setBgInert(true);
+        focusTarget(drawer, selector);
+      }
+
+      function ensureInside(drawer, selector) {
+        if (drawer && activeDrawer === drawer && !drawer.contains(document.activeElement)) {
+          focusTarget(drawer, selector);
+        }
+      }
+
+      function deactivate() {
+        var insp = document.getElementById('inspector-drawer');
+        var wish = document.getElementById('wishlist-drawer');
+        var prev = activeDrawer ? returnFocusEl : null;
+        activeDrawer = null;
+        returnFocusEl = null;
+        if (insp) insp.inert = true;
+        if (wish) wish.inert = true;
+        setBgInert(false);
+        if (prev && document.contains(prev) && typeof prev.focus === 'function') prev.focus();
+      }
+
+      return {
+        activate: activate,
+        ensureInside: ensureInside,
+        deactivate: deactivate,
+        isOpen: function () { return activeDrawer !== null; }
+      };
+    })();
+
     function openInspector(m) {
       var drawer = document.getElementById('inspector-drawer');
       var wishDrawer = document.getElementById('wishlist-drawer');
       var backdrop = document.getElementById('drawer-backdrop');
+      var prevActiveId = (drawer && drawer.contains(document.activeElement) && document.activeElement) ? document.activeElement.id : '';
       if (wishDrawer) wishDrawer.classList.remove('is-open');
 
       var z = zoneMap[m.zone];
@@ -4015,6 +4111,7 @@
 
       if (drawer) drawer.classList.add('is-open');
       if (backdrop) backdrop.classList.add('is-open');
+      drawerFocus.activate(drawer, prevActiveId === 'insp-wish-toggle' ? '#insp-wish-toggle' : '#insp-close');
     }
 
     function closeDrawers() {
@@ -4026,6 +4123,7 @@
       if (bd) bd.classList.remove('is-open');
       state.selectedId = null;
       updateFocusHighlight();
+      drawerFocus.deactivate();
     }
 
     function toggleWishlist(id) {
@@ -4091,6 +4189,7 @@
       if (n === 0) {
         body.innerHTML = '<p class="insp-text" style="color:var(--muted);">' + escapeHtml(t('wish.empty')) + '</p>';
         foot.innerHTML = '';
+        drawerFocus.ensureInside(document.getElementById('wishlist-drawer'), '#wish-close');
         return;
       }
 
@@ -4145,6 +4244,8 @@
         renderWishlistDrawer();
         showToast(t('toast.cleared'));
       });
+
+      drawerFocus.ensureInside(document.getElementById('wishlist-drawer'), '#wish-close');
     }
 
     function openWishlistDrawer() {
@@ -4155,6 +4256,7 @@
       renderWishlistDrawer();
       if (wish) wish.classList.add('is-open');
       if (bd) bd.classList.add('is-open');
+      drawerFocus.activate(wish, '#wish-close');
     }
 
     var mapFitted = false;
@@ -4186,6 +4288,9 @@
       var matrixShell = document.getElementById('matrix-shell');
       if (mapShell) mapShell.hidden = !isMap;
       if (matrixShell) matrixShell.hidden = isMap;
+
+      var skipLink = document.getElementById('skip-to-main');
+      if (skipLink) skipLink.setAttribute('href', isMap ? '#map-shell' : '#matrix-shell');
 
       if (state.view === 'matrix') {
         renderMatrixView();
@@ -4390,11 +4495,26 @@
         if (state.view === 'map') updateMinimapViewport();
       });
 
+      var skipLink = document.getElementById('skip-to-main');
+      if (skipLink) {
+        skipLink.addEventListener('click', function (e) {
+          var targetId = state.view === 'matrix' ? 'matrix-shell' : 'map-shell';
+          var target = document.getElementById(targetId);
+          if (target) {
+            e.preventDefault();
+            skipLink.setAttribute('href', '#' + targetId);
+            target.focus();
+          }
+        });
+      }
+
       window.addEventListener('keydown', function (e) {
         if (e.key === 'Escape') {
+          if (drawerFocus.isOpen()) e.preventDefault();
           closeDrawers();
           return;
         }
+        if (drawerFocus.isOpen()) return;
         if (document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'SELECT')) {
           return;
         }

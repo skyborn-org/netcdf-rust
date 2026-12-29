@@ -255,3 +255,32 @@ def test_hygiene_and_rust_quality_commands_match_ci() -> None:
     assert any("cd rust/netcdf-wasm && cargo fmt --all -- --check" in cmd for cmd in rust_cmds)
     assert any("--target wasm32-unknown-unknown" in cmd for cmd in rust_cmds)
     assert any("--manifest-path fuzz/Cargo.toml --bins" in cmd for cmd in rust_cmds)
+
+
+def test_command_spec_format_display_uses_posix_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    win_root = pathlib.PureWindowsPath("C:/repo")
+    monkeypatch.setattr(fast_verify, "REPO_ROOT", win_root)
+
+    nested_spec = fast_verify.CommandSpec(
+        argv=("cargo", "fmt", "--all", "--", "--check"),
+        cwd=win_root / "rust" / "netcdf-c-abi",
+    )
+    assert nested_spec.format_display() == "(cd rust/netcdf-c-abi && cargo fmt --all -- --check)"
+
+    external_spec = fast_verify.CommandSpec(
+        argv=("cargo", "check"),
+        cwd=pathlib.PureWindowsPath("D:/external/crate"),
+    )
+    assert external_spec.format_display() == "(cd D:/external/crate && cargo check)"
+
+    spaced_spec = fast_verify.CommandSpec(
+        argv=("cargo", "test"),
+        cwd=win_root / "my crate" / "sub dir",
+    )
+    assert spaced_spec.format_display() == "(cd 'my crate/sub dir' && cargo test)"
+
+    root_spec = fast_verify.CommandSpec(
+        argv=("cargo", "test"),
+        cwd=win_root,
+    )
+    assert root_spec.format_display() == "cargo test"
