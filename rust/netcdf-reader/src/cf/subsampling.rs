@@ -692,7 +692,10 @@ pub fn reconstruct_bilinear_2d_slice(
 }
 
 /// Reconstruct 2-D `bi_linear_latitude_longitude` using antimeridian/pole-safe spherical `slerp`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public CF bilinear lat/lon reconstruction API"
+)]
 pub fn reconstruct_bilinear_latlon_slice(
     row_indices: &[usize],
     col_indices: &[usize],
@@ -769,7 +772,10 @@ pub fn reconstruct_bilinear_latlon_slice(
 ///
 /// Supports optional `(ca, ce)` midpoint expansion terms (tangent/normal deviations in
 /// unit-sphere coordinates) or 3-point unit-vector quadratic Lagrange interpolation.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public CF quadratic lat/lon reconstruction API"
+)]
 pub fn reconstruct_quadratic_latlon_slice(
     indices: &[usize],
     tie_lat: &[f64],
@@ -882,7 +888,10 @@ pub struct BiQuadraticExpansion<'a> {
 /// Uses unit-vector 2-D tensor-product quadratic Lagrange over the local 3x3 tie-point
 /// stencil when expansion arrays are absent, or applies the supplied CF Appendix J
 /// `(ca1/ce1, ca2/ce2, ca3/ce3)` midpoint deviations over the bilinear spherical base.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public CF biquadratic lat/lon reconstruction API"
+)]
 pub fn reconstruct_biquadratic_latlon_slice(
     row_indices: &[usize],
     col_indices: &[usize],
@@ -1080,7 +1089,10 @@ fn blend_pair(arr: Option<&Array2<f64>>, p0: (usize, usize), p1: (usize, usize),
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal quadratic edge interpolation helper"
+)]
 #[inline]
 fn apply_quad_edge(
     u0: [f64; 3],

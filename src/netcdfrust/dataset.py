@@ -424,6 +424,8 @@ def _open_handle_resolved(
     io_concurrency: int | None = None,
     io_prefetch_bytes: int | None = None,
     policy: dict[str, Any] | None = None,
+    storage_options: Mapping[str, Any] | None = None,
+    config: Any = None,
 ) -> tuple[NcFileHandle, str | None]:
     common_kwargs: dict[str, Any] = {
         "chunk_cache_bytes": eff_cache,
@@ -451,11 +453,21 @@ def _open_handle_resolved(
             from .remote import is_nczarr_uri_or_path, is_remote_url, open_nczarr, open_remote
 
             if is_remote_url(path_str):
-                return open_remote(path_str, **common_kwargs), None
+                return (
+                    open_remote(
+                        path_str,
+                        config=config,
+                        storage_options=storage_options,
+                        **common_kwargs,
+                    ),
+                    None,
+                )
             if is_nczarr_uri_or_path(path_str):
                 return (
                     open_nczarr(
                         path_str,
+                        config=config,
+                        storage_options=storage_options,
                         max_chunk_bytes=eff_max_chunk,
                         max_metadata_cache_bytes=eff_max_meta,
                         max_archive_bytes=max_archive_bytes,
@@ -480,10 +492,27 @@ def _open_handle_resolved(
         return handle, path_str
     if isinstance(filename_or_obj, (bytes, bytearray, memoryview)):
         return NcFileHandle.from_bytes(filename_or_obj, **common_kwargs), None
-    from .remote import is_range_reader_obj, open_remote
+    from .remote import (
+        _try_wrap_seekable_stream,
+        is_fsspec_open_file,
+        is_range_reader_obj,
+        open_remote,
+    )
 
-    if is_range_reader_obj(filename_or_obj):
-        return open_remote(filename_or_obj, **common_kwargs), None
+    if is_range_reader_obj(filename_or_obj) or is_fsspec_open_file(filename_or_obj):
+        return (
+            open_remote(
+                filename_or_obj,
+                config=config,
+                storage_options=storage_options,
+                **common_kwargs,
+            ),
+            None,
+        )
+    if not isinstance(filename_or_obj, io.BytesIO) and callable(getattr(filename_or_obj, "read", None)):
+        adapter = _try_wrap_seekable_stream(filename_or_obj)
+        if adapter is not None:
+            return open_remote(adapter, config=config, **common_kwargs), None
     if isinstance(filename_or_obj, io.BytesIO) or callable(getattr(filename_or_obj, "read", None)):
         pos: int | None = None
         seekable_fn = getattr(filename_or_obj, "seekable", None)
@@ -544,6 +573,8 @@ def open_handle(
     io_concurrency: int | None = None,
     io_prefetch_bytes: int | float | str | None = None,
     policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+    storage_options: Mapping[str, Any] | None = None,
+    config: Any = None,
 ) -> tuple[NcFileHandle, str | None]:
     """Open a file path, bytes-like object, or BytesIO into a lock-free ``NcFileHandle``.
 
@@ -609,6 +640,8 @@ def open_handle(
         io_concurrency=eff_io_conc,
         io_prefetch_bytes=eff_io_prefetch,
         policy=eff_policy,
+        storage_options=storage_options,
+        config=config,
     )
 
 
@@ -1097,6 +1130,8 @@ class NetcdfDataset:
         io_concurrency: int | None = None,
         io_prefetch_bytes: int | float | str | None = None,
         policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+        storage_options: Mapping[str, Any] | None = None,
+        config: Any = None,
     ) -> None:
         if compound_mode not in {"dict", "structured"}:
             raise ValueError(
@@ -1131,6 +1166,8 @@ class NetcdfDataset:
             io_concurrency=io_concurrency,
             io_prefetch_bytes=io_prefetch_bytes,
             policy=policy,
+            storage_options=storage_options,
+            config=config,
         )
         self._init_from_handle(
             handle,

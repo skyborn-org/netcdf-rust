@@ -11,23 +11,34 @@ use std::path::Path;
 
 pub use netcdf_core::{NcFormat, NcGroup, NcType, NcVariable};
 pub use netcdf_reader::NcFile;
+#[cfg(feature = "compiler")]
 pub use netcdf_writer::NcWriteFormat;
 
+#[cfg(feature = "parser")]
 pub mod ast;
+#[cfg(feature = "compiler")]
 mod compiler;
 mod dump;
 mod format_value;
+#[cfg(feature = "json")]
 mod json;
+#[cfg(feature = "parser")]
 mod lexer;
+#[cfg(feature = "ncml")]
 mod ncml;
+#[cfg(feature = "parser")]
 mod parser;
 
+#[cfg(feature = "parser")]
 pub use ast::{
     CdlAttrDef, CdlAttrValue, CdlCompoundField, CdlDataStmt, CdlDataValue, CdlDimDef,
     CdlEnumMember, CdlFile, CdlGroup, CdlScalar, CdlTypeDef, CdlTypeRef, CdlVarDef, Span,
 };
+#[cfg(feature = "compiler")]
 pub use compiler::{compile_cdl, compile_cdl_to_bytes, compile_cdl_to_file, compile_cdl_to_writer};
 pub use dump::{DumpFormat, DumpOptions, IndexStyle};
+pub use format_value::{format_cdl_ident, format_cdl_string, format_f64_cdl};
+#[cfg(feature = "parser")]
 pub use parser::parse_cdl;
 
 /// Errors produced while dumping or compiling CDL, NcML, or JSON.
@@ -42,6 +53,7 @@ pub enum CdlError {
     #[error("NetCDF reader error: {0}")]
     Reader(#[from] netcdf_reader::Error),
 
+    #[cfg(feature = "compiler")]
     #[error("NetCDF writer error: {0}")]
     Writer(#[from] netcdf_writer::Error),
 
@@ -77,6 +89,7 @@ pub fn format_kind_name(format: NcFormat) -> &'static str {
 }
 
 /// Parse an `ncgen -k` format selector string.
+#[cfg(feature = "compiler")]
 pub fn parse_format_kind(raw: &str) -> Result<NcWriteFormat> {
     let normalized = raw.trim().to_ascii_lowercase().replace(['_', '-'], " ");
     match normalized.as_str() {
@@ -108,8 +121,18 @@ fn dump_nc_file_dyn(file: &NcFile, options: &DumpOptions, out: &mut dyn Write) -
             Ok(())
         }
         DumpFormat::Cdl => dump::dump_cdl_stream(file, options, out),
+        #[cfg(feature = "ncml")]
         DumpFormat::Ncml => ncml::dump_ncml_stream(file, options, out),
+        #[cfg(not(feature = "ncml"))]
+        DumpFormat::Ncml => Err(CdlError::InvalidOption(
+            "NcML output requires the `ncml` feature".to_string(),
+        )),
+        #[cfg(feature = "json")]
         DumpFormat::Json => json::dump_json_stream(file, options, out),
+        #[cfg(not(feature = "json"))]
+        DumpFormat::Json => Err(CdlError::InvalidOption(
+            "JSON output requires the `json` feature".to_string(),
+        )),
     }
 }
 

@@ -353,7 +353,10 @@ impl ShardingConfig {
     }
 
     /// Decode one inner chunk from an already-fetched, outer-codec-decoded shard buffer.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal shard buffer inner-chunk decoder"
+    )]
     pub(crate) fn decode_inner_chunk_from_shard_bytes(
         &self,
         shard_bytes: &[u8],
@@ -379,7 +382,10 @@ impl ShardingConfig {
     }
 
     /// Fetch a single inner chunk using a pre-decoded shard index (1 byte-range fetch).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public shard inner-chunk fetch API"
+    )]
     pub fn fetch_inner_chunk_with_index(
         &self,
         store: &dyn ZarrStore,
@@ -406,7 +412,10 @@ impl ShardingConfig {
     /// Fetch only the shard index and the single requested inner chunk byte range.
     ///
     /// Returns `Ok(None)` if either the shard object or the requested inner chunk is empty.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public shard inner-chunk fetch API"
+    )]
     pub fn fetch_inner_chunk(
         &self,
         store: &dyn ZarrStore,

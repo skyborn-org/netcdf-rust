@@ -99,7 +99,7 @@ def test_crate_dependency_closure_routes_downstream_crates_and_python() -> None:
     assert cdl_plan.rust_crates == ("netcdf-cdl",)
     assert cdl_plan.rust_test_args == "-p netcdf-cdl"
     assert not cdl_plan.standalone_c_abi
-    assert not cdl_plan.standalone_wasm
+    assert cdl_plan.standalone_wasm
     assert cdl_plan.python_test
     assert cdl_plan.oracle_parity
     assert cdl_plan.regression_gate

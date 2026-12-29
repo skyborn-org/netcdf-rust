@@ -5740,7 +5740,10 @@ fn scatter_slice_values_recursive<T: Clone>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive slice write scatter helper"
+)]
 fn scatter_slice_bytes_recursive(
     data: &mut [u8],
     elem_size: usize,

@@ -81,6 +81,7 @@ DIRECT_CRATE_DEPS: dict[str, tuple[str, ...]] = {
     STANDALONE_C_ABI_CRATE: ("netcdf-core", "netcdf-reader", "netcdf-writer"),
     STANDALONE_WASM_CRATE: (
         "hdf5-reader",
+        "netcdf-cdl",
         "netcdf-core",
         "netcdf-reader",
         "netcdf-writer",

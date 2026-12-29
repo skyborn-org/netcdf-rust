@@ -318,7 +318,14 @@ def num2date(
     """Convert numeric CF time offsets to ``cftime.datetime`` or ``datetime.datetime``."""
     norm_cal = _CALENDAR_ALIASES.get(calendar.strip().lower(), calendar.strip().lower())
     cftime_mod = _load_cftime_optional()
-    use_cftime = bool(only_use_cftime_datetimes and not only_use_python_datetimes and cftime_mod is not None)
+    wants_cftime = bool(only_use_cftime_datetimes and not only_use_python_datetimes)
+    if wants_cftime and cftime_mod is None:
+        raise ImportError(
+            "cftime is required when only_use_cftime_datetimes=True and "
+            "only_use_python_datetimes=False; install cftime or set "
+            "only_use_cftime_datetimes=False to return Python datetime.datetime objects"
+        )
+    use_cftime = bool(wants_cftime and cftime_mod is not None)
     if norm_cal not in {"standard", "proleptic_gregorian"}:
         if only_use_python_datetimes or (cftime_mod is not None and not use_cftime):
             raise ValueError(f"calendar {calendar!r} cannot be represented with Python datetime")
@@ -630,6 +637,17 @@ def _normalize_write_dtype(datatype: Any) -> tuple[str | dict[str, Any], np.dtyp
         tag = _WRITE_DTYPE_ALIASES[short]
         return tag, np.dtype(tag)
     raise TypeError(f"Unsupported NetCDF variable dtype: {datatype!r}")
+
+
+_NC4_CLASSIC_VAR_DTYPES: frozenset[str] = frozenset({"i1", "S1", "i2", "i4", "f4", "f8"})
+_NC4_CLASSIC_ATTR_DTYPES: frozenset[str] = frozenset({"str", "chars", "i1", "i2", "i4", "f4", "f8"})
+
+
+def _validate_nc4_classic_attr(root: Dataset, name: str, dt_tag: str | None) -> None:
+    if root._format == "NETCDF4_CLASSIC" and dt_tag not in _NC4_CLASSIC_ATTR_DTYPES:
+        raise ValueError(
+            f"attribute {name!r} with type {dt_tag!r} is incompatible with format='NETCDF4_CLASSIC'"
+        )
 
 
 def _attr_value_and_tag(value: Any) -> tuple[str | None, Any]:
@@ -1315,6 +1333,7 @@ class Variable(_AttrObject):
     def _on_set_attr(self, name: str, value: Any) -> None:
         root = self._require_writable_root()
         dt_tag, norm_val = _attr_value_and_tag(value)
+        _validate_nc4_classic_attr(root, name, dt_tag)
         if root._editor is not None:
             root._editor.set_attribute(self._full_path(), name, norm_val, dtype_tag=dt_tag)
         self._attr_store()[name] = value
@@ -2350,6 +2369,7 @@ class Group(_AttrObject):
     def _on_set_attr(self, name: str, value: Any) -> None:
         root = self._require_writable_root()
         dt_tag, norm_val = _attr_value_and_tag(value)
+        _validate_nc4_classic_attr(root, name, dt_tag)
         if root._editor is not None:
             root._editor.set_attribute(self.path, name, norm_val, dtype_tag=dt_tag)
         self._attrs[name] = value
@@ -2409,6 +2429,9 @@ class Group(_AttrObject):
         if dimname in self.dimensions:
             raise RuntimeError(f"NetCDF: String match to name in use: {dimname!r}")
         is_unlim = size is None or size == 0
+        if root._format == "NETCDF4_CLASSIC" and is_unlim:
+            if any(d.isunlimited() for d in self.dimensions.values()):
+                raise ValueError("classic NetCDF supports at most one unlimited dimension")
         eff_size = 0 if (size is None or size == 0) else int(size)
         if root._editor is not None:
             root._editor.add_dimension(
@@ -2426,6 +2449,8 @@ class Group(_AttrObject):
         parts = [p for p in groupname.strip("/").split("/") if p]
         if not parts:
             return self
+        if root._format == "NETCDF4_CLASSIC":
+            raise ValueError("groups are not supported in NETCDF4_CLASSIC format")
         cur: Group = root if groupname.startswith("/") else self
         for part in parts:
             if part not in cur.groups:
@@ -2442,6 +2467,8 @@ class Group(_AttrObject):
         return cur
 
     def createCompoundType(self, datatype: Any, datatype_name: str) -> CompoundType:
+        if self._root()._format == "NETCDF4_CLASSIC":
+            raise ValueError("user-defined types are not supported in NETCDF4_CLASSIC format")
         ct = CompoundType(self, datatype, datatype_name)
         self.cmptypes[datatype_name] = ct
         return ct
@@ -2452,11 +2479,15 @@ class Group(_AttrObject):
         datatype_name: str,
         enum_dict: Mapping[str, int],
     ) -> EnumType:
+        if self._root()._format == "NETCDF4_CLASSIC":
+            raise ValueError("user-defined types are not supported in NETCDF4_CLASSIC format")
         et = EnumType(self, datatype, datatype_name, enum_dict)
         self.enumtypes[datatype_name] = et
         return et
 
     def createVLType(self, datatype: Any, datatype_name: str) -> VLType:
+        if self._root()._format == "NETCDF4_CLASSIC":
+            raise ValueError("user-defined types are not supported in NETCDF4_CLASSIC format")
         vt = VLType(self, datatype, datatype_name)
         self.vltypes[datatype_name] = vt
         return vt
@@ -2484,7 +2515,15 @@ class Group(_AttrObject):
     ) -> Variable:
         from .write import _normalize_deflate_profile_value
 
-        _ = kwargs
+        _allowed_kwargs = {"blosc_shuffle", "blocksize"}
+        unknown_kwargs = sorted(k for k in kwargs if k not in _allowed_kwargs)
+        if unknown_kwargs:
+            unexpected = ", ".join(repr(k) for k in unknown_kwargs)
+            raise TypeError(
+                f"Group.createVariable() got unexpected keyword argument(s): {unexpected}. "
+                "Remove unsupported keyword arguments; extra kwargs only accept "
+                "'blosc_shuffle' and 'blocksize'."
+            )
         if endian not in {"native", "little", "big"}:
             raise ValueError(f"unsupported endian value {endian!r}")
         comp_norm = compression.strip().lower() if compression is not None else None
@@ -2519,9 +2558,15 @@ class Group(_AttrObject):
         if varname in self.variables:
             raise RuntimeError(f"NetCDF: String match to name in use: {varname!r}")
         dim_tuple = (dimensions,) if isinstance(dimensions, str) else tuple(dimensions)
-        for dn in dim_tuple:
-            _ = self._lookup_dimension(dn)
+        dim_objs_checked = [self._lookup_dimension(dn) for dn in dim_tuple]
         dtype_spec, np_dtype = _normalize_write_dtype(datatype)
+        if root._format == "NETCDF4_CLASSIC":
+            if not isinstance(dtype_spec, str) or dtype_spec not in _NC4_CLASSIC_VAR_DTYPES:
+                raise ValueError(
+                    f"datatype {datatype!r} is incompatible with format='NETCDF4_CLASSIC'"
+                )
+            if any(d.isunlimited() for d in dim_objs_checked[1:]):
+                raise ValueError(f"record dimension must be first for variable {varname!r}")
         dtype_tag = dtype_spec if isinstance(dtype_spec, str) else "object"
 
         eff_deflate: int | None = None
@@ -3145,6 +3190,22 @@ class Dataset(Group):
                 self._stage_existing_variables(handle)
                 object.__setattr__(self, "_handle", None)
                 del handle
+        elif (
+            not diskless
+            and path_str
+            and fmt_norm in {"NETCDF4", "NETCDF4_CLASSIC"}
+            and mode in {"w", "x", "a"}
+        ):
+            if mkdir_parents:
+                parent = os.path.dirname(os.path.abspath(path_str))
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+            eff_clobber = bool(clobber) if mode == "w" else False
+            object.__setattr__(
+                self,
+                "_editor",
+                Nc4Editor.create(path_str, format=fmt_norm, clobber=eff_clobber),
+            )
 
     def _stage_existing_variables(self, handle: NcFileHandle) -> None:
         def _load(grp: Group) -> None:
@@ -3213,6 +3274,9 @@ class Dataset(Group):
 
             _prepend_history_attr(self._attrs, self._append_history_entry)
             object.__setattr__(self, "_history_applied", True)
+            if self._editor is not None:
+                dt_tag, norm_val = _attr_value_and_tag(self._attrs["history"])
+                self._editor.set_attribute("/", "history", norm_val, dtype_tag=dt_tag)
 
     def _build_write_spec(self) -> dict[str, Any]:
         self._apply_pending_history()
@@ -3246,6 +3310,7 @@ class Dataset(Group):
         if self._mode == "r":
             return
         if self._editor is not None:
+            self._apply_pending_history()
             self._editor.close()
             object.__setattr__(self, "_editor", Nc4Editor.open(self._filename))
             object.__setattr__(self, "_dirty", False)
@@ -3259,6 +3324,7 @@ class Dataset(Group):
         mem_out: bytes | None = None
         if self._mode != "r":
             if self._editor is not None:
+                self._apply_pending_history()
                 self._editor.close()
                 object.__setattr__(self, "_editor", None)
             elif self._dirty or self._mode in {"w", "x"}:
@@ -3434,61 +3500,65 @@ class MFDataset(_AttrObject):
             session=(active_sess.raw if active_sess is not None else None),
             **open_kwargs,
         )
-        metas = store.metadata()
-        if not metas:
-            raise OSError("no metadata returned for MFDataset inputs")
-        excluded = set(exclude)
-        eff_aggdim = aggdim
-        if eff_aggdim is None:
-            first_dims = metas[0][2]
-            unlim = [dname for dname, _sz, is_unlim in first_dims if is_unlim]
-            if unlim:
-                eff_aggdim = unlim[0]
-            elif first_dims:
-                eff_aggdim = first_dims[0][0]
+        try:
+            metas = store.metadata()
+            if not metas:
+                raise OSError("no metadata returned for MFDataset inputs")
+            excluded = set(exclude)
+            eff_aggdim = aggdim
+            if eff_aggdim is None:
+                first_dims = metas[0][2]
+                unlim = [dname for dname, _sz, is_unlim in first_dims if is_unlim]
+                if unlim:
+                    eff_aggdim = unlim[0]
+                elif first_dims:
+                    eff_aggdim = first_dims[0][0]
+                else:
+                    eff_aggdim = None
+            if eff_aggdim is not None:
+                lengths: list[int] = []
+                for fidx, m in enumerate(metas):
+                    found = next((int(sz) for dname, sz, _u in m[2] if dname == eff_aggdim), None)
+                    if found is None:
+                        safe_path = paths[fidx].split("?", 1)[0].split("#", 1)[0]
+                        raise ValueError(
+                            f"aggregation dimension {eff_aggdim!r} not found in file {safe_path!r}"
+                        )
+                    lengths.append(found)
+                file_lengths = tuple(lengths)
+                total_len = sum(file_lengths)
             else:
-                eff_aggdim = None
-        if eff_aggdim is not None:
-            lengths: list[int] = []
-            for fidx, m in enumerate(metas):
-                found = next((int(sz) for dname, sz, _u in m[2] if dname == eff_aggdim), None)
-                if found is None:
-                    safe_path = paths[fidx].split("?", 1)[0].split("#", 1)[0]
-                    raise ValueError(
-                        f"aggregation dimension {eff_aggdim!r} not found in file {safe_path!r}"
-                    )
-                lengths.append(found)
-            file_lengths = tuple(lengths)
-            total_len = sum(file_lengths)
-        else:
-            file_lengths = ()
-            total_len = 0
-        object.__setattr__(self, "_store", store)
-        object.__setattr__(self, "_attrs", dict(metas[0][4]))
-        object.__setattr__(self, "_format", data_model_from_format(metas[0][1]))
-        object.__setattr__(self, "_auto_mask", True)
-        object.__setattr__(self, "_auto_scale", True)
-        object.__setattr__(self, "_always_mask", False)
-        dims: dict[str, Dimension] = {}
-        for dname, dsize, is_unlim in metas[0][2]:
-            sz = total_len if dname == eff_aggdim else int(dsize)
-            dims[dname] = Dimension(dname, sz, is_unlimited=bool(is_unlim), owner=self)
-        object.__setattr__(self, "dimensions", dims)
-        variables: dict[str, _MFVariable] = {}
-        for vname, vdims, vshape, vdtype, vattrs, *_extra in metas[0][3]:
-            if vname in excluded:
-                continue
-            vdims_t = tuple(vdims)
-            if eff_aggdim in vdims_t:
-                caxis: int | None = vdims_t.index(eff_aggdim)
-                vshape_t = tuple(total_len if i == caxis else int(s) for i, s in enumerate(vshape))
-            else:
-                caxis = None
-                vshape_t = tuple(int(s) for s in vshape)
-            variables[vname] = _MFVariable(
-                self, vname, vdims_t, vshape_t, vdtype, dict(vattrs), caxis, file_lengths
-            )
-        object.__setattr__(self, "variables", variables)
+                file_lengths = ()
+                total_len = 0
+            object.__setattr__(self, "_store", store)
+            object.__setattr__(self, "_attrs", dict(metas[0][4]))
+            object.__setattr__(self, "_format", data_model_from_format(metas[0][1]))
+            object.__setattr__(self, "_auto_mask", True)
+            object.__setattr__(self, "_auto_scale", True)
+            object.__setattr__(self, "_always_mask", False)
+            dims: dict[str, Dimension] = {}
+            for dname, dsize, is_unlim in metas[0][2]:
+                sz = total_len if dname == eff_aggdim else int(dsize)
+                dims[dname] = Dimension(dname, sz, is_unlimited=bool(is_unlim), owner=self)
+            object.__setattr__(self, "dimensions", dims)
+            variables: dict[str, _MFVariable] = {}
+            for vname, vdims, vshape, vdtype, vattrs, *_extra in metas[0][3]:
+                if vname in excluded:
+                    continue
+                vdims_t = tuple(vdims)
+                if eff_aggdim in vdims_t:
+                    caxis: int | None = vdims_t.index(eff_aggdim)
+                    vshape_t = tuple(total_len if i == caxis else int(s) for i, s in enumerate(vshape))
+                else:
+                    caxis = None
+                    vshape_t = tuple(int(s) for s in vshape)
+                variables[vname] = _MFVariable(
+                    self, vname, vdims_t, vshape_t, vdtype, dict(vattrs), caxis, file_lengths
+                )
+            object.__setattr__(self, "variables", variables)
+        except BaseException:
+            store.close()
+            raise
 
     def _attr_store(self) -> dict[str, Any]:
         return object.__getattribute__(self, "_attrs")
@@ -3507,7 +3577,10 @@ class MFDataset(_AttrObject):
         return self._store is not None
 
     def close(self) -> None:
+        store = object.__getattribute__(self, "_store")
         object.__setattr__(self, "_store", None)
+        if store is not None:
+            store.close()
 
     def set_auto_maskandscale(self, value: bool) -> None:
         flag = bool(value)
