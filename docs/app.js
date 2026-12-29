@@ -294,7 +294,8 @@
       'aria.codeTabs': 'Code examples',
       'aria.benchMode': 'Benchmark view mode',
       'aria.benchTable': 'Benchmark comparison table',
-      'aria.installExtras': 'Optional installation commands'
+      'aria.installExtras': 'Optional installation commands',
+      'skip.main': 'Skip to main content'
     },
     zh: {
       'nav.hero': 'NETCDF-RUST',
@@ -403,7 +404,8 @@
       'aria.codeTabs': '代码示例',
       'aria.benchMode': '基准视图模式',
       'aria.benchTable': '性能基准对比表',
-      'aria.installExtras': '可选扩展安装命令'
+      'aria.installExtras': '可选扩展安装命令',
+      'skip.main': '跳至主要内容'
     }
   };
 
