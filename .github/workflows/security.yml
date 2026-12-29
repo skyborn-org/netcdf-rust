@@ -7,6 +7,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust/**/Cargo.toml"
+      - "fuzz/Cargo.toml"
       - "deny.toml"
       - ".github/workflows/security.yml"
   pull_request:
@@ -15,6 +16,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust/**/Cargo.toml"
+      - "fuzz/Cargo.toml"
       - "deny.toml"
       - ".github/workflows/security.yml"
   schedule:
@@ -59,3 +61,19 @@ jobs:
           cargo generate-lockfile --manifest-path rust/netcdf-c-abi/Cargo.toml
           cargo audit --file rust/netcdf-c-abi/Cargo.lock
           cargo deny --manifest-path rust/netcdf-c-abi/Cargo.toml --config deny.toml check advisories licenses bans sources
+
+      - name: Audit and deny-check standalone netcdf-wasm crate
+        run: |
+          set -euo pipefail
+          trap 'rm -f rust/netcdf-wasm/Cargo.lock' EXIT
+          cargo generate-lockfile --manifest-path rust/netcdf-wasm/Cargo.toml
+          cargo audit --file rust/netcdf-wasm/Cargo.lock
+          cargo deny --manifest-path rust/netcdf-wasm/Cargo.toml --config deny.toml check advisories licenses bans sources
+
+      - name: Audit and deny-check standalone fuzz crate
+        run: |
+          set -euo pipefail
+          trap 'rm -f fuzz/Cargo.lock' EXIT
+          cargo generate-lockfile --manifest-path fuzz/Cargo.toml
+          cargo audit --file fuzz/Cargo.lock
+          cargo deny --manifest-path fuzz/Cargo.toml --config deny.toml check advisories licenses bans sources
