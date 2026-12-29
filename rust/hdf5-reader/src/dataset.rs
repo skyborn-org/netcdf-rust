@@ -3629,7 +3629,7 @@ impl Dataset {
         chunk_dims: &[u32],
         chunk_bounds: Option<(&[u64], &[u64])>,
     ) -> Result<Vec<chunk_index::ChunkEntry>> {
-        let leaves = crate::btree_v1::collect_btree_v1_leaves_storage(
+        let leaves = crate::btree_v1::collect_btree_v1_leaves_storage_with_k(
             self.context.storage.as_ref(),
             btree_address,
             self.offset_size(),
@@ -3637,6 +3637,7 @@ impl Dataset {
             Some(ndim as u32),
             chunk_dims,
             chunk_bounds,
+            Some(self.context.superblock.indexed_storage_k),
         )?;
         btree_v1_chunk_entries(&leaves, ndim)
     }
@@ -3668,6 +3669,7 @@ impl Dataset {
                     ndim as u32,
                     chunk_dims,
                     set,
+                    Some(self.context.superblock.indexed_storage_k),
                 )?,
                 ndim,
             ),
