@@ -1163,29 +1163,46 @@ pub fn profile_netcdf_read(
             hdf5_reader::ManifestLayout::Chunked => {
                 // First pass reads every chunk through the cache; a thrashing
                 // small cache triggers evictions when re-visited.
-                for chunk in &manifest.chunks {
-                    let key = hdf5_reader::cache::ChunkKey {
-                        dataset_addr: ds.address(),
-                        chunk_offsets: chunk.chunk_coords.iter().copied().collect(),
-                    };
-                    if cache.get(&key).is_some() {
-                        continue;
-                    }
-                    let Some(raw_chunk) = ds.read_raw_chunk(&chunk.chunk_coords)? else {
-                        continue;
-                    };
-                    let decoded = decode_and_time_filters(
-                        &registry,
-                        &manifest.filters,
-                        raw_chunk.filter_mask,
-                        raw_chunk.data,
-                        manifest.element_size,
-                        vp,
-                        &chunk.chunk_coords,
-                        &telemetry,
-                    )?;
-                    let _ = cache.insert(key, decoded);
-                }
+                crate::common::for_each_manifest_chunk_batch(
+                    &manifest.chunks,
+                    None,
+                    h5.max_read_bytes(),
+                    |batch| {
+                        let mut miss_keys = Vec::with_capacity(batch.len());
+                        let mut miss_chunks = Vec::with_capacity(batch.len());
+                        for chunk in batch {
+                            let key = hdf5_reader::cache::ChunkKey {
+                                dataset_addr: ds.address(),
+                                chunk_offsets: chunk.chunk_coords.iter().copied().collect(),
+                            };
+                            if cache.get(&key).is_some() {
+                                continue;
+                            }
+                            miss_keys.push(key);
+                            miss_chunks.push(chunk.clone());
+                        }
+                        if miss_chunks.is_empty() {
+                            return Ok(());
+                        }
+                        let raw_chunks = ds.read_raw_chunks_from_manifest(&miss_chunks)?;
+                        for ((key, chunk), raw_chunk) in
+                            miss_keys.into_iter().zip(&miss_chunks).zip(raw_chunks)
+                        {
+                            let decoded = decode_and_time_filters(
+                                &registry,
+                                &manifest.filters,
+                                raw_chunk.filter_mask,
+                                raw_chunk.data,
+                                manifest.element_size,
+                                vp,
+                                &chunk.chunk_coords,
+                                &telemetry,
+                            )?;
+                            let _ = cache.insert(key, decoded);
+                        }
+                        Ok(())
+                    },
+                )?;
             }
             _ => {
                 let _ = ds.read_raw_bytes()?;
@@ -1266,6 +1283,11 @@ pub fn profile_chunk_access_sequence(
     let registry = FilterRegistry::new();
     let before = cache.stats();
 
+    let manifest_by_coords: HashMap<&[u64], &hdf5_reader::ManifestChunk> = manifest
+        .chunks
+        .iter()
+        .map(|c| (c.chunk_coords.as_slice(), c))
+        .collect();
     let chunk_elems = crate::common::checked_product_u64(&manifest.chunk_shape).unwrap_or(0);
     let chunk_logical =
         chunk_elems.saturating_mul(u64::try_from(manifest.element_size).unwrap_or(1));
@@ -1280,7 +1302,14 @@ pub fn profile_chunk_access_sequence(
         if cache.get(&key).is_some() {
             continue;
         }
-        let Some(raw_chunk) = ds.read_raw_chunk(coords)? else {
+        let Some(&chunk) = manifest_by_coords.get(coords.as_slice()) else {
+            continue;
+        };
+        let Some(raw_chunk) = ds
+            .read_raw_chunks_from_manifest(std::slice::from_ref(chunk))?
+            .into_iter()
+            .next()
+        else {
             continue;
         };
         let decoded = decode_and_time_filters(
