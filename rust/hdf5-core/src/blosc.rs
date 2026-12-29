@@ -615,7 +615,6 @@ pub fn compress(
 }
 
 /// Compress bytes into a Blosc2 container (32-byte extended header).
-#[allow(clippy::too_many_arguments)]
 pub fn compress_blosc2(
     input: &[u8],
     cname: BloscCname,
@@ -637,7 +636,10 @@ pub fn compress_blosc2(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Blosc/Blosc2 compression helper"
+)]
 fn compress_inner(
     input: &[u8],
     cname: BloscCname,

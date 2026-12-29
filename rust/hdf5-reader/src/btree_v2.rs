@@ -269,7 +269,10 @@ pub(crate) fn parse_sohm_record(
 }
 
 /// Parse a single record of the given B-tree type.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal B-tree v2 record parser"
+)]
 fn parse_record(
     cursor: &mut Cursor,
     btree_type: u8,
@@ -777,7 +780,10 @@ fn verify_node_checksum(
 }
 
 /// Parse a leaf node and collect its records.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal B-tree v2 leaf node parser"
+)]
 fn parse_leaf_node(
     cursor: &mut Cursor,
     header: &BTreeV2Header,
@@ -1130,7 +1136,10 @@ pub fn collect_btree_v2_records(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal B-tree v2 record collector"
+)]
 fn collect_btree_v2_records_with_link_hash(
     data: &[u8],
     header: &BTreeV2Header,
@@ -1266,7 +1275,10 @@ pub fn collect_btree_v2_records_storage(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal storage-backed B-tree v2 record collector"
+)]
 fn collect_btree_v2_records_storage_with_link_hash(
     storage: &dyn Storage,
     header: &BTreeV2Header,
@@ -1348,7 +1360,10 @@ pub(crate) fn collect_btree_v2_link_name_hash_records_storage(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal storage-backed B-tree v2 leaf parser"
+)]
 fn parse_leaf_node_storage(
     storage: &dyn Storage,
     address: u64,
@@ -1389,7 +1404,10 @@ fn parse_leaf_node_storage(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal storage-backed B-tree v2 internal node parser"
+)]
 fn parse_internal_node_storage(
     storage: &dyn Storage,
     address: u64,
@@ -1511,7 +1529,10 @@ mod tests {
     use super::*;
 
     /// Build a minimal BTHD with the given parameters.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test helper for building B-tree v2 headers"
+    )]
     fn build_header(
         btree_type: u8,
         node_size: u32,

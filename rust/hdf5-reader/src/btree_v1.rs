@@ -675,7 +675,10 @@ mod tests {
     use super::*;
 
     /// Build a v1 B-tree node (type 0, group) from the given parameters.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test helper for building v1 B-tree group nodes"
+    )]
     fn build_group_node(
         level: u8,
         entries_used: u16,
