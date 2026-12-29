@@ -1456,11 +1456,42 @@ class Dataset:
                     self._attrs_dict.clear()
                     self._attrs_dict.update(refreshed._attrs_dict)
 
+    def _repr_extra(self) -> list[tuple[str, Any]]:
+        extra: list[tuple[str, Any]] = []
+        if self._maxshape != self._shape:
+            extra.append(("maxshape", self._maxshape))
+        if self._chunks is not None:
+            extra.append(("chunks", self._chunks))
+        return extra
+
     def __repr__(self) -> str:
+        from ._repr import render_closed_text, render_variable_text
+
         if self.file._closed:
-            return "<Closed HDF5 dataset>"
-        return (
-            f"<HDF5 dataset {self._leaf_name!r}: shape {self._shape}, type {self._dtype.str!r}>"
+            return render_closed_text("netcdfrust.compat_h5py.Dataset", self._name)
+        return render_variable_text(
+            "netcdfrust.compat_h5py.Dataset",
+            self._name,
+            dims=self._dim_names,
+            shape=self._shape,
+            dtype=str(self._dtype),
+            extra=self._repr_extra(),
+            attrs=self._attrs_dict,
+        )
+
+    def _repr_html_(self) -> str:
+        from ._repr import render_closed_html, render_variable_html
+
+        if self.file._closed:
+            return render_closed_html("netcdfrust.compat_h5py.Dataset", self._name)
+        return render_variable_html(
+            "netcdfrust.compat_h5py.Dataset",
+            self._name,
+            dims=self._dim_names,
+            shape=self._shape,
+            dtype=str(self._dtype),
+            extra=self._repr_extra(),
+            attrs=self._attrs_dict,
         )
 
 
@@ -2281,10 +2312,45 @@ class Group(Mapping[str, Any]):
             else:
                 child._collect_write_spec(dims_out, attrs_out, vars_out, groups_out, links_out)
 
+    def _h5_member_parts(
+        self,
+    ) -> tuple[list[tuple[str, tuple[int, ...], str]], list[tuple[str, int]]]:
+        datasets: list[tuple[str, tuple[int, ...], str]] = []
+        groups: list[tuple[str, int]] = []
+        for cname, child in self._children.items():
+            if isinstance(child, Dataset):
+                datasets.append((cname, child._shape, str(child._dtype)))
+            else:
+                groups.append((cname, len(child._children)))
+        return datasets, groups
+
     def __repr__(self) -> str:
+        from ._repr import render_closed_text, render_h5_group_text
+
         if self.file._closed:
-            return "<Closed HDF5 group>"
-        return f"<HDF5 group {self._name!r} ({len(self._children)} members)>"
+            return render_closed_text("netcdfrust.compat_h5py.Group", self._name)
+        datasets, groups = self._h5_member_parts()
+        return render_h5_group_text(
+            "netcdfrust.compat_h5py.Group",
+            self._name,
+            datasets=datasets,
+            groups=groups,
+            attrs=self._attrs_dict,
+        )
+
+    def _repr_html_(self) -> str:
+        from ._repr import render_closed_html, render_h5_group_html
+
+        if self.file._closed:
+            return render_closed_html("netcdfrust.compat_h5py.Group", self._name)
+        datasets, groups = self._h5_member_parts()
+        return render_h5_group_html(
+            "netcdfrust.compat_h5py.Group",
+            self._name,
+            datasets=datasets,
+            groups=groups,
+            attrs=self._attrs_dict,
+        )
 
 
 class File(Group):
@@ -2631,9 +2697,36 @@ class File(Group):
         self.close()
 
     def __repr__(self) -> str:
+        from ._repr import display_source_name, render_closed_text, render_h5_group_text
+
+        label = display_source_name(self._filename) or self._name
         if self._closed:
-            return "<Closed HDF5 file>"
-        return f"<HDF5 file {os.path.basename(self._filename)!r} (mode {self._mode})>"
+            return render_closed_text("netcdfrust.compat_h5py.File", label)
+        datasets, groups = self._h5_member_parts()
+        return render_h5_group_text(
+            "netcdfrust.compat_h5py.File",
+            label,
+            badges=[f"mode={self._mode}"],
+            datasets=datasets,
+            groups=groups,
+            attrs=self._attrs_dict,
+        )
+
+    def _repr_html_(self) -> str:
+        from ._repr import display_source_name, render_closed_html, render_h5_group_html
+
+        label = display_source_name(self._filename) or self._name
+        if self._closed:
+            return render_closed_html("netcdfrust.compat_h5py.File", label)
+        datasets, groups = self._h5_member_parts()
+        return render_h5_group_html(
+            "netcdfrust.compat_h5py.File",
+            label,
+            badges=[f"mode={self._mode}"],
+            datasets=datasets,
+            groups=groups,
+            attrs=self._attrs_dict,
+        )
 
 
 __all__ = [
