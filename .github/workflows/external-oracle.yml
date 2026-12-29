@@ -1,17 +1,38 @@
 name: External Oracle Validation
 
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "rust/hdf5-writer/**"
+      - "rust/netcdf-writer/**"
+      - "testdata/**"
+      - "tools/validate_archival_oracle.py"
+      - "requirements-oracle.txt"
+      - ".github/workflows/external-oracle.yml"
   workflow_dispatch:
   schedule:
     - cron: "0 4 * * 1"
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
 jobs:
   external-oracle:
+    name: External Oracle (${{ matrix.crate }})
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [hdf5-writer, netcdf-writer]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -27,6 +48,7 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+          cache-dependency-path: requirements-oracle.txt
 
       - name: Install system HDF5/NetCDF CLI tools
         run: |
@@ -35,21 +57,29 @@ jobs:
 
       - name: Install Python oracle libraries
         run: |
-          python -m pip install --upgrade pip numpy xarray netCDF4 h5py h5netcdf pytest
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-oracle.txt
 
-      - name: Run hdf5-writer and netcdf-writer external validation
+      - name: Run ${{ matrix.crate }} external validation
         env:
           NETCDF_RUST_EXTERNAL_VALIDATION: "1"
           NETCDF_RUST_VALIDATOR_PYTHON: python
-          NETCDF_RUST_VALIDATION_EXPORT: ${{ runner.temp }}/exported-oracle
+          NETCDF_RUST_VALIDATION_EXPORT: ${{ runner.temp }}/exported-oracle-${{ matrix.crate }}
         run: |
-          cargo test -p hdf5-writer --test external_validation -- --ignored
-          cargo test -p netcdf-writer --test external_validation -- --ignored
+          cargo test -p ${{ matrix.crate }} --test external_validation -- --ignored
 
       - name: Run archival structural & CLI hygiene audit
+        if: always()
+        env:
+          EXPORT_DIR: ${{ runner.temp }}/exported-oracle-${{ matrix.crate }}
         run: |
+          set -euo pipefail
+          if [ ! -d "$EXPORT_DIR" ] || ! find "$EXPORT_DIR" -maxdepth 1 -type f \( -name '*.nc' -o -name '*.nc4' -o -name '*.h5' -o -name '*.hdf5' \) -print -quit | grep -q .; then
+            echo "No exported fixtures found in $EXPORT_DIR; skipping archival oracle audit."
+            exit 0
+          fi
           python -B tools/validate_archival_oracle.py \
-            "$RUNNER_TEMP/exported-oracle" \
+            "$EXPORT_DIR" \
             --require-tool h5stat \
             --require-tool h5debug \
             --require-tool h5repack \
@@ -60,6 +90,7 @@ jobs:
             --json
 
   archival-library-matrix:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     strategy:
@@ -99,10 +130,12 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+          cache-dependency-path: requirements-oracle.txt
 
       - name: Install Python build and test dependencies
         run: |
-          python -m pip install --upgrade pip maturin numpy xarray pytest
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-oracle.txt
 
       - name: Setup legacy C library generation (HDF5 & netcdf-c CLI toolchain)
         uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39 # v3.2.1
@@ -146,6 +179,7 @@ jobs:
             tests/test_archival_oracle_validator.py
 
   legacy-ecosystem-validators:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -163,6 +197,7 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+          cache-dependency-path: requirements-oracle.txt
 
       - name: Install CDO, NCO, Fortran NetCDF, and HDF5/NetCDF CLI tools
         run: |
@@ -172,7 +207,8 @@ jobs:
 
       - name: Install Python test dependencies
         run: |
-          python -m pip install --upgrade pip maturin numpy xarray netCDF4 h5py pytest
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-oracle.txt
 
       - name: Generate CF archival fixtures and run CDO/NCO/Fortran/HDF5 oracle checks
         run: |

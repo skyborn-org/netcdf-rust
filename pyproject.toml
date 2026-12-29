@@ -92,6 +92,7 @@ exclude = [
     "target/**",
     "rust/target/**",
     ".github/**",
+    "requirements-oracle.txt",
     "ARCHITECTURE.md",
     "CONTRIBUTING.md",
     "SECURITY.md",

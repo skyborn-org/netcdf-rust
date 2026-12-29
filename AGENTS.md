@@ -64,6 +64,14 @@ CI enforces this with two Clippy tiers (see `.github/workflows/ci.yml`) and
   (runs `ruff check --no-cache src tests tools benchmarks`, `mypy` 3.10 and
   3.12 on `src/netcdfrust src/netcdfx` with `--no-incremental --cache-dir /dev/null`,
   `actionlint`, and `tools/check_ci_guardrails.py --cpd --cpd-threshold 0.2 --jscpd`).
+- External writer oracle validation (matches `.github/workflows/external-oracle.yml`):
+  - Install pinned oracle dependencies: `python3 -B -m pip install -r requirements-oracle.txt`
+  - Validate `hdf5-writer` against `libhdf5`/`h5py`:
+    `NETCDF_RUST_EXTERNAL_VALIDATION=1 NETCDF_RUST_VALIDATOR_PYTHON=python3 NETCDF_RUST_VALIDATION_EXPORT=/tmp/exported-oracle-hdf5-writer cargo test -p hdf5-writer --test external_validation -- --ignored`
+  - Validate `netcdf-writer` against `libnetcdf`/`netCDF4`:
+    `NETCDF_RUST_EXTERNAL_VALIDATION=1 NETCDF_RUST_VALIDATOR_PYTHON=python3 NETCDF_RUST_VALIDATION_EXPORT=/tmp/exported-oracle-netcdf-writer cargo test -p netcdf-writer --test external_validation -- --ignored`
+  - Run archival structural & CLI audit on exported fixtures:
+    `python3 -B tools/validate_archival_oracle.py /tmp/exported-oracle-hdf5-writer --fail-on-warning --json` (and `/tmp/exported-oracle-netcdf-writer`; add `--require-tool h5stat ...` when HDF5/NetCDF CLI tools are installed).
 - Always run Python with `-B` and avoid writing bytecode or caches.
 
 ## Public repository hygiene
