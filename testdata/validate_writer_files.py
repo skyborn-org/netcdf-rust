@@ -347,6 +347,37 @@ def validate_scales(path: Path, checks: list[dict]) -> None:
                 )
 
 
+def _has_tagged_opaque_type(tid) -> bool:
+    import h5py
+
+    cls = tid.get_class()
+    if cls == h5py.h5t.OPAQUE:
+        return bool(tid.get_tag())
+    if cls == h5py.h5t.COMPOUND:
+        return any(
+            _has_tagged_opaque_type(tid.get_member_type(i)) for i in range(tid.get_nmembers())
+        )
+    if cls == h5py.h5t.ARRAY:
+        return _has_tagged_opaque_type(tid.get_super())
+    return False
+
+
+def _read_hdf5_dataset(ds):
+    import h5py
+
+    tid = ds.id.get_type()
+    if _has_tagged_opaque_type(tid):
+        # HDF5 2.0 (bundled with h5py 3.16+) requires matching H5T_OPAQUE tags
+        # between the file datatype and memory datatype. High-level ds[...]
+        # constructs an untagged opaque memory type from NumPy void dtypes, so
+        # read tagged opaque payloads using the dataset's native file datatype.
+        arr = np.empty(ds.shape, dtype=ds.dtype)
+        if arr.size > 0:
+            ds.id.read(h5py.h5s.ALL, h5py.h5s.ALL, arr, mtype=tid)
+        return arr[()] if ds.shape == () else arr
+    return ds[...] if ds.shape != () else ds[()]
+
+
 def validate_hdf5(path: Path, entry: dict) -> None:
     import h5py
 
@@ -390,8 +421,10 @@ def validate_hdf5(path: Path, entry: dict) -> None:
                         fail(path, f"dataset {name!r} dtype", "compound", str(ds.dtype))
                 elif str(ds.dtype) != str(np.dtype(spec["dtype"])):
                     fail(path, f"dataset {name!r} dtype", str(np.dtype(spec["dtype"])), str(ds.dtype))
-            if "shape" in spec and list(ds.shape) != spec["shape"]:
-                fail(path, f"dataset {name!r} shape", spec["shape"], list(ds.shape))
+            if "shape" in spec:
+                actual_shape = list(ds.shape) + list(ds.dtype.shape)
+                if actual_shape != spec["shape"]:
+                    fail(path, f"dataset {name!r} shape", spec["shape"], actual_shape)
             if "maxshape" in spec:
                 expected = [None if m is None else m for m in spec["maxshape"]]
                 actual = [None if m is None else m for m in ds.maxshape]
@@ -437,7 +470,7 @@ def validate_hdf5(path: Path, entry: dict) -> None:
                 if not attrs_equal(spec["fillvalue"], actual):
                     fail(path, f"dataset {name!r} fillvalue", spec["fillvalue"], normalize_attr(actual))
             if spec.get("check_values", True):
-                check_values(path, f"dataset {name!r}", spec, ds[...] if ds.shape != () else ds[()])
+                check_values(path, f"dataset {name!r}", spec, _read_hdf5_dataset(ds))
             check_attributes(path, f"dataset {name!r}", spec.get("attributes", {}), lambda n, d=ds: d.attrs[n])
 
     if entry.get("scales"):
