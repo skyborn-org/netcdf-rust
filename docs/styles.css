@@ -10,7 +10,7 @@
   --bg-sunken: #e7e6e1;
   --ink: #0f172a;
   --ink-strong: #020617;
-  --muted: rgba(15, 23, 42, 0.64);
+  --muted: rgba(15, 23, 42, 0.72);
   --faint: rgba(15, 23, 42, 0.64);
   --line: rgba(15, 23, 42, 0.16);
   --line-strong: rgba(15, 23, 42, 0.38);
@@ -22,7 +22,6 @@
   --emerald: #046c4e;
   --invert-bg: #0f172a;
   --invert-fg: #f2f1ee;
-  --invert-accent: #7dd3fc;
   --specular: rgba(255, 255, 255, 0.65);
   --syn-kw: #1d4ed8;
   --syn-fn: #0369a1;
@@ -49,7 +48,6 @@
   --emerald: #34d399;
   --invert-bg: #f8fafc;
   --invert-fg: #090e1a;
-  --invert-accent: #0369a1;
   --specular: rgba(255, 255, 255, 0.08);
   --syn-kw: #38bdf8;
   --syn-fn: #60a5fa;
