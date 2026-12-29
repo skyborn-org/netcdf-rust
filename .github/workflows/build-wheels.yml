@@ -68,6 +68,14 @@ jobs:
           if tag:
               expected = tag[1:]
               assert cargo_ver == expected, f"Cargo.toml version {cargo_ver!r} != tag version {expected!r}"
+          for sub_toml in sorted(pathlib.Path("rust").glob("*/Cargo.toml")):
+              sub = tomllib.loads(sub_toml.read_text(encoding="utf-8"))
+              assert sub["package"]["version"] == {"workspace": True}, f"{sub_toml} must inherit version.workspace = true"
+              if "workspace" in sub:
+                  sub_ver = sub.get("workspace", {}).get("package", {}).get("version")
+                  assert sub_ver == cargo_ver, (
+                      f"{sub_toml} standalone [workspace.package].version {sub_ver!r} != root version {cargo_ver!r}"
+                  )
           print(cargo_ver)
           PY
           )
