@@ -1289,28 +1289,45 @@ html[data-ruler-scrub="on"] {
 
   .ruler-anchor {
     pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0 2px;
     font-family: var(--font-display);
     font-weight: 700;
-    font-size: 20px;
-    line-height: 0.96;
-    letter-spacing: -0.03em;
+    font-size: 11px;
+    line-height: 1;
+    letter-spacing: -0.02em;
     text-transform: uppercase;
     color: var(--muted);
+    opacity: 0.78;
     text-shadow: 0 0 6px var(--bg), 0 0 14px var(--bg);
-    transform-origin: right center;
-    transform: scale(0.55);
-    margin: -3px 0;
-    transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms ease, opacity 160ms ease, margin 180ms ease;
+    user-select: none;
+    touch-action: none;
+    transition: font-size 180ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms ease, opacity 160ms ease;
     white-space: nowrap;
   }
 
-  .ruler-anchor:hover { color: var(--ink-strong); }
-
-  .ruler-anchor.is-active {
-    transform: scale(1);
+  .ruler-anchor:hover {
     color: var(--ink-strong);
     opacity: 1;
-    margin: 3px 0;
+  }
+
+  .ruler-anchor:focus-visible {
+    outline: 2px solid var(--accent, var(--ink-strong));
+    outline-offset: 2px;
+    color: var(--ink-strong);
+    opacity: 1;
+  }
+
+  .ruler-anchor.is-active {
+    font-size: 20px;
+    line-height: 0.96;
+    letter-spacing: -0.03em;
+    color: var(--ink-strong);
+    opacity: 1;
   }
 
   .ruler-anchor.is-split-bottom { margin-top: auto; }
@@ -1327,16 +1344,17 @@ html[data-ruler-scrub="on"] {
     position: fixed;
     right: 70px;
     top: var(--scrub-y, 50vh);
-    transform: translateY(-50%) scale(0.76);
+    transform: translateY(-50%);
     margin: 0;
-    font-size: 24px;
+    font-size: 18px;
     color: var(--ink);
     opacity: 0.85;
     text-shadow: 0 0 6px var(--bg), 0 0 14px var(--bg), 0 0 24px var(--bg);
   }
 
   html[data-ruler-scrub="on"] .ruler-anchor.is-active {
-    transform: translateY(-50%) scale(0.86);
+    transform: translateY(-50%);
+    font-size: 21px;
     color: var(--ink-strong);
     opacity: 1;
     margin: 0;

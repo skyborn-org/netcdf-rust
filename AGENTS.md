@@ -41,9 +41,27 @@ CI enforces this with two Clippy tiers (see `.github/workflows/ci.yml`) and
   - `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --hygiene` (direct `ruff check --no-cache src tests tools benchmarks`, `mypy --no-incremental --cache-dir /dev/null` for Python 3.10 & 3.12 on `src/netcdfrust src/netcdfx`, `actionlint`, and `tools/check_ci_guardrails.py --base-ref origin/main --cpd --cpd-threshold 0.2 --jscpd`)
   - `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --rust-quality --ramdisk` (on macOS wraps cargo with `./tools/with_ramdisk.sh`; runs rustfmt across workspace, `rust/netcdf-c-abi`, `rust/netcdf-wasm`, and `fuzz`; rustdoc `-D warnings`; full Clippy Tier 1 & 2 feature/target matrix; and `wasm32-unknown-unknown` check — offload heavy runs to Linux/CI or dedicated compute resources)
 - `tools/check_ci_guardrails.py` enforces privacy, lazy imports,
-  `dead_code`/safety-allow bans, test naming, fuzz coverage, PR-diff hygiene,
-  oversized-file growth advisories (>3000 LOC), and the built-in pure-Python
-  copy-paste duplication gate (`--cpd-threshold 0.2 --jscpd`).
+  `dead_code`/safety-allow bans, test naming, fuzz coverage, workflow pinning,
+  standalone crate manifest coverage (every `[workspace].exclude` directory
+  with a `Cargo.toml` must be covered in `.github/workflows/security.yml` and
+  `.github/dependabot.yml`), PR-diff hygiene, oversized-file growth advisories
+  (>3000 LOC), and the built-in pure-Python copy-paste duplication gate
+  (`--cpd-threshold 0.2 --jscpd`).
+- Standalone crate security checks (run on Linux/CI or dedicated compute
+  resources — or wrap with `./tools/with_ramdisk.sh` on macOS — before changing
+  dependencies in `rust/netcdf-c-abi`, `rust/netcdf-wasm`, or `fuzz`; mirrors
+  `.github/workflows/security.yml` without committing standalone lockfiles):
+  ```bash
+  for dir in rust/netcdf-c-abi rust/netcdf-wasm fuzz; do
+    (
+      set -euo pipefail
+      trap "rm -f ${dir}/Cargo.lock" EXIT
+      cargo generate-lockfile --manifest-path "${dir}/Cargo.toml"
+      cargo audit --file "${dir}/Cargo.lock"
+      cargo deny --manifest-path "${dir}/Cargo.toml" --config deny.toml check advisories licenses bans sources
+    )
+  done
+  ```
 
 ## Test naming
 
