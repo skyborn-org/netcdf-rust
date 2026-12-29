@@ -138,10 +138,17 @@
     }
 
     body.mode-map {
-      overflow: hidden;
-      height: 100vh;
       display: flex;
       flex-direction: column;
+      min-height: 100vh;
+      overflow-x: hidden;
+    }
+
+    @media (min-width: 768px) {
+      body.mode-map {
+        overflow: hidden;
+        height: 100vh;
+      }
     }
 
     body.mode-matrix {
@@ -153,6 +160,41 @@
     a { color: inherit; text-decoration: none; }
     button { font: inherit; color: inherit; background: none; border: none; padding: 0; cursor: pointer; }
     code, pre { font-family: var(--font-mono); }
+
+    .skip-link {
+      position: fixed;
+      top: 8px;
+      left: 8px;
+      z-index: 200;
+      padding: 8px 14px;
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      border: 2px solid var(--accent);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-decoration: none;
+      transform: translateY(-200%);
+      transition: transform 120ms ease;
+    }
+
+    .skip-link:focus,
+    .skip-link:focus-visible {
+      transform: translateY(0);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .skip-link {
+        transition: none;
+      }
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--accent-ink);
+      outline-offset: 2px;
+      box-shadow: 0 0 0 2px var(--bg);
+    }
 
     .hud-label {
       font-family: var(--font-mono);
@@ -470,7 +512,7 @@
       cursor: pointer;
     }
 
-    .origin-select:focus { outline: none; border-color: var(--accent); }
+    .origin-select:focus { border-color: var(--accent); }
 
     .search-box {
       position: relative;
@@ -491,7 +533,6 @@
     }
 
     .search-input:focus {
-      outline: none;
       border-color: var(--accent);
       background: var(--bg-raised);
     }
@@ -1671,9 +1712,122 @@
       .map-hint { display: none; }
       .search-input { width: 180px; }
     }
+
+    @media (max-width: 767px) {
+      .topbar {
+        position: static;
+        height: auto;
+        min-height: var(--topbar-h);
+        flex-wrap: wrap;
+        align-items: stretch;
+      }
+      .topbar-left, .topbar-right {
+        flex: 1 1 100%;
+        flex-wrap: wrap;
+        align-items: stretch;
+      }
+      .topbar-right { border-top: 1px solid var(--line); }
+      .brand-cell {
+        min-height: 44px;
+        padding: 6px 10px;
+        border-right: none;
+        flex: 1 1 auto;
+      }
+      .view-switch {
+        min-height: 40px;
+        border-right: none;
+        border-top: 1px solid var(--line);
+        flex: 1 1 100%;
+      }
+      .view-btn {
+        flex: 1 1 50%;
+        justify-content: center;
+        padding: 8px 10px;
+      }
+      .wishlist-btn, .seg-group, .tool-btn, .github-cta { min-height: 40px; }
+      .wishlist-btn {
+        border-left: none;
+        padding: 6px 10px;
+        flex: 1 1 auto;
+      }
+      .seg-btn { padding: 0 8px; }
+      .tool-btn { width: 40px; }
+      .github-cta {
+        padding: 6px 10px;
+        border-top: 1px solid var(--line);
+        flex: 1 1 auto;
+      }
+      .github-cta:first-of-type { border-left: none; }
+      .control-bar {
+        position: static;
+        padding: 8px 10px;
+        gap: 8px;
+      }
+      .ctrl-right {
+        width: 100%;
+        min-width: 0;
+      }
+      .origin-select {
+        max-width: 100%;
+        flex: 1 1 140px;
+        min-width: 0;
+      }
+      .search-box {
+        flex: 1 1 100%;
+        width: 100%;
+        min-width: 0;
+      }
+      .search-input {
+        width: 100%;
+        max-width: 100%;
+      }
+      .matrix-shell {
+        border-left: none;
+        border-right: none;
+      }
+      .matrix-eyebrow {
+        position: static;
+        height: auto;
+        min-height: 36px;
+        padding: 8px 12px;
+        flex-wrap: wrap;
+      }
+      .matrix-grid { grid-template-columns: minmax(0, 1fr); }
+      .m-card {
+        min-width: 0;
+        padding: 14px 12px 16px;
+        overflow-wrap: anywhere;
+      }
+      .wing-ribbon {
+        flex-wrap: wrap;
+        padding: 6px 10px;
+      }
+      .map-shell { min-height: 460px; }
+      .drawer { top: 0; }
+    }
+
+    .atlas-main {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
   </style>
 </head>
 <body class="mode-map">
+  <a class="skip-link" id="skip-to-main" href="#map-shell" data-i18n="skip.main">Skip to main content</a>
 
   <!-- Sticky 48px Liquid-Glass Topbar -->
   <header class="topbar">
@@ -1686,9 +1840,9 @@
         </div>
       </div>
 
-      <div class="view-switch" role="tablist" aria-label="View Switcher">
-        <button type="button" id="btn-view-map" class="view-btn is-active" data-view="map" data-i18n="view.map">Maze Map</button>
-        <button type="button" id="btn-view-matrix" class="view-btn" data-view="matrix" data-i18n="view.matrix">Matrix View</button>
+      <div class="view-switch" role="tablist" aria-label="View switcher" data-i18n-aria="aria.viewSwitch">
+        <button type="button" id="btn-view-map" class="view-btn is-active" role="tab" aria-selected="true" aria-controls="map-shell" tabindex="0" data-view="map" data-i18n="view.map">Maze Map</button>
+        <button type="button" id="btn-view-matrix" class="view-btn" role="tab" aria-selected="false" aria-controls="matrix-shell" tabindex="-1" data-view="matrix" data-i18n="view.matrix">Matrix View</button>
       </div>
 
       <div class="hud-stats" id="hud-stats" aria-label="Live coverage statistics"></div>
@@ -1700,12 +1854,12 @@
         <span class="wishlist-count" id="wishlist-count">0</span>
       </button>
 
-      <div class="seg-group" role="group" aria-label="Language switcher">
-        <button type="button" id="lang-en" class="seg-btn hud-label is-active" data-lang="en">EN</button>
-        <button type="button" id="lang-zh" class="seg-btn hud-label" data-lang="zh">中文</button>
+      <div class="seg-group" role="group" aria-label="Language switcher" data-i18n-aria="aria.langSwitch">
+        <button type="button" id="lang-en" class="seg-btn hud-label is-active" aria-pressed="true" data-lang="en">EN</button>
+        <button type="button" id="lang-zh" class="seg-btn hud-label" aria-pressed="false" data-lang="zh">中文</button>
       </div>
 
-      <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle Theme">
+      <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" data-i18n-aria="aria.themeToggle" aria-pressed="false" title="Toggle Theme">
         <span id="theme-icon" aria-hidden="true">◐</span>
       </button>
 
@@ -1722,26 +1876,28 @@
 
   <!-- Sticky Filter & Search Control Bar -->
   <section class="control-bar" aria-label="Filters and search">
-    <div class="filter-group" id="status-filters"></div>
+    <div class="filter-group" id="status-filters" role="group" aria-label="Filter by status" data-i18n-aria="aria.statusFilters"></div>
     <div class="ctrl-right">
-      <select id="origin-filter" class="origin-select" aria-label="Domain filter"></select>
+      <select id="origin-filter" class="origin-select" aria-label="Domain filter" data-i18n-aria="aria.originFilter"></select>
       <div class="search-box">
-        <input type="text" id="search-input" class="search-input" autocomplete="off" spellcheck="false" />
-        <button type="button" id="search-clear" class="search-clear" aria-label="Clear search">×</button>
+        <input type="text" id="search-input" class="search-input" aria-label="Search modules" data-i18n-aria="aria.search" autocomplete="off" spellcheck="false" />
+        <button type="button" id="search-clear" class="search-clear" aria-label="Clear search" data-i18n-aria="aria.searchClear">×</button>
       </div>
       <button type="button" id="match-jump" class="match-indicator" title="Jump to next matching module"></button>
+      <div id="filter-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
     </div>
   </section>
 
+  <main class="atlas-main">
   <!-- VIEW 1: Interactive God's-Eye Architectural Maze Map -->
-  <main class="map-shell" id="map-shell">
+  <div class="map-shell" id="map-shell" role="tabpanel" aria-labelledby="btn-view-map" tabindex="-1">
     <div class="wing-ribbon">
       <div class="wing-tabs" id="wing-tabs"></div>
       <div class="canvas-controls">
-        <button type="button" id="zoom-out" class="zoom-btn" title="Zoom out (-)">−</button>
+        <button type="button" id="zoom-out" class="zoom-btn" aria-label="Zoom out" data-i18n-aria="aria.zoomOut" title="Zoom out (-)">−</button>
         <span id="zoom-readout" class="zoom-readout">60%</span>
-        <button type="button" id="zoom-in" class="zoom-btn" title="Zoom in (+)">+</button>
-        <button type="button" id="zoom-100" class="zoom-btn" title="100% scale">1:1</button>
+        <button type="button" id="zoom-in" class="zoom-btn" aria-label="Zoom in" data-i18n-aria="aria.zoomIn" title="Zoom in (+)">+</button>
+        <button type="button" id="zoom-100" class="zoom-btn" aria-label="1:1, reset zoom to 100%" data-i18n-aria="aria.zoom100" title="100% scale">1:1</button>
         <button type="button" id="zoom-fit" class="zoom-btn" data-i18n="btn.fit">Fit All</button>
       </div>
     </div>
@@ -1769,44 +1925,45 @@
         </div>
       </div>
     </div>
-  </main>
+  </div>
 
   <!-- VIEW 2: Architectural Matrix Directory -->
-  <main class="matrix-shell" id="matrix-shell" aria-label="Architecture matrix view"></main>
+  <div class="matrix-shell" id="matrix-shell" role="tabpanel" aria-labelledby="btn-view-matrix" tabindex="-1" hidden></div>
+  </main>
 
   <!-- Backdrop -->
   <div class="drawer-backdrop" id="drawer-backdrop"></div>
 
   <!-- Slide-Over Module Inspector Drawer -->
-  <aside class="drawer" id="inspector-drawer" aria-label="Module detail inspector">
+  <aside class="drawer" id="inspector-drawer" role="dialog" aria-modal="true" aria-labelledby="insp-title" tabindex="-1" inert>
     <div class="drawer-head">
       <div style="min-width:0;">
         <div class="drawer-eyebrow" id="insp-eyebrow"></div>
         <h2 class="drawer-title" id="insp-title"></h2>
         <div class="drawer-subtitle" id="insp-subtitle"></div>
       </div>
-      <button type="button" class="drawer-close" id="insp-close" aria-label="Close inspector">×</button>
+      <button type="button" class="drawer-close" id="insp-close" aria-label="Close inspector" data-i18n-aria="aria.closeInspector">×</button>
     </div>
     <div class="drawer-body" id="insp-body"></div>
     <div class="drawer-foot" id="insp-foot"></div>
   </aside>
 
   <!-- Slide-Over Wishlist Tray -->
-  <aside class="drawer" id="wishlist-drawer" aria-label="Issue wishlist tray">
+  <aside class="drawer" id="wishlist-drawer" role="dialog" aria-modal="true" aria-labelledby="wish-title" tabindex="-1" inert>
     <div class="drawer-head">
       <div>
         <div class="drawer-eyebrow" data-i18n="wish.eyebrow">SKYBORN-ORG/NETCDF-RUST · ISSUE BUILDER</div>
-        <h2 class="drawer-title" data-i18n="wish.title">Issue Wishlist Tray</h2>
+        <h2 class="drawer-title" id="wish-title" data-i18n="wish.title">Issue Wishlist Tray</h2>
         <div class="drawer-subtitle" id="wish-sub"></div>
       </div>
-      <button type="button" class="drawer-close" id="wish-close" aria-label="Close wishlist">×</button>
+      <button type="button" class="drawer-close" id="wish-close" aria-label="Close wishlist" data-i18n-aria="aria.closeWishlist">×</button>
     </div>
     <div class="drawer-body" id="wish-body"></div>
     <div class="drawer-foot" id="wish-foot"></div>
   </aside>
 
   <!-- Toast -->
-  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
 
   <script>
   (function () {
@@ -1871,7 +2028,25 @@
         'seal.oracles': 'C-Oracle 比特校验',
         'seal.speedup': '4D 实测最高加速比',
         'seal.codecs': '内置纯 Rust 编解码',
-        'seal.wheel': '自包含二进制 Wheel'
+        'seal.wheel': '自包含二进制 Wheel',
+        'aria.search': '搜索模块',
+        'aria.searchClear': '清空搜索',
+        'aria.zoomOut': '缩小画布',
+        'aria.zoomIn': '放大画布',
+        'aria.zoom100': '1:1，重置缩放为 100%',
+        'aria.wishAdd': '将 {title} 加入待建 Issue 清单',
+        'aria.wishRemove': '从待建 Issue 清单移除 {title}',
+        'aria.themeToggle': '切换深浅色主题',
+        'aria.viewSwitch': '视图切换',
+        'aria.langSwitch': '语言切换',
+        'aria.originFilter': '按领域筛选',
+        'aria.statusFilters': '按状态筛选',
+        'aria.closeInspector': '关闭详情面板',
+        'aria.closeWishlist': '关闭清单面板',
+        'status.filterFound': '匹配 {n} 个模块',
+        'status.filterZero': '0 个匹配模块',
+        'status.filterAll': '显示全部 {n} 个模块',
+        'skip.main': '跳至主要内容'
       },
       en: {
         'brand.tag': 'ATLAS',
@@ -1929,7 +2104,25 @@
         'seal.oracles': 'C-Oracle Checks PASS',
         'seal.speedup': 'Peak 4D Speedup',
         'seal.codecs': 'Pure-Rust Codecs',
-        'seal.wheel': 'Standalone Wheel'
+        'seal.wheel': 'Standalone Wheel',
+        'aria.search': 'Search modules',
+        'aria.searchClear': 'Clear search',
+        'aria.zoomOut': 'Zoom out',
+        'aria.zoomIn': 'Zoom in',
+        'aria.zoom100': '1:1, reset zoom to 100%',
+        'aria.wishAdd': 'Add {title} to Issue Wishlist',
+        'aria.wishRemove': 'Remove {title} from Issue Wishlist',
+        'aria.themeToggle': 'Toggle color theme',
+        'aria.viewSwitch': 'View switcher',
+        'aria.langSwitch': 'Language switcher',
+        'aria.originFilter': 'Domain filter',
+        'aria.statusFilters': 'Filter by status',
+        'aria.closeInspector': 'Close inspector',
+        'aria.closeWishlist': 'Close wishlist',
+        'status.filterFound': '{n} matching modules',
+        'status.filterZero': '0 matching modules',
+        'status.filterAll': 'Showing all {n} modules',
+        'skip.main': 'Skip to main content'
       }
     };
 
@@ -3049,14 +3242,44 @@
       try { localStorage.setItem('netcdf-rust-atlas-wishlist', JSON.stringify(state.wishlist)); } catch (e) {}
     }
 
+    function announceLive(el, text) {
+      if (!el) return;
+      window.clearTimeout(el._liveTimer);
+      el.textContent = '';
+      el._liveTimer = window.setTimeout(function () { el.textContent = text; }, 20);
+    }
+
     var toastTimer = 0;
     function showToast(msg) {
       var el = document.getElementById('toast');
       if (!el) return;
-      el.textContent = msg;
       el.classList.add('is-show');
+      announceLive(el, msg);
       window.clearTimeout(toastTimer);
       toastTimer = window.setTimeout(function () { el.classList.remove('is-show'); }, 2200);
+    }
+
+    var filterStatusTimer = 0;
+    function announceFilterStatus(debounced) {
+      var el = document.getElementById('filter-status');
+      if (!el) return;
+      window.clearTimeout(filterStatusTimer);
+      var emit = function () {
+        var msg;
+        if (!hasActiveFilter()) {
+          msg = t('status.filterAll').replace('{n}', String(state.matchIds.length));
+        } else if (state.matchIds.length > 0) {
+          msg = t('status.filterFound').replace('{n}', String(state.matchIds.length));
+        } else {
+          msg = t('status.filterZero');
+        }
+        announceLive(el, msg);
+      };
+      if (debounced) {
+        filterStatusTimer = window.setTimeout(emit, 250);
+      } else {
+        emit();
+      }
     }
 
     function copyText(text, onDone) {
@@ -3160,16 +3383,17 @@
           pills.push({ id: st, label: statusLabel(st, false), cnt: counts[st], dot: STATUS_META[st].cssVar });
         });
         sf.innerHTML = pills.map(function (p) {
-          var active = state.statusFilter === p.id ? ' is-active' : '';
+          var isActive = state.statusFilter === p.id;
+          var active = isActive ? ' is-active' : '';
           var dotHtml = p.dot ? '<span class="stat-dot" style="background:var(' + p.dot + ')"></span>' : '';
-          return '<button type="button" class="pill-btn' + active + '" data-st="' + p.id + '">' + dotHtml + '<span>' + escapeHtml(p.label) + '</span><span class="pill-cnt">' + p.cnt + '</span></button>';
+          return '<button type="button" class="pill-btn' + active + '" aria-pressed="' + (isActive ? 'true' : 'false') + '" data-st="' + p.id + '">' + dotHtml + '<span>' + escapeHtml(p.label) + '</span><span class="pill-cnt">' + p.cnt + '</span></button>';
         }).join('');
 
         var btns = sf.querySelectorAll('.pill-btn');
         for (var i = 0; i < btns.length; i++) {
           btns[i].addEventListener('click', function () {
             state.statusFilter = this.getAttribute('data-st');
-            applyFiltersAndRender();
+            applyFiltersAndRender('immediate');
           });
         }
       }
@@ -3342,7 +3566,8 @@
         var wishBtn = '';
         if (m.status === 'candidate') {
           var added = isWishlisted(m.id);
-          wishBtn = '<button type="button" class="wish-star' + (added ? ' is-added' : '') + '" data-wish="' + m.id + '" title="' + escapeHtml(added ? t('insp.removeWish') : t('insp.addWish')) + '">' + (added ? '✓' : '+') + '</button>';
+          var wishLabel = (added ? t('aria.wishRemove') : t('aria.wishAdd')).replace('{title}', modTitle(m));
+          wishBtn = '<button type="button" class="wish-star' + (added ? ' is-added' : '') + '" data-wish="' + m.id + '" aria-label="' + escapeHtml(wishLabel) + '" aria-pressed="' + (added ? 'true' : 'false') + '" title="' + escapeHtml(wishLabel) + '">' + (added ? '✓' : '+') + '</button>';
         }
 
         return '<article class="node-card" id="node-' + m.id + '" data-id="' + m.id + '" data-status="' + m.status + '" style="left:' + g.x + 'px;top:' + g.y + 'px;width:' + g.w + 'px;height:' + g.h + 'px;">'
@@ -3492,7 +3717,8 @@
           var wishHtml = '';
           if (m.status === 'candidate') {
             var added = isWishlisted(m.id);
-            wishHtml = '<button type="button" class="wish-star' + (added ? ' is-added' : '') + '" data-wish="' + m.id + '">' + (added ? '✓' : '+') + '</button>';
+            var wishLabel = (added ? t('aria.wishRemove') : t('aria.wishAdd')).replace('{title}', modTitle(m));
+            wishHtml = '<button type="button" class="wish-star' + (added ? ' is-added' : '') + '" data-wish="' + m.id + '" aria-label="' + escapeHtml(wishLabel) + '" aria-pressed="' + (added ? 'true' : 'false') + '" title="' + escapeHtml(wishLabel) + '">' + (added ? '✓' : '+') + '</button>';
           }
 
           html += '<article class="m-card" data-id="' + m.id + '" data-status="' + m.status + '">'
@@ -3542,7 +3768,7 @@
       }
     }
 
-    function applyFiltersAndRender() {
+    function applyFiltersAndRender(announceMode) {
       state.matchIds = MODULES.filter(matchesModule).map(function (m) { return m.id; });
       state.matchCursor = 0;
 
@@ -3560,6 +3786,9 @@
       renderHudStats();
       updateFocusHighlight();
       if (state.view === 'matrix') renderMatrixView();
+      if (announceMode) {
+        announceFilterStatus(announceMode === 'debounced');
+      }
     }
 
     function resetFilters() {
@@ -3568,7 +3797,7 @@
       state.query = '';
       var inp = document.getElementById('search-input');
       if (inp) inp.value = '';
-      applyFiltersAndRender();
+      applyFiltersAndRender('immediate');
     }
 
     function applyTransform(animate) {
@@ -3774,10 +4003,69 @@
       }
     }
 
+    var drawerFocus = (function () {
+      var BG_SELECTORS = ['#skip-to-main', 'header.topbar', 'section.control-bar', 'main.atlas-main'];
+      var activeDrawer = null;
+      var returnFocusEl = null;
+
+      function setBgInert(flag) {
+        for (var i = 0; i < BG_SELECTORS.length; i++) {
+          var el = document.querySelector(BG_SELECTORS[i]);
+          if (el) el.inert = flag;
+        }
+      }
+
+      function focusTarget(drawer, selector) {
+        var target = (selector && drawer.querySelector(selector)) || drawer;
+        if (target && typeof target.focus === 'function') target.focus();
+      }
+
+      function activate(drawer, selector) {
+        if (!drawer) return;
+        var insp = document.getElementById('inspector-drawer');
+        var wish = document.getElementById('wishlist-drawer');
+        var other = drawer === insp ? wish : insp;
+        if (!activeDrawer) {
+          returnFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        }
+        activeDrawer = drawer;
+        drawer.inert = false;
+        if (other) other.inert = true;
+        setBgInert(true);
+        focusTarget(drawer, selector);
+      }
+
+      function ensureInside(drawer, selector) {
+        if (drawer && activeDrawer === drawer && !drawer.contains(document.activeElement)) {
+          focusTarget(drawer, selector);
+        }
+      }
+
+      function deactivate() {
+        var insp = document.getElementById('inspector-drawer');
+        var wish = document.getElementById('wishlist-drawer');
+        var prev = activeDrawer ? returnFocusEl : null;
+        activeDrawer = null;
+        returnFocusEl = null;
+        if (insp) insp.inert = true;
+        if (wish) wish.inert = true;
+        setBgInert(false);
+        if (prev && document.contains(prev) && typeof prev.focus === 'function') prev.focus();
+      }
+
+      return {
+        activate: activate,
+        ensureInside: ensureInside,
+        deactivate: deactivate,
+        isOpen: function () { return activeDrawer !== null; }
+      };
+    })();
+
     function openInspector(m) {
       var drawer = document.getElementById('inspector-drawer');
       var wishDrawer = document.getElementById('wishlist-drawer');
       var backdrop = document.getElementById('drawer-backdrop');
+      var prevActiveId = (drawer && drawer.contains(document.activeElement) && document.activeElement) ? document.activeElement.id : '';
       if (wishDrawer) wishDrawer.classList.remove('is-open');
 
       var z = zoneMap[m.zone];
@@ -3891,6 +4179,7 @@
 
       if (drawer) drawer.classList.add('is-open');
       if (backdrop) backdrop.classList.add('is-open');
+      drawerFocus.activate(drawer, prevActiveId === 'insp-wish-toggle' ? '#insp-wish-toggle' : '#insp-close');
     }
 
     function closeDrawers() {
@@ -3902,6 +4191,7 @@
       if (bd) bd.classList.remove('is-open');
       state.selectedId = null;
       updateFocusHighlight();
+      drawerFocus.deactivate();
     }
 
     function toggleWishlist(id) {
@@ -3967,18 +4257,20 @@
       if (n === 0) {
         body.innerHTML = '<p class="insp-text" style="color:var(--muted);">' + escapeHtml(t('wish.empty')) + '</p>';
         foot.innerHTML = '';
+        drawerFocus.ensureInside(document.getElementById('wishlist-drawer'), '#wish-close');
         return;
       }
 
       var itemsHtml = state.wishlist.map(function (id) {
         var m = modMap[id];
         var z = zoneMap[m.zone];
+        var rmLabel = t('aria.wishRemove').replace('{title}', modTitle(m));
         return '<div class="wish-item">'
           + '<div class="wish-item__main" data-open="' + id + '">'
           + '  <div class="wish-item__title">' + escapeHtml(modTitle(m)) + '</div>'
           + '  <div class="wish-item__meta">' + z.code + ' · ' + escapeHtml(m.shortTag) + '</div>'
           + '</div>'
-          + '<button type="button" class="wish-rm" data-rm="' + id + '">×</button>'
+          + '<button type="button" class="wish-rm" data-rm="' + id + '" aria-label="' + escapeHtml(rmLabel) + '" title="' + escapeHtml(rmLabel) + '">×</button>'
           + '</div>';
       }).join('');
 
@@ -4020,6 +4312,8 @@
         renderWishlistDrawer();
         showToast(t('toast.cleared'));
       });
+
+      drawerFocus.ensureInside(document.getElementById('wishlist-drawer'), '#wish-close');
     }
 
     function openWishlistDrawer() {
@@ -4030,17 +4324,50 @@
       renderWishlistDrawer();
       if (wish) wish.classList.add('is-open');
       if (bd) bd.classList.add('is-open');
+      drawerFocus.activate(wish, '#wish-close');
     }
 
-    function switchView(view) {
+    var mapFitted = false;
+
+    function isMobileViewport() {
+      return !!(window.matchMedia && window.matchMedia('(max-width: 767px)').matches);
+    }
+
+    function switchView(view, skipMinimapRaf) {
       state.view = view === 'matrix' ? 'matrix' : 'map';
-      document.body.classList.toggle('mode-map', state.view === 'map');
-      document.body.classList.toggle('mode-matrix', state.view === 'matrix');
-      document.getElementById('btn-view-map').classList.toggle('is-active', state.view === 'map');
-      document.getElementById('btn-view-matrix').classList.toggle('is-active', state.view === 'matrix');
+      var isMap = state.view === 'map';
+      document.body.classList.toggle('mode-map', isMap);
+      document.body.classList.toggle('mode-matrix', !isMap);
+
+      var mapBtn = document.getElementById('btn-view-map');
+      var matrixBtn = document.getElementById('btn-view-matrix');
+      if (mapBtn) {
+        mapBtn.classList.toggle('is-active', isMap);
+        mapBtn.setAttribute('aria-selected', isMap ? 'true' : 'false');
+        mapBtn.setAttribute('tabindex', isMap ? '0' : '-1');
+      }
+      if (matrixBtn) {
+        matrixBtn.classList.toggle('is-active', !isMap);
+        matrixBtn.setAttribute('aria-selected', !isMap ? 'true' : 'false');
+        matrixBtn.setAttribute('tabindex', !isMap ? '0' : '-1');
+      }
+
+      var mapShell = document.getElementById('map-shell');
+      var matrixShell = document.getElementById('matrix-shell');
+      if (mapShell) mapShell.hidden = !isMap;
+      if (matrixShell) matrixShell.hidden = isMap;
+
+      var skipLink = document.getElementById('skip-to-main');
+      if (skipLink) skipLink.setAttribute('href', isMap ? '#map-shell' : '#matrix-shell');
+
       if (state.view === 'matrix') {
         renderMatrixView();
-      } else {
+      } else if (!mapFitted) {
+        if (!skipMinimapRaf) {
+          fitToViewport(false);
+          mapFitted = true;
+        }
+      } else if (!skipMinimapRaf) {
         window.requestAnimationFrame(function () { updateMinimapViewport(); });
       }
     }
@@ -4051,6 +4378,8 @@
       try { localStorage.setItem('netcdf-rust-atlas-theme', state.theme); } catch (e) {}
       var icon = document.getElementById('theme-icon');
       if (icon) icon.textContent = state.theme === 'dark' ? '☀' : '◐';
+      var themeBtn = document.getElementById('theme-toggle');
+      if (themeBtn) themeBtn.setAttribute('aria-pressed', state.theme === 'dark' ? 'true' : 'false');
     }
 
     function applyLanguage(lang) {
@@ -4065,11 +4394,28 @@
         if (val !== undefined) nodes[i].textContent = val;
       }
 
+      var dict = I18N[state.lang] || I18N.en;
+      var ariaNodes = document.querySelectorAll('[data-i18n-aria]');
+      for (var a = 0; a < ariaNodes.length; a++) {
+        var ariaKey = ariaNodes[a].getAttribute('data-i18n-aria');
+        if (dict[ariaKey] !== undefined) {
+          ariaNodes[a].setAttribute('aria-label', dict[ariaKey]);
+        }
+      }
+
       var searchInp = document.getElementById('search-input');
       if (searchInp) searchInp.placeholder = t('search.placeholder');
 
-      document.getElementById('lang-zh').classList.toggle('is-active', state.lang === 'zh');
-      document.getElementById('lang-en').classList.toggle('is-active', state.lang === 'en');
+      var zhBtn = document.getElementById('lang-zh');
+      var enBtn = document.getElementById('lang-en');
+      if (zhBtn) {
+        zhBtn.classList.toggle('is-active', state.lang === 'zh');
+        zhBtn.setAttribute('aria-pressed', state.lang === 'zh' ? 'true' : 'false');
+      }
+      if (enBtn) {
+        enBtn.classList.toggle('is-active', state.lang === 'en');
+        enBtn.setAttribute('aria-pressed', state.lang === 'en' ? 'true' : 'false');
+      }
 
       renderWingsAndPlates();
       renderWingTabs();
@@ -4088,15 +4434,55 @@
       renderConduits();
       applyLanguage(state.lang);
       bindCanvasEvents();
-      fitToViewport(false);
+      if (isMobileViewport()) {
+        state.view = 'matrix';
+        switchView('matrix', true);
+      } else {
+        switchView(state.view, true);
+        fitToViewport(false);
+        mapFitted = true;
+      }
 
-      document.getElementById('btn-view-map').addEventListener('click', function () { switchView('map'); });
-      document.getElementById('btn-view-matrix').addEventListener('click', function () { switchView('matrix'); });
+      var viewTabs = [
+        document.getElementById('btn-view-map'),
+        document.getElementById('btn-view-matrix')
+      ];
+      for (var vt = 0; vt < viewTabs.length; vt++) {
+        (function (tabBtn, idx) {
+          if (!tabBtn) return;
+          tabBtn.addEventListener('click', function () { switchView(tabBtn.getAttribute('data-view')); });
+          tabBtn.addEventListener('keydown', function (e) {
+            var nextIdx = -1;
+            if (e.key === 'ArrowRight') {
+              nextIdx = (idx + 1) % viewTabs.length;
+            } else if (e.key === 'ArrowLeft') {
+              nextIdx = (idx - 1 + viewTabs.length) % viewTabs.length;
+            } else if (e.key === 'Home') {
+              nextIdx = 0;
+            } else if (e.key === 'End') {
+              nextIdx = viewTabs.length - 1;
+            }
+            if (nextIdx !== -1 && viewTabs[nextIdx]) {
+              e.preventDefault();
+              switchView(viewTabs[nextIdx].getAttribute('data-view'));
+              viewTabs[nextIdx].focus();
+            }
+          });
+        })(viewTabs[vt], vt);
+      }
       document.getElementById('brand-reset').addEventListener('click', function () {
-        resetFilters();
         closeDrawers();
-        switchView('map');
-        fitToViewport(true);
+        if (isMobileViewport()) {
+          resetFilters();
+          if (state.view !== 'matrix') {
+            switchView('matrix', true);
+          }
+        } else {
+          switchView('map', true);
+          resetFilters();
+          fitToViewport(true);
+          mapFitted = true;
+        }
       });
 
       document.getElementById('lang-zh').addEventListener('click', function () { applyLanguage('zh'); });
@@ -4121,13 +4507,13 @@
       var originSel = document.getElementById('origin-filter');
       originSel.addEventListener('change', function () {
         state.originFilter = this.value;
-        applyFiltersAndRender();
+        applyFiltersAndRender('immediate');
       });
 
       var searchInp = document.getElementById('search-input');
       searchInp.addEventListener('input', function () {
         state.query = this.value.trim();
-        applyFiltersAndRender();
+        applyFiltersAndRender('debounced');
       });
       searchInp.addEventListener('keydown', function (e) {
         if (e.key === 'Enter' && state.matchIds.length > 0) jumpToNextMatch();
@@ -4136,7 +4522,7 @@
       document.getElementById('search-clear').addEventListener('click', function () {
         state.query = '';
         searchInp.value = '';
-        applyFiltersAndRender();
+        applyFiltersAndRender('immediate');
         searchInp.focus();
       });
 
@@ -4154,11 +4540,26 @@
         if (state.view === 'map') updateMinimapViewport();
       });
 
+      var skipLink = document.getElementById('skip-to-main');
+      if (skipLink) {
+        skipLink.addEventListener('click', function (e) {
+          var targetId = state.view === 'matrix' ? 'matrix-shell' : 'map-shell';
+          var target = document.getElementById(targetId);
+          if (target) {
+            e.preventDefault();
+            skipLink.setAttribute('href', '#' + targetId);
+            target.focus();
+          }
+        });
+      }
+
       window.addEventListener('keydown', function (e) {
         if (e.key === 'Escape') {
+          if (drawerFocus.isOpen()) e.preventDefault();
           closeDrawers();
           return;
         }
+        if (drawerFocus.isOpen()) return;
         if (document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'SELECT')) {
           return;
         }

@@ -383,6 +383,79 @@ fn contiguous_read_raw_bytes_into_uses_storage_read_range_into() {
     assert_eq!(decoded, values);
 }
 
+#[test]
+fn manifest_span_raw_reader_skips_index_retraversal_and_enforces_limits() {
+    let bytes = build_chunked_1d_hdf5(8, 16, &[0, 1, 2, 3, 4, 5, 6, 7]);
+    let spy = RecordingStorage::new(bytes.clone());
+    let file = Hdf5File::from_storage(spy.clone()).unwrap();
+    let ds = file.dataset("/data").unwrap();
+    let manifest = ds.chunk_manifest().unwrap();
+    assert_eq!(manifest.chunks.len(), 8);
+
+    // Reset spy after the single manifest pass; reading all 8 chunks via
+    // `read_raw_chunks_from_manifest` must touch only payload offsets (>= 2048)
+    // and never re-read the B-tree chunk index (< 2048).
+    spy.reset();
+    let raw_chunks = ds.read_raw_chunks_from_manifest(&manifest.chunks).unwrap();
+    assert_eq!(raw_chunks.len(), 8);
+
+    let index_reads: Vec<(u64, usize)> = spy
+        .reads_snapshot()
+        .into_iter()
+        .filter(|&(off, _)| off < 2048)
+        .collect();
+    assert!(
+        index_reads.is_empty(),
+        "manifest-backed raw read unexpectedly re-read index bytes: {index_reads:?}"
+    );
+    for (mc, rc) in manifest.chunks.iter().zip(&raw_chunks) {
+        let single = ds.read_raw_chunk(&mc.chunk_coords).unwrap().unwrap();
+        assert_eq!(rc.filter_mask, single.filter_mask);
+        assert_eq!(rc.data, single.data);
+    }
+
+    // Empty slice is a no-op.
+    spy.reset();
+    assert!(ds.read_raw_chunks_from_manifest(&[]).unwrap().is_empty());
+    assert!(spy.reads_snapshot().is_empty());
+
+    // Enforce max_read_bytes before any storage read.
+    let limited_read_spy = RecordingStorage::new(bytes.clone());
+    let limited_read_file = Hdf5File::from_storage_with_options(
+        limited_read_spy.clone(),
+        hdf5_reader::OpenOptions::default().with_max_read_bytes(128),
+    )
+    .unwrap();
+    let limited_read_ds = limited_read_file.dataset("/data").unwrap();
+    limited_read_spy.reset();
+    let err = limited_read_ds
+        .read_raw_chunks_from_manifest(&manifest.chunks)
+        .unwrap_err();
+    assert!(
+        err.is_resource_limit(),
+        "expected ResourceLimit, got {err:?}"
+    );
+    assert!(limited_read_spy.reads_snapshot().is_empty());
+
+    // Enforce max_chunk_bytes before any storage read.
+    let limited_chunk_spy = RecordingStorage::new(bytes);
+    let limited_chunk_file = Hdf5File::from_storage_with_options(
+        limited_chunk_spy.clone(),
+        hdf5_reader::OpenOptions::default().with_max_chunk_bytes(32),
+    )
+    .unwrap();
+    let limited_chunk_ds = limited_chunk_file.dataset("/data").unwrap();
+    limited_chunk_spy.reset();
+    let err = limited_chunk_ds
+        .read_raw_chunks_from_manifest(&manifest.chunks[..1])
+        .unwrap_err();
+    assert!(
+        err.is_resource_limit(),
+        "expected ResourceLimit, got {err:?}"
+    );
+    assert!(limited_chunk_spy.reads_snapshot().is_empty());
+}
+
 fn write_ohdr_v2(msgs: &[(u8, Vec<u8>)]) -> Vec<u8> {
     let mut body = Vec::new();
     for (ty, payload) in msgs {
