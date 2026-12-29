@@ -987,7 +987,10 @@ pub fn resolve_object_store_uri(
 }
 
 /// Sign an Azure Blob `GET`/`HEAD` request using SharedKey HMAC-SHA256.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public Azure SharedKey signing API"
+)]
 pub fn sign_azure_shared_key(
     method: &str,
     account_name: &str,

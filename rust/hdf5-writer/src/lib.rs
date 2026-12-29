@@ -7216,7 +7216,7 @@ fn unfiltered_chunk_index(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "recursive chunk row copy helper")]
 pub(crate) fn copy_chunk_rows(
     src: &[u8],
     dst: &mut [u8],

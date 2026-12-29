@@ -6712,7 +6712,6 @@ fn collect_selected_chunk_indices(
     Ok(dim_indices)
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Copy selected elements from a chunk into the result buffer.
 ///
 /// `dim_indices[d]` is a list of `(chunk_local_idx, result_dim_idx)` pairs for dimension `d`.
@@ -6799,7 +6798,10 @@ fn copy_selected_elements<C: AsRef<[(usize, usize)]>>(
 /// The caller must guarantee that no two concurrent calls write to the same
 /// byte range within `[result_ptr .. result_ptr + result_len)`.
 #[cfg(feature = "rayon")]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "parallel raw-pointer element copy helper"
+)]
 #[inline(always)]
 unsafe fn copy_selected_elements_ptr<C: AsRef<[(usize, usize)]>>(
     chunk_data: &[u8],

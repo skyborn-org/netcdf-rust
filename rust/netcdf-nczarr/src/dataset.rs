@@ -690,7 +690,7 @@ fn logical_inner_chunk_shape(
     Ok(cur)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "internal Zarr shard decoder")]
 fn decode_full_logical_shard(
     store: &dyn ZarrStore,
     meta: &ArrayMetadata,
@@ -817,7 +817,10 @@ fn decode_v2_or_v3_chunk(
 }
 
 #[inline(never)]
-#[allow(clippy::type_complexity)]
+#[expect(
+    clippy::type_complexity,
+    reason = "internal axis span and overlap count tuple"
+)]
 fn compute_tile_axis_spans(
     tile_coords: &[u64],
     tile_shape: &[u64],
@@ -854,7 +857,10 @@ fn compute_tile_axis_spans(
     Ok(Some((axis_spans, overlap_counts)))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal tile-to-slice copy helper"
+)]
 fn copy_tile_into_slice(
     tile_buf: &[u8],
     tile_coords: &[u64],
@@ -949,7 +955,10 @@ fn require_fixed_elem_size(dtype: &ZarrDType) -> Result<usize> {
     Ok(sz)
 }
 
-#[allow(clippy::type_complexity)]
+#[expect(
+    clippy::type_complexity,
+    reason = "internal resolved slice ranges, shape, and element count"
+)]
 fn resolve_slice_ranges(
     meta: &ArrayMetadata,
     slice: &NcSliceInfo,
