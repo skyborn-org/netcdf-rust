@@ -40,3 +40,18 @@ Lock-free parallel reads in `netcdf-rust` assume each opened handle reads an **i
 
 - When writers create datasets with `NcFillMode::NoFill` (`H5D_FILL_TIME_NEVER`), prefill write passes are skipped on disk.
 - When reading sparse or unwritten chunks, `netcdf-rust` deterministically zero-initializes the output buffer and stamps the dataset's declared fill value (when present and evenly tiling the element buffer), avoiding uninitialized memory exposure. Note that this differs from `libhdf5` if a caller relies on undefined contents inside unwritten `H5D_FILL_TIME_NEVER` allocations.
+
+## Verifying Release Artifacts
+
+Official release wheels and `SHA256SUMS.txt` published by [`.github/workflows/build-wheels.yml`](.github/workflows/build-wheels.yml) include SLSA build provenance attestations. You can verify any downloaded wheel or checksum file using the [GitHub CLI](https://cli.github.com/):
+
+```bash
+gh attestation verify <wheel-file>.whl --repo skyborn-org/netcdf-rust
+gh attestation verify SHA256SUMS.txt --repo skyborn-org/netcdf-rust
+```
+
+To also verify local checksums against the attested `SHA256SUMS.txt`:
+
+```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing
+```
