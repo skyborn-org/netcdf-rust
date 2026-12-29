@@ -2293,9 +2293,27 @@ class Variable(_AttrObject):
         )
 
     def __repr__(self) -> str:
-        return (
-            f"<Variable {self.name!r} dims={self.dimensions} "
-            f"shape={self.shape} dtype={self.dtype}>"
+        from ._repr import render_variable_text
+
+        return render_variable_text(
+            "netcdfrust.compat.Variable",
+            self.name,
+            dims=self.dimensions,
+            shape=self.shape,
+            dtype=str(self.dtype),
+            attrs=self._attr_store(),
+        )
+
+    def _repr_html_(self) -> str:
+        from ._repr import render_variable_html
+
+        return render_variable_html(
+            "netcdfrust.compat.Variable",
+            self.name,
+            dims=self.dimensions,
+            shape=self.shape,
+            dtype=str(self.dtype),
+            attrs=self._attr_store(),
         )
 
 
@@ -3041,10 +3059,51 @@ class Group(_AttrObject):
         for child in self.groups.values():
             child._collect_spec(dims_out, attrs_out, vars_out, groups_out)
 
+    def _schema_parts(
+        self,
+    ) -> tuple[
+        list[tuple[str, int, bool]],
+        list[tuple[str, tuple[str, ...], tuple[int, ...], str]],
+        list[str],
+    ]:
+        dims = [
+            (name, int(dim.size), bool(dim.isunlimited()))
+            for name, dim in self.dimensions.items()
+        ]
+        variables = [
+            (name, var.dimensions, var.shape, str(var.dtype))
+            for name, var in self.variables.items()
+        ]
+        return dims, variables, list(self.groups.keys())
+
     def __repr__(self) -> str:
-        return (
-            f"<Group {self.path!r} dims={len(self.dimensions)} "
-            f"vars={len(self.variables)} groups={len(self.groups)}>"
+        from ._repr import render_closed_text, render_schema_text
+
+        if getattr(self._root(), "_closed", False):
+            return render_closed_text("netcdfrust.compat.Group", self.path)
+        dims, variables, groups = self._schema_parts()
+        return render_schema_text(
+            "netcdfrust.compat.Group",
+            subtitle=self.path,
+            dims=dims,
+            variables=variables,
+            groups=groups,
+            attrs=self._attrs,
+        )
+
+    def _repr_html_(self) -> str:
+        from ._repr import render_closed_html, render_schema_html
+
+        if getattr(self._root(), "_closed", False):
+            return render_closed_html("netcdfrust.compat.Group", self.path)
+        dims, variables, groups = self._schema_parts()
+        return render_schema_html(
+            "netcdfrust.compat.Group",
+            subtitle=self.path,
+            dims=dims,
+            variables=variables,
+            groups=groups,
+            attrs=self._attrs,
         )
 
 
@@ -3341,10 +3400,37 @@ class Dataset(Group):
         self.close()
 
     def __repr__(self) -> str:
-        state = "CLOSED" if self._closed else f"data_model={self._format!r}"
-        return (
-            f"<Dataset {self._filename!r} {state} dims={len(self.dimensions)} "
-            f"vars={len(self.variables)} groups={len(self.groups)}>"
+        from ._repr import display_source_name, render_closed_text, render_schema_text
+
+        label = display_source_name(self._filename)
+        if self._closed:
+            return render_closed_text("netcdfrust.compat.Dataset", label)
+        dims, variables, groups = self._schema_parts()
+        return render_schema_text(
+            "netcdfrust.compat.Dataset",
+            subtitle=label,
+            badges=[self._format, f"mode={self._mode}"],
+            dims=dims,
+            variables=variables,
+            groups=groups,
+            attrs=self._attrs,
+        )
+
+    def _repr_html_(self) -> str:
+        from ._repr import display_source_name, render_closed_html, render_schema_html
+
+        label = display_source_name(self._filename)
+        if self._closed:
+            return render_closed_html("netcdfrust.compat.Dataset", label)
+        dims, variables, groups = self._schema_parts()
+        return render_schema_html(
+            "netcdfrust.compat.Dataset",
+            subtitle=label,
+            badges=[self._format, f"mode={self._mode}"],
+            dims=dims,
+            variables=variables,
+            groups=groups,
+            attrs=self._attrs,
         )
 
 
@@ -3418,6 +3504,39 @@ class _MFVariable:
             auto_mask=self._mf._auto_mask,
             auto_scale=self._mf._auto_scale,
             always_mask=self._mf._always_mask,
+        )
+
+    def _repr_extra(self) -> list[tuple[str, Any]]:
+        extra: list[tuple[str, Any]] = []
+        if self._concat_axis is not None:
+            extra.append(("concat_axis", self._concat_axis))
+            extra.append(("files", len(self._file_lengths)))
+        return extra
+
+    def __repr__(self) -> str:
+        from ._repr import render_variable_text
+
+        return render_variable_text(
+            "netcdfrust.compat._MFVariable",
+            self.name,
+            dims=self.dimensions,
+            shape=self.shape,
+            dtype=str(self.dtype),
+            extra=self._repr_extra(),
+            attrs=self._attrs,
+        )
+
+    def _repr_html_(self) -> str:
+        from ._repr import render_variable_html
+
+        return render_variable_html(
+            "netcdfrust.compat._MFVariable",
+            self.name,
+            dims=self.dimensions,
+            shape=self.shape,
+            dtype=str(self.dtype),
+            extra=self._repr_extra(),
+            attrs=self._attrs,
         )
 
 
@@ -3592,6 +3711,56 @@ class MFDataset(_AttrObject):
 
     def __exit__(self, *args: object) -> None:
         self.close()
+
+    def _mf_schema_parts(
+        self,
+    ) -> tuple[
+        list[str],
+        list[tuple[str, int, bool]],
+        list[tuple[str, tuple[str, ...], tuple[int, ...], str]],
+    ]:
+        badges = [self._format]
+        for var in self.variables.values():
+            if var._file_lengths:
+                badges.append(f"files={len(var._file_lengths)}")
+                break
+        dims = [
+            (name, int(dim.size), bool(dim.isunlimited()))
+            for name, dim in self.dimensions.items()
+        ]
+        variables = [
+            (name, var.dimensions, var.shape, str(var.dtype))
+            for name, var in self.variables.items()
+        ]
+        return badges, dims, variables
+
+    def __repr__(self) -> str:
+        from ._repr import render_closed_text, render_schema_text
+
+        if self._store is None:
+            return render_closed_text("netcdfrust.compat.MFDataset")
+        badges, dims, variables = self._mf_schema_parts()
+        return render_schema_text(
+            "netcdfrust.compat.MFDataset",
+            badges=badges,
+            dims=dims,
+            variables=variables,
+            attrs=self._attrs,
+        )
+
+    def _repr_html_(self) -> str:
+        from ._repr import render_closed_html, render_schema_html
+
+        if self._store is None:
+            return render_closed_html("netcdfrust.compat.MFDataset")
+        badges, dims, variables = self._mf_schema_parts()
+        return render_schema_html(
+            "netcdfrust.compat.MFDataset",
+            badges=badges,
+            dims=dims,
+            variables=variables,
+            attrs=self._attrs,
+        )
 
 
 __all__ = [
