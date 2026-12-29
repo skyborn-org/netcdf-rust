@@ -168,3 +168,307 @@ def test_xarray_open_mfdataset_oracle_parity(tmp_path: pathlib.Path) -> None:
                     )
                 else:
                     np.testing.assert_array_equal(got[name].values, ref[name].values)
+
+
+def _assert_ds_oracle_parity(got: xr.Dataset, ref: xr.Dataset) -> None:
+    assert dict(got.sizes) == dict(ref.sizes)
+    assert set(got.variables) == set(ref.variables)
+    assert set(got.coords) == set(ref.coords)
+    assert dict(got.attrs) == dict(ref.attrs)
+    for name in ref.variables:
+        assert got[name].dims == ref[name].dims
+        assert dict(got[name].attrs) == dict(ref[name].attrs)
+        if ref[name].dtype.kind in {"f", "i", "u"}:
+            np.testing.assert_allclose(
+                got[name].values,
+                ref[name].values,
+                rtol=0,
+                atol=0,
+                equal_nan=True,
+            )
+        else:
+            np.testing.assert_array_equal(got[name].values, ref[name].values)
+
+
+def test_open_mfdataset_preprocess_and_source_encoding_parity(tmp_path: pathlib.Path) -> None:
+    import netcdfrust as ncr
+
+    pytest.importorskip("dask")
+    files: list[pathlib.Path] = []
+    for i in range(3):
+        p = tmp_path / f"mon_{i}.nc"
+        files.append(p)
+        with netCDF4.Dataset(p, "w", format="NETCDF4") as nc:
+            nc.institution = "skyborn"
+            nc.run_id = f"run_{i}"
+            nc.createDimension("t", 2)
+            nc.createDimension("x", 3)
+            t = nc.createVariable("t", "f8", ("t",))
+            t.units = "days since 2024-01-01"
+            t[:] = np.array([i * 2.0, i * 2.0 + 1.0])
+            x = nc.createVariable("x", "f8", ("x",))
+            x[:] = np.arange(3, dtype=np.float64)
+            v = nc.createVariable("raw_temp", "f4", ("t", "x"))
+            v.units = "K"
+            v[:] = np.arange(6, dtype=np.float32).reshape(2, 3) + i * 10.0
+            junk = nc.createVariable("junk", "f4", ("t",))
+            junk[:] = np.zeros(2, dtype=np.float32)
+
+    seen_sources: list[str] = []
+
+    def _preprocess(ds: xr.Dataset) -> xr.Dataset:
+        src = ds.encoding.get("source")
+        assert isinstance(src, str) and src.endswith(".nc")
+        seen_sources.append(src)
+        return ds.drop_vars("junk").rename({"t": "time", "raw_temp": "temp"})
+
+    with (
+        xr.open_mfdataset(
+            files,
+            engine="netcdf4",
+            combine="by_coords",
+            preprocess=_preprocess,
+            combine_attrs="drop_conflicts",
+            chunks={"x": 2},
+        ) as ref,
+        ncr.open_mfdataset(
+            files,
+            combine="by_coords",
+            preprocess=_preprocess,
+            combine_attrs="drop_conflicts",
+            chunks={"x": 2},
+        ) as got,
+    ):
+        assert len(seen_sources) == 6
+        assert seen_sources[3:] == [str(p) for p in files]
+        assert got["temp"].chunks is not None
+        _assert_ds_oracle_parity(got, ref)
+
+
+def test_open_mfdataset_2d_by_coords_tiles_and_nested_multiaxis_parity(
+    tmp_path: pathlib.Path,
+) -> None:
+    import netcdfrust as ncr
+
+    # 2x2 spatial tile grid with both lat and lon varying (and a fixed time dim).
+    grid_paths: list[list[pathlib.Path]] = []
+    flat_paths: list[pathlib.Path] = []
+    for iy in range(2):
+        row: list[pathlib.Path] = []
+        for ix in range(2):
+            p = tmp_path / f"tile_y{iy}_x{ix}.nc"
+            row.append(p)
+            flat_paths.append(p)
+            with netCDF4.Dataset(p, "w", format="NETCDF4") as nc:
+                nc.createDimension("lat", 2)
+                nc.createDimension("lon", 3)
+                lat = nc.createVariable("lat", "f8", ("lat",))
+                lat[:] = np.array([iy * 2.0, iy * 2.0 + 1.0])
+                lon = nc.createVariable("lon", "f8", ("lon",))
+                lon[:] = np.array([ix * 3.0, ix * 3.0 + 1.0, ix * 3.0 + 2.0])
+                v = nc.createVariable("sst", "f4", ("lat", "lon"))
+                v[:] = np.arange(6, dtype=np.float32).reshape(2, 3) + (iy * 100 + ix * 10)
+        grid_paths.append(row)
+
+    # 2-D combine="by_coords"
+    with (
+        xr.open_mfdataset(flat_paths, engine="netcdf4", combine="by_coords") as ref_bc,
+        ncr.open_mfdataset(flat_paths, combine="by_coords") as got_bc,
+    ):
+        _assert_ds_oracle_parity(got_bc, ref_bc)
+
+    # 2-D combine="nested" with nested path lists and sequence concat_dim
+    with (
+        xr.open_mfdataset(
+            grid_paths, engine="netcdf4", combine="nested", concat_dim=["lat", "lon"]
+        ) as ref_nst,
+        ncr.open_mfdataset(grid_paths, combine="nested", concat_dim=["lat", "lon"]) as got_nst,
+    ):
+        _assert_ds_oracle_parity(got_nst, ref_nst)
+
+
+def test_open_mfdataset_combine_attrs_attrs_file_join_and_fast_path_close(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import netcdfrust as ncr
+    from netcdfrust import _netcdfrust_rs as ext
+
+    # 1. Homogeneous 1-D series: fast path with combine_attrs, attrs_file, and close lifecycle.
+    hom_files: list[pathlib.Path] = []
+    for i in range(3):
+        p = tmp_path / f"hom_{i}.nc"
+        hom_files.append(p)
+        with netCDF4.Dataset(p, "w", format="NETCDF4") as nc:
+            nc.common = "shared"
+            nc.part = f"p{i}"
+            if i == 0:
+                nc.only_first = "yes"
+            if i == 2:
+                nc.only_last = "yes"
+            nc.createDimension("time", 2)
+            nc.createDimension("x", 3)
+            t = nc.createVariable("time", "f8", ("time",))
+            t.units = "days since 2024-01-01"
+            t[:] = np.array([i * 2.0, i * 2.0 + 1.0])
+            x = nc.createVariable("x", "f8", ("x",))
+            x[:] = np.arange(3, dtype=np.float64)
+            v = nc.createVariable("temp", "f4", ("time", "x"))
+            v.units = "K"
+            v.tag = f"v{i}"
+            v[:] = np.arange(6, dtype=np.float32).reshape(2, 3) + i * 10.0
+
+    for mode in ("override", "drop", "drop_conflicts"):
+        with (
+            xr.open_mfdataset(hom_files, engine="netcdf4", combine_attrs=mode) as ref,
+            ncr.open_mfdataset(hom_files, combine_attrs=mode) as got,
+        ):
+            assert isinstance(got["temp"].variable._data.array, ncr.MfNcBackendArray)
+            _assert_ds_oracle_parity(got, ref)
+
+    def _custom_attrs(attrs_list: list[dict[str, object]], context: object) -> dict[str, object]:
+        _ = context
+        seen: set[str] = set()
+        for a in attrs_list:
+            if "part" in a:
+                seen.add(str(a["part"]))
+            if "parts" in a and a["parts"]:
+                seen.update(str(a["parts"]).split(","))
+        return {"parts": ",".join(sorted(seen)), "common": attrs_list[0].get("common", "")}
+
+    with (
+        xr.open_mfdataset(hom_files, engine="netcdf4", combine_attrs=_custom_attrs) as ref_cb,
+        ncr.open_mfdataset(hom_files, combine_attrs=_custom_attrs) as got_cb,
+    ):
+        assert isinstance(got_cb["temp"].variable._data.array, ncr.MfNcBackendArray)
+        assert got_cb.attrs["parts"] == "p0,p1,p2"
+        _assert_ds_oracle_parity(got_cb, ref_cb)
+
+    with (
+        xr.open_mfdataset(hom_files, engine="netcdf4", attrs_file=hom_files[2]) as ref_af,
+        ncr.open_mfdataset(hom_files, attrs_file=hom_files[2]) as got_af,
+    ):
+        assert isinstance(got_af["temp"].variable._data.array, ncr.MfNcBackendArray)
+        _assert_ds_oracle_parity(got_af, ref_af)
+
+    with pytest.raises(xr.MergeError):
+        ncr.open_mfdataset(hom_files, combine_attrs="identical")
+    with pytest.raises(xr.MergeError):
+        ncr.open_mfdataset(hom_files, combine_attrs="no_conflicts")
+
+    # 2. join="outer" with shifted non-concat coordinates and different lengths.
+    outer_files: list[pathlib.Path] = []
+    for i, xvals in enumerate(([0.0, 1.0], [1.0, 2.0, 3.0])):
+        p = tmp_path / f"outer_{i}.nc"
+        outer_files.append(p)
+        with netCDF4.Dataset(p, "w", format="NETCDF4") as nc:
+            nc.createDimension("time", 2)
+            nc.createDimension("x", len(xvals))
+            t = nc.createVariable("time", "f8", ("time",))
+            t.units = "days since 2024-01-01"
+            t[:] = np.array([i * 2.0, i * 2.0 + 1.0])
+            x = nc.createVariable("x", "f8", ("x",))
+            x[:] = np.array(xvals, dtype=np.float64)
+            v = nc.createVariable("val", "f4", ("time", "x"))
+            v[:] = np.full((2, len(xvals)), float(i + 1), dtype=np.float32)
+
+    for join_mode in ("outer", "inner"):
+        with (
+            xr.open_mfdataset(outer_files, engine="netcdf4", join=join_mode) as ref_j,
+            ncr.open_mfdataset(outer_files, join=join_mode) as got_j,
+        ):
+            _assert_ds_oracle_parity(got_j, ref_j)
+
+    # 3. Context-manager / ds.close() drops MfNcStore.open_file_count to zero (fast + fallback).
+    opened_stores: list[ext.MfNcStore] = []
+    orig_open = ext.MfNcStore.open
+
+    def _spy_open(*args: object, **kwargs: object) -> ext.MfNcStore:
+        st = orig_open(*args, **kwargs)  # type: ignore[arg-type]
+        opened_stores.append(st)
+        return st
+
+    monkeypatch.setattr(ext.MfNcStore, "open", _spy_open)
+
+    # Fast path
+    with ncr.open_mfdataset(hom_files, combine="by_coords") as ds_fast:
+        _ = ds_fast["temp"].values
+        assert opened_stores[-1].open_file_count > 0
+    assert opened_stores[-1].open_file_count == 0
+    # Idempotent repeated close
+    opened_stores[-1].close()
+    assert opened_stores[-1].open_file_count == 0
+
+    # Fallback path
+    with ncr.open_mfdataset(
+        hom_files,
+        combine="by_coords",
+        preprocess=lambda d: d,
+    ) as ds_fb:
+        _ = ds_fb["temp"].values
+        assert opened_stores[-1].open_file_count > 0
+    assert opened_stores[-1].open_file_count == 0
+
+
+def test_open_mfdataset_data_vars_coords_compat_and_timed_tiles_parity(
+    tmp_path: pathlib.Path,
+) -> None:
+    import netcdfrust as ncr
+
+    # 1. data_vars, coords, and compat parity
+    files: list[pathlib.Path] = []
+    for i in range(2):
+        p = tmp_path / f"opts_{i}.nc"
+        files.append(p)
+        with netCDF4.Dataset(p, "w", format="NETCDF4") as nc:
+            nc.createDimension("time", 2)
+            nc.createDimension("x", 3)
+            t = nc.createVariable("time", "f8", ("time",))
+            t.units = "days since 2024-01-01"
+            t[:] = np.array([i * 2.0, i * 2.0 + 1.0])
+            x = nc.createVariable("x", "f8", ("x",))
+            x[:] = np.arange(3, dtype=np.float64)
+            temp = nc.createVariable("temp", "f4", ("time", "x"))
+            temp[:] = np.full((2, 3), float(i + 1), dtype=np.float32)
+            mask = nc.createVariable("mask", "f4", ("x",))
+            mask[:] = np.array([1.0, 0.0, 1.0], dtype=np.float32)
+
+    for kwargs in (
+        {"data_vars": "minimal", "coords": "minimal", "compat": "identical"},
+        {"data_vars": "different", "coords": "all", "compat": "no_conflicts"},
+        {"data_vars": "minimal", "coords": "minimal", "compat": "override"},
+        {"data_vars": ["temp"], "coords": "different", "compat": "no_conflicts"},
+    ):
+        with (
+            xr.open_mfdataset(files, engine="netcdf4", combine="by_coords", **kwargs) as ref,
+            ncr.open_mfdataset(files, combine="by_coords", **kwargs) as got,
+        ):
+            _assert_ds_oracle_parity(got, ref)
+
+    # 2. 2-D spatial tiles that ALSO share a fixed CF time coordinate
+    tile_files: list[pathlib.Path] = []
+    for iy in range(2):
+        for ix in range(2):
+            p = tmp_path / f"timed_tile_{iy}_{ix}.nc"
+            tile_files.append(p)
+            with netCDF4.Dataset(p, "w", format="NETCDF4") as nc:
+                nc.createDimension("time", 2)
+                nc.createDimension("lat", 2)
+                nc.createDimension("lon", 2)
+                t = nc.createVariable("time", "f8", ("time",))
+                t.units = "days since 2024-01-01"
+                t[:] = np.array([0.0, 1.0])
+                lat = nc.createVariable("lat", "f8", ("lat",))
+                lat[:] = np.array([iy * 2.0, iy * 2.0 + 1.0])
+                lon = nc.createVariable("lon", "f8", ("lon",))
+                lon[:] = np.array([ix * 2.0, ix * 2.0 + 1.0])
+                v = nc.createVariable("sst", "f4", ("time", "lat", "lon"))
+                v[:] = np.full((2, 2, 2), float(iy * 10 + ix), dtype=np.float32)
+
+    with (
+        xr.open_mfdataset(tile_files, engine="netcdf4", combine="by_coords") as ref_t,
+        ncr.open_mfdataset(tile_files, combine="by_coords") as got_t,
+    ):
+        _assert_ds_oracle_parity(got_t, ref_t)
+
+

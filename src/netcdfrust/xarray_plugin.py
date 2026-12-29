@@ -9,7 +9,7 @@ import sys
 import threading
 import weakref
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -2569,10 +2569,17 @@ def _validate_and_collect_lengths(
 
 
 def open_mfdataset(
-    paths: str | os.PathLike[str] | Iterable[str | os.PathLike[str]],
+    paths: str | os.PathLike[str] | Iterable[Any],
     *,
-    concat_dim: str | None = None,
+    concat_dim: str | Sequence[str | None] | None = None,
     combine: str = "by_coords",
+    compat: str = "no_conflicts",
+    preprocess: Callable[[xr.Dataset], xr.Dataset] | None = None,
+    data_vars: str | Iterable[str] | None = "all",
+    coords: str | Iterable[str] = "different",
+    join: str = "outer",
+    attrs_file: str | os.PathLike[str] | None = None,
+    combine_attrs: str | Callable[..., Mapping[Any, Any]] = "override",
     group: str | None = None,
     mask_and_scale: bool = True,
     decode_times: bool = True,
@@ -2609,10 +2616,20 @@ def open_mfdataset(
     storage_options: Mapping[str, Any] | None = None,
 ) -> xr.Dataset:
     """Open multiple local or remote NetCDF files via single-pass Rust scanning and ``PlannedSession``."""
+    from ._mf_combine import (
+        apply_fast_path_attrs,
+        apply_mf_chunks,
+        combine_via_xarray_fallback,
+        non_concat_coords_match,
+        resolve_mf_paths_nested,
+    )
     from ._netcdfrust_rs import MfNcStore
     from .session import PlannedSession
 
-    path_list = _resolve_mf_paths(paths)
+    if combine not in ("by_coords", "nested"):
+        raise ValueError(f"unsupported combine mode {combine!r}; expected 'by_coords' or 'nested'")
+
+    path_list, nested_index_tree = resolve_mf_paths_nested(paths, combine)
     open_kwargs, active_sess, active_budget, eff_max_mem = _resolve_mf_open_kwargs(
         chunk_cache_bytes=chunk_cache_bytes,
         chunk_cache_slots=chunk_cache_slots,
@@ -2644,140 +2661,214 @@ def open_mfdataset(
         session=(active_sess.raw if active_sess is not None else None),
         **open_kwargs,
     )
-    metas = store.metadata()
-    resolved_dim = _detect_concat_dim(metas, store, concat_dim, combine)
-    if combine == "by_coords":
-        order = _sort_files_by_coord(path_list, metas, store, resolved_dim)
-        if order is not None:
-            # Permute in memory without re-opening or re-statting any file.
-            store.reorder(order)
-            path_list = [path_list[i] for i in order]
-            metas = [metas[i] for i in order]
+    try:
+        metas = store.metadata()
 
-    file_lengths = _validate_and_collect_lengths(metas, resolved_dim)
-    total_concat = sum(file_lengths)
-    dropped = _normalize_drop_variables(drop_variables)
-
-    should_consolidate = (consolidate_chunks is True) or (
-        consolidate_chunks is not False
-        and (
-            target_chunk_bytes is not None
-            or chunks == "auto"
-            or active_sess is not None
-            or active_budget is not None
+        # Determine whether the single-axis Rust MfNcBackendArray fast path applies.
+        single_concat_dim: str | None = None
+        can_try_fast = (
+            preprocess is None
+            and nested_index_tree is None
+            and data_vars in ("all", "minimal", None)
+            and coords in ("minimal", "different")
+            and compat in ("no_conflicts", "override")
+            and join in ("outer", "override", "exact")
         )
-    )
-    chunk_planner: PlannedSession | None = None
-    if should_consolidate:
-        chunk_planner = (
-            active_sess
-            if active_sess is not None
-            else PlannedSession(
-                active_budget,
-                max_mem=eff_max_mem,
-                num_threads=eff_threads,
-            )
-        )
+        if can_try_fast:
+            if concat_dim is None or isinstance(concat_dim, str):
+                single_concat_dim = concat_dim
+            elif (
+                combine == "nested"
+                and isinstance(concat_dim, Sequence)
+                and len(concat_dim) == 1
+                and isinstance(concat_dim[0], str)
+            ):
+                single_concat_dim = concat_dim[0]
+            else:
+                can_try_fast = False
 
-    vars_dict: dict[Any, xr.Variable] = {}
-    raw_attrs = dict(metas[0][4])
-    uniform_file_len = file_lengths[0] if len(set(file_lengths)) == 1 and file_lengths[0] > 0 else 1
-    for vname, vdims, vshape, vdtype, vattrs, *vextra in metas[0][3]:
-        if vname in dropped:
-            continue
-        raw_chunks = vextra[0] if vextra else None
-        if resolved_dim in vdims:
-            concat_axis = list(vdims).index(resolved_dim)
-            virtual_shape = tuple(
-                total_concat if i == concat_axis else int(s) for i, s in enumerate(vshape)
-            )
-            backend_arr = MfNcBackendArray(
-                store,
-                vname,
-                concat_axis,
-                tuple(file_lengths),
-                virtual_shape,
-                vdtype,
-                open_kwargs=open_kwargs,
-            )
-            data: Any = xr.core.indexing.LazilyIndexedArray(backend_arr)
-            encoding: dict[str, Any] = {
-                "original_shape": virtual_shape,
-                "dtype": backend_arr.dtype,
-            }
-            if raw_chunks is not None and len(raw_chunks) == len(virtual_shape):
-                chunks_t = tuple(int(c) for c in raw_chunks)
-                if all(c > 0 for c in chunks_t):
-                    if chunk_planner is not None:
-                        planned_chunks = chunk_planner.plan_mf_chunks(
-                            virtual_shape,
-                            chunks_t,
-                            max(1, backend_arr.dtype.itemsize),
-                            concat_axis,
-                            max_chunk_bytes=target_chunk_bytes,
-                        )
-                        encoding["preferred_chunks"] = dict(zip(vdims, planned_chunks, strict=True))
-                    else:
-                        encoding["preferred_chunks"] = dict(zip(vdims, chunks_t, strict=True))
-            elif chunk_planner is not None and all(d > 0 for d in virtual_shape):
-                base_c = tuple(
-                    uniform_file_len if i == concat_axis else int(s)
-                    for i, s in enumerate(vshape)
+        resolved_dim: str | None = None
+        file_lengths: list[int] | None = None
+        if can_try_fast:
+            try:
+                candidate_dim = _detect_concat_dim(
+                    metas,
+                    store,
+                    single_concat_dim,
+                    combine,
+                    group_path=group,
                 )
-                planned_chunks = chunk_planner.plan_mf_chunks(
-                    virtual_shape,
-                    base_c,
-                    max(1, backend_arr.dtype.itemsize),
+                candidate_lengths = _validate_and_collect_lengths(metas, candidate_dim)
+                if non_concat_coords_match(metas, store, candidate_dim, group_path=group):
+                    resolved_dim = candidate_dim
+                    file_lengths = candidate_lengths
+            except ValueError:
+                resolved_dim = None
+
+        if resolved_dim is None or file_lengths is None:
+            return combine_via_xarray_fallback(
+                store,
+                path_list,
+                metas,
+                combine=combine,
+                concat_dim=concat_dim,
+                nested_index_tree=nested_index_tree,
+                group=group,
+                open_kwargs=open_kwargs,
+                mask_and_scale=mask_and_scale,
+                decode_times=decode_times,
+                concat_characters=concat_characters,
+                decode_coords=decode_coords,
+                drop_variables=drop_variables,
+                use_cftime=use_cftime,
+                decode_timedelta=decode_timedelta,
+                chunks=chunks,
+                preprocess=preprocess,
+                data_vars=data_vars,
+                coords=coords,
+                compat=compat,
+                join=join,
+                combine_attrs=combine_attrs,
+                attrs_file=attrs_file,
+            )
+
+        if combine == "by_coords":
+            order = _sort_files_by_coord(path_list, metas, store, resolved_dim)
+            if order is not None:
+                # Permute in memory without re-opening or re-statting any file.
+                store.reorder(order)
+                path_list = [path_list[i] for i in order]
+                metas = [metas[i] for i in order]
+                file_lengths = [file_lengths[i] for i in order]
+
+        total_concat = sum(file_lengths)
+        dropped = _normalize_drop_variables(drop_variables)
+
+        should_consolidate = (consolidate_chunks is True) or (
+            consolidate_chunks is not False
+            and (
+                target_chunk_bytes is not None
+                or chunks == "auto"
+                or active_sess is not None
+                or active_budget is not None
+            )
+        )
+        chunk_planner: PlannedSession | None = None
+        if should_consolidate:
+            chunk_planner = (
+                active_sess
+                if active_sess is not None
+                else PlannedSession(
+                    active_budget,
+                    max_mem=eff_max_mem,
+                    num_threads=eff_threads,
+                )
+            )
+
+        vars_dict: dict[Any, xr.Variable] = {}
+        raw_attrs = dict(metas[0][4])
+        uniform_file_len = (
+            file_lengths[0] if len(set(file_lengths)) == 1 and file_lengths[0] > 0 else 1
+        )
+        for vname, vdims, vshape, vdtype, vattrs, *vextra in metas[0][3]:
+            if vname in dropped:
+                continue
+            raw_chunks = vextra[0] if vextra else None
+            if resolved_dim in vdims:
+                concat_axis = list(vdims).index(resolved_dim)
+                virtual_shape = tuple(
+                    total_concat if i == concat_axis else int(s) for i, s in enumerate(vshape)
+                )
+                backend_arr = MfNcBackendArray(
+                    store,
+                    vname,
                     concat_axis,
-                    max_chunk_bytes=target_chunk_bytes,
+                    tuple(file_lengths),
+                    virtual_shape,
+                    vdtype,
+                    open_kwargs=open_kwargs,
                 )
-                encoding["preferred_chunks"] = dict(zip(vdims, planned_chunks, strict=True))
-            vars_dict[vname] = xr.Variable(vdims, data, dict(vattrs), encoding)
-        else:
-            shape_t = tuple(int(s) for s in vshape)
-            file_arr = MfNcFileBackendArray(
-                store,
-                0,
-                vname,
-                shape_t,
-                vdtype,
-                open_kwargs=open_kwargs,
-            )
-            inv_data: Any = xr.core.indexing.LazilyIndexedArray(file_arr)
-            inv_encoding: dict[str, Any] = {
-                "original_shape": shape_t,
-                "dtype": file_arr.dtype,
-            }
-            if raw_chunks is not None and len(raw_chunks) == len(shape_t):
-                inv_chunks = tuple(int(c) for c in raw_chunks)
-                if all(c > 0 for c in inv_chunks):
-                    inv_encoding["preferred_chunks"] = dict(zip(vdims, inv_chunks, strict=True))
-            vars_dict[vname] = xr.Variable(vdims, inv_data, dict(vattrs), inv_encoding)
+                data: Any = xr.core.indexing.LazilyIndexedArray(backend_arr)
+                encoding: dict[str, Any] = {
+                    "original_shape": virtual_shape,
+                    "dtype": backend_arr.dtype,
+                }
+                if raw_chunks is not None and len(raw_chunks) == len(virtual_shape):
+                    chunks_t = tuple(int(c) for c in raw_chunks)
+                    if all(c > 0 for c in chunks_t):
+                        if chunk_planner is not None:
+                            planned_chunks = chunk_planner.plan_mf_chunks(
+                                virtual_shape,
+                                chunks_t,
+                                max(1, backend_arr.dtype.itemsize),
+                                concat_axis,
+                                max_chunk_bytes=target_chunk_bytes,
+                            )
+                            encoding["preferred_chunks"] = dict(
+                                zip(vdims, planned_chunks, strict=True)
+                            )
+                        else:
+                            encoding["preferred_chunks"] = dict(zip(vdims, chunks_t, strict=True))
+                elif chunk_planner is not None and all(d > 0 for d in virtual_shape):
+                    base_c = tuple(
+                        uniform_file_len if i == concat_axis else int(s)
+                        for i, s in enumerate(vshape)
+                    )
+                    planned_chunks = chunk_planner.plan_mf_chunks(
+                        virtual_shape,
+                        base_c,
+                        max(1, backend_arr.dtype.itemsize),
+                        concat_axis,
+                        max_chunk_bytes=target_chunk_bytes,
+                    )
+                    encoding["preferred_chunks"] = dict(zip(vdims, planned_chunks, strict=True))
+                vars_dict[vname] = xr.Variable(vdims, data, dict(vattrs), encoding)
+            else:
+                shape_t = tuple(int(s) for s in vshape)
+                file_arr = MfNcFileBackendArray(
+                    store,
+                    0,
+                    vname,
+                    shape_t,
+                    vdtype,
+                    open_kwargs=open_kwargs,
+                )
+                inv_data: Any = xr.core.indexing.LazilyIndexedArray(file_arr)
+                inv_encoding: dict[str, Any] = {
+                    "original_shape": shape_t,
+                    "dtype": file_arr.dtype,
+                }
+                if raw_chunks is not None and len(raw_chunks) == len(shape_t):
+                    inv_chunks = tuple(int(c) for c in raw_chunks)
+                    if all(c > 0 for c in inv_chunks):
+                        inv_encoding["preferred_chunks"] = dict(zip(vdims, inv_chunks, strict=True))
+                vars_dict[vname] = xr.Variable(vdims, inv_data, dict(vattrs), inv_encoding)
 
-    decoded_vars, decoded_attrs, coord_names = xr.conventions.decode_cf_variables(
-        vars_dict,
-        raw_attrs,
-        mask_and_scale=mask_and_scale,
-        decode_times=decode_times,
-        concat_characters=concat_characters,
-        decode_coords=decode_coords,
-        drop_variables=drop_variables,
-        use_cftime=use_cftime,
-        decode_timedelta=decode_timedelta,
-    )
-    ds = xr.Dataset(decoded_vars, attrs=decoded_attrs)
-    ds = ds.set_coords(coord_names.intersection(decoded_vars))
-    if chunks == "auto" or (isinstance(chunks, dict) and not chunks):
-        # Apply each variable's preferred_chunks directly so xarray preserves
-        # 1:1 on-disk spatial alignment across all supported xarray versions.
-        applied_any = False
-        for var_name in list(ds.data_vars):
-            pref = ds[var_name].encoding.get("preferred_chunks")
-            if isinstance(pref, dict) and pref:
-                ds[var_name] = ds[var_name].chunk(pref)
-                applied_any = True
-        if not applied_any:
-            ds = ds.chunk({})
-    elif chunks is not None:
-        ds = ds.chunk(chunks)
-    return ds
+        decoded_vars, decoded_attrs, coord_names = xr.conventions.decode_cf_variables(
+            vars_dict,
+            raw_attrs,
+            mask_and_scale=mask_and_scale,
+            decode_times=decode_times,
+            concat_characters=concat_characters,
+            decode_coords=decode_coords,
+            drop_variables=drop_variables,
+            use_cftime=use_cftime,
+            decode_timedelta=decode_timedelta,
+        )
+        ds = xr.Dataset(decoded_vars, attrs=decoded_attrs)
+        ds = ds.set_coords(coord_names.intersection(decoded_vars))
+        apply_fast_path_attrs(
+            ds,
+            metas,
+            path_list,
+            combine_attrs=combine_attrs,
+            attrs_file=attrs_file,
+            group=group,
+            open_kwargs=open_kwargs,
+        )
+        ds = apply_mf_chunks(ds, chunks)
+        ds.set_close(store.close)
+        return ds
+    except BaseException:
+        store.close()
+        raise
