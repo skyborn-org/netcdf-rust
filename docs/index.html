@@ -32,13 +32,14 @@
         <a href="#netcdf-rust" class="brand-cell" aria-label="netcdf-rust home">
           <img src="assets/netcdf-rust-logo.svg?v=0.3.2" alt="netcdf-rust" width="26" height="26" />
         </a>
-        <nav class="topbar-nav" aria-label="Primary navigation">
+        <nav id="primary-nav" class="topbar-nav" aria-label="Primary navigation">
           <a href="#netcdf-rust" class="nav-link hud-label is-active" data-section="netcdf-rust" data-i18n="nav.hero">NETCDF-RUST</a>
           <a href="#highlights" class="nav-link hud-label" data-section="highlights" data-i18n="nav.highlights">HIGHLIGHTS</a>
           <a href="#architecture" class="nav-link hud-label" data-section="architecture" data-i18n="nav.arch">ARCHITECTURE</a>
           <a href="#benchmarks" class="nav-link hud-label" data-section="benchmarks" data-i18n="nav.benchmarks">BENCHMARKS</a>
           <a href="#code" class="nav-link hud-label" data-section="code" data-i18n="nav.code">CODE</a>
           <a href="#reference" class="nav-link hud-label" data-section="reference" data-i18n="nav.ref">API &amp; INSTALL</a>
+          <a href="reference/" class="nav-link hud-label" data-i18n="nav.docs">DOCS</a>
           <a href="atlas.html" class="nav-link hud-label" data-i18n="nav.atlas">ATLAS</a>
         </nav>
       </div>
@@ -59,6 +60,9 @@
           <span>GITHUB</span>
           <span aria-hidden="true">↗</span>
         </a>
+        <button type="button" id="mobile-nav-toggle" class="tool-btn mobile-nav-toggle" aria-label="Toggle navigation menu" aria-expanded="false" aria-controls="primary-nav" title="Menu">
+          <span aria-hidden="true">☰</span>
+        </button>
       </div>
     </div>
   </header>
@@ -90,6 +94,7 @@
 
           <div class="hero-actions">
             <a href="#reference" class="invert-block invert-block--primary hud-label" data-i18n="hero.ctaInstall">PIP INSTALL NETCDF-RUST</a>
+            <a href="reference/" class="invert-block hud-label" data-i18n="hero.ctaDocs">DOCUMENTATION →</a>
             <a href="atlas.html" class="invert-block hud-label" data-i18n="hero.ctaAtlas">ARCHITECTURE ATLAS ↗</a>
             <a href="https://github.com/skyborn-org/netcdf-rust" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="hero.ctaGithub">VIEW ON GITHUB ↗</a>
           </div>
@@ -199,58 +204,58 @@
             <img id="arch-plate" src="assets/architecture.svg" alt="netcdf-rust Zero-C Architecture across pure-Rust crates and Python/typing files" width="880" height="420" loading="lazy" />
           </figure>
 
-          <div class="guide-grid" aria-label="Deep-dive markdown guides" data-reveal>
-            <a class="guide-card" href="https://github.com/skyborn-org/netcdf-rust/blob/main/docs/architecture.md" target="_blank" rel="noopener noreferrer">
-              <div class="guide-card__top hud-label"><span>GUIDE 01</span><span>↗</span></div>
+          <div class="guide-grid" aria-label="Deep-dive guides" data-reveal>
+            <a class="guide-card" href="reference/guides/architecture/">
+              <div class="guide-card__top hud-label"><span>GUIDE 01</span><span>→</span></div>
               <div>
                 <div class="guide-card__title">architecture.md</div>
                 <p class="guide-card__desc" data-i18n="guide.arch">14-crate workspace layering, storage modes, lazy imports, and io-guard.</p>
               </div>
             </a>
-            <a class="guide-card" href="https://github.com/skyborn-org/netcdf-rust/blob/main/docs/benchmarks.md" target="_blank" rel="noopener noreferrer">
-              <div class="guide-card__top hud-label"><span>GUIDE 02</span><span>↗</span></div>
+            <a class="guide-card" href="reference/guides/benchmarks/">
+              <div class="guide-card__top hud-label"><span>GUIDE 02</span><span>→</span></div>
               <div>
                 <div class="guide-card__title">benchmarks.md</div>
                 <p class="guide-card__desc" data-i18n="guide.bench">Environment specs, median latencies, and reproducible bench_vs_c.py suite.</p>
               </div>
             </a>
-            <a class="guide-card" href="https://github.com/skyborn-org/netcdf-rust/blob/main/docs/doctor.md" target="_blank" rel="noopener noreferrer">
-              <div class="guide-card__top hud-label"><span>GUIDE 03</span><span>↗</span></div>
+            <a class="guide-card" href="reference/guides/doctor/">
+              <div class="guide-card__top hud-label"><span>GUIDE 03</span><span>→</span></div>
               <div>
                 <div class="guide-card__title">doctor.md</div>
                 <p class="guide-card__desc" data-i18n="guide.doctor">Zero-C ldd/otool probes, CPU/NUMA/cgroup telemetry, and runtime overrides.</p>
               </div>
             </a>
-            <a class="guide-card" href="https://github.com/skyborn-org/netcdf-rust/blob/main/docs/fuzzing.md" target="_blank" rel="noopener noreferrer">
-              <div class="guide-card__top hud-label"><span>GUIDE 04</span><span>↗</span></div>
+            <a class="guide-card" href="reference/guides/fuzzing/">
+              <div class="guide-card__top hud-label"><span>GUIDE 04</span><span>→</span></div>
               <div>
                 <div class="guide-card__title">fuzzing.md</div>
                 <p class="guide-card__desc" data-i18n="guide.fuzz">SecurityLimits.untrusted() caps and 8 cargo-fuzz stateful differential targets.</p>
               </div>
             </a>
-            <a class="guide-card" href="https://github.com/skyborn-org/netcdf-rust/blob/main/docs/lossy-codecs.md" target="_blank" rel="noopener noreferrer">
-              <div class="guide-card__top hud-label"><span>GUIDE 05</span><span>↗</span></div>
+            <a class="guide-card" href="reference/guides/lossy-codecs/">
+              <div class="guide-card__top hud-label"><span>GUIDE 05</span><span>→</span></div>
               <div>
                 <div class="guide-card__title">lossy-codecs.md</div>
                 <p class="guide-card__desc" data-i18n="guide.lossy">Pure-Rust FILTER_LZF (32000), FILTER_FCIDECOMP (32011), FILTER_ZFP (32013) &amp; FILTER_SZ3 (32024) modes and cd_values.</p>
               </div>
             </a>
-            <a class="guide-card" href="https://github.com/skyborn-org/netcdf-rust/blob/main/docs/remote-tls.md" target="_blank" rel="noopener noreferrer">
-              <div class="guide-card__top hud-label"><span>GUIDE 06</span><span>↗</span></div>
+            <a class="guide-card" href="reference/guides/remote-tls/">
+              <div class="guide-card__top hud-label"><span>GUIDE 06</span><span>→</span></div>
               <div>
                 <div class="guide-card__title">remote-tls.md</div>
                 <p class="guide-card__desc" data-i18n="guide.tls">Pluggable rustls TLS, keep-alive range pooling, and S3/GCS/Azure signing.</p>
               </div>
             </a>
-            <a class="guide-card" href="https://github.com/skyborn-org/netcdf-rust/blob/main/docs/external-validation.md" target="_blank" rel="noopener noreferrer">
-              <div class="guide-card__top hud-label"><span>GUIDE 07</span><span>↗</span></div>
+            <a class="guide-card" href="reference/guides/external-validation/">
+              <div class="guide-card__top hud-label"><span>GUIDE 07</span><span>→</span></div>
               <div>
                 <div class="guide-card__title">external-validation.md</div>
                 <p class="guide-card__desc" data-i18n="guide.oracle">175/175 C-oracle validation against libnetcdf/libhdf5 and cross-mode parity.</p>
               </div>
             </a>
-            <a class="guide-card" href="https://github.com/skyborn-org/netcdf-rust/blob/main/ARCHITECTURE.md" target="_blank" rel="noopener noreferrer">
-              <div class="guide-card__top hud-label"><span>CRATES</span><span>↗</span></div>
+            <a class="guide-card" href="reference/guides/crates-architecture/">
+              <div class="guide-card__top hud-label"><span>CRATES</span><span>→</span></div>
               <div>
                 <div class="guide-card__title">ARCHITECTURE.md</div>
                 <p class="guide-card__desc" data-i18n="guide.crates">Full crate map across 13 workspace crates plus optional netcdf-c-abi &amp; netcdf-wasm.</p>
@@ -458,31 +463,31 @@
                 Zero-subprocess binary entrypoints installed alongside the Python wheel for inspection, validation, transcoding, recovery, and Parquet export:
               </p>
               <div class="cli-chips">
-                <span class="cli-chip">info</span>
-                <span class="cli-chip">stats</span>
-                <span class="cli-chip">dump</span>
-                <span class="cli-chip">gen</span>
-                <span class="cli-chip">diff</span>
-                <span class="cli-chip">cf-check</span>
-                <span class="cli-chip">validate</span>
-                <span class="cli-chip">copy</span>
-                <span class="cli-chip">repack</span>
-                <span class="cli-chip">optimize</span>
-                <span class="cli-chip">cat</span>
-                <span class="cli-chip">subset</span>
-                <span class="cli-chip">convert</span>
-                <span class="cli-chip">rechunk</span>
-                <span class="cli-chip">extract</span>
-                <span class="cli-chip">ensemble-mean</span>
-                <span class="cli-chip">ensemble-diff</span>
-                <span class="cli-chip">scan</span>
-                <span class="cli-chip">recover</span>
-                <span class="cli-chip">trace</span>
-                <span class="cli-chip">watch</span>
-                <span class="cli-chip">export-parquet</span>
-                <span class="cli-chip">catalog</span>
-                <span class="cli-chip">capabilities</span>
-                <span class="cli-chip">doctor</span>
+                <a class="cli-chip" href="reference/cli/info/">info</a>
+                <a class="cli-chip" href="reference/cli/stats/">stats</a>
+                <a class="cli-chip" href="reference/cli/dump/">dump</a>
+                <a class="cli-chip" href="reference/cli/gen/">gen</a>
+                <a class="cli-chip" href="reference/cli/diff/">diff</a>
+                <a class="cli-chip" href="reference/cli/cf-check/">cf-check</a>
+                <a class="cli-chip" href="reference/cli/validate/">validate</a>
+                <a class="cli-chip" href="reference/cli/copy/">copy</a>
+                <a class="cli-chip" href="reference/cli/repack/">repack</a>
+                <a class="cli-chip" href="reference/cli/optimize/">optimize</a>
+                <a class="cli-chip" href="reference/cli/cat/">cat</a>
+                <a class="cli-chip" href="reference/cli/subset/">subset</a>
+                <a class="cli-chip" href="reference/cli/convert/">convert</a>
+                <a class="cli-chip" href="reference/cli/rechunk/">rechunk</a>
+                <a class="cli-chip" href="reference/cli/extract/">extract</a>
+                <a class="cli-chip" href="reference/cli/ensemble-mean/">ensemble-mean</a>
+                <a class="cli-chip" href="reference/cli/ensemble-diff/">ensemble-diff</a>
+                <a class="cli-chip" href="reference/cli/scan/">scan</a>
+                <a class="cli-chip" href="reference/cli/recover/">recover</a>
+                <a class="cli-chip" href="reference/cli/trace/">trace</a>
+                <a class="cli-chip" href="reference/cli/watch/">watch</a>
+                <a class="cli-chip" href="reference/cli/export-parquet/">export-parquet</a>
+                <a class="cli-chip" href="reference/cli/catalog/">catalog</a>
+                <a class="cli-chip" href="reference/cli/capabilities/">capabilities</a>
+                <a class="cli-chip" href="reference/cli/doctor/">doctor</a>
               </div>
             </div>
           </div>
@@ -508,7 +513,7 @@ pip install "netcdf-rust[virtualizarr]" # VirtualiZarr v2 + Zarr v3 ManifestStor
               </p>
               <div class="get-links">
                 <a href="atlas.html" class="invert-block invert-block--primary hud-label" data-i18n="get.atlasBtn">ARCHITECTURE ATLAS ↗</a>
-                <a href="https://netcdf-rust.readthedocs.io/en/latest/" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="get.docsBtn">READ THE DOCS ↗</a>
+                <a href="reference/" class="invert-block hud-label" data-i18n="get.docsBtn">DOCUMENTATION →</a>
                 <a href="https://github.com/skyborn-org/netcdf-rust" class="invert-block hud-label" target="_blank" rel="noopener noreferrer" data-i18n="get.repoBtn">GITHUB REPO ↗</a>
                 <a href="https://github.com/skyborn-org/netcdf-rust/blob/main/SECURITY.md" class="invert-block hud-label" target="_blank" rel="noopener noreferrer">SECURITY.MD ↗</a>
                 <a href="https://github.com/skyborn-org/netcdf-rust/blob/main/LICENSE" class="invert-block hud-label" target="_blank" rel="noopener noreferrer">APACHE-2.0 ↗</a>
@@ -531,7 +536,7 @@ pip install "netcdf-rust[virtualizarr]" # VirtualiZarr v2 + Zarr v3 ManifestStor
         <span class="hud-label" data-i18n="foot.copy">NETCDF-RUST · APACHE-2.0 · SKYBORN-ORG</span>
         <div class="footer-links hud-label">
           <a href="atlas.html" data-i18n="foot.atlas">ATLAS</a>
-          <a href="https://netcdf-rust.readthedocs.io/en/latest/" target="_blank" rel="noopener noreferrer" data-i18n="foot.docs">DOCS</a>
+          <a href="reference/" data-i18n="foot.docs">DOCS</a>
           <a href="https://github.com/skyborn-org/netcdf-rust" target="_blank" rel="noopener noreferrer">GITHUB</a>
           <a href="https://github.com/skyborn-org/netcdf-rust/issues" target="_blank" rel="noopener noreferrer" data-i18n="foot.issues">ISSUES</a>
         </div>
