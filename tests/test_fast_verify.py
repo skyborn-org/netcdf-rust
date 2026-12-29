@@ -58,6 +58,26 @@ def test_docs_and_metadata_files_skip_heavy_jobs() -> None:
     assert not plan.oracle_parity
     assert not plan.regression_gate
     assert not plan.free_threaded_test
+    assert plan.docs_build
+
+    meta_plan = fast_verify.build_verification_plan(
+        ["LICENSE", "NOTICE", ".github/ISSUE_TEMPLATE/bug_report.yml"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert meta_plan.tier == "docs"
+    assert not meta_plan.docs_build
+
+    build_docs_plan = fast_verify.build_verification_plan(
+        ["tools/build_docs.py"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert build_docs_plan.docs_build
 
 
 def test_python_only_edits_route_to_linux_fast_tier() -> None:
@@ -82,6 +102,7 @@ def test_python_only_edits_route_to_linux_fast_tier() -> None:
     assert plan.oracle_parity
     assert plan.regression_gate
     assert plan.free_threaded_test
+    assert plan.docs_build
     assert plan.rust_os_matrix == fast_verify.FAST_RUST_OS_MATRIX
     assert plan.python_matrix == fast_verify.FAST_PYTHON_MATRIX
 
@@ -104,6 +125,7 @@ def test_crate_dependency_closure_routes_downstream_crates_and_python() -> None:
     assert cdl_plan.oracle_parity
     assert cdl_plan.regression_gate
     assert cdl_plan.free_threaded_test
+    assert not cdl_plan.docs_build
 
     writer_plan = fast_verify.build_verification_plan(
         ["rust/netcdf-writer/src/lib.rs"],
@@ -158,6 +180,30 @@ def test_fuzz_only_edits_run_rust_quality_only() -> None:
     assert not plan.python_test
 
 
+@pytest.mark.parametrize(
+    ("changed_path", "expect_docs_build"),
+    [
+        ("tools/fast_verify.py", True),
+        ("pyproject.toml", True),
+        ("tools/check_contrast.py", True),
+        ("tools/check_wcag_contrast.py", True),
+        ("mkdocs.yml", True),
+        ("tools/check_ci_guardrails.py", False),
+        ("tests/test_fast_verify.py", False),
+        ("LICENSE", False),
+    ],
+)
+def test_docs_build_trigger_and_skip_paths(changed_path: str, expect_docs_build: bool) -> None:
+    plan = fast_verify.build_verification_plan(
+        [changed_path],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert plan.docs_build is expect_docs_build
+
+
 def test_full_ci_triggers_on_label_push_and_schedule() -> None:
     labeled = fast_verify.build_verification_plan(
         ["src/netcdfrust/dataset.py"],
@@ -172,6 +218,7 @@ def test_full_ci_triggers_on_label_push_and_schedule() -> None:
     assert labeled.rust_test
     assert labeled.standalone_c_abi
     assert labeled.standalone_wasm
+    assert labeled.docs_build
     assert labeled.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
     assert labeled.python_matrix == fast_verify.FULL_PYTHON_MATRIX
     assert labeled.rust_os_matrix == ("ubuntu-24.04", "ubuntu-24.04-arm", "windows-latest")
@@ -189,6 +236,7 @@ def test_full_ci_triggers_on_label_push_and_schedule() -> None:
     )
     assert pushed.full_ci
     assert pushed.use_full_matrix
+    assert pushed.docs_build
     assert pushed.rust_crates == fast_verify.PURE_RUST_CRATES
     assert pushed.rust_test_args == "--workspace --exclude netcdf-rust-py"
     assert pushed.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
@@ -206,6 +254,15 @@ def test_full_ci_triggers_on_label_push_and_schedule() -> None:
     assert scheduled.rust_test
     assert scheduled.standalone_c_abi
     assert scheduled.standalone_wasm
+    assert scheduled.docs_build
+
+    dispatched = fast_verify.build_verification_plan(
+        ["rust/netcdf-cdl/src/lib.rs"],
+        event_name="workflow_dispatch",
+        repo_private=False,
+        input_full_matrix=False,
+    )
+    assert dispatched.docs_build
     assert scheduled.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
     assert scheduled.rust_os_matrix == ("ubuntu-24.04", "ubuntu-24.04-arm", "windows-latest")
     assert scheduled.python_matrix == fast_verify.FULL_PYTHON_MATRIX
@@ -261,6 +318,7 @@ def test_ci_plan_writes_expected_github_outputs(
     assert raw["oracle_parity"] == "true"
     assert raw["regression_gate"] == "true"
     assert raw["free_threaded_test"] == "true"
+    assert raw["docs_build"] == "true"
     assert raw["full_ci"] == "false"
     assert raw["use_full_matrix"] == "false"
     assert json.loads(raw["rust_os_matrix"]) == ["ubuntu-24.04"]
