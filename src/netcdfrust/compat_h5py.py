@@ -2319,7 +2319,12 @@ class File(Group):
         filter_registry: Any = None,
         **kwargs: Any,
     ) -> None:
-        _ = kwargs
+        if kwargs:
+            unexpected = ", ".join(repr(k) for k in sorted(kwargs))
+            raise TypeError(
+                f"File.__init__() got unexpected keyword argument(s): {unexpected}. "
+                "Remove unsupported keyword arguments or pass only supported File() options."
+            )
         if mode not in _VALID_FILE_MODES:
             raise ValueError(f"Invalid mode {mode!r}; must be one of {sorted(_VALID_FILE_MODES)}")
         if driver not in _VALID_DRIVERS:

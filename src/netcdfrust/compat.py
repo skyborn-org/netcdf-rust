@@ -318,7 +318,14 @@ def num2date(
     """Convert numeric CF time offsets to ``cftime.datetime`` or ``datetime.datetime``."""
     norm_cal = _CALENDAR_ALIASES.get(calendar.strip().lower(), calendar.strip().lower())
     cftime_mod = _load_cftime_optional()
-    use_cftime = bool(only_use_cftime_datetimes and not only_use_python_datetimes and cftime_mod is not None)
+    wants_cftime = bool(only_use_cftime_datetimes and not only_use_python_datetimes)
+    if wants_cftime and cftime_mod is None:
+        raise ImportError(
+            "cftime is required when only_use_cftime_datetimes=True and "
+            "only_use_python_datetimes=False; install cftime or set "
+            "only_use_cftime_datetimes=False to return Python datetime.datetime objects"
+        )
+    use_cftime = bool(wants_cftime and cftime_mod is not None)
     if norm_cal not in {"standard", "proleptic_gregorian"}:
         if only_use_python_datetimes or (cftime_mod is not None and not use_cftime):
             raise ValueError(f"calendar {calendar!r} cannot be represented with Python datetime")
@@ -2484,7 +2491,15 @@ class Group(_AttrObject):
     ) -> Variable:
         from .write import _normalize_deflate_profile_value
 
-        _ = kwargs
+        _allowed_kwargs = {"blosc_shuffle", "blocksize"}
+        unknown_kwargs = sorted(k for k in kwargs if k not in _allowed_kwargs)
+        if unknown_kwargs:
+            unexpected = ", ".join(repr(k) for k in unknown_kwargs)
+            raise TypeError(
+                f"Group.createVariable() got unexpected keyword argument(s): {unexpected}. "
+                "Remove unsupported keyword arguments; extra kwargs only accept "
+                "'blosc_shuffle' and 'blocksize'."
+            )
         if endian not in {"native", "little", "big"}:
             raise ValueError(f"unsupported endian value {endian!r}")
         comp_norm = compression.strip().lower() if compression is not None else None
