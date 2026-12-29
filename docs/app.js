@@ -290,6 +290,7 @@
       'status.copied': 'Copied to clipboard',
       'aria.themeToggle': 'Toggle color theme',
       'aria.langSwitch': 'Language switcher',
+      'aria.mobileNav': 'Toggle navigation menu',
       'aria.codeTabs': 'Code examples',
       'aria.benchMode': 'Benchmark view mode'
     },
@@ -396,6 +397,7 @@
       'status.copied': '已复制到剪贴板',
       'aria.themeToggle': '切换深浅色主题',
       'aria.langSwitch': '语言切换',
+      'aria.mobileNav': '切换导航菜单',
       'aria.codeTabs': '代码示例',
       'aria.benchMode': '基准视图模式'
     }
@@ -538,6 +540,14 @@
       }
     }
 
+    var ariaNodes = document.querySelectorAll('[data-i18n-aria]');
+    for (var j = 0; j < ariaNodes.length; j++) {
+      var ariaKey = ariaNodes[j].getAttribute('data-i18n-aria');
+      if (dict[ariaKey] !== undefined) {
+        ariaNodes[j].setAttribute('aria-label', dict[ariaKey]);
+      }
+    }
+
     var enBtn = document.getElementById('lang-en');
     var zhBtn = document.getElementById('lang-zh');
     if (enBtn && zhBtn) {
@@ -545,23 +555,6 @@
       zhBtn.classList.toggle('is-active', state.lang === 'zh');
       enBtn.setAttribute('aria-pressed', state.lang === 'en' ? 'true' : 'false');
       zhBtn.setAttribute('aria-pressed', state.lang === 'zh' ? 'true' : 'false');
-    }
-
-    var themeBtn = document.getElementById('theme-toggle');
-    if (themeBtn && dict['aria.themeToggle']) {
-      themeBtn.setAttribute('aria-label', dict['aria.themeToggle']);
-    }
-    var langGroup = enBtn ? enBtn.parentNode : null;
-    if (langGroup && dict['aria.langSwitch']) {
-      langGroup.setAttribute('aria-label', dict['aria.langSwitch']);
-    }
-    var codeTabsEl = document.querySelector('.code-tabs');
-    if (codeTabsEl && dict['aria.codeTabs']) {
-      codeTabsEl.setAttribute('aria-label', dict['aria.codeTabs']);
-    }
-    var benchGroup = document.querySelector('#bench-explorer .seg-group');
-    if (benchGroup && dict['aria.benchMode']) {
-      benchGroup.setAttribute('aria-label', dict['aria.benchMode']);
     }
 
     renderCodeTab(state.tab);
@@ -609,8 +602,9 @@
     if (!el || !msg) {
       return;
     }
+    window.clearTimeout(el._liveTimer);
     el.textContent = '';
-    window.setTimeout(function () {
+    el._liveTimer = window.setTimeout(function () {
       el.textContent = msg;
     }, 20);
   }

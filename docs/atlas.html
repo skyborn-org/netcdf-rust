@@ -1705,7 +1705,7 @@
         </div>
       </div>
 
-      <div class="view-switch" role="tablist" aria-label="View switcher">
+      <div class="view-switch" role="tablist" aria-label="View switcher" data-i18n-aria="aria.viewSwitch">
         <button type="button" id="btn-view-map" class="view-btn is-active" role="tab" aria-selected="true" aria-controls="map-shell" tabindex="0" data-view="map" data-i18n="view.map">Maze Map</button>
         <button type="button" id="btn-view-matrix" class="view-btn" role="tab" aria-selected="false" aria-controls="matrix-shell" tabindex="-1" data-view="matrix" data-i18n="view.matrix">Matrix View</button>
       </div>
@@ -1719,12 +1719,12 @@
         <span class="wishlist-count" id="wishlist-count">0</span>
       </button>
 
-      <div class="seg-group" role="group" aria-label="Language switcher">
+      <div class="seg-group" role="group" aria-label="Language switcher" data-i18n-aria="aria.langSwitch">
         <button type="button" id="lang-en" class="seg-btn hud-label is-active" aria-pressed="true" data-lang="en">EN</button>
         <button type="button" id="lang-zh" class="seg-btn hud-label" aria-pressed="false" data-lang="zh">中文</button>
       </div>
 
-      <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" aria-pressed="false" title="Toggle Theme">
+      <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" data-i18n-aria="aria.themeToggle" aria-pressed="false" title="Toggle Theme">
         <span id="theme-icon" aria-hidden="true">◐</span>
       </button>
 
@@ -1741,12 +1741,12 @@
 
   <!-- Sticky Filter & Search Control Bar -->
   <section class="control-bar" aria-label="Filters and search">
-    <div class="filter-group" id="status-filters" role="group" aria-label="Filter by status"></div>
+    <div class="filter-group" id="status-filters" role="group" aria-label="Filter by status" data-i18n-aria="aria.statusFilters"></div>
     <div class="ctrl-right">
-      <select id="origin-filter" class="origin-select" aria-label="Domain filter"></select>
+      <select id="origin-filter" class="origin-select" aria-label="Domain filter" data-i18n-aria="aria.originFilter"></select>
       <div class="search-box">
-        <input type="text" id="search-input" class="search-input" aria-label="Search modules" autocomplete="off" spellcheck="false" />
-        <button type="button" id="search-clear" class="search-clear" aria-label="Clear search">×</button>
+        <input type="text" id="search-input" class="search-input" aria-label="Search modules" data-i18n-aria="aria.search" autocomplete="off" spellcheck="false" />
+        <button type="button" id="search-clear" class="search-clear" aria-label="Clear search" data-i18n-aria="aria.searchClear">×</button>
       </div>
       <button type="button" id="match-jump" class="match-indicator" title="Jump to next matching module"></button>
       <div id="filter-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
@@ -1759,10 +1759,10 @@
     <div class="wing-ribbon">
       <div class="wing-tabs" id="wing-tabs"></div>
       <div class="canvas-controls">
-        <button type="button" id="zoom-out" class="zoom-btn" aria-label="Zoom out" title="Zoom out (-)">−</button>
+        <button type="button" id="zoom-out" class="zoom-btn" aria-label="Zoom out" data-i18n-aria="aria.zoomOut" title="Zoom out (-)">−</button>
         <span id="zoom-readout" class="zoom-readout">60%</span>
-        <button type="button" id="zoom-in" class="zoom-btn" aria-label="Zoom in" title="Zoom in (+)">+</button>
-        <button type="button" id="zoom-100" class="zoom-btn" aria-label="1:1, reset zoom to 100%" title="100% scale">1:1</button>
+        <button type="button" id="zoom-in" class="zoom-btn" aria-label="Zoom in" data-i18n-aria="aria.zoomIn" title="Zoom in (+)">+</button>
+        <button type="button" id="zoom-100" class="zoom-btn" aria-label="1:1, reset zoom to 100%" data-i18n-aria="aria.zoom100" title="100% scale">1:1</button>
         <button type="button" id="zoom-fit" class="zoom-btn" data-i18n="btn.fit">Fit All</button>
       </div>
     </div>
@@ -1807,7 +1807,7 @@
         <h2 class="drawer-title" id="insp-title"></h2>
         <div class="drawer-subtitle" id="insp-subtitle"></div>
       </div>
-      <button type="button" class="drawer-close" id="insp-close" aria-label="Close inspector">×</button>
+      <button type="button" class="drawer-close" id="insp-close" aria-label="Close inspector" data-i18n-aria="aria.closeInspector">×</button>
     </div>
     <div class="drawer-body" id="insp-body"></div>
     <div class="drawer-foot" id="insp-foot"></div>
@@ -1821,7 +1821,7 @@
         <h2 class="drawer-title" data-i18n="wish.title">Issue Wishlist Tray</h2>
         <div class="drawer-subtitle" id="wish-sub"></div>
       </div>
-      <button type="button" class="drawer-close" id="wish-close" aria-label="Close wishlist">×</button>
+      <button type="button" class="drawer-close" id="wish-close" aria-label="Close wishlist" data-i18n-aria="aria.closeWishlist">×</button>
     </div>
     <div class="drawer-body" id="wish-body"></div>
     <div class="drawer-foot" id="wish-foot"></div>
@@ -3105,13 +3105,19 @@
       try { localStorage.setItem('netcdf-rust-atlas-wishlist', JSON.stringify(state.wishlist)); } catch (e) {}
     }
 
+    function announceLive(el, text) {
+      if (!el) return;
+      window.clearTimeout(el._liveTimer);
+      el.textContent = '';
+      el._liveTimer = window.setTimeout(function () { el.textContent = text; }, 20);
+    }
+
     var toastTimer = 0;
     function showToast(msg) {
       var el = document.getElementById('toast');
       if (!el) return;
-      el.textContent = '';
       el.classList.add('is-show');
-      window.setTimeout(function () { el.textContent = msg; }, 20);
+      announceLive(el, msg);
       window.clearTimeout(toastTimer);
       toastTimer = window.setTimeout(function () { el.classList.remove('is-show'); }, 2200);
     }
@@ -3130,8 +3136,7 @@
         } else {
           msg = t('status.filterZero');
         }
-        el.textContent = '';
-        window.setTimeout(function () { el.textContent = msg; }, 20);
+        announceLive(el, msg);
       };
       if (debounced) {
         filterStatusTimer = window.setTimeout(emit, 250);
@@ -4120,7 +4125,7 @@
       if (bd) bd.classList.add('is-open');
     }
 
-    function switchView(view) {
+    function switchView(view, skipMinimapRaf) {
       state.view = view === 'matrix' ? 'matrix' : 'map';
       var isMap = state.view === 'map';
       document.body.classList.toggle('mode-map', isMap);
@@ -4146,7 +4151,7 @@
 
       if (state.view === 'matrix') {
         renderMatrixView();
-      } else {
+      } else if (!skipMinimapRaf) {
         window.requestAnimationFrame(function () { updateMinimapViewport(); });
       }
     }
@@ -4173,31 +4178,17 @@
         if (val !== undefined) nodes[i].textContent = val;
       }
 
-      var searchInp = document.getElementById('search-input');
-      if (searchInp) {
-        searchInp.placeholder = t('search.placeholder');
-        searchInp.setAttribute('aria-label', t('aria.search'));
+      var dict = I18N[state.lang] || I18N.en;
+      var ariaNodes = document.querySelectorAll('[data-i18n-aria]');
+      for (var a = 0; a < ariaNodes.length; a++) {
+        var ariaKey = ariaNodes[a].getAttribute('data-i18n-aria');
+        if (dict[ariaKey] !== undefined) {
+          ariaNodes[a].setAttribute('aria-label', dict[ariaKey]);
+        }
       }
 
-      var ariaMap = [
-        ['search-clear', 'aria.searchClear'],
-        ['zoom-out', 'aria.zoomOut'],
-        ['zoom-in', 'aria.zoomIn'],
-        ['zoom-100', 'aria.zoom100'],
-        ['theme-toggle', 'aria.themeToggle'],
-        ['origin-filter', 'aria.originFilter'],
-        ['status-filters', 'aria.statusFilters'],
-        ['insp-close', 'aria.closeInspector'],
-        ['wish-close', 'aria.closeWishlist']
-      ];
-      for (var a = 0; a < ariaMap.length; a++) {
-        var aEl = document.getElementById(ariaMap[a][0]);
-        if (aEl) aEl.setAttribute('aria-label', t(ariaMap[a][1]));
-      }
-      var viewSwitchEl = document.querySelector('.view-switch');
-      if (viewSwitchEl) viewSwitchEl.setAttribute('aria-label', t('aria.viewSwitch'));
-      var langGroupEl = document.querySelector('.seg-group');
-      if (langGroupEl) langGroupEl.setAttribute('aria-label', t('aria.langSwitch'));
+      var searchInp = document.getElementById('search-input');
+      if (searchInp) searchInp.placeholder = t('search.placeholder');
 
       var zhBtn = document.getElementById('lang-zh');
       var enBtn = document.getElementById('lang-en');
@@ -4226,7 +4217,7 @@
       applyTheme(state.theme);
       renderConduits();
       applyLanguage(state.lang);
-      switchView(state.view);
+      switchView(state.view, true);
       bindCanvasEvents();
       fitToViewport(false);
 
@@ -4260,7 +4251,7 @@
       document.getElementById('brand-reset').addEventListener('click', function () {
         resetFilters();
         closeDrawers();
-        switchView('map');
+        switchView('map', true);
         fitToViewport(true);
       });
 

@@ -45,11 +45,11 @@
       </div>
 
       <div class="topbar-right">
-        <div class="seg-group" role="group" aria-label="Language switcher">
+        <div class="seg-group" role="group" aria-label="Language switcher" data-i18n-aria="aria.langSwitch">
           <button type="button" id="lang-en" class="seg-btn hud-label is-active" aria-pressed="true" data-lang="en">EN</button>
           <button type="button" id="lang-zh" class="seg-btn hud-label" aria-pressed="false" data-lang="zh">中文</button>
         </div>
-        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" aria-pressed="false" title="Toggle theme">
+        <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" data-i18n-aria="aria.themeToggle" aria-pressed="false" title="Toggle theme">
           <span id="theme-icon" aria-hidden="true">◐</span>
         </button>
         <a class="github-cta hud-label" href="atlas.html">
@@ -60,7 +60,7 @@
           <span>GITHUB</span>
           <span aria-hidden="true">↗</span>
         </a>
-        <button type="button" id="mobile-nav-toggle" class="tool-btn mobile-nav-toggle" aria-label="Toggle navigation menu" aria-expanded="false" aria-controls="primary-nav" title="Menu">
+        <button type="button" id="mobile-nav-toggle" class="tool-btn mobile-nav-toggle" aria-label="Toggle navigation menu" data-i18n-aria="aria.mobileNav" aria-expanded="false" aria-controls="primary-nav" title="Menu">
           <span aria-hidden="true">☰</span>
         </button>
       </div>
@@ -303,7 +303,7 @@
           <div class="explorer-shell" id="bench-explorer" data-reveal>
             <div class="explorer-bar">
               <span class="hud-label explorer-title" data-i18n="bexp.title">INTERACTIVE BENCHMARK EXPLORER</span>
-              <div class="seg-group" role="group" aria-label="Benchmark view mode">
+              <div class="seg-group" role="group" aria-label="Benchmark view mode" data-i18n-aria="aria.benchMode">
                 <button type="button" class="seg-btn hud-label is-active" aria-pressed="true" data-bench-mode="mf4d" data-i18n="bexp.mf4d">4D MULTI-FILE (11.7×–21.8×)</button>
                 <button type="button" class="seg-btn hud-label" aria-pressed="false" data-bench-mode="micro" data-i18n="bexp.micro">MICROBENCHMARKS (2.8×–99×)</button>
               </div>
@@ -394,7 +394,7 @@
 
           <div class="code-shell" data-reveal>
             <div class="code-tabs-bar">
-              <div class="code-tabs" role="tablist" aria-label="Code examples">
+              <div class="code-tabs" role="tablist" aria-label="Code examples" data-i18n-aria="aria.codeTabs">
                 <button type="button" id="code-tab-quickstart" class="code-tab hud-label is-active" role="tab" aria-selected="true" aria-controls="code-tabpanel" tabindex="0" data-tab="quickstart" data-i18n="tab.quickstart">netcdfx Quick Start</button>
                 <button type="button" id="code-tab-xarray" class="code-tab hud-label" role="tab" aria-selected="false" aria-controls="code-tabpanel" tabindex="-1" data-tab="xarray" data-i18n="tab.xarray">xarray &amp; mfdataset</button>
                 <button type="button" id="code-tab-compat" class="code-tab hud-label" role="tab" aria-selected="false" aria-controls="code-tabpanel" tabindex="-1" data-tab="compat" data-i18n="tab.compat">netCDF4 compat</button>
