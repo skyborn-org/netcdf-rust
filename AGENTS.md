@@ -84,6 +84,17 @@ CI enforces this with two Clippy tiers (see `.github/workflows/ci.yml`) and
   3.12 on `src/netcdfrust src/netcdfx` with `--no-incremental --cache-dir /dev/null`,
   `actionlint`, and `tools/check_ci_guardrails.py --cpd --cpd-threshold 0.2 --jscpd`).
   To auto-format Python files locally, run `ruff format --no-cache src tests tools benchmarks`.
+- Run the zero-C-library pytest suite locally (matching the `python-test` CI step):
+  ```bash
+  python -B -m pytest -p no:cacheprovider -v \
+    tests/test_imports.py \
+    tests/test_fast_verify.py \
+    tests/test_typing_and_stubs.py \
+    tests/test_reader_and_xarray.py \
+    tests/test_slicing_and_dtypes.py \
+    tests/test_xarray_store_and_pool.py \
+    tests/test_windows_path_behavior.py
+  ```
 - External writer oracle validation (run on Linux/CI or dedicated compute
   resources — or wrap with `./tools/with_ramdisk.sh` on macOS — matching
   `.github/workflows/external-oracle.yml`):
