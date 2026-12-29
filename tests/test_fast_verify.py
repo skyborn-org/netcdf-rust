@@ -167,6 +167,7 @@ def test_full_ci_triggers_on_label_push_and_schedule() -> None:
         pr_has_full_ci_label=True,
     )
     assert labeled.full_ci
+    assert labeled.use_full_matrix
     assert labeled.rust_quality
     assert labeled.rust_test
     assert labeled.standalone_c_abi
@@ -187,6 +188,7 @@ def test_full_ci_triggers_on_label_push_and_schedule() -> None:
         input_full_matrix=True,
     )
     assert pushed.full_ci
+    assert pushed.use_full_matrix
     assert pushed.rust_crates == fast_verify.PURE_RUST_CRATES
     assert pushed.rust_test_args == "--workspace --exclude netcdf-rust-py"
     assert pushed.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
@@ -200,12 +202,35 @@ def test_full_ci_triggers_on_label_push_and_schedule() -> None:
         input_full_matrix=False,
     )
     assert scheduled.full_ci
+    assert scheduled.use_full_matrix
     assert scheduled.rust_test
     assert scheduled.standalone_c_abi
     assert scheduled.standalone_wasm
     assert scheduled.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
     assert scheduled.rust_os_matrix == ("ubuntu-24.04", "ubuntu-24.04-arm", "windows-latest")
     assert scheduled.python_matrix == fast_verify.FULL_PYTHON_MATRIX
+
+    private_push = fast_verify.build_verification_plan(
+        ["rust/netcdf-rust-py/src/lib.rs"],
+        event_name="push",
+        repo_private=True,
+        input_full_matrix=False,
+    )
+    assert private_push.full_ci
+    assert not private_push.use_full_matrix
+    assert private_push.rust_os_matrix == fast_verify.FAST_RUST_OS_MATRIX
+    assert private_push.python_matrix == fast_verify.FAST_PYTHON_MATRIX
+
+    private_dispatch = fast_verify.build_verification_plan(
+        [],
+        event_name="workflow_dispatch",
+        repo_private=True,
+        input_full_matrix=True,
+    )
+    assert private_dispatch.full_ci
+    assert private_dispatch.use_full_matrix
+    assert private_dispatch.rust_os_matrix == fast_verify.FULL_RUST_OS_MATRIX
+    assert private_dispatch.python_matrix == fast_verify.FULL_PYTHON_MATRIX
 
 
 def test_ci_plan_writes_expected_github_outputs(
@@ -236,6 +261,8 @@ def test_ci_plan_writes_expected_github_outputs(
     assert raw["oracle_parity"] == "true"
     assert raw["regression_gate"] == "true"
     assert raw["free_threaded_test"] == "true"
+    assert raw["full_ci"] == "false"
+    assert raw["use_full_matrix"] == "false"
     assert json.loads(raw["rust_os_matrix"]) == ["ubuntu-24.04"]
     assert json.loads(raw["python_matrix"]) == [{"os": "ubuntu-24.04", "python-version": "3.12"}]
 

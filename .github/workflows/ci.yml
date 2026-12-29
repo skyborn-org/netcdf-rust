@@ -42,6 +42,7 @@ jobs:
       regression_gate: ${{ steps.filter.outputs.regression_gate }}
       free_threaded_test: ${{ steps.filter.outputs.free_threaded_test }}
       full_ci: ${{ steps.filter.outputs.full_ci }}
+      use_full_matrix: ${{ steps.filter.outputs.use_full_matrix }}
       rust_os_matrix: ${{ steps.filter.outputs.rust_os_matrix }}
       python_matrix: ${{ steps.filter.outputs.python_matrix }}
     steps:
@@ -144,7 +145,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-          components: clippy
+          components: ${{ runner.os == 'Windows' && 'clippy' || '' }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -231,6 +232,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
+          components: ${{ runner.os == 'Windows' && needs.changes.outputs.rust_quality == 'true' && needs.changes.outputs.rust_test != 'true' && 'clippy' || '' }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
@@ -238,6 +240,22 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
+
+      - name: Cross-OS Clippy Tier 2 (Windows)
+        if: runner.os == 'Windows' && needs.changes.outputs.rust_quality == 'true' && needs.changes.outputs.rust_test != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TIER2_FLAGS=(
+            -A clippy::all -D clippy::correctness -D clippy::suspicious
+            -D clippy::perf -D clippy::panic -D clippy::panic_in_result_fn
+            -D clippy::unwrap_used -D clippy::expect_used
+            -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks
+            -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
+            -D warnings
+          )
+          cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
 
       - name: Build release wheel & verify zero C library linkage
         shell: bash
@@ -271,12 +289,6 @@ jobs:
               exit 1
             fi
             nm -D "$SO" | grep -q "PyInit__netcdfrust_rs"
-          elif [ "${{ runner.os }}" = "macOS" ]; then
-            SO=$(python -B -c 'import netcdfrust._netcdfrust_rs as m; print(m.__file__)')
-            if otool -L "$SO" | grep -iE "lib(netcdf|hdf5)"; then
-              exit 1
-            fi
-            nm -gU "$SO" | grep -q "PyInit__netcdfrust_rs"
           fi
 
       - name: Run zero-C-library pytest suite
@@ -295,7 +307,7 @@ jobs:
     name: macOS Verify (macos-15)
     needs: changes
     if: >-
-      needs.changes.outputs.full_ci == 'true' &&
+      needs.changes.outputs.use_full_matrix == 'true' &&
       (needs.changes.outputs.rust_quality == 'true' ||
        needs.changes.outputs.rust_test == 'true' ||
        needs.changes.outputs.python_test == 'true')
@@ -309,7 +321,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-          components: clippy
+          components: ${{ needs.changes.outputs.rust_quality == 'true' && 'clippy' || '' }}
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -319,6 +331,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "macos-verify"
+          workspaces: |
+            .
+            rust/netcdf-c-abi
+            rust/netcdf-wasm
 
       - name: Cross-OS Clippy Tier 2 (macOS)
         if: needs.changes.outputs.rust_quality == 'true'
@@ -335,19 +351,6 @@ jobs:
           )
           cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
           cargo clippy --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
-
-      - name: Run workspace tests (fast-test)
-        if: needs.changes.outputs.rust_test == 'true' && needs.changes.outputs.rust_test_args != ''
-        shell: bash
-        env:
-          RUSTFLAGS: "-D warnings"
-          PROPTEST_CASES: "256"
-          RUST_TEST_ARGS: ${{ needs.changes.outputs.rust_test_args }}
-        run: |
-          set -euo pipefail
-          echo "Selected crates: ${{ needs.changes.outputs.rust_crates }}"
-          read -r -a crate_args <<< "${RUST_TEST_ARGS}"
-          cargo test --profile fast-test "${crate_args[@]}"
 
       - name: Run standalone netcdf-c-abi tests (fast-test & all-features)
         if: needs.changes.outputs.rust_test == 'true' && needs.changes.outputs.standalone_c_abi == 'true'
@@ -373,17 +376,19 @@ jobs:
         shell: bash
         env:
           RUSTFLAGS: "-D warnings"
-          CARGO_PROFILE_RELEASE_LTO: "false"
           PROPTEST_CASES: "256"
           RUST_TEST_ARGS: ${{ needs.changes.outputs.rust_test_args }}
         run: |
           set -euo pipefail
+          echo "Selected crates: ${{ needs.changes.outputs.rust_crates }}"
           read -r -a crate_args <<< "${RUST_TEST_ARGS}"
           cargo test --release "${crate_args[@]}"
 
       - name: Build release wheel & verify zero C library linkage
         if: needs.changes.outputs.python_test == 'true'
         shell: bash
+        env:
+          RUSTFLAGS: "-D warnings"
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip maturin numpy xarray pytest
@@ -425,6 +430,7 @@ jobs:
           tests/test_reader_and_xarray.py
           tests/test_slicing_and_dtypes.py
           tests/test_xarray_store_and_pool.py
+          tests/test_windows_path_behavior.py
 
   oracle-parity:
     needs: changes
