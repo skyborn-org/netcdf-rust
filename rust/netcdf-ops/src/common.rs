@@ -1272,9 +1272,98 @@ pub(crate) fn make_filled_buffer(byte_len: usize, pattern: &[u8]) -> Vec<u8> {
     buf
 }
 
+/// Default upper bound on total raw chunk bytes read per manifest batch (16 MiB).
+pub(crate) const DEFAULT_RAW_CHUNK_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// Compute the effective byte budget for a manifest-backed raw chunk batch.
+pub(crate) fn raw_chunk_batch_budget(max_mem_bytes: Option<u128>, max_read_bytes: usize) -> usize {
+    let mut cap = DEFAULT_RAW_CHUNK_BATCH_BYTES.min(max_read_bytes);
+    if let Some(mem) = max_mem_bytes {
+        let mem_usize = usize::try_from(mem).unwrap_or(usize::MAX);
+        cap = cap.min(mem_usize);
+    }
+    cap
+}
+
+/// Partition `chunks` into contiguous slices whose cumulative on-disk `length`
+/// fits within the minimum of `max_mem_bytes`, `max_read_bytes`, and
+/// [`DEFAULT_RAW_CHUNK_BATCH_BYTES`].
+///
+/// Always advances by at least one chunk so single chunks exceeding the budget
+/// are still forwarded to `hdf5_reader` for `max_chunk_bytes` / `max_read_bytes`
+/// enforcement.
+pub(crate) fn for_each_manifest_chunk_batch<F>(
+    chunks: &[hdf5_reader::ManifestChunk],
+    max_mem_bytes: Option<u128>,
+    max_read_bytes: usize,
+    mut f: F,
+) -> Result<()>
+where
+    F: FnMut(&[hdf5_reader::ManifestChunk]) -> Result<()>,
+{
+    let budget = raw_chunk_batch_budget(max_mem_bytes, max_read_bytes);
+    let mut start = 0usize;
+    while start < chunks.len() {
+        let mut end = start;
+        let mut acc = 0usize;
+        while end < chunks.len() {
+            let chunk_len = usize::try_from(chunks[end].length).unwrap_or(usize::MAX);
+            let next_acc = acc.saturating_add(chunk_len);
+            if end > start && next_acc > budget {
+                break;
+            }
+            acc = next_acc;
+            end += 1;
+            if acc >= budget {
+                break;
+            }
+        }
+        f(&chunks[start..end])?;
+        start = end;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_chunk_partitioning_respects_memory_and_read_limits() {
+        let chunks: Vec<hdf5_reader::ManifestChunk> = [400u64, 500, 600, 2000, 300]
+            .into_iter()
+            .enumerate()
+            .map(|(i, length)| hdf5_reader::ManifestChunk {
+                chunk_coords: vec![i as u64],
+                offsets: vec![(i as u64) * 10],
+                offset: (i as u64) * 4096,
+                length,
+                filter_mask: 0,
+            })
+            .collect();
+
+        let mut groups: Vec<Vec<u64>> = Vec::new();
+        for_each_manifest_chunk_batch(&chunks, Some(1000), 4096, |slice| {
+            groups.push(slice.iter().map(|c| c.length).collect());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            groups,
+            vec![vec![400, 500], vec![600], vec![2000], vec![300]]
+        );
+
+        let mut read_capped: Vec<Vec<u64>> = Vec::new();
+        for_each_manifest_chunk_batch(&chunks, None, 950, |slice| {
+            read_capped.push(slice.iter().map(|c| c.length).collect());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            read_capped,
+            vec![vec![400, 500], vec![600], vec![2000], vec![300]]
+        );
+    }
 
     #[test]
     fn resolve_target_nc_format_promotes_unlimited_dim_exceeding_u32_to_cdf5() {
