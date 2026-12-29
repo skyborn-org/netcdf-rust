@@ -111,6 +111,12 @@ jobs:
           targets: wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            rust/netcdf-c-abi
+            rust/netcdf-wasm
+            fuzz
 
       - name: Run Rust quality gate via fast_verify.py (rustfmt, rustdoc, Clippy matrix, wasm, fuzz)
         shell: bash
@@ -136,6 +142,11 @@ jobs:
           components: clippy
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            rust/netcdf-c-abi
+            rust/netcdf-wasm
 
       - name: Cross-OS Clippy Tier 2 (macOS/Windows)
         if: runner.os != 'Linux'
