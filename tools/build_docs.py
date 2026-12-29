@@ -24,7 +24,7 @@ DOCS_DIR = REPO_ROOT / "docs"
 SRC_DIR = REPO_ROOT / "src"
 REPO_URL = "https://github.com/skyborn-org/netcdf-rust"
 
-STATIC_ROOT_FILES = ("index.html", "atlas.html", "styles.css", "app.js", ".nojekyll")
+STATIC_ROOT_FILES = ("index.html", "atlas.html", "tokens.css", "styles.css", "app.js", ".nojekyll")
 
 GUIDES: list[tuple[str, str, Path]] = [
     ("architecture", "Architecture", DOCS_DIR / "architecture.md"),
