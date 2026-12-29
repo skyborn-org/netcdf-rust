@@ -12,6 +12,12 @@ pub use directory::DirectoryStore;
 pub use memory::MemoryStore;
 pub use zip::{ZipCompression, ZipStore, ZipStoreWriter};
 
+/// Minimum key count before [`ZarrStore::get_many`] fans out across Rayon workers.
+pub(crate) const MIN_PARALLEL_STORE_KEYS: usize = 4;
+
+/// Minimum byte-range request count before [`ZarrStore::get_ranges`] fans out across Rayon workers.
+pub(crate) const MIN_PARALLEL_STORE_RANGES: usize = 2;
+
 /// Byte range specification for partial chunk/shard reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ByteRange {
@@ -75,13 +81,11 @@ pub trait ZarrStore: Send + Sync {
     fn get_many(&self, keys: &[&str]) -> Result<Vec<Option<Vec<u8>>>> {
         #[cfg(feature = "rayon")]
         {
-            if keys.len() >= 4 && netcdf_planner::should_parallelize(keys.len(), 4) {
+            if keys.len() >= MIN_PARALLEL_STORE_KEYS
+                && netcdf_planner::should_parallelize(keys.len(), MIN_PARALLEL_STORE_KEYS)
+            {
                 use rayon::prelude::*;
-                let mut out = Vec::with_capacity(keys.len());
-                let res: Result<Vec<Option<Vec<u8>>>> =
-                    keys.par_iter().map(|k| self.get(k)).collect();
-                out.extend(res?);
-                return Ok(out);
+                return keys.par_iter().map(|k| self.get(k)).collect();
             }
         }
         keys.iter().map(|k| self.get(k)).collect()
@@ -91,7 +95,9 @@ pub trait ZarrStore: Send + Sync {
     fn get_ranges(&self, requests: &[(&str, ByteRange)]) -> Result<Vec<Option<Vec<u8>>>> {
         #[cfg(feature = "rayon")]
         {
-            if requests.len() >= 2 && netcdf_planner::should_parallelize(requests.len(), 2) {
+            if requests.len() >= MIN_PARALLEL_STORE_RANGES
+                && netcdf_planner::should_parallelize(requests.len(), MIN_PARALLEL_STORE_RANGES)
+            {
                 use rayon::prelude::*;
                 return requests
                     .par_iter()
@@ -178,7 +184,9 @@ impl<A: ObjectStoreAdapter> ZarrStore for ObjectStore<A> {
             .collect::<Result<_>>()?;
         #[cfg(feature = "rayon")]
         {
-            if requests.len() >= 2 && netcdf_planner::should_parallelize(requests.len(), 2) {
+            if requests.len() >= MIN_PARALLEL_STORE_RANGES
+                && netcdf_planner::should_parallelize(requests.len(), MIN_PARALLEL_STORE_RANGES)
+            {
                 use rayon::prelude::*;
                 return valid_keys
                     .par_iter()

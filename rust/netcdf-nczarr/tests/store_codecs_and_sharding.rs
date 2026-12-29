@@ -2543,3 +2543,328 @@ fn zarr_v3_sharding_parallel_decode_parity_across_layouts_and_codecs() {
         assert_eq!(sub1, sub4, "slice parity mismatch for {name}");
     }
 }
+
+struct ThreadRecordingStore {
+    inner: MemoryStore,
+    tids: std::sync::Mutex<Vec<std::thread::ThreadId>>,
+}
+
+impl ThreadRecordingStore {
+    fn new(inner: MemoryStore) -> Self {
+        Self {
+            inner,
+            tids: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_tids(&self) -> Vec<std::thread::ThreadId> {
+        let mut guard = self.tids.lock().unwrap();
+        std::mem::take(&mut *guard)
+    }
+
+    fn record_current_tid(&self) {
+        self.tids.lock().unwrap().push(std::thread::current().id());
+    }
+}
+
+impl ZarrStore for ThreadRecordingStore {
+    fn get(&self, key: &str) -> netcdf_nczarr::Result<Option<Vec<u8>>> {
+        self.record_current_tid();
+        self.inner.get(key)
+    }
+
+    fn get_range(&self, key: &str, range: ByteRange) -> netcdf_nczarr::Result<Option<Vec<u8>>> {
+        self.record_current_tid();
+        self.inner.get_range(key, range)
+    }
+
+    fn put(&self, key: &str, value: &[u8]) -> netcdf_nczarr::Result<()> {
+        self.inner.put(key, value)
+    }
+
+    fn delete(&self, key: &str) -> netcdf_nczarr::Result<()> {
+        self.inner.delete(key)
+    }
+
+    fn list_prefix(&self, prefix: &str) -> netcdf_nczarr::Result<Vec<String>> {
+        self.inner.list_prefix(prefix)
+    }
+}
+
+#[test]
+fn single_shard_and_multi_shard_reads_inline_guard_and_thread_parity() {
+    let mem = Arc::new(MemoryStore::new());
+    let mut writer = NczarrWriter::new(
+        mem.clone(),
+        ZarrFormat::ZarrV3,
+        WriteOptions {
+            consolidate: false,
+            separator: '/',
+            registry: CodecRegistry::new(),
+        },
+    )
+    .unwrap();
+    writer.define_dimension("", "y", 16, false).unwrap();
+    writer.define_dimension("", "x", 16, false).unwrap();
+
+    // Primary sharded array: 2x2 shards of [8, 8], each holding 2x2 inner chunks of [4, 4].
+    let mut primary_spec = VariableSpec::new(
+        "sharded_primary",
+        ZarrDType::Float32,
+        vec!["y".into(), "x".into()],
+        vec![8, 8],
+    );
+    primary_spec.sharding = Some(ShardingConfig {
+        chunk_shape: vec![4, 4],
+        codecs: vec![
+            CodecSpec::Bytes {
+                endian: Endian::Little,
+            },
+            CodecSpec::Zstd {
+                level: 1,
+                checksum: false,
+            },
+        ],
+        index_codecs: vec![
+            CodecSpec::Bytes {
+                endian: Endian::Little,
+            },
+            CodecSpec::Crc32c,
+        ],
+        index_location: IndexLocation::End,
+    });
+    writer.define_variable("", primary_spec).unwrap();
+
+    // Outer bytes-codec sharded array: 2x2 shards of [8, 8], 2x2 inner chunks of [4, 4].
+    let mut outer_bytes_spec = VariableSpec::new(
+        "sharded_outer_bytes",
+        ZarrDType::Float32,
+        vec!["y".into(), "x".into()],
+        vec![8, 8],
+    );
+    outer_bytes_spec.codecs = vec![CodecSpec::Gzip { level: 1 }];
+    outer_bytes_spec.sharding = Some(ShardingConfig {
+        chunk_shape: vec![4, 4],
+        codecs: vec![CodecSpec::Bytes {
+            endian: Endian::Little,
+        }],
+        index_codecs: vec![
+            CodecSpec::Bytes {
+                endian: Endian::Little,
+            },
+            CodecSpec::Crc32c,
+        ],
+        index_location: IndexLocation::End,
+    });
+    writer.define_variable("", outer_bytes_spec).unwrap();
+
+    // Outer transpose sharded array with 1 inner chunk per shard so a 1-shard read stays inline.
+    let mut outer_tr_single_spec = VariableSpec::new(
+        "sharded_transpose_single_inner",
+        ZarrDType::Float32,
+        vec!["y".into(), "x".into()],
+        vec![8, 8],
+    );
+    outer_tr_single_spec.codecs = vec![
+        CodecSpec::Transpose { order: vec![1, 0] },
+        CodecSpec::Gzip { level: 1 },
+    ];
+    outer_tr_single_spec.sharding = Some(ShardingConfig {
+        chunk_shape: vec![8, 8],
+        codecs: vec![CodecSpec::Bytes {
+            endian: Endian::Little,
+        }],
+        index_codecs: vec![
+            CodecSpec::Bytes {
+                endian: Endian::Little,
+            },
+            CodecSpec::Crc32c,
+        ],
+        index_location: IndexLocation::Start,
+    });
+    writer.define_variable("", outer_tr_single_spec).unwrap();
+
+    // Unsharded array: 4x4 chunks of [4, 4].
+    let mut unsharded_spec = VariableSpec::new(
+        "unsharded",
+        ZarrDType::Float32,
+        vec!["y".into(), "x".into()],
+        vec![4, 4],
+    );
+    unsharded_spec.codecs = vec![
+        CodecSpec::Bytes {
+            endian: Endian::Little,
+        },
+        CodecSpec::Zstd {
+            level: 1,
+            checksum: false,
+        },
+    ];
+    writer.define_variable("", unsharded_spec).unwrap();
+
+    let vals: Vec<f32> = (0..256).map(|i| i as f32 * 0.5 - 12.0).collect();
+    let raw_vals = f32_to_le(&vals);
+    for name in [
+        "sharded_primary",
+        "sharded_outer_bytes",
+        "sharded_transpose_single_inner",
+        "unsharded",
+    ] {
+        writer.write_variable_bytes(name, &raw_vals).unwrap();
+    }
+    writer.finish().unwrap();
+
+    let snapshot = MemoryStore::from_map(
+        mem.list_prefix("")
+            .unwrap()
+            .into_iter()
+            .map(|k| (k.clone(), mem.get(&k).unwrap().unwrap()))
+            .collect(),
+    )
+    .unwrap();
+    let rec_store = Arc::new(ThreadRecordingStore::new(snapshot));
+
+    let ds_none = NczarrDataset::open(
+        rec_store.clone(),
+        OpenOptions {
+            num_threads: None,
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+    let ds_one = NczarrDataset::open(
+        rec_store.clone(),
+        OpenOptions {
+            num_threads: Some(1),
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+    let ds_three = NczarrDataset::open(
+        rec_store.clone(),
+        OpenOptions {
+            num_threads: Some(3),
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+    let ds_eight = NczarrDataset::open(
+        rec_store.clone(),
+        OpenOptions {
+            num_threads: Some(8),
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+
+    let caller_tid = std::thread::current().id();
+    let single_tile_slice = NcSliceInfo {
+        selections: vec![
+            NcSliceInfoElem::Slice {
+                start: 0,
+                end: 4,
+                step: 1,
+            },
+            NcSliceInfoElem::Slice {
+                start: 0,
+                end: 4,
+                step: 1,
+            },
+        ],
+    };
+
+    // 1-shard / 1-inner-chunk reads must execute completely inline on the caller thread
+    // for every configured thread count (no scoped Rayon pool hop) with bit-exact parity.
+    for name in [
+        "sharded_primary",
+        "sharded_outer_bytes",
+        "sharded_transpose_single_inner",
+        "unsharded",
+    ] {
+        let baseline = ds_none
+            .read_variable_slice_bytes(name, &single_tile_slice)
+            .unwrap();
+        let _ = rec_store.take_tids();
+
+        for (label, ds) in [
+            ("None", &ds_none),
+            ("Some(1)", &ds_one),
+            ("Some(3)", &ds_three),
+            ("Some(8)", &ds_eight),
+        ] {
+            let got = ds
+                .read_variable_slice_bytes(name, &single_tile_slice)
+                .unwrap();
+            assert_eq!(
+                got, baseline,
+                "1-chunk parity mismatch for {name} ({label})"
+            );
+            let tids = rec_store.take_tids();
+            assert!(
+                !tids.is_empty(),
+                "expected store access for {name} ({label})"
+            );
+            assert!(
+                tids.iter().all(|&tid| tid == caller_tid),
+                "expected inline execution on caller thread for 1-chunk read of {name} ({label}), saw {tids:?}"
+            );
+        }
+    }
+
+    // Repeated 1-shard / 1-inner-chunk reads under Some(8) vs None must stay inline and match.
+    let mut expected_single = Vec::new();
+    let t_none = std::time::Instant::now();
+    for _ in 0..500 {
+        expected_single = ds_none
+            .read_variable_slice_bytes("sharded_primary", &single_tile_slice)
+            .unwrap();
+    }
+    let elapsed_none = t_none.elapsed();
+    let _ = rec_store.take_tids();
+
+    let t_eight = std::time::Instant::now();
+    for _ in 0..500 {
+        let got = ds_eight
+            .read_variable_slice_bytes("sharded_primary", &single_tile_slice)
+            .unwrap();
+        assert_eq!(got, expected_single);
+    }
+    let elapsed_eight = t_eight.elapsed();
+    let repeated_tids = rec_store.take_tids();
+    assert_eq!(repeated_tids.len(), 1000);
+    assert!(
+        repeated_tids.iter().all(|&tid| tid == caller_tid),
+        "repeated 1-shard/1-chunk reads with num_threads=Some(8) hopped off caller thread"
+    );
+    println!(
+        "500x 1-shard/1-chunk reads: None={:.2}ms, Some(8)={:.2}ms",
+        elapsed_none.as_secs_f64() * 1e3,
+        elapsed_eight.as_secs_f64() * 1e3,
+    );
+
+    // Multi-shard / multi-chunk reads must produce bit-exact parity across None, Some(1), Some(8),
+    // and num_threads=Some(1) must remain strictly serial on the caller thread.
+    for name in [
+        "sharded_primary",
+        "sharded_outer_bytes",
+        "sharded_transpose_single_inner",
+        "unsharded",
+    ] {
+        let _ = rec_store.take_tids();
+        let full_one = ds_one.read_variable_bytes(name).unwrap();
+        let serial_tids = rec_store.take_tids();
+        assert!(
+            serial_tids.iter().all(|&tid| tid == caller_tid),
+            "expected num_threads=Some(1) full read of {name} to stay on caller thread, saw {serial_tids:?}"
+        );
+
+        let full_none = ds_none.read_variable_bytes(name).unwrap();
+        let full_eight = ds_eight.read_variable_bytes(name).unwrap();
+        assert_eq!(full_one, raw_vals, "full value mismatch for {name}");
+        assert_eq!(full_none, full_one, "None vs Some(1) mismatch for {name}");
+        assert_eq!(
+            full_eight, full_one,
+            "Some(8) vs Some(1) mismatch for {name}"
+        );
+    }
+}
