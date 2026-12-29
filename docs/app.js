@@ -1192,7 +1192,7 @@
         }
       });
       document.addEventListener('click', function (e) {
-        if (primaryNav.classList.contains('is-open') && !primaryNav.contains(e.target) && e.target !== mobileNavBtn) {
+        if (primaryNav.classList.contains('is-open') && !primaryNav.contains(e.target) && !mobileNavBtn.contains(e.target)) {
           setMobileNav(false);
         }
       });
@@ -1202,6 +1202,19 @@
           mobileNavBtn.focus();
         }
       });
+      if (window.matchMedia) {
+        var desktopNavMq = window.matchMedia('(min-width: 681px)');
+        var closeOnDesktop = function (e) {
+          if (e.matches && primaryNav.classList.contains('is-open')) {
+            setMobileNav(false);
+          }
+        };
+        if (desktopNavMq.addEventListener) {
+          desktopNavMq.addEventListener('change', closeOnDesktop);
+        } else if (desktopNavMq.addListener) {
+          desktopNavMq.addListener(closeOnDesktop);
+        }
+      }
     }
 
     var enBtn = document.getElementById('lang-en');
