@@ -87,6 +87,24 @@ pub trait ZarrStore: Send + Sync {
         keys.iter().map(|k| self.get(k)).collect()
     }
 
+    /// Fetch multiple byte ranges; uses the workspace Rayon pool when the `rayon` feature is enabled.
+    fn get_ranges(&self, requests: &[(&str, ByteRange)]) -> Result<Vec<Option<Vec<u8>>>> {
+        #[cfg(feature = "rayon")]
+        {
+            if requests.len() >= 2 && netcdf_planner::should_parallelize(requests.len(), 2) {
+                use rayon::prelude::*;
+                return requests
+                    .par_iter()
+                    .map(|&(k, r)| self.get_range(k, r))
+                    .collect();
+            }
+        }
+        requests
+            .iter()
+            .map(|&(k, r)| self.get_range(k, r))
+            .collect()
+    }
+
     /// Store `value` atomically under `key`.
     fn put(&self, key: &str, value: &[u8]) -> Result<()>;
 
@@ -151,6 +169,29 @@ impl<A: ObjectStoreAdapter> ZarrStore for ObjectStore<A> {
     fn get_range(&self, key: &str, range: ByteRange) -> Result<Option<Vec<u8>>> {
         let valid = validate_store_key(key)?;
         self.adapter.get_range(&valid, range)
+    }
+
+    fn get_ranges(&self, requests: &[(&str, ByteRange)]) -> Result<Vec<Option<Vec<u8>>>> {
+        let valid_keys: Vec<String> = requests
+            .iter()
+            .map(|&(k, _)| validate_store_key(k))
+            .collect::<Result<_>>()?;
+        #[cfg(feature = "rayon")]
+        {
+            if requests.len() >= 2 && netcdf_planner::should_parallelize(requests.len(), 2) {
+                use rayon::prelude::*;
+                return valid_keys
+                    .par_iter()
+                    .zip(requests.par_iter())
+                    .map(|(valid, &(_, range))| self.adapter.get_range(valid, range))
+                    .collect();
+            }
+        }
+        valid_keys
+            .iter()
+            .zip(requests.iter())
+            .map(|(valid, &(_, range))| self.adapter.get_range(valid, range))
+            .collect()
     }
 
     fn put(&self, key: &str, value: &[u8]) -> Result<()> {
@@ -249,6 +290,15 @@ impl<S: ZarrStore> ZarrStore for SpyStore<S> {
             g.range_requests.push((key.to_string(), range));
         }
         self.inner.get_range(key, range)
+    }
+
+    fn get_ranges(&self, requests: &[(&str, ByteRange)]) -> Result<Vec<Option<Vec<u8>>>> {
+        if let Ok(mut g) = self.stats.lock() {
+            for &(key, range) in requests {
+                g.range_requests.push((key.to_string(), range));
+            }
+        }
+        self.inner.get_ranges(requests)
     }
 
     fn put(&self, key: &str, value: &[u8]) -> Result<()> {

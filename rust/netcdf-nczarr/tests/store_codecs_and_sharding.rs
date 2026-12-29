@@ -2038,3 +2038,508 @@ fn vlen_string_roundtrip_across_v2_nczarr_and_v3() {
         Err(netcdf_nczarr::Error::InvalidMetadata(_))
     ));
 }
+
+#[test]
+fn zarr_store_get_ranges_spy_and_object_store_validation() {
+    let mem = MemoryStore::new();
+    mem.put("a/0", b"0123456789").unwrap();
+    mem.put("a/1", b"abcdefghij").unwrap();
+
+    // Default ZarrStore::get_ranges on MemoryStore.
+    let reqs = [
+        ("a/0", ByteRange::new(2, 6)),
+        ("a/1", ByteRange::Suffix(4)),
+        ("a/missing", ByteRange::new(0, 4)),
+        (
+            "a/0",
+            ByteRange::Range {
+                start: 7,
+                end: None,
+            },
+        ),
+    ];
+    let res = mem.get_ranges(&reqs).unwrap();
+    assert_eq!(
+        res,
+        vec![
+            Some(b"2345".to_vec()),
+            Some(b"ghij".to_vec()),
+            None,
+            Some(b"789".to_vec()),
+        ]
+    );
+
+    // SpyStore::get_ranges records every range request in order and forwards to inner.
+    let spy = SpyStore::new(mem);
+    let spy_res = spy.get_ranges(&reqs).unwrap();
+    assert_eq!(spy_res, res);
+    let stats = spy.stats();
+    assert!(stats.get_keys.is_empty());
+    assert_eq!(
+        stats.range_requests,
+        reqs.iter()
+            .map(|&(k, r)| (k.to_string(), r))
+            .collect::<Vec<_>>()
+    );
+
+    // ObjectStore::get_ranges validates every key before dispatching to adapter.
+    let mut map = BTreeMap::new();
+    map.insert("a/0".to_string(), b"0123456789".to_vec());
+    map.insert("a/1".to_string(), b"abcdefghij".to_vec());
+    let obj = ObjectStore::new(MapObjectAdapter {
+        data: RwLock::new(map),
+    });
+    assert_eq!(obj.get_ranges(&reqs).unwrap(), res);
+    let bad_reqs = [
+        ("a/0", ByteRange::new(0, 2)),
+        ("../escape", ByteRange::new(0, 2)),
+    ];
+    assert!(matches!(
+        obj.get_ranges(&bad_reqs),
+        Err(Error::InvalidKey(_))
+    ));
+}
+
+struct SimulatedLatencyStore {
+    inner: MemoryStore,
+    delay: std::time::Duration,
+    in_flight: std::sync::atomic::AtomicUsize,
+    max_in_flight: std::sync::atomic::AtomicUsize,
+    range_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl SimulatedLatencyStore {
+    fn new(inner: MemoryStore, delay: std::time::Duration) -> Self {
+        Self {
+            inner,
+            delay,
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+            max_in_flight: std::sync::atomic::AtomicUsize::new(0),
+            range_calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn reset_metrics(&self) {
+        self.in_flight.store(0, std::sync::atomic::Ordering::SeqCst);
+        self.max_in_flight
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        self.range_calls
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn max_in_flight(&self) -> usize {
+        self.max_in_flight.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn range_calls(&self) -> usize {
+        self.range_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl ZarrStore for SimulatedLatencyStore {
+    fn get(&self, key: &str) -> netcdf_nczarr::Result<Option<Vec<u8>>> {
+        self.inner.get(key)
+    }
+
+    fn get_range(&self, key: &str, range: ByteRange) -> netcdf_nczarr::Result<Option<Vec<u8>>> {
+        use std::sync::atomic::Ordering;
+        self.range_calls.fetch_add(1, Ordering::SeqCst);
+        let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_in_flight.fetch_max(current, Ordering::SeqCst);
+        std::thread::sleep(self.delay);
+        let res = self.inner.get_range(key, range);
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        res
+    }
+
+    fn put(&self, key: &str, value: &[u8]) -> netcdf_nczarr::Result<()> {
+        self.inner.put(key, value)
+    }
+
+    fn delete(&self, key: &str) -> netcdf_nczarr::Result<()> {
+        self.inner.delete(key)
+    }
+
+    fn list_prefix(&self, prefix: &str) -> netcdf_nczarr::Result<Vec<String>> {
+        self.inner.list_prefix(prefix)
+    }
+}
+
+#[test]
+fn zarr_v3_sharding_concurrent_range_fetches_overlap_latency() {
+    let mem = Arc::new(MemoryStore::new());
+    let mut writer = NczarrWriter::new(
+        mem.clone(),
+        ZarrFormat::ZarrV3,
+        WriteOptions {
+            consolidate: false,
+            separator: '/',
+            registry: CodecRegistry::new(),
+        },
+    )
+    .unwrap();
+    writer.define_dimension("", "y", 16, false).unwrap();
+    writer.define_dimension("", "x", 16, false).unwrap();
+
+    // 2x2 shards of [8, 8], each holding 2x2 inner chunks of [4, 4] = 4 shards, 16 inner chunks.
+    let mut spec = VariableSpec::new(
+        "field",
+        ZarrDType::Float32,
+        vec!["y".into(), "x".into()],
+        vec![8, 8],
+    );
+    spec.sharding = Some(ShardingConfig {
+        chunk_shape: vec![4, 4],
+        codecs: vec![
+            CodecSpec::Bytes {
+                endian: Endian::Little,
+            },
+            CodecSpec::Zstd {
+                level: 1,
+                checksum: false,
+            },
+        ],
+        index_codecs: vec![
+            CodecSpec::Bytes {
+                endian: Endian::Little,
+            },
+            CodecSpec::Crc32c,
+        ],
+        index_location: IndexLocation::End,
+    });
+    writer.define_variable("", spec).unwrap();
+    let vals: Vec<f32> = (0..256).map(|i| i as f32 * 0.25).collect();
+    writer
+        .write_variable_bytes("field", &f32_to_le(&vals))
+        .unwrap();
+    writer.finish().unwrap();
+
+    let snapshot = MemoryStore::from_map(
+        mem.list_prefix("")
+            .unwrap()
+            .into_iter()
+            .map(|k| (k.clone(), mem.get(&k).unwrap().unwrap()))
+            .collect(),
+    )
+    .unwrap();
+    let latency_store = Arc::new(SimulatedLatencyStore::new(
+        snapshot,
+        std::time::Duration::from_millis(20),
+    ));
+
+    let serial_ds = NczarrDataset::open(
+        latency_store.clone(),
+        OpenOptions {
+            num_threads: Some(1),
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+    let parallel_ds = NczarrDataset::open(
+        latency_store.clone(),
+        OpenOptions {
+            num_threads: Some(8),
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+
+    latency_store.reset_metrics();
+    let t0 = std::time::Instant::now();
+    let serial_bytes = serial_ds.read_variable_bytes("field").unwrap();
+    let serial_elapsed = t0.elapsed();
+    assert_eq!(le_to_f32(&serial_bytes), vals);
+    assert_eq!(latency_store.range_calls(), 20);
+    assert_eq!(latency_store.max_in_flight(), 1);
+
+    latency_store.reset_metrics();
+    let t1 = std::time::Instant::now();
+    let parallel_bytes = parallel_ds.read_variable_bytes("field").unwrap();
+    let parallel_elapsed = t1.elapsed();
+    assert_eq!(parallel_bytes, serial_bytes);
+    assert_eq!(latency_store.range_calls(), 20);
+
+    #[cfg(feature = "rayon")]
+    {
+        println!(
+            "sharded slice (4 shards, 16 inner chunks, 20ms RTT): serial={:.1}ms (max_in_flight=1), parallel_8t={:.1}ms (max_in_flight={}, speedup={:.2}x)",
+            serial_elapsed.as_secs_f64() * 1e3,
+            parallel_elapsed.as_secs_f64() * 1e3,
+            latency_store.max_in_flight(),
+            serial_elapsed.as_secs_f64() / parallel_elapsed.as_secs_f64().max(1e-9),
+        );
+        assert!(
+            latency_store.max_in_flight() >= 2,
+            "expected overlapping concurrent range fetches, got max_in_flight={}",
+            latency_store.max_in_flight()
+        );
+        assert!(
+            parallel_elapsed < serial_elapsed / 2,
+            "expected concurrent sharded read ({parallel_elapsed:?}) to be >2x faster than serial ({serial_elapsed:?})"
+        );
+    }
+    #[cfg(not(feature = "rayon"))]
+    let _ = (serial_elapsed, parallel_elapsed);
+}
+
+#[test]
+fn zarr_v3_sharding_parallel_decode_parity_across_layouts_and_codecs() {
+    let fill = -999.0f32;
+    let fill_bytes = fill.to_le_bytes().to_vec();
+
+    // 1. Primary path (no outer bytes codecs): both IndexLocation::Start and IndexLocation::End,
+    //    with a missing shard and an empty inner-chunk slot inside a present shard.
+    for loc in [IndexLocation::Start, IndexLocation::End] {
+        let mem = Arc::new(MemoryStore::new());
+        let mut writer = NczarrWriter::new(
+            mem.clone(),
+            ZarrFormat::ZarrV3,
+            WriteOptions {
+                consolidate: false,
+                separator: '/',
+                registry: CodecRegistry::new(),
+            },
+        )
+        .unwrap();
+        writer.define_dimension("", "y", 16, false).unwrap();
+        writer.define_dimension("", "x", 16, false).unwrap();
+
+        let sharding = ShardingConfig {
+            chunk_shape: vec![4, 4],
+            codecs: vec![
+                CodecSpec::Bytes {
+                    endian: Endian::Big,
+                },
+                CodecSpec::Zstd {
+                    level: 2,
+                    checksum: true,
+                },
+                CodecSpec::Crc32c,
+            ],
+            index_codecs: vec![
+                CodecSpec::Bytes {
+                    endian: Endian::Little,
+                },
+                CodecSpec::Crc32c,
+            ],
+            index_location: loc,
+        };
+        let mut spec = VariableSpec::new(
+            "sparse",
+            ZarrDType::Float32,
+            vec!["y".into(), "x".into()],
+            vec![8, 8],
+        );
+        spec.fill_value = Some(fill_bytes.clone());
+        spec.sharding = Some(sharding.clone());
+        writer.define_variable("", spec).unwrap();
+
+        let mut expected: Vec<f32> = (0..256).map(|i| i as f32 + 1.0).collect();
+        writer
+            .write_variable_bytes("sparse", &f32_to_le(&expected))
+            .unwrap();
+        writer.finish().unwrap();
+
+        // Remove shard (0, 1) -> rows 0..8, cols 8..16 must become fill.
+        mem.delete("sparse/c/0/1").unwrap();
+        for y in 0..8 {
+            for x in 8..16 {
+                expected[y * 16 + x] = fill;
+            }
+        }
+
+        // Rewrite shard (1, 0) (rows 8..16, cols 0..8) with inner chunk (0, 1) (rows 8..12, cols 4..8) empty.
+        let mut inner_slots: Vec<Option<Vec<u8>>> = Vec::with_capacity(4);
+        for iy in 0..2 {
+            for ix in 0..2 {
+                if iy == 0 && ix == 1 {
+                    inner_slots.push(None);
+                    for dy in 0..4 {
+                        for dx in 0..4 {
+                            expected[(8 + iy * 4 + dy) * 16 + (ix * 4 + dx)] = fill;
+                        }
+                    }
+                } else {
+                    let mut tile = Vec::with_capacity(16);
+                    for dy in 0..4 {
+                        for dx in 0..4 {
+                            tile.push(expected[(8 + iy * 4 + dy) * 16 + (ix * 4 + dx)]);
+                        }
+                    }
+                    inner_slots.push(Some(f32_to_le(&tile)));
+                }
+            }
+        }
+        let sparse_shard = sharding
+            .encode_shard(&[8, 8], &inner_slots, 4, &CodecRegistry::new())
+            .unwrap();
+        mem.put("sparse/c/1/0", &sparse_shard).unwrap();
+
+        let ds1 = NczarrDataset::open(
+            mem.clone(),
+            OpenOptions {
+                num_threads: Some(1),
+                ..OpenOptions::default()
+            },
+        )
+        .unwrap();
+        let ds4 = NczarrDataset::open(
+            mem.clone(),
+            OpenOptions {
+                num_threads: Some(4),
+                ..OpenOptions::default()
+            },
+        )
+        .unwrap();
+
+        let full1 = ds1.read_variable_bytes("sparse").unwrap();
+        let full4 = ds4.read_variable_bytes("sparse").unwrap();
+        assert_eq!(full1, full4);
+        assert_eq!(le_to_f32(&full4), expected);
+
+        let sub_slice = NcSliceInfo {
+            selections: vec![
+                NcSliceInfoElem::Slice {
+                    start: 2,
+                    end: 15,
+                    step: 2,
+                },
+                NcSliceInfoElem::Slice {
+                    start: 1,
+                    end: 14,
+                    step: 3,
+                },
+            ],
+        };
+        let sub1 = ds1.read_variable_slice_bytes("sparse", &sub_slice).unwrap();
+        let sub4 = ds4.read_variable_slice_bytes("sparse", &sub_slice).unwrap();
+        assert_eq!(sub1, sub4);
+    }
+
+    // 2. Outer bytes codecs (gzip + crc32c) and outer array transform (transpose + gzip + crc32c)
+    //    spanning 2x2 shards with a missing shard.
+    let mem = Arc::new(MemoryStore::new());
+    let mut writer = NczarrWriter::new(
+        mem.clone(),
+        ZarrFormat::ZarrV3,
+        WriteOptions {
+            consolidate: false,
+            separator: '/',
+            registry: CodecRegistry::new(),
+        },
+    )
+    .unwrap();
+    writer.define_dimension("", "y", 16, false).unwrap();
+    writer.define_dimension("", "x", 16, false).unwrap();
+
+    let mut outer_bytes_spec = VariableSpec::new(
+        "outer_gzip",
+        ZarrDType::Float32,
+        vec!["y".into(), "x".into()],
+        vec![8, 8],
+    );
+    outer_bytes_spec.fill_value = Some(fill_bytes.clone());
+    outer_bytes_spec.codecs = vec![CodecSpec::Gzip { level: 3 }, CodecSpec::Crc32c];
+    outer_bytes_spec.sharding = Some(ShardingConfig {
+        chunk_shape: vec![4, 4],
+        codecs: vec![CodecSpec::Bytes {
+            endian: Endian::Little,
+        }],
+        index_codecs: vec![
+            CodecSpec::Bytes {
+                endian: Endian::Little,
+            },
+            CodecSpec::Crc32c,
+        ],
+        index_location: IndexLocation::End,
+    });
+    writer.define_variable("", outer_bytes_spec).unwrap();
+
+    let mut outer_tr_spec = VariableSpec::new(
+        "outer_transpose",
+        ZarrDType::Float32,
+        vec!["y".into(), "x".into()],
+        vec![8, 8],
+    );
+    outer_tr_spec.fill_value = Some(fill_bytes);
+    outer_tr_spec.codecs = vec![
+        CodecSpec::Transpose { order: vec![1, 0] },
+        CodecSpec::Gzip { level: 3 },
+        CodecSpec::Crc32c,
+    ];
+    outer_tr_spec.sharding = Some(ShardingConfig {
+        chunk_shape: vec![4, 4],
+        codecs: vec![CodecSpec::Bytes {
+            endian: Endian::Little,
+        }],
+        index_codecs: vec![
+            CodecSpec::Bytes {
+                endian: Endian::Little,
+            },
+            CodecSpec::Crc32c,
+        ],
+        index_location: IndexLocation::Start,
+    });
+    writer.define_variable("", outer_tr_spec).unwrap();
+
+    let mut expected: Vec<f32> = (0..256).map(|i| i as f32 * -1.5).collect();
+    writer
+        .write_variable_bytes("outer_gzip", &f32_to_le(&expected))
+        .unwrap();
+    writer
+        .write_variable_bytes("outer_transpose", &f32_to_le(&expected))
+        .unwrap();
+    writer.finish().unwrap();
+
+    // Remove shard (1, 1) from both variables -> rows 8..16, cols 8..16 must become fill.
+    mem.delete("outer_gzip/c/1/1").unwrap();
+    mem.delete("outer_transpose/c/1/1").unwrap();
+    for y in 8..16 {
+        for x in 8..16 {
+            expected[y * 16 + x] = fill;
+        }
+    }
+
+    let ds1 = NczarrDataset::open(
+        mem.clone(),
+        OpenOptions {
+            num_threads: Some(1),
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+    let ds4 = NczarrDataset::open(
+        mem,
+        OpenOptions {
+            num_threads: Some(4),
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+
+    let sub_slice = NcSliceInfo {
+        selections: vec![
+            NcSliceInfoElem::Slice {
+                start: 1,
+                end: 16,
+                step: 2,
+            },
+            NcSliceInfoElem::Slice {
+                start: 2,
+                end: 15,
+                step: 2,
+            },
+        ],
+    };
+
+    for name in ["outer_gzip", "outer_transpose"] {
+        let full1 = ds1.read_variable_bytes(name).unwrap();
+        let full4 = ds4.read_variable_bytes(name).unwrap();
+        assert_eq!(full1, full4, "full parity mismatch for {name}");
+        assert_eq!(le_to_f32(&full4), expected, "value mismatch for {name}");
+
+        let sub1 = ds1.read_variable_slice_bytes(name, &sub_slice).unwrap();
+        let sub4 = ds4.read_variable_slice_bytes(name, &sub_slice).unwrap();
+        assert_eq!(sub1, sub4, "slice parity mismatch for {name}");
+    }
+}

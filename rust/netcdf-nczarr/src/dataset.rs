@@ -14,7 +14,7 @@ use crate::metadata::v2::{self, ZARRAY_KEY, ZATTRS_KEY, ZGROUP_KEY, ZMETADATA_KE
 use crate::metadata::v3::{self, ZARR_JSON_KEY};
 use crate::metadata::{ArrayMetadata, ArrayOrder, ChunkKeyEncoding, GroupMetadata, ZarrFormat};
 use crate::sharding::{ShardIndex, ShardingConfig};
-use crate::store::{DirectoryStore, ZarrStore, ZipStore};
+use crate::store::{ByteRange, DirectoryStore, ZarrStore, ZipStore};
 use netcdf_core::{NcAttribute, NcDimension, NcGroup, NcSliceInfo, NcSliceInfoElem, NcVariable};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -372,118 +372,168 @@ impl NczarrDataset {
         let out_strides = row_major_strides(&out_shape)?;
         let tile_strides = row_major_strides(&tile_shape_usize)?;
 
-        // Fetch tiles (batch/parallel for unsharded, cached-index targeted range fetch for sharded).
+        // Fetch tiles (batched/parallel for both sharded and unsharded arrays).
         let tile_buffers = if let Some(shard) = &meta.sharding {
             if has_shard_array_transform {
-                let mut out_bufs = Vec::with_capacity(n_tiles);
-                for coords in &tile_coords_list {
-                    let shard_key = meta.key_encoding.chunk_key(&meta.path, coords);
-                    out_bufs.push(decode_full_logical_shard(
-                        self.store.as_ref(),
-                        meta,
-                        shard,
-                        &shard_key,
-                        &array_codecs,
-                        &bytes_codecs,
-                        elem_size,
-                        &self.options,
-                    )?);
-                }
-                out_bufs
+                let shard_keys: Vec<String> = tile_coords_list
+                    .iter()
+                    .map(|coords| meta.key_encoding.chunk_key(&meta.path, coords))
+                    .collect();
+                let shard_key_refs: Vec<&str> = shard_keys.iter().map(String::as_str).collect();
+                with_configured_threads(self.options.num_threads, || {
+                    let raw_shards = self.store.get_many(&shard_key_refs)?;
+                    map_maybe_parallel(raw_shards, 2, |raw_opt| {
+                        decode_full_logical_shard_bytes(
+                            raw_opt,
+                            meta,
+                            shard,
+                            &array_codecs,
+                            &bytes_codecs,
+                            elem_size,
+                            &self.options,
+                        )
+                    })
+                })?
             } else if bytes_codecs.is_empty() {
                 let inners_per_shard = shard.chunks_per_shard(&meta.chunk_shape)?;
                 let inner_elems =
                     checked_product_usize(&shard.chunk_shape, "inner chunk elements")?;
-                let mut index_cache: HashMap<String, Option<ShardIndex>> = HashMap::new();
-                let mut out_bufs = Vec::with_capacity(n_tiles);
-                for coords in &tile_coords_list {
-                    let (shard_coords, local_coords) =
-                        split_shard_coords(coords, &inners_per_shard)?;
-                    let shard_key = meta.key_encoding.chunk_key(&meta.path, &shard_coords);
-                    let cached_idx = match index_cache.get(&shard_key) {
-                        Some(v) => v,
-                        None => {
-                            let loaded = shard.fetch_index(
-                                self.store.as_ref(),
-                                &shard_key,
+                let idx_len = shard.encoded_index_len(&meta.chunk_shape)?;
+                let idx_range = shard.index_byte_range(&meta.chunk_shape)?;
+                let (unique_shard_keys, tile_plans) =
+                    group_tiles_by_shard(meta, &tile_coords_list, &inners_per_shard)?;
+                with_configured_threads(self.options.num_threads, || {
+                    let index_requests: Vec<(&str, ByteRange)> = unique_shard_keys
+                        .iter()
+                        .map(|k| (k.as_str(), idx_range))
+                        .collect();
+                    let raw_indices = self.store.get_ranges(&index_requests)?;
+                    let indexed_raw: Vec<(&str, Option<Vec<u8>>)> = unique_shard_keys
+                        .iter()
+                        .map(String::as_str)
+                        .zip(raw_indices)
+                        .collect();
+                    let decoded_indices: Vec<Option<ShardIndex>> = map_maybe_parallel(
+                        indexed_raw,
+                        4,
+                        |(shard_key, raw_opt)| {
+                            let Some(raw_index) = raw_opt else {
+                                return Ok(None);
+                            };
+                            if u64::try_from(raw_index.len()).ok() != Some(idx_len) {
+                                return Err(Error::InvalidMetadata(format!(
+                                    "truncated shard index for '{shard_key}': got {} bytes, expected {idx_len}",
+                                    raw_index.len()
+                                )));
+                            }
+                            shard
+                                .decode_index(
+                                    &raw_index,
+                                    &meta.chunk_shape,
+                                    &self.options.limits,
+                                    &self.options.registry,
+                                )
+                                .map(Some)
+                        },
+                    )?;
+
+                    let mut chunk_tile_indices: Vec<usize> = Vec::with_capacity(n_tiles);
+                    let mut chunk_requests: Vec<(&str, ByteRange)> = Vec::with_capacity(n_tiles);
+                    for (tile_idx, (shard_idx, local_coords)) in tile_plans.iter().enumerate() {
+                        if let Some(Some(idx)) = decoded_indices.get(*shard_idx) {
+                            if let Some(range) = shard.inner_chunk_byte_range(
                                 &meta.chunk_shape,
+                                idx,
+                                local_coords,
                                 &self.options.limits,
-                                &self.options.registry,
-                            )?;
-                            index_cache.entry(shard_key.clone()).or_insert(loaded)
+                            )? {
+                                if let Some(shard_key) = unique_shard_keys.get(*shard_idx) {
+                                    chunk_tile_indices.push(tile_idx);
+                                    chunk_requests.push((shard_key.as_str(), range));
+                                }
+                            }
                         }
-                    };
-                    let maybe = match cached_idx {
-                        Some(idx) => shard.fetch_inner_chunk_with_index(
-                            self.store.as_ref(),
-                            &shard_key,
-                            &meta.chunk_shape,
-                            idx,
-                            &local_coords,
-                            elem_size,
-                            &self.options.limits,
-                            &self.options.registry,
-                        )?,
-                        None => None,
-                    };
-                    out_bufs.push(match maybe {
-                        Some(b) => b,
-                        None => fill_buffer(&meta.fill_value, inner_elems)?,
-                    });
-                }
-                out_bufs
+                    }
+
+                    let mut tile_slots: Vec<Option<Vec<u8>>> = vec![None; n_tiles];
+                    if !chunk_requests.is_empty() {
+                        let raw_chunks = self.store.get_ranges(&chunk_requests)?;
+                        let decoded_chunks =
+                            map_maybe_parallel(raw_chunks, 4, |raw_opt| match raw_opt {
+                                Some(raw) => shard
+                                    .decode_inner_chunk_bytes(
+                                        raw,
+                                        elem_size,
+                                        &self.options.limits,
+                                        &self.options.registry,
+                                    )
+                                    .map(Some),
+                                None => Ok(None),
+                            })?;
+                        for (tile_idx, buf_opt) in
+                            chunk_tile_indices.into_iter().zip(decoded_chunks)
+                        {
+                            if let Some(slot) = tile_slots.get_mut(tile_idx) {
+                                *slot = buf_opt;
+                            }
+                        }
+                    }
+
+                    tile_slots
+                        .into_iter()
+                        .map(|slot| match slot {
+                            Some(b) => Ok(b),
+                            None => fill_buffer(&meta.fill_value, inner_elems),
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })?
             } else {
                 let inners_per_shard = shard.chunks_per_shard(&meta.chunk_shape)?;
                 let inner_elems =
                     checked_product_usize(&shard.chunk_shape, "inner chunk elements")?;
-                let mut shard_cache: HashMap<String, Option<(Vec<u8>, ShardIndex)>> =
-                    HashMap::new();
-                let mut out_bufs = Vec::with_capacity(n_tiles);
-                for coords in &tile_coords_list {
-                    let (shard_coords, local_coords) =
-                        split_shard_coords(coords, &inners_per_shard)?;
-                    let shard_key = meta.key_encoding.chunk_key(&meta.path, &shard_coords);
-                    let cached = match shard_cache.get(&shard_key) {
-                        Some(v) => v,
-                        None => {
-                            let loaded = match self.store.get(&shard_key)? {
-                                Some(raw_shard) => {
-                                    let decoded = decode_outer_bytes_codecs(
-                                        raw_shard,
-                                        &bytes_codecs,
-                                        &self.options,
-                                    )?;
-                                    let idx = shard.decode_index_from_shard_bytes(
-                                        &decoded,
-                                        &meta.chunk_shape,
-                                        &self.options.limits,
-                                        &self.options.registry,
-                                    )?;
-                                    Some((decoded, idx))
-                                }
-                                None => None,
-                            };
-                            shard_cache.entry(shard_key.clone()).or_insert(loaded)
+                let (unique_shard_keys, tile_plans) =
+                    group_tiles_by_shard(meta, &tile_coords_list, &inners_per_shard)?;
+                let shard_key_refs: Vec<&str> =
+                    unique_shard_keys.iter().map(String::as_str).collect();
+                with_configured_threads(self.options.num_threads, || {
+                    let raw_shards = self.store.get_many(&shard_key_refs)?;
+                    let decoded_shards: Vec<Option<(Vec<u8>, ShardIndex)>> =
+                        map_maybe_parallel(raw_shards, 2, |raw_opt| match raw_opt {
+                            Some(raw_shard) => {
+                                let decoded = decode_outer_bytes_codecs(
+                                    raw_shard,
+                                    &bytes_codecs,
+                                    &self.options,
+                                )?;
+                                let idx = shard.decode_index_from_shard_bytes(
+                                    &decoded,
+                                    &meta.chunk_shape,
+                                    &self.options.limits,
+                                    &self.options.registry,
+                                )?;
+                                Ok(Some((decoded, idx)))
+                            }
+                            None => Ok(None),
+                        })?;
+                    map_maybe_parallel(tile_plans, 4, |(shard_idx, local_coords)| {
+                        let maybe = match decoded_shards.get(shard_idx).and_then(Option::as_ref) {
+                            Some((decoded, idx)) => shard.decode_inner_chunk_from_shard_bytes(
+                                decoded,
+                                &meta.chunk_shape,
+                                idx,
+                                &local_coords,
+                                elem_size,
+                                &self.options.limits,
+                                &self.options.registry,
+                            )?,
+                            None => None,
+                        };
+                        match maybe {
+                            Some(b) => Ok(b),
+                            None => fill_buffer(&meta.fill_value, inner_elems),
                         }
-                    };
-                    let maybe = match cached {
-                        Some((decoded, idx)) => shard.decode_inner_chunk_from_shard_bytes(
-                            decoded,
-                            &meta.chunk_shape,
-                            idx,
-                            &local_coords,
-                            elem_size,
-                            &self.options.limits,
-                            &self.options.registry,
-                        )?,
-                        None => None,
-                    };
-                    out_bufs.push(match maybe {
-                        Some(b) => b,
-                        None => fill_buffer(&meta.fill_value, inner_elems)?,
-                    });
-                }
-                out_bufs
+                    })
+                })?
             }
         } else {
             let keys: Vec<String> = tile_coords_list
@@ -559,6 +609,63 @@ fn u64_dims_to_usize(dims: &[u64], label: &str) -> Result<Vec<usize>> {
             usize::try_from(d).map_err(|_| Error::InvalidShape(format!("{label} exceeds usize")))
         })
         .collect()
+}
+
+fn with_configured_threads<R: Send>(num_threads: Option<usize>, f: impl FnOnce() -> R + Send) -> R {
+    #[cfg(feature = "rayon")]
+    {
+        netcdf_planner::run_with_threads(num_threads, f)
+    }
+    #[cfg(not(feature = "rayon"))]
+    {
+        let _ = num_threads;
+        f()
+    }
+}
+
+fn map_maybe_parallel<T, U, F>(items: Vec<T>, min_items: usize, f: F) -> Result<Vec<U>>
+where
+    T: Send,
+    U: Send,
+    F: Fn(T) -> Result<U> + Sync + Send,
+{
+    #[cfg(feature = "rayon")]
+    {
+        if items.len() >= min_items && netcdf_planner::should_parallelize(items.len(), min_items) {
+            use rayon::prelude::*;
+            return items.into_par_iter().map(f).collect();
+        }
+    }
+    #[cfg(not(feature = "rayon"))]
+    let _ = min_items;
+    items.into_iter().map(f).collect()
+}
+
+type GroupedShardTiles = (Vec<String>, Vec<(usize, Vec<usize>)>);
+
+fn group_tiles_by_shard(
+    meta: &ArrayMetadata,
+    tile_coords_list: &[Vec<u64>],
+    inners_per_shard: &[usize],
+) -> Result<GroupedShardTiles> {
+    let mut unique_shard_keys: Vec<String> = Vec::new();
+    let mut shard_key_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut tile_plans: Vec<(usize, Vec<usize>)> = Vec::with_capacity(tile_coords_list.len());
+    for coords in tile_coords_list {
+        let (shard_coords, local_coords) = split_shard_coords(coords, inners_per_shard)?;
+        let shard_key = meta.key_encoding.chunk_key(&meta.path, &shard_coords);
+        let shard_idx = match shard_key_to_idx.get(&shard_key) {
+            Some(&idx) => idx,
+            None => {
+                let idx = unique_shard_keys.len();
+                unique_shard_keys.push(shard_key.clone());
+                shard_key_to_idx.insert(shard_key, idx);
+                idx
+            }
+        };
+        tile_plans.push((shard_idx, local_coords));
+    }
+    Ok((unique_shard_keys, tile_plans))
 }
 
 fn split_shard_coords(
@@ -701,9 +808,30 @@ fn decode_full_logical_shard(
     elem_size: usize,
     options: &OpenOptions,
 ) -> Result<Vec<u8>> {
+    let raw_shard = store.get(shard_key)?;
+    decode_full_logical_shard_bytes(
+        raw_shard,
+        meta,
+        shard,
+        array_codecs,
+        bytes_codecs,
+        elem_size,
+        options,
+    )
+}
+
+fn decode_full_logical_shard_bytes(
+    raw_shard: Option<Vec<u8>>,
+    meta: &ArrayMetadata,
+    shard: &ShardingConfig,
+    array_codecs: &[CodecSpec],
+    bytes_codecs: &[CodecSpec],
+    elem_size: usize,
+    options: &OpenOptions,
+) -> Result<Vec<u8>> {
     let logical_elems = checked_product_usize(&meta.chunk_shape, "shard elements")?;
     let mut physical_shape = forward_array_shape(&meta.chunk_shape, array_codecs)?;
-    let Some(raw_shard) = store.get(shard_key)? else {
+    let Some(raw_shard) = raw_shard else {
         return fill_buffer(&meta.fill_value, logical_elems);
     };
     let decoded_shard_bytes = decode_outer_bytes_codecs(raw_shard, bytes_codecs, options)?;
@@ -726,29 +854,37 @@ fn decode_full_logical_shard(
     let tile_strides = row_major_strides(&inner_usize)?;
     let full_ranges: Vec<(u64, u64, u64)> = physical_shape.iter().map(|&d| (0, d, 1)).collect();
 
-    for iflat in 0..n_inner {
-        let icoords = unravel_index(iflat, &grid);
-        if let Some(inner_buf) = shard.decode_inner_chunk_from_shard_bytes(
-            &decoded_shard_bytes,
-            &physical_shape,
-            &index,
-            &icoords,
-            elem_size,
-            &options.limits,
-            &options.registry,
-        )? {
-            let coords_u64: Vec<u64> = icoords.iter().map(|&c| c as u64).collect();
-            copy_tile_into_slice(
-                &inner_buf,
-                &coords_u64,
-                &shard.chunk_shape,
-                &tile_strides,
-                &full_ranges,
-                &out_strides,
+    let inner_indices: Vec<usize> = (0..n_inner).collect();
+    let decoded_inners: Vec<Option<(Vec<u64>, Vec<u8>)>> =
+        map_maybe_parallel(inner_indices, 4, |iflat| {
+            let icoords = unravel_index(iflat, &grid);
+            match shard.decode_inner_chunk_from_shard_bytes(
+                &decoded_shard_bytes,
+                &physical_shape,
+                &index,
+                &icoords,
                 elem_size,
-                &mut physical_buf,
-            )?;
-        }
+                &options.limits,
+                &options.registry,
+            )? {
+                Some(inner_buf) => {
+                    let coords_u64: Vec<u64> = icoords.iter().map(|&c| c as u64).collect();
+                    Ok(Some((coords_u64, inner_buf)))
+                }
+                None => Ok(None),
+            }
+        })?;
+    for (coords_u64, inner_buf) in decoded_inners.into_iter().flatten() {
+        copy_tile_into_slice(
+            &inner_buf,
+            &coords_u64,
+            &shard.chunk_shape,
+            &tile_strides,
+            &full_ranges,
+            &out_strides,
+            elem_size,
+            &mut physical_buf,
+        )?;
     }
 
     if needs_raw_f_order(meta) && physical_shape.len() > 1 {

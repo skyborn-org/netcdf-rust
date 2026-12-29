@@ -230,6 +230,15 @@ impl ShardingConfig {
         Ok(entries)
     }
 
+    /// Build the [`ByteRange`] covering the encoded shard index for `shard_shape`.
+    pub fn index_byte_range(&self, shard_shape: &[u64]) -> Result<ByteRange> {
+        let idx_len = self.encoded_index_len(shard_shape)?;
+        Ok(match self.index_location {
+            IndexLocation::Start => ByteRange::new(0, idx_len),
+            IndexLocation::End => ByteRange::Suffix(idx_len),
+        })
+    }
+
     /// Load and decode the shard index once for a shard object.
     ///
     /// Returns `Ok(None)` when the shard object does not exist.
@@ -242,14 +251,11 @@ impl ShardingConfig {
         registry: &CodecRegistry,
     ) -> Result<Option<ShardIndex>> {
         let idx_len = self.encoded_index_len(shard_shape)?;
-        let idx_range = match self.index_location {
-            IndexLocation::Start => ByteRange::new(0, idx_len),
-            IndexLocation::End => ByteRange::Suffix(idx_len),
-        };
+        let idx_range = self.index_byte_range(shard_shape)?;
         let Some(raw_index) = store.get_range(shard_key, idx_range)? else {
             return Ok(None);
         };
-        if raw_index.len() as u64 != idx_len {
+        if u64::try_from(raw_index.len()).ok() != Some(idx_len) {
             return Err(Error::InvalidMetadata(format!(
                 "truncated shard index for '{shard_key}': got {} bytes, expected {idx_len}",
                 raw_index.len()
@@ -381,6 +387,35 @@ impl ShardingConfig {
             .map(Some)
     }
 
+    /// Resolve the [`ByteRange`] of an inner chunk from a decoded [`ShardIndex`].
+    ///
+    /// Returns `Ok(None)` when the inner chunk slot is empty.
+    pub fn inner_chunk_byte_range(
+        &self,
+        shard_shape: &[u64],
+        index: &[Option<(u64, u64)>],
+        inner_coords: &[usize],
+        limits: &CodecLimits,
+    ) -> Result<Option<ByteRange>> {
+        let Some((off, end)) =
+            self.resolve_inner_entry(shard_shape, index, inner_coords, limits)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(ByteRange::new(off, end)))
+    }
+
+    /// Decode raw encoded inner-chunk bytes into native-endian C-order bytes.
+    pub fn decode_inner_chunk_bytes(
+        &self,
+        raw_chunk: Vec<u8>,
+        elem_size: usize,
+        limits: &CodecLimits,
+        registry: &CodecRegistry,
+    ) -> Result<Vec<u8>> {
+        self.decode_inner_payload(raw_chunk, elem_size, limits, registry)
+    }
+
     /// Fetch a single inner chunk using a pre-decoded shard index (1 byte-range fetch).
     #[expect(
         clippy::too_many_arguments,
@@ -397,15 +432,14 @@ impl ShardingConfig {
         limits: &CodecLimits,
         registry: &CodecRegistry,
     ) -> Result<Option<Vec<u8>>> {
-        let Some((off, end)) =
-            self.resolve_inner_entry(shard_shape, index, inner_coords, limits)?
+        let Some(range) = self.inner_chunk_byte_range(shard_shape, index, inner_coords, limits)?
         else {
             return Ok(None);
         };
-        let Some(raw_chunk) = store.get_range(shard_key, ByteRange::new(off, end))? else {
+        let Some(raw_chunk) = store.get_range(shard_key, range)? else {
             return Ok(None);
         };
-        self.decode_inner_payload(raw_chunk, elem_size, limits, registry)
+        self.decode_inner_chunk_bytes(raw_chunk, elem_size, limits, registry)
             .map(Some)
     }
 
