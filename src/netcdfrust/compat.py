@@ -3500,61 +3500,65 @@ class MFDataset(_AttrObject):
             session=(active_sess.raw if active_sess is not None else None),
             **open_kwargs,
         )
-        metas = store.metadata()
-        if not metas:
-            raise OSError("no metadata returned for MFDataset inputs")
-        excluded = set(exclude)
-        eff_aggdim = aggdim
-        if eff_aggdim is None:
-            first_dims = metas[0][2]
-            unlim = [dname for dname, _sz, is_unlim in first_dims if is_unlim]
-            if unlim:
-                eff_aggdim = unlim[0]
-            elif first_dims:
-                eff_aggdim = first_dims[0][0]
+        try:
+            metas = store.metadata()
+            if not metas:
+                raise OSError("no metadata returned for MFDataset inputs")
+            excluded = set(exclude)
+            eff_aggdim = aggdim
+            if eff_aggdim is None:
+                first_dims = metas[0][2]
+                unlim = [dname for dname, _sz, is_unlim in first_dims if is_unlim]
+                if unlim:
+                    eff_aggdim = unlim[0]
+                elif first_dims:
+                    eff_aggdim = first_dims[0][0]
+                else:
+                    eff_aggdim = None
+            if eff_aggdim is not None:
+                lengths: list[int] = []
+                for fidx, m in enumerate(metas):
+                    found = next((int(sz) for dname, sz, _u in m[2] if dname == eff_aggdim), None)
+                    if found is None:
+                        safe_path = paths[fidx].split("?", 1)[0].split("#", 1)[0]
+                        raise ValueError(
+                            f"aggregation dimension {eff_aggdim!r} not found in file {safe_path!r}"
+                        )
+                    lengths.append(found)
+                file_lengths = tuple(lengths)
+                total_len = sum(file_lengths)
             else:
-                eff_aggdim = None
-        if eff_aggdim is not None:
-            lengths: list[int] = []
-            for fidx, m in enumerate(metas):
-                found = next((int(sz) for dname, sz, _u in m[2] if dname == eff_aggdim), None)
-                if found is None:
-                    safe_path = paths[fidx].split("?", 1)[0].split("#", 1)[0]
-                    raise ValueError(
-                        f"aggregation dimension {eff_aggdim!r} not found in file {safe_path!r}"
-                    )
-                lengths.append(found)
-            file_lengths = tuple(lengths)
-            total_len = sum(file_lengths)
-        else:
-            file_lengths = ()
-            total_len = 0
-        object.__setattr__(self, "_store", store)
-        object.__setattr__(self, "_attrs", dict(metas[0][4]))
-        object.__setattr__(self, "_format", data_model_from_format(metas[0][1]))
-        object.__setattr__(self, "_auto_mask", True)
-        object.__setattr__(self, "_auto_scale", True)
-        object.__setattr__(self, "_always_mask", False)
-        dims: dict[str, Dimension] = {}
-        for dname, dsize, is_unlim in metas[0][2]:
-            sz = total_len if dname == eff_aggdim else int(dsize)
-            dims[dname] = Dimension(dname, sz, is_unlimited=bool(is_unlim), owner=self)
-        object.__setattr__(self, "dimensions", dims)
-        variables: dict[str, _MFVariable] = {}
-        for vname, vdims, vshape, vdtype, vattrs, *_extra in metas[0][3]:
-            if vname in excluded:
-                continue
-            vdims_t = tuple(vdims)
-            if eff_aggdim in vdims_t:
-                caxis: int | None = vdims_t.index(eff_aggdim)
-                vshape_t = tuple(total_len if i == caxis else int(s) for i, s in enumerate(vshape))
-            else:
-                caxis = None
-                vshape_t = tuple(int(s) for s in vshape)
-            variables[vname] = _MFVariable(
-                self, vname, vdims_t, vshape_t, vdtype, dict(vattrs), caxis, file_lengths
-            )
-        object.__setattr__(self, "variables", variables)
+                file_lengths = ()
+                total_len = 0
+            object.__setattr__(self, "_store", store)
+            object.__setattr__(self, "_attrs", dict(metas[0][4]))
+            object.__setattr__(self, "_format", data_model_from_format(metas[0][1]))
+            object.__setattr__(self, "_auto_mask", True)
+            object.__setattr__(self, "_auto_scale", True)
+            object.__setattr__(self, "_always_mask", False)
+            dims: dict[str, Dimension] = {}
+            for dname, dsize, is_unlim in metas[0][2]:
+                sz = total_len if dname == eff_aggdim else int(dsize)
+                dims[dname] = Dimension(dname, sz, is_unlimited=bool(is_unlim), owner=self)
+            object.__setattr__(self, "dimensions", dims)
+            variables: dict[str, _MFVariable] = {}
+            for vname, vdims, vshape, vdtype, vattrs, *_extra in metas[0][3]:
+                if vname in excluded:
+                    continue
+                vdims_t = tuple(vdims)
+                if eff_aggdim in vdims_t:
+                    caxis: int | None = vdims_t.index(eff_aggdim)
+                    vshape_t = tuple(total_len if i == caxis else int(s) for i, s in enumerate(vshape))
+                else:
+                    caxis = None
+                    vshape_t = tuple(int(s) for s in vshape)
+                variables[vname] = _MFVariable(
+                    self, vname, vdims_t, vshape_t, vdtype, dict(vattrs), caxis, file_lengths
+                )
+            object.__setattr__(self, "variables", variables)
+        except BaseException:
+            store.close()
+            raise
 
     def _attr_store(self) -> dict[str, Any]:
         return object.__getattribute__(self, "_attrs")
@@ -3573,7 +3577,10 @@ class MFDataset(_AttrObject):
         return self._store is not None
 
     def close(self) -> None:
+        store = object.__getattribute__(self, "_store")
         object.__setattr__(self, "_store", None)
+        if store is not None:
+            store.close()
 
     def set_auto_maskandscale(self, value: bool) -> None:
         flag = bool(value)
