@@ -158,7 +158,7 @@ fn is_plain_cdl_ident_char(idx: usize, ch: char) -> bool {
 }
 
 /// Format a CDL identifier, escaping leading digits, reserved keywords, and special chars.
-pub(crate) fn format_cdl_ident(name: &str) -> String {
+pub fn format_cdl_ident(name: &str) -> String {
     let is_keyword = is_reserved_cdl_keyword(name);
     let needs_escape = name.is_empty()
         || is_keyword
@@ -209,7 +209,7 @@ fn cdl_string_escape(b: u8) -> Option<&'static str> {
 }
 
 /// Escape a string as a double-quoted CDL literal.
-pub(crate) fn format_cdl_string(s: &str) -> String {
+pub fn format_cdl_string(s: &str) -> String {
     format_cdl_string_inner(s, false)
 }
 
@@ -266,6 +266,7 @@ pub(crate) fn format_cdl_char_attr(s: &str) -> String {
 }
 
 /// Escape XML text or attribute values safely.
+#[cfg(any(feature = "ncml", feature = "json"))]
 pub(crate) fn escape_xml(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -283,6 +284,7 @@ pub(crate) fn escape_xml(raw: &str) -> String {
 }
 
 /// Escape a string as a strict RFC 8259 JSON string literal.
+#[cfg(any(feature = "ncml", feature = "json"))]
 pub(crate) fn format_json_string(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 2);
     out.push('"');
@@ -328,7 +330,7 @@ pub(crate) fn format_f32_cdl(v: f32, precision: Option<usize>) -> String {
 }
 
 /// Format an `f64` value for CDL output honoring optional `-p` precision.
-pub(crate) fn format_f64_cdl(v: f64, precision: Option<usize>, include_suffix: bool) -> String {
+pub fn format_f64_cdl(v: f64, precision: Option<usize>, include_suffix: bool) -> String {
     if v.is_nan() {
         return "NaN".to_string();
     }
@@ -396,6 +398,7 @@ fn trim_fraction_zeros(s: &str) -> String {
 }
 
 /// Format a float as plain text for NcML `<values>` / `<attribute>`.
+#[cfg(any(feature = "ncml", feature = "json"))]
 pub(crate) fn format_f64_plain(v: f64, precision: Option<usize>) -> String {
     if v.is_nan() {
         return "NaN".to_string();
@@ -414,6 +417,7 @@ pub(crate) fn format_f64_plain(v: f64, precision: Option<usize>) -> String {
 }
 
 /// Format a float as a valid RFC 8259 JSON token (non-finite values quoted as strings).
+#[cfg(any(feature = "ncml", feature = "json"))]
 pub(crate) fn format_f64_json(v: f64, precision: Option<usize>) -> String {
     if v.is_nan() {
         "\"NaN\"".to_string()
@@ -543,6 +547,7 @@ pub(crate) fn format_nc_value_cdl(
 }
 
 /// Format a dynamic [`NcValue`] into valid JSON.
+#[cfg(any(feature = "json", all(feature = "ncml", feature = "netcdf4")))]
 pub(crate) fn format_nc_value_json(val: &NcValue, precision: Option<(usize, usize)>) -> String {
     let f32_p = precision.map(|(f, _)| f);
     let f64_p = precision.map(|(_, d)| d);
@@ -642,6 +647,7 @@ pub(crate) fn format_attr_value_cdl(
 }
 
 /// Format an [`NcAttrValue`] as a JSON value literal.
+#[cfg(feature = "json")]
 pub(crate) fn format_attr_value_json(
     value: &NcAttrValue,
     precision: Option<(usize, usize)>,
@@ -670,6 +676,7 @@ pub(crate) fn format_attr_value_json(
     }
 }
 
+#[cfg(feature = "json")]
 pub(crate) fn attr_type_label(value: &NcAttrValue) -> &'static str {
     match value {
         NcAttrValue::Bytes(_) => "byte",
@@ -887,17 +894,22 @@ pub(crate) fn default_fill_i128(dtype: &NcType) -> Option<i128> {
 }
 
 /// Candidate single-character NcML separators (excludes `&` and `;` to stay clear of XML entities).
+#[cfg(feature = "ncml")]
 const NCML_SEP_CANDIDATES: &[char] =
     &['|', ',', '\t', '~', '^', '\u{241f}', '\u{241e}', '\u{00a7}'];
+#[cfg(feature = "ncml")]
 const NCML_PUA_START: u32 = 0xE000;
+#[cfg(feature = "ncml")]
 const NCML_PUA_END: u32 = 0xF8FF;
 
 /// Bounded-memory tracker selecting a single-character NcML separator absent from all strings.
+#[cfg(feature = "ncml")]
 pub(crate) struct NcmlSeparatorChooser {
     seen_candidates: [bool; NCML_SEP_CANDIDATES.len()],
     seen_pua: Vec<bool>,
 }
 
+#[cfg(feature = "ncml")]
 impl NcmlSeparatorChooser {
     pub(crate) fn new() -> Self {
         Self {
@@ -940,6 +952,7 @@ impl NcmlSeparatorChooser {
 }
 
 /// Choose a collision-free NcML separator for an in-memory sequence of strings.
+#[cfg(feature = "ncml")]
 pub(crate) fn choose_ncml_separator<'a>(
     items: impl IntoIterator<Item = &'a str>,
 ) -> Result<String> {
@@ -1349,6 +1362,7 @@ pub(crate) enum VariableBatch<'a> {
 }
 
 /// Emit each element of a streamed variable batch as a formatted token.
+#[cfg(any(feature = "ncml", feature = "json"))]
 pub(crate) fn emit_batch_tokens(
     batch: VariableBatch<'_>,
     precision: Option<(usize, usize)>,
@@ -1443,6 +1457,7 @@ pub(crate) fn split_char_rows<'a>(bytes: &'a [u8], shape: &[u64]) -> Vec<&'a [u8
 }
 
 /// Trim trailing NUL bytes from a fixed-width char row and convert losslessly to `String`.
+#[cfg(any(feature = "ncml", feature = "json"))]
 pub(crate) fn char_row_to_string(row: &[u8]) -> String {
     let trimmed = match row.iter().position(|&b| b == 0) {
         Some(idx) => &row[..idx],
@@ -1491,6 +1506,7 @@ fn join_mapped<T>(items: &[T], mut f: impl FnMut(&T) -> String) -> String {
     out
 }
 
+#[cfg(feature = "json")]
 fn format_json_array<T>(items: &[T], mut f: impl FnMut(&T) -> String) -> String {
     let mut out = String::from("[");
     for (idx, item) in items.iter().enumerate() {
@@ -1503,6 +1519,7 @@ fn format_json_array<T>(items: &[T], mut f: impl FnMut(&T) -> String) -> String 
     out
 }
 
+#[cfg(feature = "json")]
 fn format_json_scalar_or_array<T>(items: &[T], mut f: impl FnMut(&T) -> String) -> String {
     if items.len() == 1 {
         f(&items[0])
