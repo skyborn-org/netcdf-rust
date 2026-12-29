@@ -3594,6 +3594,7 @@ class _MFVariable:
         attrs: dict[str, Any],
         concat_axis: int | None,
         file_lengths: tuple[int, ...],
+        master_file_idx: int = 0,
     ) -> None:
         self._mf = mf
         self.name = name
@@ -3604,6 +3605,24 @@ class _MFVariable:
         self._attrs = attrs
         self._concat_axis = concat_axis
         self._file_lengths = file_lengths
+        self._master_file_idx = master_file_idx
+        self._auto_mask = bool(mf._auto_mask)
+        self._auto_scale = bool(mf._auto_scale)
+        self._always_mask = bool(mf._always_mask)
+
+    def set_auto_mask(self, value: bool) -> None:
+        self._auto_mask = bool(value)
+
+    def set_auto_scale(self, value: bool) -> None:
+        self._auto_scale = bool(value)
+
+    def set_auto_maskandscale(self, value: bool) -> None:
+        flag = bool(value)
+        self._auto_mask = flag
+        self._auto_scale = flag
+
+    def set_always_mask(self, value: bool) -> None:
+        self._always_mask = bool(value)
 
     def ncattrs(self) -> list[str]:
         return list(self._attrs.keys())
@@ -3630,7 +3649,7 @@ class _MFVariable:
                     store.read_concat_slice(self.name, self._concat_axis, list(self._file_lengths), full_axes)
                 )
             else:
-                raw = np.asarray(store.read_file_slice(0, self.name, full_axes))
+                raw = np.asarray(store.read_file_slice(self._master_file_idx, self.name, full_axes))
             raw = raw[bool_full]
         else:
             axes = encode_outer_axes(tuple(normalized), self.shape)
@@ -3639,18 +3658,18 @@ class _MFVariable:
                     store.read_concat_slice(self.name, self._concat_axis, list(self._file_lengths), axes)
                 )
             else:
-                raw = np.asarray(store.read_file_slice(0, self.name, axes))
+                raw = np.asarray(store.read_file_slice(self._master_file_idx, self.name, axes))
         if self._dtype_tag == "S1":
             raw = raw.view("S1")
-        if not self._mf._auto_mask and not self._mf._auto_scale:
+        if not self._auto_mask and not self._auto_scale:
             return raw
         return _apply_mask_and_scale(
             raw,
             self._dtype_tag,
             self._attrs,
-            auto_mask=self._mf._auto_mask,
-            auto_scale=self._mf._auto_scale,
-            always_mask=self._mf._always_mask,
+            auto_mask=self._auto_mask,
+            auto_scale=self._auto_scale,
+            always_mask=self._always_mask,
         )
 
     def _repr_extra(self) -> list[tuple[str, Any]]:
@@ -3685,6 +3704,91 @@ class _MFVariable:
             extra=self._repr_extra(),
             attrs=self._attrs,
         )
+
+
+def _resolve_mf_master(
+    master_file: str | os.PathLike[str] | None,
+    paths: Sequence[str],
+    metas: Sequence[Any],
+    *,
+    session: Any,
+    open_kwargs: Mapping[str, Any],
+) -> tuple[int, Any, bool]:
+    """Return ``(master_file_idx, master_meta, in_paths)`` for ``MFDataset``."""
+    if master_file is None:
+        return 0, metas[0], True
+    target = os.fspath(master_file)
+    for idx, p in enumerate(paths):
+        if p == target:
+            return idx, metas[idx], True
+    abs_target = os.path.abspath(target)
+    for idx, p in enumerate(paths):
+        if os.path.abspath(p) == abs_target:
+            return idx, metas[idx], True
+    extra_store = MfNcStore.open([target], session=session, **open_kwargs)
+    try:
+        extra_metas = extra_store.metadata()
+        if not extra_metas:
+            raise OSError(f"no metadata returned for master_file {target!r}")
+        return 0, extra_metas[0], False
+    finally:
+        extra_store.close()
+
+
+def _validate_mf_schema(
+    master_meta: Any,
+    metas: Sequence[Any],
+    paths: Sequence[str],
+    *,
+    eff_aggdim: str | None,
+    excluded: set[str],
+    master_idx: int,
+    master_in_paths: bool,
+) -> None:
+    """Validate non-aggregation dimensions and variable schemas against ``master_meta``."""
+    master_dims = {dname: int(dsize) for dname, dsize, _u in master_meta[2]}
+    master_vars = {
+        vname: (tuple(vdims), tuple(int(s) for s in vshape), vdtype)
+        for vname, vdims, vshape, vdtype, _vattrs, *_extra in master_meta[3]
+        if vname not in excluded
+    }
+    for fidx, meta in enumerate(metas):
+        if master_in_paths and fidx == master_idx:
+            continue
+        safe_path = paths[fidx].split("?", 1)[0].split("#", 1)[0]
+        file_dims = {dname: int(dsize) for dname, dsize, _u in meta[2]}
+        for dname, msize in master_dims.items():
+            if dname == eff_aggdim:
+                continue
+            if dname not in file_dims:
+                raise ValueError(f"dimension {dname!r} not found in file {safe_path!r}")
+            if file_dims[dname] != msize:
+                raise ValueError(
+                    f"dimension {dname!r} size mismatch in file {safe_path!r}: expected {msize}, got {file_dims[dname]}"
+                )
+        file_vars = {
+            vname: (tuple(vdims), tuple(int(s) for s in vshape), vdtype)
+            for vname, vdims, vshape, vdtype, _vattrs, *_extra in meta[3]
+        }
+        for vname, (mvdims, mvshape, mvdtype) in master_vars.items():
+            if vname not in file_vars:
+                raise ValueError(f"variable {vname!r} not found in file {safe_path!r}")
+            fvdims, fvshape, fvdtype = file_vars[vname]
+            if fvdims != mvdims:
+                raise ValueError(
+                    f"variable {vname!r} dimensions mismatch in file {safe_path!r}: "
+                    f"expected {mvdims!r}, got {fvdims!r}"
+                )
+            if fvdtype != mvdtype:
+                raise ValueError(
+                    f"variable {vname!r} dtype mismatch in file {safe_path!r}: expected {mvdtype!r}, got {fvdtype!r}"
+                )
+            if len(fvshape) != len(mvshape) or any(
+                d != eff_aggdim and fs != ms for d, ms, fs in zip(mvdims, mvshape, fvshape)
+            ):
+                raise ValueError(
+                    f"variable {vname!r} shape mismatch in file {safe_path!r}: expected {mvshape!r}, got {fvshape!r}"
+                )
 
 
 class MFDataset(_AttrObject):
@@ -3722,7 +3826,6 @@ class MFDataset(_AttrObject):
         config: Any = None,
         storage_options: Mapping[str, Any] | None = None,
     ) -> None:
-        _ = (check, master_file)
         if isinstance(files, (str, os.PathLike)):
             from .remote import is_remote_mf_url
 
@@ -3770,15 +3873,22 @@ class MFDataset(_AttrObject):
             metas = store.metadata()
             if not metas:
                 raise OSError("no metadata returned for MFDataset inputs")
+            master_idx, master_meta, master_in_paths = _resolve_mf_master(
+                master_file,
+                paths,
+                metas,
+                session=(active_sess.raw if active_sess is not None else None),
+                open_kwargs=open_kwargs,
+            )
             excluded = set(exclude)
             eff_aggdim = aggdim
             if eff_aggdim is None:
-                first_dims = metas[0][2]
-                unlim = [dname for dname, _sz, is_unlim in first_dims if is_unlim]
+                master_dims_seq = master_meta[2]
+                unlim = [dname for dname, _sz, is_unlim in master_dims_seq if is_unlim]
                 if unlim:
                     eff_aggdim = unlim[0]
-                elif first_dims:
-                    eff_aggdim = first_dims[0][0]
+                elif master_dims_seq:
+                    eff_aggdim = master_dims_seq[0][0]
                 else:
                     eff_aggdim = None
             if eff_aggdim is not None:
@@ -3796,19 +3906,29 @@ class MFDataset(_AttrObject):
             else:
                 file_lengths = ()
                 total_len = 0
+            if check:
+                _validate_mf_schema(
+                    master_meta,
+                    metas,
+                    paths,
+                    eff_aggdim=eff_aggdim,
+                    excluded=excluded,
+                    master_idx=master_idx,
+                    master_in_paths=master_in_paths,
+                )
             object.__setattr__(self, "_store", store)
-            object.__setattr__(self, "_attrs", dict(metas[0][4]))
-            object.__setattr__(self, "_format", data_model_from_format(metas[0][1]))
+            object.__setattr__(self, "_attrs", dict(master_meta[4]))
+            object.__setattr__(self, "_format", data_model_from_format(master_meta[1]))
             object.__setattr__(self, "_auto_mask", True)
             object.__setattr__(self, "_auto_scale", True)
             object.__setattr__(self, "_always_mask", False)
             dims: dict[str, Dimension] = {}
-            for dname, dsize, is_unlim in metas[0][2]:
+            for dname, dsize, is_unlim in master_meta[2]:
                 sz = total_len if dname == eff_aggdim else int(dsize)
                 dims[dname] = Dimension(dname, sz, is_unlimited=bool(is_unlim), owner=self)
             object.__setattr__(self, "dimensions", dims)
             variables: dict[str, _MFVariable] = {}
-            for vname, vdims, vshape, vdtype, vattrs, *_extra in metas[0][3]:
+            for vname, vdims, vshape, vdtype, vattrs, *_extra in master_meta[3]:
                 if vname in excluded:
                     continue
                 vdims_t = tuple(vdims)
@@ -3819,7 +3939,15 @@ class MFDataset(_AttrObject):
                     caxis = None
                     vshape_t = tuple(int(s) for s in vshape)
                 variables[vname] = _MFVariable(
-                    self, vname, vdims_t, vshape_t, vdtype, dict(vattrs), caxis, file_lengths
+                    self,
+                    vname,
+                    vdims_t,
+                    vshape_t,
+                    vdtype,
+                    dict(vattrs),
+                    caxis,
+                    file_lengths,
+                    master_file_idx=master_idx,
                 )
             object.__setattr__(self, "variables", variables)
         except BaseException:
@@ -3848,10 +3976,48 @@ class MFDataset(_AttrObject):
         if store is not None:
             store.close()
 
-    def set_auto_maskandscale(self, value: bool) -> None:
+    def set_auto_mask(self, value: bool) -> None:
         flag = bool(value)
         object.__setattr__(self, "_auto_mask", flag)
+        for v in self.variables.values():
+            v.set_auto_mask(flag)
+
+    def set_auto_scale(self, value: bool) -> None:
+        flag = bool(value)
         object.__setattr__(self, "_auto_scale", flag)
+        for v in self.variables.values():
+            v.set_auto_scale(flag)
+
+    def set_auto_maskandscale(self, value: bool) -> None:
+        self.set_auto_mask(value)
+        self.set_auto_scale(value)
+
+    def set_always_mask(self, value: bool) -> None:
+        flag = bool(value)
+        object.__setattr__(self, "_always_mask", flag)
+        for v in self.variables.values():
+            v.set_always_mask(flag)
+
+    def _resolve_var_key(self, key: object) -> str | None:
+        if not isinstance(key, str):
+            return None
+        if key in self.variables:
+            return key
+        stripped = key.strip("/")
+        if stripped in self.variables:
+            return stripped
+        return None
+
+    def __getitem__(self, key: str) -> _MFVariable:
+        if not isinstance(key, str):
+            raise KeyError(key)
+        resolved = self._resolve_var_key(key)
+        if resolved is not None:
+            return self.variables[resolved]
+        raise IndexError(f"{key!r} not found in MFDataset")
+
+    def __contains__(self, key: object) -> bool:
+        return self._resolve_var_key(key) is not None
 
     def __enter__(self) -> MFDataset:
         return self
