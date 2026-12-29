@@ -31,10 +31,19 @@ CI enforces this with two Clippy tiers (see `.github/workflows/ci.yml`) and
 - No bare `#[allow(clippy::...)]` for safety lints and no
   `#[allow(dead_code)]` anywhere in `rust/`. Use
   `#[expect(clippy::..., reason = "...")]` or fix the code.
-- `tools/check_ci_guardrails.py --base-ref origin/main --cpd --cpd-threshold 1.0`
-  enforces privacy, lazy imports, `dead_code`/safety-allow bans, test naming,
-  fuzz coverage, PR-diff hygiene, oversized-file growth advisories (>3000 LOC),
-  and the built-in pure-Python copy-paste duplication gate.
+- `tools/fast_verify.py` is the single verification gate shared by
+  `.pre-commit-config.yaml`, `.github/workflows/ci.yml` (`hygiene-check` and
+  `rust-quality`), and local runs. Install git hooks once per clone:
+  - `pre-commit install`
+  - `pre-commit run --all-files`
+- Primary verification commands (zero bytecode / zero caches):
+  - `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py` (diff-aware local gate)
+  - `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --hygiene` (Ruff on `src tests tools benchmarks`, Mypy 3.10 & 3.12 on `src/netcdfrust src/netcdfx`, `actionlint`, and `tools/check_ci_guardrails.py --base-ref origin/main --cpd --cpd-threshold 0.2 --jscpd`)
+  - `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --rust-quality` (rustfmt across workspace, `rust/netcdf-c-abi`, `rust/netcdf-wasm`, and `fuzz`; rustdoc `-D warnings`; full Clippy Tier 1 & 2 feature/target matrix; and `wasm32-unknown-unknown` check)
+- `tools/check_ci_guardrails.py` enforces privacy, lazy imports,
+  `dead_code`/safety-allow bans, test naming, fuzz coverage, PR-diff hygiene,
+  oversized-file growth advisories (>3000 LOC), and the built-in pure-Python
+  copy-paste duplication gate (`--cpd-threshold 0.2 --jscpd`).
 
 ## Test naming
 
@@ -51,7 +60,10 @@ CI enforces this with two Clippy tiers (see `.github/workflows/ci.yml`) and
 
 - `import netcdfrust` and `netcdf-rust --version` must not import NumPy or
   xarray: keep those imports lazy in `__init__.py` and `cli.py` (ruff `TID251`).
-- Run `ruff check --no-cache src tests tools` and `mypy src/netcdfrust` (3.10 and 3.12).
+- Run `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --hygiene`
+  (runs `ruff check --no-cache src tests tools benchmarks`, `mypy` 3.10 and
+  3.12 on `src/netcdfrust src/netcdfx` with `--no-incremental --cache-dir /dev/null`,
+  `actionlint`, and `tools/check_ci_guardrails.py --cpd --cpd-threshold 0.2 --jscpd`).
 - Always run Python with `-B` and avoid writing bytecode or caches.
 
 ## Public repository hygiene

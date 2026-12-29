@@ -1,0 +1,22 @@
+repos:
+  - repo: local
+    hooks:
+      - id: fast-verify-hygiene
+        name: fast_verify.py hygiene gate (Ruff, Mypy, guardrails & CPD <= 0.2%)
+        entry: env PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --hygiene --skip-actionlint
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      - id: cargo-fmt
+        name: cargo fmt --all -- --check (workspace, c-abi, wasm, fuzz)
+        entry: bash -c 'set -euo pipefail; cargo fmt --all -- --check; (cd rust/netcdf-c-abi && cargo fmt --all -- --check); (cd rust/netcdf-wasm && cargo fmt --all -- --check); (cd fuzz && cargo fmt --all -- --check)'
+        language: system
+        files: \.rs$
+        pass_filenames: false
+
+      - id: actionlint
+        name: actionlint (GitHub Actions workflows)
+        entry: actionlint
+        language: system
+        files: ^\.github/workflows/.*\.ya?ml$

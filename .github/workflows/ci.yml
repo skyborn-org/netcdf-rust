@@ -111,68 +111,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Check formatting
-        run: |
-          set -euo pipefail
-          cargo fmt --all -- --check
-          (cd rust/netcdf-c-abi && cargo fmt --all -- --check)
-          (cd rust/netcdf-wasm && cargo fmt --all -- --check)
-          (cd fuzz && cargo fmt --all -- --check)
-
-      - name: Check rustdoc without warnings
-        env:
-          RUSTDOCFLAGS: "-D warnings"
-        run: |
-          set -euo pipefail
-          cargo doc --workspace --exclude netcdf-rust-py --all-features --no-deps
-          cargo doc --manifest-path rust/netcdf-c-abi/Cargo.toml --all-features --no-deps
-          cargo doc --manifest-path rust/netcdf-wasm/Cargo.toml --all-features --no-deps
-
-      - name: Clippy Tier 1 & Tier 2 (workspace, features, netcdf-c-abi, fuzz)
+      - name: Run Rust quality gate via fast_verify.py (rustfmt, rustdoc, Clippy matrix, wasm, fuzz)
         shell: bash
-        run: |
-          set -euo pipefail
-          TIER1_FLAGS=(
-            -A clippy::all -D clippy::correctness -D clippy::suspicious
-            -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
-            -D clippy::undocumented_unsafe_blocks -D warnings
-          )
-          TIER2_FLAGS=(
-            -A clippy::all -D clippy::correctness -D clippy::suspicious
-            -D clippy::perf -D clippy::panic -D clippy::panic_in_result_fn
-            -D clippy::unwrap_used -D clippy::expect_used
-            -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks
-            -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
-            -D warnings
-          )
-          # 1. Workspace default features
-          cargo clippy --workspace --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
-          cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
-          # 2. Workspace all features
-          cargo clippy --workspace --all-features --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
-          cargo clippy --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
-          # 3. Feature-bearing workspace crates with --no-default-features
-          for crate in hdf5-reader hdf5-writer netcdf-reader netcdf-writer netcdf-cdl netcdf-ops netcdf-nczarr; do
-            cargo clippy -p "$crate" --no-default-features --lib --profile fast-test -- "${TIER2_FLAGS[@]}"
-          done
-          # 4. Standalone rust/netcdf-c-abi (default, all-features, no-default-features)
-          cargo clippy --manifest-path rust/netcdf-c-abi/Cargo.toml --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
-          cargo clippy --manifest-path rust/netcdf-c-abi/Cargo.toml --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
-          cargo clippy --manifest-path rust/netcdf-c-abi/Cargo.toml --all-features --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
-          cargo clippy --manifest-path rust/netcdf-c-abi/Cargo.toml --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
-          cargo clippy --manifest-path rust/netcdf-c-abi/Cargo.toml --no-default-features --lib --profile fast-test -- "${TIER2_FLAGS[@]}"
-          # 5. Standalone rust/netcdf-wasm (host + wasm32-unknown-unknown)
-          cargo clippy --manifest-path rust/netcdf-wasm/Cargo.toml --all-targets --profile fast-test -- "${TIER1_FLAGS[@]}"
-          cargo clippy --manifest-path rust/netcdf-wasm/Cargo.toml --lib --profile fast-test -- "${TIER2_FLAGS[@]}"
-          cargo clippy --manifest-path rust/netcdf-wasm/Cargo.toml --target wasm32-unknown-unknown --lib -- "${TIER2_FLAGS[@]}"
-          # 6. Standalone fuzz crate (check-only Clippy under default features)
-          cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- "${TIER1_FLAGS[@]}"
-          cargo clippy --manifest-path fuzz/Cargo.toml --bins -- "${TIER2_FLAGS[@]}"
-
-      - name: Check netcdf-wasm wasm32-unknown-unknown target build
-        run: |
-          set -euo pipefail
-          cargo check --manifest-path rust/netcdf-wasm/Cargo.toml --target wasm32-unknown-unknown
+        run: python3 -B tools/fast_verify.py --rust-quality
 
   rust-test:
     needs: changes
@@ -433,34 +374,24 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Lint Python with Ruff
-        uses: astral-sh/ruff-action@v3
-        with:
-          args: check src tests tools benchmarks
-
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
 
-      - name: Static typecheck with Mypy (Python 3.10 and 3.12)
+      - name: Install hygiene tools (Ruff, Mypy, actionlint)
         shell: bash
-        run: |
-          set -euo pipefail
-          python -B -m pip install --upgrade pip "mypy>=1.10" numpy xarray
-          python -B -m mypy --config-file pyproject.toml --python-version 3.10 --no-incremental --cache-dir /dev/null src/netcdfrust src/netcdfx
-          python -B -m mypy --config-file pyproject.toml --python-version 3.12 --no-incremental --cache-dir /dev/null src/netcdfrust src/netcdfx
-
-      - name: Lint GitHub Actions workflows
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          python -B -m pip install --upgrade pip ruff "mypy>=1.10" numpy xarray
           mkdir -p "$RUNNER_TEMP/actionlint"
           gh release download --repo rhysd/actionlint --pattern '*_linux_amd64.tar.gz' --dir "$RUNNER_TEMP/actionlint"
           tar -xzf "$RUNNER_TEMP/actionlint"/*_linux_amd64.tar.gz -C "$RUNNER_TEMP/actionlint" actionlint
-          "$RUNNER_TEMP/actionlint/actionlint"
+          echo "$RUNNER_TEMP/actionlint" >> "$GITHUB_PATH"
 
-      - name: Repository guardrails (privacy, lazy imports, dead_code/allow bans, test naming, fuzz coverage, CPD)
+      - name: Run hygiene gate via fast_verify.py (Ruff, Mypy, actionlint, guardrails & CPD)
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -473,11 +404,13 @@ jobs:
           else
             BASE="HEAD~1"
           fi
-          ARGS=(--cpd --cpd-threshold 0.2 --cpd-summary "$RUNNER_TEMP/cpd-summary.md" --jscpd)
+          ARGS=(--hygiene --require-actionlint --cpd-summary "$RUNNER_TEMP/cpd-summary.md")
           if git rev-parse --verify --quiet "$BASE" >/dev/null; then
             ARGS+=(--base-ref "$BASE")
+          else
+            ARGS+=(--base-ref "")
           fi
-          python3 -B tools/check_ci_guardrails.py "${ARGS[@]}"
+          python -B tools/fast_verify.py "${ARGS[@]}"
           if [ -f "$RUNNER_TEMP/cpd-summary.md" ]; then
             cat "$RUNNER_TEMP/cpd-summary.md" >> "$GITHUB_STEP_SUMMARY"
           fi
