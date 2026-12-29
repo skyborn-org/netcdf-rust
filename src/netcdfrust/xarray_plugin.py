@@ -2672,6 +2672,7 @@ def open_mfdataset(
             and data_vars in ("all", "minimal", None)
             and coords in ("minimal", "different")
             and compat in ("no_conflicts", "override")
+            and not (coords == "different" and compat == "override")
             and join in ("outer", "override", "exact")
         )
         if can_try_fast:
@@ -2699,7 +2700,16 @@ def open_mfdataset(
                     group_path=group,
                 )
                 candidate_lengths = _validate_and_collect_lengths(metas, candidate_dim)
-                if non_concat_coords_match(metas, store, candidate_dim, group_path=group):
+                if non_concat_coords_match(
+                    metas,
+                    store,
+                    candidate_dim,
+                    group_path=group,
+                    data_vars=data_vars,
+                    compat=compat,
+                    decode_coords=decode_coords,
+                    drop_variables=drop_variables,
+                ):
                     resolved_dim = candidate_dim
                     file_lengths = candidate_lengths
             except ValueError:

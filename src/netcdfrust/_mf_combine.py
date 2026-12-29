@@ -190,36 +190,85 @@ def apply_fast_path_attrs(
         )
 
 
+def _read_store_full_var(
+    store: Any,
+    file_idx: int,
+    rel_group: str,
+    vname: str,
+    shape: Sequence[int],
+) -> np.ndarray:
+    axes_spec = [("s", 0, int(s), 1) for s in shape]
+    if rel_group:
+        return np.asarray(store.read_group_file_slice(file_idx, rel_group, vname, axes_spec))
+    return np.asarray(store.read_file_slice(file_idx, vname, axes_spec))
+
+
+def _all_files_var_equal(
+    store: Any,
+    num_files: int,
+    rel_group: str,
+    vname: str,
+    shape: Sequence[int],
+) -> bool:
+    if any(int(s) == 0 for s in shape):
+        return True
+    ref_vals = _read_store_full_var(store, 0, rel_group, vname, shape)
+    equal_nan = ref_vals.dtype.kind == "f"
+    for fidx in range(1, num_files):
+        cur_vals = _read_store_full_var(store, fidx, rel_group, vname, shape)
+        if cur_vals.dtype != ref_vals.dtype or not np.array_equal(
+            cur_vals, ref_vals, equal_nan=equal_nan
+        ):
+            return False
+    return True
+
+
 def non_concat_coords_match(
     metas: Sequence[Any],
     store: Any,
     resolved_dim: str,
     group_path: str | None = None,
+    *,
+    data_vars: str | Iterable[str] | None = "all",
+    compat: str = "no_conflicts",
+    decode_coords: bool = True,
+    drop_variables: str | Iterable[str] | None = None,
 ) -> bool:
-    """Return True iff every non-concat 1-D coordinate has identical values across all files."""
+    """Return True iff non-concat coordinates and invariant variables are safe for the fast path."""
     if len(metas) <= 1:
         return True
+    from .xarray_plugin import _normalize_drop_variables
+
+    dropped = _normalize_drop_variables(drop_variables)
     rel_group = group_path.strip("/") if group_path is not None else ""
+    aux_coord_names: set[str] = set()
+    if decode_coords:
+        raw_global_coords = metas[0][4].get("coordinates")
+        if isinstance(raw_global_coords, str):
+            aux_coord_names.update(raw_global_coords.split())
+        for vname, _vdims, _vshape, _vdtype, vattrs, *_extra in metas[0][3]:
+            if vname in dropped:
+                continue
+            raw_coords = vattrs.get("coordinates")
+            if isinstance(raw_coords, str):
+                aux_coord_names.update(raw_coords.split())
+
     for vname, vdims, vshape, _vdtype, _vattrs, *_extra in metas[0][3]:
-        if vname == resolved_dim or len(vdims) != 1 or vdims[0] != vname or len(vshape) != 1:
+        if vname in dropped or resolved_dim in vdims:
             continue
-        coord_len = int(vshape[0])
-        if coord_len == 0:
+        is_dim_coord = len(vdims) == 1 and vdims[0] == vname and len(vshape) == 1
+        if is_dim_coord:
+            if not _all_files_var_equal(store, len(metas), rel_group, vname, vshape):
+                return False
             continue
-        axes_spec = [("s", 0, coord_len, 1)]
-        if rel_group:
-            ref_vals = np.asarray(store.read_group_file_slice(0, rel_group, vname, axes_spec))
-        else:
-            ref_vals = np.asarray(store.read_file_slice(0, vname, axes_spec))
-        equal_nan = ref_vals.dtype.kind == "f"
-        for fidx in range(1, len(metas)):
-            if rel_group:
-                cur_vals = np.asarray(
-                    store.read_group_file_slice(fidx, rel_group, vname, axes_spec)
-                )
-            else:
-                cur_vals = np.asarray(store.read_file_slice(fidx, vname, axes_spec))
-            if not np.array_equal(cur_vals, ref_vals, equal_nan=equal_nan):
+        # Non-1D, scalar, or auxiliary coordinates delegate to xarray combine parity.
+        if vname in aux_coord_names or len(vdims) == 0:
+            return False
+        # Invariant data variables are concatenated by xarray when data_vars="all".
+        if data_vars in ("all", None):
+            return False
+        if compat != "override":
+            if not _all_files_var_equal(store, len(metas), rel_group, vname, vshape):
                 return False
     return True
 

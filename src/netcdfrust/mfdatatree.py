@@ -624,146 +624,152 @@ def open_mfdatatree(
         session=(active_sess.raw if active_sess is not None else None),
         **open_kwargs,
     )
-    tree = store.discover_tree_metadata(
-        group_filter=list(group_filter) if group_filter is not None else None,
-        policy=group_policy,
-    )
-    dropped = _normalize_drop_variables(drop_variables)
-    arr_cls = _build_group_backend_array_class()
-    groups_dict: dict[str, xr.Dataset] = {}
-
-    for gpath in tree["group_paths"]:
-        metas = tree["groups"][gpath]
-        file_indices = tuple(int(i) for i in tree["presence"][gpath])
-        if not metas:
-            continue
-        raw_attrs = dict(metas[0][4])
-        # Determine concat_dim for this group if variables exist.
-        group_vars = metas[0][3]
-        resolved_dim: str | None = None
-        if len(metas) > 1 and group_vars:
-            if concat_dim is not None:
-                resolved_dim = concat_dim
-            else:
-                try:
-                    grp_arg_det = None if gpath == "/" else gpath.lstrip("/")
-                    resolved_dim = _detect_concat_dim(
-                        metas,
-                        store,
-                        None,
-                        combine,
-                        group_path=grp_arg_det,
-                        file_indices=file_indices,
-                    )
-                except ValueError:
-                    resolved_dim = None
-        elif concat_dim is not None and any(dname == concat_dim for dname, _, _ in metas[0][2]):
-            resolved_dim = concat_dim
-
-        file_lengths: list[int] = []
-        if resolved_dim is not None:
-            file_lengths = _validate_and_collect_lengths(metas, resolved_dim)
-
-        total_concat = sum(file_lengths) if file_lengths else 0
-        vars_dict: dict[Any, xr.Variable] = {}
-        for vname, vdims, vshape, vdtype, vattrs, *_extra in group_vars:
-            if vname in dropped:
-                continue
-            s_tuple = tuple(int(s) for s in vshape)
-            if dask_fusion and chunks is not None and len(file_indices) == 1 and vdims:
-                grp_arg = None if gpath == "/" else gpath.lstrip("/")
-                c_tuple = _resolve_fusion_chunks(
-                    vdims,
-                    s_tuple,
-                    chunks,
-                    dtype_tag=vdtype,
-                    concat_characters=concat_characters,
-                )
-                dask_arr, _layer = build_coalesced_dask_array(
-                    path_list,
-                    grp_arg,
-                    vname,
-                    s_tuple,
-                    vdtype,
-                    c_tuple,
-                    file_idx=file_indices[0],
-                    open_kwargs=open_kwargs,
-                    fusion_group_size=fusion_group_size,
-                    fusion_max_bytes=fusion_max_bytes,
-                    name=f"ncrust-{_group_slug(gpath)}-{vname}-{file_indices[0]}",
-                )
-                vars_dict[vname] = xr.Variable(vdims, dask_arr, dict(vattrs))
-            elif resolved_dim is not None and resolved_dim in vdims:
-                c_axis = list(vdims).index(resolved_dim)
-                v_shape = tuple(
-                    total_concat if i == c_axis else int(s) for i, s in enumerate(vshape)
-                )
-                backend_arr = arr_cls(
-                    store,
-                    gpath,
-                    vname,
-                    file_indices,
-                    c_axis,
-                    tuple(file_lengths),
-                    v_shape,
-                    vdtype,
-                    open_kwargs=open_kwargs,
-                )
-                data: Any = xr.core.indexing.LazilyIndexedArray(backend_arr)
-                enc: dict[str, Any] = {"original_shape": v_shape, "dtype": backend_arr.dtype}
-                vars_dict[vname] = xr.Variable(vdims, data, dict(vattrs), enc)
-            else:
-                inv_arr = arr_cls(
-                    store,
-                    gpath,
-                    vname,
-                    (file_indices[0],),
-                    None,
-                    (),
-                    s_tuple,
-                    vdtype,
-                    open_kwargs=open_kwargs,
-                )
-                vars_dict[vname] = xr.Variable(
-                    vdims,
-                    xr.core.indexing.LazilyIndexedArray(inv_arr),
-                    dict(vattrs),
-                    {"original_shape": s_tuple, "dtype": inv_arr.dtype},
-                )
-
-        decoded_vars_map, decoded_attrs, coord_names = xr.conventions.decode_cf_variables(
-            vars_dict,
-            raw_attrs,
-            mask_and_scale=mask_and_scale,
-            decode_times=decode_times,
-            concat_characters=concat_characters,
-            decode_coords=decode_coords,
-            drop_variables=drop_variables,
-            use_cftime=use_cftime,
-            decode_timedelta=decode_timedelta,
+    try:
+        tree = store.discover_tree_metadata(
+            group_filter=list(group_filter) if group_filter is not None else None,
+            policy=group_policy,
         )
-        decoded_vars = dict(decoded_vars_map)
-        if chunks is not None and dask_fusion and len(file_indices) == 1:
-            for vname, var in list(decoded_vars.items()):
-                if var.chunks is None:
-                    c_tuple = (
-                        ()
-                        if var.ndim == 0
-                        else _resolve_fusion_chunks(var.dims, var.shape, chunks)
-                    )
-                    decoded_vars[vname] = var.chunk(c_tuple)
-        ds = xr.Dataset(decoded_vars, attrs=decoded_attrs)
-        ds = ds.set_coords(coord_names.intersection(decoded_vars))
-        if chunks is not None and not (dask_fusion and len(file_indices) == 1):
-            ds = ds.chunk(chunks)
-        groups_dict[gpath] = ds
+        dropped = _normalize_drop_variables(drop_variables)
+        arr_cls = _build_group_backend_array_class()
+        groups_dict: dict[str, xr.Dataset] = {}
 
-    dt = xr.DataTree.from_dict(groups_dict)
-    if tree["missing_groups"]:
-        dt.encoding["missing_groups"] = {
-            k: list(v) for k, v in tree["missing_groups"].items()
-        }
-    return dt
+        for gpath in tree["group_paths"]:
+            metas = tree["groups"][gpath]
+            file_indices = tuple(int(i) for i in tree["presence"][gpath])
+            if not metas:
+                continue
+            raw_attrs = dict(metas[0][4])
+            # Determine concat_dim for this group if variables exist.
+            group_vars = metas[0][3]
+            resolved_dim: str | None = None
+            if len(metas) > 1 and group_vars:
+                if concat_dim is not None:
+                    resolved_dim = concat_dim
+                else:
+                    try:
+                        grp_arg_det = None if gpath == "/" else gpath.lstrip("/")
+                        resolved_dim = _detect_concat_dim(
+                            metas,
+                            store,
+                            None,
+                            combine,
+                            group_path=grp_arg_det,
+                            file_indices=file_indices,
+                        )
+                    except ValueError:
+                        resolved_dim = None
+            elif concat_dim is not None and any(dname == concat_dim for dname, _, _ in metas[0][2]):
+                resolved_dim = concat_dim
+
+            file_lengths: list[int] = []
+            if resolved_dim is not None:
+                file_lengths = _validate_and_collect_lengths(metas, resolved_dim)
+
+            total_concat = sum(file_lengths) if file_lengths else 0
+            vars_dict: dict[Any, xr.Variable] = {}
+            for vname, vdims, vshape, vdtype, vattrs, *_extra in group_vars:
+                if vname in dropped:
+                    continue
+                s_tuple = tuple(int(s) for s in vshape)
+                if dask_fusion and chunks is not None and len(file_indices) == 1 and vdims:
+                    grp_arg = None if gpath == "/" else gpath.lstrip("/")
+                    c_tuple = _resolve_fusion_chunks(
+                        vdims,
+                        s_tuple,
+                        chunks,
+                        dtype_tag=vdtype,
+                        concat_characters=concat_characters,
+                    )
+                    dask_arr, _layer = build_coalesced_dask_array(
+                        path_list,
+                        grp_arg,
+                        vname,
+                        s_tuple,
+                        vdtype,
+                        c_tuple,
+                        file_idx=file_indices[0],
+                        open_kwargs=open_kwargs,
+                        fusion_group_size=fusion_group_size,
+                        fusion_max_bytes=fusion_max_bytes,
+                        name=f"ncrust-{_group_slug(gpath)}-{vname}-{file_indices[0]}",
+                    )
+                    vars_dict[vname] = xr.Variable(vdims, dask_arr, dict(vattrs))
+                elif resolved_dim is not None and resolved_dim in vdims:
+                    c_axis = list(vdims).index(resolved_dim)
+                    v_shape = tuple(
+                        total_concat if i == c_axis else int(s) for i, s in enumerate(vshape)
+                    )
+                    backend_arr = arr_cls(
+                        store,
+                        gpath,
+                        vname,
+                        file_indices,
+                        c_axis,
+                        tuple(file_lengths),
+                        v_shape,
+                        vdtype,
+                        open_kwargs=open_kwargs,
+                    )
+                    data: Any = xr.core.indexing.LazilyIndexedArray(backend_arr)
+                    enc: dict[str, Any] = {"original_shape": v_shape, "dtype": backend_arr.dtype}
+                    vars_dict[vname] = xr.Variable(vdims, data, dict(vattrs), enc)
+                else:
+                    inv_arr = arr_cls(
+                        store,
+                        gpath,
+                        vname,
+                        (file_indices[0],),
+                        None,
+                        (),
+                        s_tuple,
+                        vdtype,
+                        open_kwargs=open_kwargs,
+                    )
+                    vars_dict[vname] = xr.Variable(
+                        vdims,
+                        xr.core.indexing.LazilyIndexedArray(inv_arr),
+                        dict(vattrs),
+                        {"original_shape": s_tuple, "dtype": inv_arr.dtype},
+                    )
+
+            decoded_vars_map, decoded_attrs, coord_names = xr.conventions.decode_cf_variables(
+                vars_dict,
+                raw_attrs,
+                mask_and_scale=mask_and_scale,
+                decode_times=decode_times,
+                concat_characters=concat_characters,
+                decode_coords=decode_coords,
+                drop_variables=drop_variables,
+                use_cftime=use_cftime,
+                decode_timedelta=decode_timedelta,
+            )
+            decoded_vars = dict(decoded_vars_map)
+            if chunks is not None and dask_fusion and len(file_indices) == 1:
+                for vname, var in list(decoded_vars.items()):
+                    if var.chunks is None:
+                        c_tuple = (
+                            ()
+                            if var.ndim == 0
+                            else _resolve_fusion_chunks(var.dims, var.shape, chunks)
+                        )
+                        decoded_vars[vname] = var.chunk(c_tuple)
+            ds = xr.Dataset(decoded_vars, attrs=decoded_attrs)
+            ds = ds.set_coords(coord_names.intersection(decoded_vars))
+            if chunks is not None and not (dask_fusion and len(file_indices) == 1):
+                ds = ds.chunk(chunks)
+            ds.set_close(store.close)
+            groups_dict[gpath] = ds
+
+        dt = xr.DataTree.from_dict(groups_dict)
+        dt.set_close(store.close)
+        if tree["missing_groups"]:
+            dt.encoding["missing_groups"] = {
+                k: list(v) for k, v in tree["missing_groups"].items()
+            }
+        return dt
+    except BaseException:
+        store.close()
+        raise
 
 
 def _normalize_group_key(path: str | None) -> str:

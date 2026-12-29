@@ -472,3 +472,170 @@ def test_open_mfdataset_data_vars_coords_compat_and_timed_tiles_parity(
         _assert_ds_oracle_parity(got_t, ref_t)
 
 
+def test_open_mfdataset_invariant_data_vars_aux_coords_and_conflict_parity(
+    tmp_path: pathlib.Path,
+) -> None:
+    import netcdfrust as ncr
+
+    # 1. Invariant data var under data_vars="all" (default) must concatenate like xarray,
+    #    while data_vars="minimal" keeps it un-concatenated and checks compat="no_conflicts".
+    inv_files: list[pathlib.Path] = []
+    for i in range(2):
+        p = tmp_path / f"inv_{i}.nc"
+        inv_files.append(p)
+        with netCDF4.Dataset(p, "w", format="NETCDF4") as nc:
+            nc.createDimension("time", 2)
+            nc.createDimension("x", 3)
+            t = nc.createVariable("time", "f8", ("time",))
+            t.units = "days since 2024-01-01"
+            t[:] = np.array([i * 2.0, i * 2.0 + 1.0])
+            x = nc.createVariable("x", "f8", ("x",))
+            x[:] = np.arange(3, dtype=np.float64)
+            temp = nc.createVariable("temp", "f4", ("time", "x"))
+            temp[:] = np.full((2, 3), float(i + 1), dtype=np.float32)
+            mask = nc.createVariable("mask", "f4", ("x",))
+            mask[:] = np.array([1.0, 0.0, 1.0], dtype=np.float32)
+
+    with (
+        xr.open_mfdataset(inv_files, engine="netcdf4", combine="by_coords", data_vars="all") as ref_all,
+        ncr.open_mfdataset(inv_files, combine="by_coords", data_vars="all") as got_all,
+    ):
+        _assert_ds_oracle_parity(got_all, ref_all)
+        assert got_all["mask"].dims == ("time", "x")
+
+    with (
+        xr.open_mfdataset(inv_files, engine="netcdf4", combine="by_coords", data_vars="minimal") as ref_min,
+        ncr.open_mfdataset(inv_files, combine="by_coords", data_vars="minimal") as got_min,
+    ):
+        _assert_ds_oracle_parity(got_min, ref_min)
+        assert got_min["mask"].dims == ("x",)
+
+    # Conflicting invariant data variable under data_vars="minimal" + compat="no_conflicts"
+    conflict_files: list[pathlib.Path] = []
+    for i in range(2):
+        p = tmp_path / f"conflict_{i}.nc"
+        conflict_files.append(p)
+        with netCDF4.Dataset(p, "w", format="NETCDF4") as nc:
+            nc.createDimension("time", 2)
+            nc.createDimension("x", 3)
+            t = nc.createVariable("time", "f8", ("time",))
+            t.units = "days since 2024-01-01"
+            t[:] = np.array([i * 2.0, i * 2.0 + 1.0])
+            x = nc.createVariable("x", "f8", ("x",))
+            x[:] = np.arange(3, dtype=np.float64)
+            temp = nc.createVariable("temp", "f4", ("time", "x"))
+            temp[:] = np.full((2, 3), float(i + 1), dtype=np.float32)
+            mask = nc.createVariable("mask", "f4", ("x",))
+            mask[:] = np.full(3, float(i), dtype=np.float32)
+
+    with pytest.raises(xr.MergeError):
+        ncr.open_mfdataset(
+            conflict_files,
+            combine="by_coords",
+            data_vars="minimal",
+            compat="no_conflicts",
+        )
+    with (
+        xr.open_mfdataset(
+            conflict_files,
+            engine="netcdf4",
+            combine="by_coords",
+            data_vars="minimal",
+            coords="minimal",
+            compat="override",
+        ) as ref_ov,
+        ncr.open_mfdataset(
+            conflict_files,
+            combine="by_coords",
+            data_vars="minimal",
+            coords="minimal",
+            compat="override",
+        ) as got_ov,
+    ):
+        _assert_ds_oracle_parity(got_ov, ref_ov)
+
+    # 2. Non-1D and scalar auxiliary coordinates must fall back to xarray combine parity.
+    aux_files: list[pathlib.Path] = []
+    for i in range(2):
+        p = tmp_path / f"aux_{i}.nc"
+        aux_files.append(p)
+        with netCDF4.Dataset(p, "w", format="NETCDF4") as nc:
+            nc.createDimension("time", 1)
+            nc.createDimension("y", 2)
+            nc.createDimension("x", 2)
+            t = nc.createVariable("time", "f8", ("time",))
+            t.units = "days since 2024-01-01"
+            t[:] = np.array([float(i)])
+            lat2d = nc.createVariable("lat_2d", "f4", ("y", "x"))
+            lat2d[:] = np.array([[10.0, 10.0], [20.0, 20.0]], dtype=np.float32) + float(i)
+            sensor_h = nc.createVariable("sensor_height", "f4", ())
+            sensor_h.assignValue(float(100 + i))
+            field = nc.createVariable("field", "f4", ("time", "y", "x"))
+            field.coordinates = "lat_2d sensor_height"
+            field[:] = np.full((1, 2, 2), float(i + 5), dtype=np.float32)
+
+    with (
+        xr.open_mfdataset(aux_files, engine="netcdf4", combine="by_coords") as ref_aux,
+        ncr.open_mfdataset(aux_files, combine="by_coords") as got_aux,
+    ):
+        _assert_ds_oracle_parity(got_aux, ref_aux)
+
+
+def test_mfdataset_and_open_mfdatatree_close_releases_store_handles(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import netcdfrust as ncr
+    from netcdfrust import _netcdfrust_rs as ext
+
+    files: list[pathlib.Path] = []
+    for i in range(2):
+        p = tmp_path / f"tree_{i}.nc"
+        files.append(p)
+        with netCDF4.Dataset(p, "w", format="NETCDF4") as nc:
+            nc.createDimension("time", 2)
+            nc.createDimension("x", 3)
+            t = nc.createVariable("time", "f8", ("time",))
+            t.units = "days since 2024-01-01"
+            t[:] = np.array([i * 2.0, i * 2.0 + 1.0])
+            grp = nc.createGroup("sub")
+            grp.createDimension("time", 2)
+            grp.createDimension("x", 3)
+            gt = grp.createVariable("time", "f8", ("time",))
+            gt.units = "days since 2024-01-01"
+            gt[:] = np.array([i * 2.0, i * 2.0 + 1.0])
+            gv = grp.createVariable("val", "f4", ("time", "x"))
+            gv[:] = np.full((2, 3), float(i + 1), dtype=np.float32)
+
+    opened_stores: list[ext.MfNcStore] = []
+    orig_open = ext.MfNcStore.open
+
+    def _spy_open(*args: object, **kwargs: object) -> ext.MfNcStore:
+        st = orig_open(*args, **kwargs)  # type: ignore[arg-type]
+        opened_stores.append(st)
+        return st
+
+    monkeypatch.setattr(ext.MfNcStore, "open", _spy_open)
+
+    # 1. compat.MFDataset.close() closes underlying MfNcStore
+    with ncr.MFDataset(files, aggdim="time") as mf:
+        _ = mf.variables["time"][:]
+        assert opened_stores[-1].open_file_count > 0
+    assert opened_stores[-1].open_file_count == 0
+
+    with pytest.raises(ValueError, match="aggregation dimension"):
+        ncr.MFDataset(files, aggdim="missing_dim")
+    assert opened_stores[-1].open_file_count == 0
+
+    # 2. open_mfdatatree().close() closes underlying MfNcStore
+    with ncr.open_mfdatatree(files, combine="by_coords") as dt:
+        _ = dt["sub"]["val"].values
+        assert opened_stores[-1].open_file_count > 0
+    assert opened_stores[-1].open_file_count == 0
+
+    with pytest.raises(ValueError, match="concat_dim"):
+        ncr.open_mfdatatree(files, combine="nested", concat_dim="missing_dim")
+    assert opened_stores[-1].open_file_count == 0
+
+
+
