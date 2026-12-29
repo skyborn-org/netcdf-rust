@@ -154,6 +154,35 @@
     button { font: inherit; color: inherit; background: none; border: none; padding: 0; cursor: pointer; }
     code, pre { font-family: var(--font-mono); }
 
+    .skip-link {
+      position: fixed;
+      top: 8px;
+      left: 8px;
+      z-index: 200;
+      padding: 8px 14px;
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      border: 2px solid var(--accent);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-decoration: none;
+      transform: translateY(-200%);
+      transition: transform 120ms ease;
+    }
+
+    .skip-link:focus,
+    .skip-link:focus-visible {
+      transform: translateY(0);
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--accent-ink);
+      outline-offset: 2px;
+      box-shadow: 0 0 0 2px var(--bg);
+    }
+
     .hud-label {
       font-family: var(--font-mono);
       font-size: 11px;
@@ -470,7 +499,7 @@
       cursor: pointer;
     }
 
-    .origin-select:focus { outline: none; border-color: var(--accent); }
+    .origin-select:focus { border-color: var(--accent); }
 
     .search-box {
       position: relative;
@@ -491,7 +520,6 @@
     }
 
     .search-input:focus {
-      outline: none;
       border-color: var(--accent);
       background: var(--bg-raised);
     }
@@ -1674,6 +1702,7 @@
   </style>
 </head>
 <body class="mode-map">
+  <a class="skip-link" id="skip-to-main" href="#map-shell">Skip to main content</a>
 
   <!-- Sticky 48px Liquid-Glass Topbar -->
   <header class="topbar">
@@ -1734,7 +1763,7 @@
   </section>
 
   <!-- VIEW 1: Interactive God's-Eye Architectural Maze Map -->
-  <main class="map-shell" id="map-shell">
+  <main class="map-shell" id="map-shell" tabindex="-1">
     <div class="wing-ribbon">
       <div class="wing-tabs" id="wing-tabs"></div>
       <div class="canvas-controls">
@@ -1772,13 +1801,13 @@
   </main>
 
   <!-- VIEW 2: Architectural Matrix Directory -->
-  <main class="matrix-shell" id="matrix-shell" aria-label="Architecture matrix view"></main>
+  <main class="matrix-shell" id="matrix-shell" aria-label="Architecture matrix view" tabindex="-1"></main>
 
   <!-- Backdrop -->
   <div class="drawer-backdrop" id="drawer-backdrop"></div>
 
   <!-- Slide-Over Module Inspector Drawer -->
-  <aside class="drawer" id="inspector-drawer" aria-label="Module detail inspector">
+  <aside class="drawer" id="inspector-drawer" role="dialog" aria-modal="true" aria-labelledby="insp-title" inert>
     <div class="drawer-head">
       <div style="min-width:0;">
         <div class="drawer-eyebrow" id="insp-eyebrow"></div>
@@ -1792,11 +1821,11 @@
   </aside>
 
   <!-- Slide-Over Wishlist Tray -->
-  <aside class="drawer" id="wishlist-drawer" aria-label="Issue wishlist tray">
+  <aside class="drawer" id="wishlist-drawer" role="dialog" aria-modal="true" aria-labelledby="wish-title" inert>
     <div class="drawer-head">
       <div>
         <div class="drawer-eyebrow" data-i18n="wish.eyebrow">SKYBORN-ORG/NETCDF-RUST · ISSUE BUILDER</div>
-        <h2 class="drawer-title" data-i18n="wish.title">Issue Wishlist Tray</h2>
+        <h2 class="drawer-title" id="wish-title" data-i18n="wish.title">Issue Wishlist Tray</h2>
         <div class="drawer-subtitle" id="wish-sub"></div>
       </div>
       <button type="button" class="drawer-close" id="wish-close" aria-label="Close wishlist">×</button>
@@ -3774,10 +3803,124 @@
       }
     }
 
+    var drawerFocus = (function () {
+      var FOCUSABLE_SEL = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+      var BG_SELECTORS = ['#skip-to-main', 'header.topbar', 'section.control-bar', '#map-shell', '#matrix-shell'];
+      var activeDrawer = null;
+      var lastFocusedElement = null;
+
+      function setBackgroundInert(isInert) {
+        for (var i = 0; i < BG_SELECTORS.length; i++) {
+          var el = document.querySelector(BG_SELECTORS[i]);
+          if (el) el.inert = isInert;
+        }
+      }
+
+      function getFocusable(container) {
+        if (!container) return [];
+        var nodes = container.querySelectorAll(FOCUSABLE_SEL);
+        var out = [];
+        for (var i = 0; i < nodes.length; i++) {
+          var el = nodes[i];
+          if (el.getClientRects().length > 0 && !el.hasAttribute('disabled') && !el.inert) {
+            out.push(el);
+          }
+        }
+        return out;
+      }
+
+      function activate(drawer, initialFocusSelector) {
+        if (!drawer) return;
+        var insp = document.getElementById('inspector-drawer');
+        var wish = document.getElementById('wishlist-drawer');
+        var other = drawer === insp ? wish : insp;
+        var wasOpen = activeDrawer !== null;
+
+        if (!wasOpen) {
+          lastFocusedElement = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        }
+
+        activeDrawer = drawer;
+        drawer.inert = false;
+        if (other) other.inert = true;
+        setBackgroundInert(true);
+
+        var target = initialFocusSelector ? drawer.querySelector(initialFocusSelector) : null;
+        if (!target) {
+          var list = getFocusable(drawer);
+          target = list.length ? list[0] : drawer;
+        }
+        if (target && typeof target.focus === 'function') {
+          target.focus();
+        }
+      }
+
+      function ensureInside(drawer, fallbackSelector) {
+        if (!drawer || activeDrawer !== drawer) return;
+        if (!drawer.contains(document.activeElement)) {
+          var target = fallbackSelector ? drawer.querySelector(fallbackSelector) : null;
+          if (!target) {
+            var list = getFocusable(drawer);
+            target = list.length ? list[0] : null;
+          }
+          if (target && typeof target.focus === 'function') target.focus();
+        }
+      }
+
+      function deactivate() {
+        var insp = document.getElementById('inspector-drawer');
+        var wish = document.getElementById('wishlist-drawer');
+        var wasOpen = activeDrawer !== null;
+        var returnTo = lastFocusedElement;
+
+        activeDrawer = null;
+        lastFocusedElement = null;
+        if (insp) insp.inert = true;
+        if (wish) wish.inert = true;
+        setBackgroundInert(false);
+
+        if (wasOpen && returnTo && document.contains(returnTo) && typeof returnTo.focus === 'function') {
+          returnTo.focus();
+        }
+      }
+
+      function handleKeydown(e) {
+        if (!activeDrawer || e.key !== 'Tab') return;
+        var focusables = getFocusable(activeDrawer);
+        if (focusables.length === 0) {
+          e.preventDefault();
+          return;
+        }
+        var first = focusables[0];
+        var last = focusables[focusables.length - 1];
+        if (e.shiftKey) {
+          if (document.activeElement === first || !activeDrawer.contains(document.activeElement)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else {
+          if (document.activeElement === last || !activeDrawer.contains(document.activeElement)) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
+      }
+
+      document.addEventListener('keydown', handleKeydown);
+
+      return {
+        activate: activate,
+        ensureInside: ensureInside,
+        deactivate: deactivate,
+        isOpen: function () { return activeDrawer !== null; }
+      };
+    })();
+
     function openInspector(m) {
       var drawer = document.getElementById('inspector-drawer');
       var wishDrawer = document.getElementById('wishlist-drawer');
       var backdrop = document.getElementById('drawer-backdrop');
+      var prevActiveId = (drawer && drawer.contains(document.activeElement) && document.activeElement) ? document.activeElement.id : '';
       if (wishDrawer) wishDrawer.classList.remove('is-open');
 
       var z = zoneMap[m.zone];
@@ -3891,6 +4034,7 @@
 
       if (drawer) drawer.classList.add('is-open');
       if (backdrop) backdrop.classList.add('is-open');
+      drawerFocus.activate(drawer, prevActiveId === 'insp-wish-toggle' ? '#insp-wish-toggle' : '#insp-close');
     }
 
     function closeDrawers() {
@@ -3902,6 +4046,7 @@
       if (bd) bd.classList.remove('is-open');
       state.selectedId = null;
       updateFocusHighlight();
+      drawerFocus.deactivate();
     }
 
     function toggleWishlist(id) {
@@ -3967,6 +4112,7 @@
       if (n === 0) {
         body.innerHTML = '<p class="insp-text" style="color:var(--muted);">' + escapeHtml(t('wish.empty')) + '</p>';
         foot.innerHTML = '';
+        drawerFocus.ensureInside(document.getElementById('wishlist-drawer'), '#wish-close');
         return;
       }
 
@@ -4020,6 +4166,8 @@
         renderWishlistDrawer();
         showToast(t('toast.cleared'));
       });
+
+      drawerFocus.ensureInside(document.getElementById('wishlist-drawer'), '#wish-close');
     }
 
     function openWishlistDrawer() {
@@ -4030,6 +4178,7 @@
       renderWishlistDrawer();
       if (wish) wish.classList.add('is-open');
       if (bd) bd.classList.add('is-open');
+      drawerFocus.activate(wish, '#wish-close');
     }
 
     function switchView(view) {
@@ -4038,6 +4187,8 @@
       document.body.classList.toggle('mode-matrix', state.view === 'matrix');
       document.getElementById('btn-view-map').classList.toggle('is-active', state.view === 'map');
       document.getElementById('btn-view-matrix').classList.toggle('is-active', state.view === 'matrix');
+      var skipLink = document.getElementById('skip-to-main');
+      if (skipLink) skipLink.setAttribute('href', state.view === 'matrix' ? '#matrix-shell' : '#map-shell');
       if (state.view === 'matrix') {
         renderMatrixView();
       } else {
@@ -4154,11 +4305,26 @@
         if (state.view === 'map') updateMinimapViewport();
       });
 
+      var skipLink = document.getElementById('skip-to-main');
+      if (skipLink) {
+        skipLink.addEventListener('click', function (e) {
+          var targetId = state.view === 'matrix' ? 'matrix-shell' : 'map-shell';
+          var target = document.getElementById(targetId);
+          if (target) {
+            e.preventDefault();
+            skipLink.setAttribute('href', '#' + targetId);
+            target.focus();
+          }
+        });
+      }
+
       window.addEventListener('keydown', function (e) {
         if (e.key === 'Escape') {
+          if (drawerFocus.isOpen()) e.preventDefault();
           closeDrawers();
           return;
         }
+        if (drawerFocus.isOpen()) return;
         if (document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'SELECT')) {
           return;
         }
