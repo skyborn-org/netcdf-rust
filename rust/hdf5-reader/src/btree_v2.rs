@@ -37,6 +37,8 @@ const BTLF_SIGNATURE: [u8; 4] = *b"BTLF";
 const MAX_BTREE_V2_DEPTH: u16 = 64;
 /// Upper bound on collected v2 B-tree records per traversal.
 const MAX_BTREE_V2_COLLECTED_RECORDS: usize = 1_048_576;
+/// Maximum byte budget allocated per `read_ranges_into` batch in v2 B-tree traversal.
+const MAX_BTREE_V2_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Header
@@ -1298,46 +1300,50 @@ fn collect_btree_v2_records_storage_with_link_hash(
     }
     validate_btree_v2_depth(header.depth)?;
 
-    let heap_id_len = compute_heap_id_len(header);
-    let mut records = Vec::new();
-    let mut visited = BTreeMap::new();
+    let node_len = usize::try_from(header.node_size).map_err(|_| {
+        Error::InvalidData("B-tree v2 node size exceeds platform usize capacity".into())
+    })?;
+    crate::io::check_metadata_read_len(
+        node_len,
+        crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
+        None,
+        if header.depth == 0 {
+            "B-tree v2 leaf node"
+        } else {
+            "B-tree v2 internal node"
+        },
+    )?;
 
-    if header.depth == 0 {
-        enter_btree_v2_node(&mut visited, header.root_node_address, header.node_size)?;
-        parse_leaf_node_storage(
-            storage,
-            header.root_node_address,
-            header,
-            offset_size,
-            length_size,
-            ndims,
-            chunk_dims,
-            chunks,
-            link_name_hash,
-            u64::from(header.num_records_in_root),
-            heap_id_len,
-            &mut records,
-        )?;
-    } else {
-        parse_internal_node_storage(
-            storage,
-            header.root_node_address,
-            header,
-            offset_size,
-            length_size,
-            ndims,
-            chunk_dims,
-            chunks,
-            link_name_hash,
-            u64::from(header.num_records_in_root),
-            header.depth,
-            heap_id_len,
-            &mut visited,
-            &mut records,
-        )?;
+    let ctx = BTreeV2StorageContext {
+        storage,
+        header,
+        offset_size,
+        length_size,
+        ndims,
+        chunk_dims,
+        chunks,
+        link_name_hash,
+        heap_id_len: compute_heap_id_len(header),
+        node_len,
+        nodes_per_batch: MAX_BTREE_V2_BATCH_BYTES
+            .checked_div(node_len.max(1))
+            .unwrap_or(1)
+            .max(1),
+    };
+
+    let mut visited = BTreeMap::new();
+    let mut internal_emitted = 0usize;
+    let mut slots = vec![BTreeV2Slot::Child {
+        address: header.root_node_address,
+        num_records: u64::from(header.num_records_in_root),
+    }];
+
+    for depth in (1..=header.depth).rev() {
+        slots =
+            expand_internal_level_storage(&ctx, depth, slots, &mut visited, &mut internal_emitted)?;
     }
 
-    Ok(records)
+    collect_leaf_level_storage(&ctx, slots, &mut visited)
 }
 
 /// Collect link-name records whose stored hash matches `target_hash`.
@@ -1360,152 +1366,323 @@ pub(crate) fn collect_btree_v2_link_name_hash_records_storage(
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal storage-backed B-tree v2 leaf parser"
-)]
-fn parse_leaf_node_storage(
-    storage: &dyn Storage,
-    address: u64,
-    header: &BTreeV2Header,
+struct BTreeV2StorageContext<'a> {
+    storage: &'a dyn Storage,
+    header: &'a BTreeV2Header,
     offset_size: u8,
     length_size: u8,
     ndims: Option<u32>,
-    chunk_dims: &[u32],
-    chunks: ChunkQuery<'_>,
+    chunk_dims: &'a [u32],
+    chunks: ChunkQuery<'a>,
     link_name_hash: Option<u32>,
-    num_records: u64,
     heap_id_len: usize,
-    records: &mut Vec<BTreeV2Record>,
-) -> Result<()> {
-    let node_len = usize::try_from(header.node_size).map_err(|_| {
-        Error::InvalidData("B-tree v2 node size exceeds platform usize capacity".into())
-    })?;
-    crate::io::check_metadata_read_len(
-        node_len,
-        crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
-        None,
-        "B-tree v2 leaf node",
-    )?;
-    let node_bytes = storage.read_range(address, node_len)?;
-    let mut cursor = Cursor::new(node_bytes.as_ref());
-    parse_leaf_node(
-        &mut cursor,
-        header,
-        offset_size,
-        length_size,
-        ndims,
-        chunk_dims,
-        chunks,
-        link_name_hash,
-        num_records,
-        heap_id_len,
-        records,
-    )
+    node_len: usize,
+    nodes_per_batch: usize,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal storage-backed B-tree v2 internal node parser"
-)]
-fn parse_internal_node_storage(
+enum BTreeV2Slot {
+    Child { address: u64, num_records: u64 },
+    Record(BTreeV2Record),
+}
+
+enum V2BatchBytes {
+    Single(crate::storage::StorageBuffer),
+    Multi { buf: Vec<u8>, node_len: usize },
+}
+
+impl V2BatchBytes {
+    fn slice(&self, index: usize) -> Option<&[u8]> {
+        match self {
+            Self::Single(buf) => (index == 0).then_some(buf.as_ref()),
+            Self::Multi { buf, node_len } => {
+                let start = index.checked_mul(*node_len)?;
+                let end = start.checked_add(*node_len)?;
+                buf.get(start..end)
+            }
+        }
+    }
+}
+
+fn read_v2_node_batch(
     storage: &dyn Storage,
-    address: u64,
-    header: &BTreeV2Header,
-    offset_size: u8,
-    length_size: u8,
-    ndims: Option<u32>,
-    chunk_dims: &[u32],
-    chunks: ChunkQuery<'_>,
-    link_name_hash: Option<u32>,
-    num_records: u64,
-    depth: u16,
-    heap_id_len: usize,
-    visited: &mut BTreeMap<u64, u64>,
-    records: &mut Vec<BTreeV2Record>,
-) -> Result<()> {
-    if depth == 0 {
-        return Err(Error::InvalidData(
-            "B-tree v2 internal node traversal reached depth zero".into(),
+    addresses: &[u64],
+    node_len: usize,
+) -> Result<V2BatchBytes> {
+    if let [address] = addresses {
+        return Ok(V2BatchBytes::Single(
+            storage.read_range(*address, node_len)?,
         ));
     }
-    enter_btree_v2_node(visited, address, header.node_size)?;
 
-    let node_len = usize::try_from(header.node_size).map_err(|_| {
-        Error::InvalidData("B-tree v2 node size exceeds platform usize capacity".into())
+    let total_bytes = addresses
+        .len()
+        .checked_mul(node_len)
+        .ok_or_else(|| Error::InvalidData("B-tree v2 batch buffer size overflows usize".into()))?;
+    let mut buf = vec![0u8; total_bytes];
+    {
+        let mut ops = Vec::with_capacity(addresses.len());
+        let mut rest = buf.as_mut_slice();
+        for &address in addresses {
+            let (head, tail) = rest.split_at_mut_checked(node_len).ok_or_else(|| {
+                Error::InvalidData("B-tree v2 batch buffer split out of bounds".into())
+            })?;
+            ops.push((address, head));
+            rest = tail;
+        }
+        storage.read_ranges_into(&mut ops)?;
+    }
+
+    Ok(V2BatchBytes::Multi { buf, node_len })
+}
+
+fn check_btree_v2_record_budget(current: usize, total_records: u64) -> Result<usize> {
+    let next = current.checked_add(1).ok_or_else(|| {
+        Error::InvalidData("B-tree v2 collected record count overflows usize".into())
     })?;
-    crate::io::check_metadata_read_len(
-        node_len,
-        crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
-        None,
-        "B-tree v2 internal node",
-    )?;
-    let parsed = {
-        let node_bytes = storage.read_range(address, node_len)?;
-        let mut cursor = Cursor::new(node_bytes.as_ref());
-        parse_internal_node_contents(
-            &mut cursor,
-            &InternalNodeLayout {
-                header,
-                offset_size,
-                length_size,
-                ndims,
-                chunk_dims,
-                num_records,
-                depth,
-                heap_id_len,
-            },
-        )?
-    };
+    if next > MAX_BTREE_V2_COLLECTED_RECORDS {
+        return Err(Error::InvalidData(format!(
+            "B-tree v2 traversal exceeded record limit {MAX_BTREE_V2_COLLECTED_RECORDS}"
+        )));
+    }
+    if u64::try_from(next).map_or(true, |n| n > total_records) {
+        return Err(Error::InvalidData(format!(
+            "B-tree v2 emitted more records than header total_records ({total_records})"
+        )));
+    }
+    Ok(next)
+}
 
-    visit_internal_node_children(
-        &parsed,
-        &InternalNodeQuery {
-            header,
-            offset_size,
-            chunk_dims,
-            chunks,
-            link_name_hash,
-            depth,
-        },
-        records,
-        |child_addr, child_nrec, child_depth, records| {
-            if child_depth == 0 {
-                enter_btree_v2_node(visited, child_addr, header.node_size)?;
-                parse_leaf_node_storage(
-                    storage,
-                    child_addr,
-                    header,
-                    offset_size,
-                    length_size,
-                    ndims,
-                    chunk_dims,
-                    chunks,
-                    link_name_hash,
-                    child_nrec,
-                    heap_id_len,
-                    records,
-                )
-            } else {
-                parse_internal_node_storage(
-                    storage,
-                    child_addr,
-                    header,
-                    offset_size,
-                    length_size,
-                    ndims,
-                    chunk_dims,
-                    chunks,
-                    link_name_hash,
-                    child_nrec,
-                    child_depth,
-                    heap_id_len,
-                    visited,
-                    records,
-                )
+fn expand_internal_level_storage(
+    ctx: &BTreeV2StorageContext<'_>,
+    depth: u16,
+    slots: Vec<BTreeV2Slot>,
+    visited: &mut BTreeMap<u64, u64>,
+    internal_emitted: &mut usize,
+) -> Result<Vec<BTreeV2Slot>> {
+    let mut children: Vec<(u64, u64)> = Vec::new();
+    for slot in &slots {
+        if let BTreeV2Slot::Child {
+            address,
+            num_records,
+        } = *slot
+        {
+            children.push((address, num_records));
+        }
+    }
+    if children.is_empty() {
+        return Ok(slots);
+    }
+
+    let mut next_slots = Vec::new();
+    let mut slot_iter = slots.into_iter();
+    let mut child_start = 0usize;
+
+    while child_start < children.len() {
+        let child_end = child_start
+            .saturating_add(ctx.nodes_per_batch)
+            .min(children.len());
+        let chunk = children.get(child_start..child_end).ok_or_else(|| {
+            Error::InvalidData("B-tree v2 internal frontier chunk out of bounds".into())
+        })?;
+
+        let mut addresses = Vec::with_capacity(chunk.len());
+        for &(address, _) in chunk {
+            enter_btree_v2_node(visited, address, ctx.header.node_size)?;
+            addresses.push(address);
+        }
+
+        let batch_bytes = read_v2_node_batch(ctx.storage, &addresses, ctx.node_len)?;
+
+        let mut consumed = 0usize;
+        while consumed < chunk.len() {
+            let Some(slot) = slot_iter.next() else {
+                break;
+            };
+            match slot {
+                BTreeV2Slot::Record(record) => next_slots.push(BTreeV2Slot::Record(record)),
+                BTreeV2Slot::Child { num_records, .. } => {
+                    let node_slice = batch_bytes.slice(consumed).ok_or_else(|| {
+                        Error::InvalidData("B-tree v2 internal batch slice out of bounds".into())
+                    })?;
+                    consumed = consumed.saturating_add(1);
+
+                    let mut cursor = Cursor::new(node_slice);
+                    let parsed = parse_internal_node_contents(
+                        &mut cursor,
+                        &InternalNodeLayout {
+                            header: ctx.header,
+                            offset_size: ctx.offset_size,
+                            length_size: ctx.length_size,
+                            ndims: ctx.ndims,
+                            chunk_dims: ctx.chunk_dims,
+                            num_records,
+                            depth,
+                            heap_id_len: ctx.heap_id_len,
+                        },
+                    )?;
+
+                    for (i, ((record, &child_addr), &child_nrec)) in parsed
+                        .node_records
+                        .iter()
+                        .zip(&parsed.child_addresses)
+                        .zip(&parsed.child_nrecords)
+                        .enumerate()
+                    {
+                        if !Cursor::is_undefined_offset(child_addr, ctx.offset_size)
+                            && child_may_match_link_name_hash(
+                                &parsed.node_records,
+                                i,
+                                ctx.link_name_hash,
+                            )
+                            && child_may_match_chunks(
+                                &parsed.node_records,
+                                i,
+                                ctx.chunk_dims,
+                                ctx.chunks,
+                            )
+                        {
+                            next_slots.push(BTreeV2Slot::Child {
+                                address: child_addr,
+                                num_records: child_nrec,
+                            });
+                        }
+
+                        if record_matches_query(
+                            record,
+                            ctx.chunk_dims,
+                            ctx.chunks,
+                            ctx.link_name_hash,
+                        ) {
+                            *internal_emitted = check_btree_v2_record_budget(
+                                *internal_emitted,
+                                ctx.header.total_records,
+                            )?;
+                            next_slots.push(BTreeV2Slot::Record(record.clone()));
+                        }
+                    }
+
+                    let final_child_index = parsed.node_records.len();
+                    let (Some(&final_child_addr), Some(&final_child_nrec)) = (
+                        parsed.child_addresses.get(final_child_index),
+                        parsed.child_nrecords.get(final_child_index),
+                    ) else {
+                        return Err(Error::InvalidData(
+                            "B-tree v2 internal node is missing its final child pointer".into(),
+                        ));
+                    };
+                    if !Cursor::is_undefined_offset(final_child_addr, ctx.offset_size)
+                        && child_may_match_link_name_hash(
+                            &parsed.node_records,
+                            final_child_index,
+                            ctx.link_name_hash,
+                        )
+                        && child_may_match_chunks(
+                            &parsed.node_records,
+                            final_child_index,
+                            ctx.chunk_dims,
+                            ctx.chunks,
+                        )
+                    {
+                        next_slots.push(BTreeV2Slot::Child {
+                            address: final_child_addr,
+                            num_records: final_child_nrec,
+                        });
+                    }
+                }
             }
-        },
-    )
+        }
+
+        child_start = child_end;
+    }
+
+    for slot in slot_iter {
+        if let BTreeV2Slot::Record(record) = slot {
+            next_slots.push(BTreeV2Slot::Record(record));
+        }
+    }
+
+    Ok(next_slots)
+}
+
+fn collect_leaf_level_storage(
+    ctx: &BTreeV2StorageContext<'_>,
+    slots: Vec<BTreeV2Slot>,
+    visited: &mut BTreeMap<u64, u64>,
+) -> Result<Vec<BTreeV2Record>> {
+    let mut leaves: Vec<(u64, u64)> = Vec::new();
+    for slot in &slots {
+        if let BTreeV2Slot::Child {
+            address,
+            num_records,
+        } = *slot
+        {
+            leaves.push((address, num_records));
+        }
+    }
+
+    let mut records = Vec::new();
+    let mut slot_iter = slots.into_iter();
+    let mut leaf_start = 0usize;
+
+    while leaf_start < leaves.len() {
+        let leaf_end = leaf_start
+            .saturating_add(ctx.nodes_per_batch)
+            .min(leaves.len());
+        let chunk = leaves.get(leaf_start..leaf_end).ok_or_else(|| {
+            Error::InvalidData("B-tree v2 leaf frontier chunk out of bounds".into())
+        })?;
+
+        let mut addresses = Vec::with_capacity(chunk.len());
+        for &(address, _) in chunk {
+            enter_btree_v2_node(visited, address, ctx.header.node_size)?;
+            addresses.push(address);
+        }
+
+        let batch_bytes = read_v2_node_batch(ctx.storage, &addresses, ctx.node_len)?;
+
+        let mut consumed = 0usize;
+        while consumed < chunk.len() {
+            let Some(slot) = slot_iter.next() else {
+                break;
+            };
+            match slot {
+                BTreeV2Slot::Record(record) => {
+                    push_btree_v2_record(&mut records, record, ctx.header.total_records)?;
+                }
+                BTreeV2Slot::Child { num_records, .. } => {
+                    let node_slice = batch_bytes.slice(consumed).ok_or_else(|| {
+                        Error::InvalidData("B-tree v2 leaf batch slice out of bounds".into())
+                    })?;
+                    consumed = consumed.saturating_add(1);
+
+                    let mut cursor = Cursor::new(node_slice);
+                    parse_leaf_node(
+                        &mut cursor,
+                        ctx.header,
+                        ctx.offset_size,
+                        ctx.length_size,
+                        ctx.ndims,
+                        ctx.chunk_dims,
+                        ctx.chunks,
+                        ctx.link_name_hash,
+                        num_records,
+                        ctx.heap_id_len,
+                        &mut records,
+                    )?;
+                }
+            }
+        }
+
+        leaf_start = leaf_end;
+    }
+
+    for slot in slot_iter {
+        if let BTreeV2Slot::Record(record) = slot {
+            push_btree_v2_record(&mut records, record, ctx.header.total_records)?;
+        }
+    }
+
+    Ok(records)
 }
 
 /// Compute the heap ID length from the record size and tree type.
@@ -2338,5 +2515,240 @@ mod tests {
             collect_btree_v2_records_storage(&storage, &header, 8, 8, None, &[], None).unwrap_err();
         assert!(matches!(err, Error::ResourceLimit(_)), "{err:?}");
         assert!(!called.load(Ordering::SeqCst));
+    }
+
+    use crate::btree_v1::tests::CountingLatencyStorage;
+
+    fn build_type10_record(address: u64, chunk_idx: u64) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(16);
+        buf.extend_from_slice(&address.to_le_bytes());
+        buf.extend_from_slice(&chunk_idx.to_le_bytes());
+        buf
+    }
+
+    fn build_type10_leaf(records: &[(u64, u64)], node_size: usize) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"BTLF");
+        buf.push(0);
+        buf.push(10);
+        for &(addr, chunk_idx) in records {
+            buf.extend_from_slice(&build_type10_record(addr, chunk_idx));
+        }
+        let checksum = jenkins_lookup3(&buf);
+        buf.extend_from_slice(&checksum.to_le_bytes());
+        buf.resize(node_size, 0);
+        buf
+    }
+
+    fn build_type10_internal(
+        header: &BTreeV2Header,
+        depth: u16,
+        records: &[(u64, u64)],
+        children: &[(u64, u64, u64)], // (address, nrec, total_nrec)
+    ) -> Vec<u8> {
+        let (nrec_bytes, total_nrec_bytes) = child_count_sizes(header, 8, depth);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"BTIN");
+        buf.push(0);
+        buf.push(10);
+        for &(addr, chunk_idx) in records {
+            buf.extend_from_slice(&build_type10_record(addr, chunk_idx));
+        }
+        for &(child_addr, child_nrec, child_total) in children {
+            buf.extend_from_slice(&child_addr.to_le_bytes());
+            buf.extend_from_slice(&child_nrec.to_le_bytes()[..nrec_bytes]);
+            if depth > 1 {
+                buf.extend_from_slice(&child_total.to_le_bytes()[..total_nrec_bytes]);
+            }
+        }
+        let checksum = jenkins_lookup3(&buf);
+        buf.extend_from_slice(&checksum.to_le_bytes());
+        buf.resize(header.node_size as usize, 0);
+        buf
+    }
+
+    /// Build a depth-2 type-10 (chunked non-filtered) B-tree v2:
+    /// 1 root (depth 2) -> `fanout` internal nodes (depth 1) -> `fanout^2` leaf nodes (depth 0).
+    /// Every node contains strictly increasing 1-D chunk indices so exact in-order interleaving
+    /// of root, internal, and leaf records is verifiable.
+    fn build_depth_two_chunk_btree_v2(fanout: usize) -> (BTreeV2Header, Vec<u8>) {
+        let node_size = 512usize;
+        let num_internals = fanout;
+        let num_leaves = fanout * fanout;
+        let total_nodes = 1 + num_internals + num_leaves;
+
+        // Records per leaf = 2; records per internal = fanout - 1; records in root = fanout - 1.
+        let per_internal_total = (fanout * 2 + (fanout - 1)) as u64;
+        let total_records = (num_internals as u64) * per_internal_total + (fanout - 1) as u64;
+
+        let header = BTreeV2Header {
+            btree_type: 10,
+            node_size: node_size as u32,
+            record_size: 16,
+            depth: 2,
+            split_percent: 75,
+            merge_percent: 40,
+            root_node_address: 0,
+            num_records_in_root: (fanout - 1) as u16,
+            total_records,
+        };
+
+        let mut data = vec![0u8; total_nodes * node_size];
+        let mut next_chunk = 0u64;
+        let mut root_records = Vec::with_capacity(fanout - 1);
+        let mut root_children = Vec::with_capacity(fanout);
+
+        for int_i in 0..num_internals {
+            let mut int_records = Vec::with_capacity(fanout - 1);
+            let mut int_children = Vec::with_capacity(fanout);
+
+            for leaf_j in 0..fanout {
+                let leaf_slot = 1 + num_internals + int_i * fanout + leaf_j;
+                let leaf_addr = (leaf_slot * node_size) as u64;
+
+                let c0 = next_chunk;
+                let c1 = next_chunk + 1;
+                next_chunk += 2;
+                let leaf = build_type10_leaf(
+                    &[(0x10_000 + c0 * 16, c0), (0x10_000 + c1 * 16, c1)],
+                    node_size,
+                );
+                data[leaf_addr as usize..leaf_addr as usize + node_size].copy_from_slice(&leaf);
+                int_children.push((leaf_addr, 2, 2));
+
+                if leaf_j + 1 < fanout {
+                    let sep = next_chunk;
+                    next_chunk += 1;
+                    int_records.push((0x10_000 + sep * 16, sep));
+                }
+            }
+
+            let int_slot = 1 + int_i;
+            let int_addr = (int_slot * node_size) as u64;
+            let internal = build_type10_internal(&header, 1, &int_records, &int_children);
+            data[int_addr as usize..int_addr as usize + node_size].copy_from_slice(&internal);
+            root_children.push((int_addr, (fanout - 1) as u64, per_internal_total));
+
+            if int_i + 1 < num_internals {
+                let sep = next_chunk;
+                next_chunk += 1;
+                root_records.push((0x10_000 + sep * 16, sep));
+            }
+        }
+
+        assert_eq!(next_chunk, total_records);
+        let root = build_type10_internal(&header, 2, &root_records, &root_children);
+        data[..node_size].copy_from_slice(&root);
+
+        (header, data)
+    }
+
+    fn chunk_record_summary(records: &[BTreeV2Record]) -> Vec<(u64, u64)> {
+        records
+            .iter()
+            .map(|r| match r {
+                BTreeV2Record::ChunkedNonFiltered { address, offsets } => (offsets[0], *address),
+                other => panic!("expected ChunkedNonFiltered, got {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn level_grouped_reads_preserve_in_order_output_across_depth_two_tree() {
+        let (header, data) = build_depth_two_chunk_btree_v2(3);
+        let expected = collect_btree_v2_records(&data, &header, 8, 8, Some(1), &[4], None).unwrap();
+        assert_eq!(expected.len() as u64, header.total_records);
+
+        let spy = CountingLatencyStorage::new(data, std::time::Duration::ZERO);
+        let actual =
+            collect_btree_v2_records_storage(&spy, &header, 8, 8, Some(1), &[4], None).unwrap();
+
+        assert_eq!(
+            chunk_record_summary(&actual),
+            chunk_record_summary(&expected)
+        );
+        assert_eq!(*spy.read_range_calls.lock().unwrap(), 1);
+        assert_eq!(*spy.read_ranges_into_sizes.lock().unwrap(), vec![3, 9]);
+        assert_eq!(spy.total_round_trips(), 3);
+    }
+
+    #[test]
+    fn chunk_query_and_chunk_set_pruning_use_level_grouped_reads() {
+        let (header, data) = build_depth_two_chunk_btree_v2(3);
+        let full = collect_btree_v2_records(&data, &header, 8, 8, Some(1), &[4], None).unwrap();
+
+        // Bounds query spanning branch 0 and branch 2 (chunks 0..=25 excluding none) vs narrow bounds.
+        let first = [0u64];
+        let last = [7u64];
+        let expected_bounds =
+            collect_btree_v2_records(&data, &header, 8, 8, Some(1), &[4], Some((&first, &last)))
+                .unwrap();
+        let spy_bounds = CountingLatencyStorage::new(data.clone(), std::time::Duration::ZERO);
+        let actual_bounds = collect_btree_v2_records_storage(
+            &spy_bounds,
+            &header,
+            8,
+            8,
+            Some(1),
+            &[4],
+            Some((&first, &last)),
+        )
+        .unwrap();
+        assert_eq!(
+            chunk_record_summary(&actual_bounds),
+            chunk_record_summary(&expected_bounds)
+        );
+
+        // ChunkSet selecting chunks in branch 0 and branch 2 (skipping branch 1).
+        let set = crate::chunk_index::ChunkSet::new(vec![vec![0, 18, 25]]);
+        let expected_set: Vec<(u64, u64)> = chunk_record_summary(&full)
+            .into_iter()
+            .filter(|(off, _)| matches!(off / 4, 0 | 18 | 25))
+            .collect();
+        let spy_set = CountingLatencyStorage::new(data, std::time::Duration::ZERO);
+        let actual_set = collect_btree_v2_records_query_storage(
+            &spy_set,
+            &header,
+            8,
+            8,
+            Some(1),
+            &[4],
+            ChunkQuery {
+                bounds: None,
+                set: Some(&set),
+            },
+        )
+        .unwrap();
+        assert_eq!(chunk_record_summary(&actual_set), expected_set);
+        assert_eq!(
+            *spy_set.read_ranges_into_sizes.lock().unwrap(),
+            vec![2, 4],
+            "only the 2 matching internal nodes and 4 unpruned leaf nodes (out of 9) should be fetched"
+        );
+    }
+
+    #[test]
+    fn latency_injected_v2_chunk_discovery_reduces_round_trips_to_tree_depth() {
+        let (header, data) = build_depth_two_chunk_btree_v2(4); // 1 root + 4 internals + 16 leaves = 21 nodes
+        let expected = collect_btree_v2_records(&data, &header, 8, 8, Some(1), &[4], None).unwrap();
+
+        let rtt = std::time::Duration::from_millis(2);
+        let spy = CountingLatencyStorage::new(data, rtt);
+
+        let started = std::time::Instant::now();
+        let actual =
+            collect_btree_v2_records_storage(&spy, &header, 8, 8, Some(1), &[4], None).unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            chunk_record_summary(&actual),
+            chunk_record_summary(&expected)
+        );
+        assert_eq!(spy.total_round_trips(), 3);
+        assert_eq!(*spy.read_ranges_into_sizes.lock().unwrap(), vec![4, 16]);
+        eprintln!(
+            "btree_v2 21-node (depth 2) discovery: round_trips={} (sequential baseline=21), elapsed={elapsed:?}",
+            spy.total_round_trips()
+        );
     }
 }

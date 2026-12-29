@@ -12,6 +12,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <noscript><link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" /></noscript>
 
+  <link rel="stylesheet" href="tokens.css" />
   <link rel="stylesheet" href="styles.css?v=0.3.2" />
   <script>
     (function () {
@@ -19,11 +20,19 @@
         var saved = localStorage.getItem('netcdf-rust-theme');
         var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
         document.documentElement.setAttribute('data-theme', saved || (prefersDark ? 'dark' : 'light'));
+        var savedContrast = localStorage.getItem('netcdf-rust-contrast');
+        var prefersMore = window.matchMedia && window.matchMedia('(prefers-contrast: more)').matches;
+        if (savedContrast === 'high' || savedContrast === 'standard') {
+          document.documentElement.setAttribute('data-contrast', savedContrast);
+        } else if (prefersMore) {
+          document.documentElement.setAttribute('data-contrast', 'high');
+        }
       } catch (e) {}
     })();
   </script>
 </head>
 <body>
+  <a class="skip-link" href="#main-content" data-i18n="skip.main">Skip to main content</a>
 
   <!-- Sticky 48px Liquid-Glass Topbar -->
   <header class="topbar">
@@ -49,6 +58,9 @@
           <button type="button" id="lang-en" class="seg-btn hud-label is-active" aria-pressed="true" data-lang="en">EN</button>
           <button type="button" id="lang-zh" class="seg-btn hud-label" aria-pressed="false" data-lang="zh">中文</button>
         </div>
+        <button type="button" id="contrast-toggle" class="tool-btn tool-btn--contrast" aria-label="Toggle high contrast mode" aria-pressed="false" title="Toggle high contrast">
+          <span id="contrast-icon" aria-hidden="true">HC</span>
+        </button>
         <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" data-i18n-aria="aria.themeToggle" aria-pressed="false" title="Toggle theme">
           <span id="theme-icon" aria-hidden="true">◐</span>
         </button>
@@ -67,7 +79,7 @@
     </div>
   </header>
 
-  <main>
+  <main id="main-content" tabindex="-1">
     <!-- 01 / NETCDF-RUST (HERO) -->
     <section id="netcdf-rust" class="section-band section-band--hero" data-anchor-label="NETCDF-RUST" data-anchor-label-zh="NETCDF-RUST">
       <div class="rail">
@@ -311,7 +323,7 @@
             <div id="bench-bars" class="bench-bars"></div>
           </div>
 
-          <div class="table-wrap" data-reveal>
+          <div class="table-wrap" tabindex="0" role="region" aria-label="Benchmark comparison table" data-i18n-aria="aria.benchTable" data-reveal>
             <table class="data-table">
               <thead>
                 <tr>
@@ -406,7 +418,7 @@
             </div>
 
             <div id="code-tabpanel" class="code-tabpanel" role="tabpanel" aria-labelledby="code-tab-quickstart">
-              <pre class="code-pre"><code id="code-display"></code></pre>
+              <pre class="code-pre" tabindex="0"><code id="code-display"></code></pre>
               <div id="code-foot" class="code-foot"></div>
             </div>
           </div>
@@ -501,7 +513,7 @@
                 <code id="install-cmd" class="install-cmd">pip install netcdf-rust</code>
                 <button type="button" id="copy-install-btn" class="invert-block hud-label" data-i18n="btn.copy">COPY</button>
               </div>
-              <pre class="install-extras"><code>pip install "netcdf-rust[arrow]"        # pyarrow C Data / Stream
+              <pre class="install-extras" tabindex="0" role="region" aria-label="Optional installation commands" data-i18n-aria="aria.installExtras"><code>pip install "netcdf-rust[arrow]"        # pyarrow C Data / Stream
 pip install "netcdf-rust[parquet]"      # streaming Parquet / GeoParquet
 pip install "netcdf-rust[polars]"       # polars DataFrame bridge
 pip install "netcdf-rust[duckdb]"       # DuckDB zero-copy SQL views

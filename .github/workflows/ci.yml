@@ -42,6 +42,7 @@ jobs:
       regression_gate: ${{ steps.filter.outputs.regression_gate }}
       free_threaded_test: ${{ steps.filter.outputs.free_threaded_test }}
       full_ci: ${{ steps.filter.outputs.full_ci }}
+      use_full_matrix: ${{ steps.filter.outputs.use_full_matrix }}
       rust_os_matrix: ${{ steps.filter.outputs.rust_os_matrix }}
       python_matrix: ${{ steps.filter.outputs.python_matrix }}
     steps:
@@ -83,6 +84,11 @@ jobs:
           for sub_toml in sorted(pathlib.Path("rust").glob("*/Cargo.toml")):
               sub = tomllib.loads(sub_toml.read_text(encoding="utf-8"))
               assert sub["package"]["version"] == {"workspace": True}, f"{sub_toml} must inherit version.workspace = true"
+              if "workspace" in sub:
+                  sub_ver = sub.get("workspace", {}).get("package", {}).get("version")
+                  assert sub_ver == ver, (
+                      f"{sub_toml} standalone [workspace.package].version {sub_ver!r} != root version {ver!r}"
+                  )
 
           if os.environ.get("EVENT_NAME") == "pull_request" and os.environ.get("BASE_REF"):
               base_ref = f"origin/{os.environ['BASE_REF']}"
@@ -111,6 +117,12 @@ jobs:
           targets: wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            rust/netcdf-c-abi
+            rust/netcdf-wasm
+            fuzz
 
       - name: Run Rust quality gate via fast_verify.py (rustfmt, rustdoc, Clippy matrix, wasm, fuzz)
         shell: bash
@@ -133,12 +145,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-          components: clippy
+          components: ${{ runner.os == 'Windows' && 'clippy' || '' }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            rust/netcdf-c-abi
+            rust/netcdf-wasm
 
-      - name: Cross-OS Clippy Tier 2 (macOS/Windows)
-        if: runner.os != 'Linux'
+      - name: Cross-OS Clippy Tier 2 (Windows)
+        if: runner.os == 'Windows'
         shell: bash
         run: |
           set -euo pipefail
@@ -215,6 +232,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
+          components: ${{ runner.os == 'Windows' && needs.changes.outputs.rust_quality == 'true' && needs.changes.outputs.rust_test != 'true' && 'clippy' || '' }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
@@ -222,6 +240,22 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
+
+      - name: Cross-OS Clippy Tier 2 (Windows)
+        if: runner.os == 'Windows' && needs.changes.outputs.rust_quality == 'true' && needs.changes.outputs.rust_test != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TIER2_FLAGS=(
+            -A clippy::all -D clippy::correctness -D clippy::suspicious
+            -D clippy::perf -D clippy::panic -D clippy::panic_in_result_fn
+            -D clippy::unwrap_used -D clippy::expect_used
+            -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks
+            -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
+            -D warnings
+          )
+          cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
 
       - name: Build release wheel & verify zero C library linkage
         shell: bash
@@ -255,12 +289,6 @@ jobs:
               exit 1
             fi
             nm -D "$SO" | grep -q "PyInit__netcdfrust_rs"
-          elif [ "${{ runner.os }}" = "macOS" ]; then
-            SO=$(python -B -c 'import netcdfrust._netcdfrust_rs as m; print(m.__file__)')
-            if otool -L "$SO" | grep -iE "lib(netcdf|hdf5)"; then
-              exit 1
-            fi
-            nm -gU "$SO" | grep -q "PyInit__netcdfrust_rs"
           fi
 
       - name: Run zero-C-library pytest suite
@@ -273,6 +301,136 @@ jobs:
           tests/test_reader_and_xarray.py
           tests/test_slicing_and_dtypes.py
           tests/test_xarray_store_and_pool.py
+          tests/test_windows_path_behavior.py
+
+  macos-verify:
+    name: macOS Verify (macos-15)
+    needs: changes
+    if: >-
+      needs.changes.outputs.use_full_matrix == 'true' &&
+      (needs.changes.outputs.rust_quality == 'true' ||
+       needs.changes.outputs.rust_test == 'true' ||
+       needs.changes.outputs.python_test == 'true')
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: ${{ needs.changes.outputs.rust_quality == 'true' && 'clippy' || '' }}
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "macos-verify"
+          workspaces: |
+            .
+            rust/netcdf-c-abi
+            rust/netcdf-wasm
+
+      - name: Cross-OS Clippy Tier 2 (macOS)
+        if: needs.changes.outputs.rust_quality == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TIER2_FLAGS=(
+            -A clippy::all -D clippy::correctness -D clippy::suspicious
+            -D clippy::perf -D clippy::panic -D clippy::panic_in_result_fn
+            -D clippy::unwrap_used -D clippy::expect_used
+            -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks
+            -D clippy::todo -D clippy::unimplemented -D clippy::disallowed_methods
+            -D warnings
+          )
+          cargo clippy --workspace --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+          cargo clippy --workspace --all-features --lib --bins --profile fast-test -- "${TIER2_FLAGS[@]}"
+
+      - name: Run standalone netcdf-c-abi tests (fast-test & all-features)
+        if: needs.changes.outputs.rust_test == 'true' && needs.changes.outputs.standalone_c_abi == 'true'
+        shell: bash
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path rust/netcdf-c-abi/Cargo.toml --profile fast-test
+          cargo test --manifest-path rust/netcdf-c-abi/Cargo.toml --all-features --profile fast-test
+
+      - name: Run standalone netcdf-wasm tests (fast-test)
+        if: needs.changes.outputs.rust_test == 'true' && needs.changes.outputs.standalone_wasm == 'true'
+        shell: bash
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path rust/netcdf-wasm/Cargo.toml --profile fast-test
+
+      - name: Run workspace tests (release)
+        if: needs.changes.outputs.rust_test == 'true' && needs.changes.outputs.rust_test_args != ''
+        shell: bash
+        env:
+          RUSTFLAGS: "-D warnings"
+          PROPTEST_CASES: "256"
+          RUST_TEST_ARGS: ${{ needs.changes.outputs.rust_test_args }}
+        run: |
+          set -euo pipefail
+          echo "Selected crates: ${{ needs.changes.outputs.rust_crates }}"
+          read -r -a crate_args <<< "${RUST_TEST_ARGS}"
+          cargo test --release "${crate_args[@]}"
+
+      - name: Build release wheel & verify zero C library linkage
+        if: needs.changes.outputs.python_test == 'true'
+        shell: bash
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip maturin numpy xarray pytest
+          maturin build --release --strip --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
+          WHL=$(find "$RUNNER_TEMP/wheels" -name 'netcdf_rust-*.whl' | head -n 1)
+          test -n "$WHL"
+          SIZE=$(python -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$WHL")
+          echo "Wheel: $WHL ($SIZE bytes)"
+          test "$SIZE" -le 6291456
+          python -B - "$WHL" <<'PY'
+          import re, sys, zipfile
+          allow = re.compile(r"^(netcdfrust/py\.typed|netcdfrust/[^/]+\.(py|pyi)|netcdfrust/_netcdfrust_rs[^/]*|netcdfx/(?:__init__\.py|py\.typed)|netcdf_rust-[^/]+\.dist-info/.+)$")
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              names = zf.namelist()
+              assert "netcdfrust/py.typed" in names, "Missing netcdfrust/py.typed"
+              assert "netcdfx/__init__.py" in names, "Missing netcdfx/__init__.py"
+              assert "netcdfx/py.typed" in names, "Missing netcdfx/py.typed"
+              for name in names:
+                  if name.endswith("/"):
+                      continue
+                  assert allow.match(name), f"Disallowed wheel entry: {name}"
+                  assert not name.endswith((".rs", ".pyc")) and "__pycache__" not in name
+          PY
+          python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
+          SO=$(python -B -c 'import netcdfrust._netcdfrust_rs as m; print(m.__file__)')
+          if otool -L "$SO" | grep -iE "lib(netcdf|hdf5)"; then
+            exit 1
+          fi
+          nm -gU "$SO" | grep -q "PyInit__netcdfrust_rs"
+
+      - name: Run zero-C-library pytest suite
+        if: needs.changes.outputs.python_test == 'true'
+        shell: bash
+        run: >
+          python -B -m pytest -p no:cacheprovider -v
+          tests/test_imports.py
+          tests/test_fast_verify.py
+          tests/test_typing_and_stubs.py
+          tests/test_reader_and_xarray.py
+          tests/test_slicing_and_dtypes.py
+          tests/test_xarray_store_and_pool.py
+          tests/test_windows_path_behavior.py
 
   oracle-parity:
     needs: changes
@@ -470,6 +628,7 @@ jobs:
       - rust-quality
       - rust-test
       - python-test
+      - macos-verify
       - oracle-parity
       - free-threaded-test
       - hygiene-check
@@ -487,6 +646,7 @@ jobs:
           RESULT_RUST_QUALITY: ${{ needs.rust-quality.result }}
           RESULT_RUST_TEST: ${{ needs.rust-test.result }}
           RESULT_PYTHON_TEST: ${{ needs.python-test.result }}
+          RESULT_MACOS_VERIFY: ${{ needs.macos-verify.result }}
           RESULT_ORACLE_PARITY: ${{ needs.oracle-parity.result }}
           RESULT_FREE_THREADED_TEST: ${{ needs.free-threaded-test.result }}
           RESULT_HYGIENE_CHECK: ${{ needs.hygiene-check.result }}
@@ -530,6 +690,7 @@ jobs:
           check_job "rust-quality" "conditional" "$RESULT_RUST_QUALITY"
           check_job "rust-test" "conditional" "$RESULT_RUST_TEST"
           check_job "python-test" "conditional" "$RESULT_PYTHON_TEST"
+          check_job "macos-verify" "conditional" "$RESULT_MACOS_VERIFY"
           check_job "oracle-parity" "conditional" "$RESULT_ORACLE_PARITY"
           check_job "free-threaded-test" "conditional" "$RESULT_FREE_THREADED_TEST"
           check_job "regression-gate" "conditional" "$RESULT_REGRESSION_GATE"

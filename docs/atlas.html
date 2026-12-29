@@ -10,105 +10,28 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,500..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <noscript><link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,500..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" /></noscript>
+  <link rel="stylesheet" href="tokens.css" />
   <script>
     (function () {
       try {
         var saved = localStorage.getItem('netcdf-rust-atlas-theme') || localStorage.getItem('netcdf-rust-theme');
         var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
         document.documentElement.setAttribute('data-theme', saved || (prefersDark ? 'dark' : 'light'));
+        var savedContrast = localStorage.getItem('netcdf-rust-contrast');
+        var prefersMore = window.matchMedia && window.matchMedia('(prefers-contrast: more)').matches;
+        if (savedContrast === 'high' || savedContrast === 'standard') {
+          document.documentElement.setAttribute('data-contrast', savedContrast);
+        } else if (prefersMore) {
+          document.documentElement.setAttribute('data-contrast', 'high');
+        }
       } catch (e) {}
     })();
   </script>
   <style>
     /* ==========================================================================
        netcdf-rust Architecture Atlas — Cobalt Architectural Grid & Liquid Glass
+       Color tokens are loaded from docs/tokens.css above.
        ========================================================================== */
-    :root,
-    [data-theme="light"] {
-      --bg: #f2f1ee;
-      --bg-raised: #faf9f7;
-      --bg-sunken: #e7e6e1;
-      --ink: #0f172a;
-      --ink-strong: #020617;
-      --muted: rgba(15, 23, 42, 0.64);
-      --faint: rgba(15, 23, 42, 0.44);
-      --line: rgba(15, 23, 42, 0.16);
-      --line-strong: rgba(15, 23, 42, 0.38);
-      --accent: #2563eb;
-      --accent-ink: #1d4ed8;
-      --app: #1e40af;
-      --app-ink: #1d4ed8;
-      --teal: #0284c7;
-      --emerald: #059669;
-      --invert-bg: #0f172a;
-      --invert-fg: #f2f1ee;
-      --specular: rgba(255, 255, 255, 0.65);
-      --grid-dot: rgba(15, 23, 42, 0.13);
-      --wing-bg: rgba(250, 249, 247, 0.84);
-      --card-shadow: 0 2px 8px rgba(15, 23, 42, 0.05);
-      --card-shadow-hover: 0 8px 24px rgba(15, 23, 42, 0.12);
-      --drawer-backdrop: rgba(15, 23, 42, 0.28);
-
-      --st-implemented: #059669;
-      --st-implemented-bg: rgba(5, 150, 105, 0.10);
-      --st-in_progress: #2563eb;
-      --st-in_progress-bg: rgba(37, 99, 235, 0.11);
-      --st-planned_issue: #d97706;
-      --st-planned_issue-bg: rgba(217, 119, 6, 0.11);
-      --st-candidate: #7c3aed;
-      --st-candidate-bg: rgba(124, 58, 237, 0.10);
-      --st-companion: #0284c7;
-      --st-companion-bg: rgba(2, 132, 199, 0.11);
-
-      --syn-kw: #1d4ed8;
-      --syn-fn: #0284c7;
-      --syn-str: #059669;
-      --syn-cmt: rgba(15, 23, 42, 0.46);
-      color-scheme: light;
-    }
-
-    [data-theme="dark"] {
-      --bg: #0f172a;
-      --bg-raised: #131d35;
-      --bg-sunken: #080d1a;
-      --ink: #f1f5f9;
-      --ink-strong: #ffffff;
-      --muted: rgba(226, 232, 240, 0.68);
-      --faint: rgba(226, 232, 240, 0.42);
-      --line: rgba(148, 163, 184, 0.18);
-      --line-strong: rgba(148, 163, 184, 0.42);
-      --accent: #3b82f6;
-      --accent-ink: #60a5fa;
-      --app: #2563eb;
-      --app-ink: #60a5fa;
-      --teal: #38bdf8;
-      --emerald: #34d399;
-      --invert-bg: #f8fafc;
-      --invert-fg: #090e1a;
-      --specular: rgba(255, 255, 255, 0.08);
-      --grid-dot: rgba(148, 163, 184, 0.12);
-      --wing-bg: rgba(19, 29, 53, 0.86);
-      --card-shadow: 0 2px 10px rgba(0, 0, 0, 0.34);
-      --card-shadow-hover: 0 10px 28px rgba(0, 0, 0, 0.56);
-      --drawer-backdrop: rgba(2, 6, 23, 0.58);
-
-      --st-implemented: #34d399;
-      --st-implemented-bg: rgba(52, 211, 153, 0.13);
-      --st-in_progress: #60a5fa;
-      --st-in_progress-bg: rgba(96, 165, 250, 0.14);
-      --st-planned_issue: #fbbf24;
-      --st-planned_issue-bg: rgba(251, 191, 36, 0.13);
-      --st-candidate: #a78bfa;
-      --st-candidate-bg: rgba(167, 139, 250, 0.14);
-      --st-companion: #38bdf8;
-      --st-companion-bg: rgba(56, 189, 248, 0.13);
-
-      --syn-kw: #38bdf8;
-      --syn-fn: #60a5fa;
-      --syn-str: #34d399;
-      --syn-cmt: rgba(148, 163, 184, 0.48);
-      color-scheme: dark;
-    }
 
     :root {
       --font-display: 'Archivo', 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans SC', sans-serif;
@@ -138,10 +61,17 @@
     }
 
     body.mode-map {
-      overflow: hidden;
-      height: 100vh;
       display: flex;
       flex-direction: column;
+      min-height: 100vh;
+      overflow-x: hidden;
+    }
+
+    @media (min-width: 768px) {
+      body.mode-map {
+        overflow: hidden;
+        height: 100vh;
+      }
     }
 
     body.mode-matrix {
@@ -153,6 +83,41 @@
     a { color: inherit; text-decoration: none; }
     button { font: inherit; color: inherit; background: none; border: none; padding: 0; cursor: pointer; }
     code, pre { font-family: var(--font-mono); }
+
+    .skip-link {
+      position: fixed;
+      top: 8px;
+      left: 8px;
+      z-index: 200;
+      padding: 8px 14px;
+      background: var(--invert-bg);
+      color: var(--invert-fg);
+      border: 2px solid var(--accent);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-decoration: none;
+      transform: translateY(-200%);
+      transition: transform 120ms ease;
+    }
+
+    .skip-link:focus,
+    .skip-link:focus-visible {
+      transform: translateY(0);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .skip-link {
+        transition: none;
+      }
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--accent-ink);
+      outline-offset: 2px;
+      box-shadow: 0 0 0 2px var(--bg);
+    }
 
     .hud-label {
       font-family: var(--font-mono);
@@ -337,7 +302,7 @@
 
     .wishlist-btn.has-items .wishlist-count {
       background: var(--st-candidate);
-      color: #ffffff;
+      color: var(--on-accent);
     }
 
     .seg-group {
@@ -389,7 +354,7 @@
       color: var(--ink);
     }
 
-    .github-cta:hover { background: var(--app); color: #ffffff; }
+    .github-cta:hover { background: var(--app); color: var(--on-app); }
 
     /* ==========================================================================
        Filter & Search Control Bar (Liquid Glass Sub-bar)
@@ -448,8 +413,12 @@
 
     .pill-btn .pill-cnt {
       font-size: 10px;
-      opacity: 0.72;
+      color: var(--faint);
       font-variant-numeric: tabular-nums;
+    }
+
+    .pill-btn.is-active .pill-cnt {
+      color: var(--invert-fg);
     }
 
     .ctrl-right {
@@ -470,7 +439,7 @@
       cursor: pointer;
     }
 
-    .origin-select:focus { outline: none; border-color: var(--accent); }
+    .origin-select:focus { border-color: var(--accent); }
 
     .search-box {
       position: relative;
@@ -491,7 +460,6 @@
     }
 
     .search-input:focus {
-      outline: none;
       border-color: var(--accent);
       background: var(--bg-raised);
     }
@@ -607,7 +575,7 @@
     }
 
     .wing-tab.is-active .wing-tab__code {
-      color: var(--teal);
+      color: var(--invert-accent);
     }
 
     .canvas-controls {
@@ -932,7 +900,7 @@
 
     .wish-star:hover, .wish-star.is-added {
       background: var(--st-candidate);
-      color: #ffffff;
+      color: var(--on-accent);
       border-color: var(--st-candidate);
     }
 
@@ -1384,7 +1352,7 @@
     .gh-pill:hover {
       background: var(--app);
       border-color: var(--app);
-      color: #ffffff;
+      color: var(--on-app);
     }
 
     .insp-sec {
@@ -1570,12 +1538,12 @@
     .btn-block--primary:hover {
       background: var(--app);
       border-color: var(--app);
-      color: #ffffff;
+      color: var(--on-app);
     }
 
     .btn-block--candidate {
       background: var(--st-candidate);
-      color: #ffffff;
+      color: var(--on-accent);
       border-color: var(--st-candidate);
     }
 
@@ -1625,7 +1593,7 @@
       flex-shrink: 0;
     }
 
-    .wish-rm:hover { border-color: #ef4444; color: #ef4444; }
+    .wish-rm:hover { border-color: var(--danger); color: var(--danger); }
 
     .wish-preview {
       border: 1px solid var(--line);
@@ -1672,6 +1640,99 @@
       .search-input { width: 180px; }
     }
 
+    @media (max-width: 767px) {
+      .topbar {
+        position: static;
+        height: auto;
+        min-height: var(--topbar-h);
+        flex-wrap: wrap;
+        align-items: stretch;
+      }
+      .topbar-left, .topbar-right {
+        flex: 1 1 100%;
+        flex-wrap: wrap;
+        align-items: stretch;
+      }
+      .topbar-right { border-top: 1px solid var(--line); }
+      .brand-cell {
+        min-height: 44px;
+        padding: 6px 10px;
+        border-right: none;
+        flex: 1 1 auto;
+      }
+      .view-switch {
+        min-height: 40px;
+        border-right: none;
+        border-top: 1px solid var(--line);
+        flex: 1 1 100%;
+      }
+      .view-btn {
+        flex: 1 1 50%;
+        justify-content: center;
+        padding: 8px 10px;
+      }
+      .wishlist-btn, .seg-group, .tool-btn, .github-cta { min-height: 40px; }
+      .wishlist-btn {
+        border-left: none;
+        padding: 6px 10px;
+        flex: 1 1 auto;
+      }
+      .seg-btn { padding: 0 8px; }
+      .tool-btn { width: 40px; }
+      .github-cta {
+        padding: 6px 10px;
+        border-top: 1px solid var(--line);
+        flex: 1 1 auto;
+      }
+      .github-cta:first-of-type { border-left: none; }
+      .control-bar {
+        position: static;
+        padding: 8px 10px;
+        gap: 8px;
+      }
+      .ctrl-right {
+        width: 100%;
+        min-width: 0;
+      }
+      .origin-select {
+        max-width: 100%;
+        flex: 1 1 140px;
+        min-width: 0;
+      }
+      .search-box {
+        flex: 1 1 100%;
+        width: 100%;
+        min-width: 0;
+      }
+      .search-input {
+        width: 100%;
+        max-width: 100%;
+      }
+      .matrix-shell {
+        border-left: none;
+        border-right: none;
+      }
+      .matrix-eyebrow {
+        position: static;
+        height: auto;
+        min-height: 36px;
+        padding: 8px 12px;
+        flex-wrap: wrap;
+      }
+      .matrix-grid { grid-template-columns: minmax(0, 1fr); }
+      .m-card {
+        min-width: 0;
+        padding: 14px 12px 16px;
+        overflow-wrap: anywhere;
+      }
+      .wing-ribbon {
+        flex-wrap: wrap;
+        padding: 6px 10px;
+      }
+      .map-shell { min-height: 460px; }
+      .drawer { top: 0; }
+    }
+
     .atlas-main {
       flex: 1 1 auto;
       min-height: 0;
@@ -1693,6 +1754,7 @@
   </style>
 </head>
 <body class="mode-map">
+  <a class="skip-link" id="skip-to-main" href="#map-shell" data-i18n="skip.main">Skip to main content</a>
 
   <!-- Sticky 48px Liquid-Glass Topbar -->
   <header class="topbar">
@@ -1723,6 +1785,10 @@
         <button type="button" id="lang-en" class="seg-btn hud-label is-active" aria-pressed="true" data-lang="en">EN</button>
         <button type="button" id="lang-zh" class="seg-btn hud-label" aria-pressed="false" data-lang="zh">中文</button>
       </div>
+
+      <button type="button" id="contrast-toggle" class="tool-btn tool-btn--contrast" aria-label="Toggle high contrast mode" aria-pressed="false" title="Toggle High Contrast">
+        <span id="contrast-icon" aria-hidden="true">HC</span>
+      </button>
 
       <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" data-i18n-aria="aria.themeToggle" aria-pressed="false" title="Toggle Theme">
         <span id="theme-icon" aria-hidden="true">◐</span>
@@ -1755,7 +1821,7 @@
 
   <main class="atlas-main">
   <!-- VIEW 1: Interactive God's-Eye Architectural Maze Map -->
-  <div class="map-shell" id="map-shell" role="tabpanel" aria-labelledby="btn-view-map">
+  <div class="map-shell" id="map-shell" role="tabpanel" aria-labelledby="btn-view-map" tabindex="-1">
     <div class="wing-ribbon">
       <div class="wing-tabs" id="wing-tabs"></div>
       <div class="canvas-controls">
@@ -1793,14 +1859,14 @@
   </div>
 
   <!-- VIEW 2: Architectural Matrix Directory -->
-  <div class="matrix-shell" id="matrix-shell" role="tabpanel" aria-labelledby="btn-view-matrix" hidden></div>
+  <div class="matrix-shell" id="matrix-shell" role="tabpanel" aria-labelledby="btn-view-matrix" tabindex="-1" hidden></div>
   </main>
 
   <!-- Backdrop -->
   <div class="drawer-backdrop" id="drawer-backdrop"></div>
 
   <!-- Slide-Over Module Inspector Drawer -->
-  <aside class="drawer" id="inspector-drawer" aria-label="Module detail inspector">
+  <aside class="drawer" id="inspector-drawer" role="dialog" aria-modal="true" aria-labelledby="insp-title" tabindex="-1" inert>
     <div class="drawer-head">
       <div style="min-width:0;">
         <div class="drawer-eyebrow" id="insp-eyebrow"></div>
@@ -1814,11 +1880,11 @@
   </aside>
 
   <!-- Slide-Over Wishlist Tray -->
-  <aside class="drawer" id="wishlist-drawer" aria-label="Issue wishlist tray">
+  <aside class="drawer" id="wishlist-drawer" role="dialog" aria-modal="true" aria-labelledby="wish-title" tabindex="-1" inert>
     <div class="drawer-head">
       <div>
         <div class="drawer-eyebrow" data-i18n="wish.eyebrow">SKYBORN-ORG/NETCDF-RUST · ISSUE BUILDER</div>
-        <h2 class="drawer-title" data-i18n="wish.title">Issue Wishlist Tray</h2>
+        <h2 class="drawer-title" id="wish-title" data-i18n="wish.title">Issue Wishlist Tray</h2>
         <div class="drawer-subtitle" id="wish-sub"></div>
       </div>
       <button type="button" class="drawer-close" id="wish-close" aria-label="Close wishlist" data-i18n-aria="aria.closeWishlist">×</button>
@@ -1910,7 +1976,8 @@
         'aria.closeWishlist': '关闭清单面板',
         'status.filterFound': '匹配 {n} 个模块',
         'status.filterZero': '0 个匹配模块',
-        'status.filterAll': '显示全部 {n} 个模块'
+        'status.filterAll': '显示全部 {n} 个模块',
+        'skip.main': '跳至主要内容'
       },
       en: {
         'brand.tag': 'ATLAS',
@@ -1985,7 +2052,8 @@
         'aria.closeWishlist': 'Close wishlist',
         'status.filterFound': '{n} matching modules',
         'status.filterZero': '0 matching modules',
-        'status.filterAll': 'Showing all {n} modules'
+        'status.filterAll': 'Showing all {n} modules',
+        'skip.main': 'Skip to main content'
       }
     };
 
@@ -3012,6 +3080,7 @@
     var state = {
       lang: getSavedLang(),
       theme: document.documentElement.getAttribute('data-theme') || 'light',
+      contrast: document.documentElement.getAttribute('data-contrast') === 'high' ? 'high' : 'standard',
       view: 'map',
       statusFilter: 'all',
       originFilter: 'all',
@@ -3866,10 +3935,69 @@
       }
     }
 
+    var drawerFocus = (function () {
+      var BG_SELECTORS = ['#skip-to-main', 'header.topbar', 'section.control-bar', 'main.atlas-main'];
+      var activeDrawer = null;
+      var returnFocusEl = null;
+
+      function setBgInert(flag) {
+        for (var i = 0; i < BG_SELECTORS.length; i++) {
+          var el = document.querySelector(BG_SELECTORS[i]);
+          if (el) el.inert = flag;
+        }
+      }
+
+      function focusTarget(drawer, selector) {
+        var target = (selector && drawer.querySelector(selector)) || drawer;
+        if (target && typeof target.focus === 'function') target.focus();
+      }
+
+      function activate(drawer, selector) {
+        if (!drawer) return;
+        var insp = document.getElementById('inspector-drawer');
+        var wish = document.getElementById('wishlist-drawer');
+        var other = drawer === insp ? wish : insp;
+        if (!activeDrawer) {
+          returnFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        }
+        activeDrawer = drawer;
+        drawer.inert = false;
+        if (other) other.inert = true;
+        setBgInert(true);
+        focusTarget(drawer, selector);
+      }
+
+      function ensureInside(drawer, selector) {
+        if (drawer && activeDrawer === drawer && !drawer.contains(document.activeElement)) {
+          focusTarget(drawer, selector);
+        }
+      }
+
+      function deactivate() {
+        var insp = document.getElementById('inspector-drawer');
+        var wish = document.getElementById('wishlist-drawer');
+        var prev = activeDrawer ? returnFocusEl : null;
+        activeDrawer = null;
+        returnFocusEl = null;
+        if (insp) insp.inert = true;
+        if (wish) wish.inert = true;
+        setBgInert(false);
+        if (prev && document.contains(prev) && typeof prev.focus === 'function') prev.focus();
+      }
+
+      return {
+        activate: activate,
+        ensureInside: ensureInside,
+        deactivate: deactivate,
+        isOpen: function () { return activeDrawer !== null; }
+      };
+    })();
+
     function openInspector(m) {
       var drawer = document.getElementById('inspector-drawer');
       var wishDrawer = document.getElementById('wishlist-drawer');
       var backdrop = document.getElementById('drawer-backdrop');
+      var prevActiveId = (drawer && drawer.contains(document.activeElement) && document.activeElement) ? document.activeElement.id : '';
       if (wishDrawer) wishDrawer.classList.remove('is-open');
 
       var z = zoneMap[m.zone];
@@ -3983,6 +4111,7 @@
 
       if (drawer) drawer.classList.add('is-open');
       if (backdrop) backdrop.classList.add('is-open');
+      drawerFocus.activate(drawer, prevActiveId === 'insp-wish-toggle' ? '#insp-wish-toggle' : '#insp-close');
     }
 
     function closeDrawers() {
@@ -3994,6 +4123,7 @@
       if (bd) bd.classList.remove('is-open');
       state.selectedId = null;
       updateFocusHighlight();
+      drawerFocus.deactivate();
     }
 
     function toggleWishlist(id) {
@@ -4059,6 +4189,7 @@
       if (n === 0) {
         body.innerHTML = '<p class="insp-text" style="color:var(--muted);">' + escapeHtml(t('wish.empty')) + '</p>';
         foot.innerHTML = '';
+        drawerFocus.ensureInside(document.getElementById('wishlist-drawer'), '#wish-close');
         return;
       }
 
@@ -4113,6 +4244,8 @@
         renderWishlistDrawer();
         showToast(t('toast.cleared'));
       });
+
+      drawerFocus.ensureInside(document.getElementById('wishlist-drawer'), '#wish-close');
     }
 
     function openWishlistDrawer() {
@@ -4123,6 +4256,13 @@
       renderWishlistDrawer();
       if (wish) wish.classList.add('is-open');
       if (bd) bd.classList.add('is-open');
+      drawerFocus.activate(wish, '#wish-close');
+    }
+
+    var mapFitted = false;
+
+    function isMobileViewport() {
+      return !!(window.matchMedia && window.matchMedia('(max-width: 767px)').matches);
     }
 
     function switchView(view, skipMinimapRaf) {
@@ -4149,8 +4289,16 @@
       if (mapShell) mapShell.hidden = !isMap;
       if (matrixShell) matrixShell.hidden = isMap;
 
+      var skipLink = document.getElementById('skip-to-main');
+      if (skipLink) skipLink.setAttribute('href', isMap ? '#map-shell' : '#matrix-shell');
+
       if (state.view === 'matrix') {
         renderMatrixView();
+      } else if (!mapFitted) {
+        if (!skipMinimapRaf) {
+          fitToViewport(false);
+          mapFitted = true;
+        }
       } else if (!skipMinimapRaf) {
         window.requestAnimationFrame(function () { updateMinimapViewport(); });
       }
@@ -4164,6 +4312,21 @@
       if (icon) icon.textContent = state.theme === 'dark' ? '☀' : '◐';
       var themeBtn = document.getElementById('theme-toggle');
       if (themeBtn) themeBtn.setAttribute('aria-pressed', state.theme === 'dark' ? 'true' : 'false');
+    }
+
+    function applyContrast(contrast, persist) {
+      var isHigh = contrast === 'high';
+      state.contrast = isHigh ? 'high' : 'standard';
+      if (persist) {
+        document.documentElement.setAttribute('data-contrast', state.contrast);
+        try {
+          localStorage.setItem('netcdf-rust-contrast', state.contrast);
+        } catch (e) {}
+      } else if (isHigh) {
+        document.documentElement.setAttribute('data-contrast', 'high');
+      }
+      var btn = document.getElementById('contrast-toggle');
+      if (btn) btn.setAttribute('aria-pressed', isHigh ? 'true' : 'false');
     }
 
     function applyLanguage(lang) {
@@ -4217,9 +4380,15 @@
       applyTheme(state.theme);
       renderConduits();
       applyLanguage(state.lang);
-      switchView(state.view, true);
       bindCanvasEvents();
-      fitToViewport(false);
+      if (isMobileViewport()) {
+        state.view = 'matrix';
+        switchView('matrix', true);
+      } else {
+        switchView(state.view, true);
+        fitToViewport(false);
+        mapFitted = true;
+      }
 
       var viewTabs = [
         document.getElementById('btn-view-map'),
@@ -4249,10 +4418,18 @@
         })(viewTabs[vt], vt);
       }
       document.getElementById('brand-reset').addEventListener('click', function () {
-        resetFilters();
         closeDrawers();
-        switchView('map', true);
-        fitToViewport(true);
+        if (isMobileViewport()) {
+          resetFilters();
+          if (state.view !== 'matrix') {
+            switchView('matrix', true);
+          }
+        } else {
+          switchView('map', true);
+          resetFilters();
+          fitToViewport(true);
+          mapFitted = true;
+        }
       });
 
       document.getElementById('lang-zh').addEventListener('click', function () { applyLanguage('zh'); });
@@ -4260,6 +4437,13 @@
       document.getElementById('theme-toggle').addEventListener('click', function () {
         applyTheme(state.theme === 'dark' ? 'light' : 'dark');
       });
+      var contrastBtn = document.getElementById('contrast-toggle');
+      if (contrastBtn) {
+        contrastBtn.addEventListener('click', function () {
+          applyContrast(state.contrast === 'high' ? 'standard' : 'high', true);
+        });
+      }
+      applyContrast(state.contrast, false);
 
       document.getElementById('btn-wishlist').addEventListener('click', openWishlistDrawer);
       document.getElementById('insp-close').addEventListener('click', closeDrawers);
@@ -4310,11 +4494,26 @@
         if (state.view === 'map') updateMinimapViewport();
       });
 
+      var skipLink = document.getElementById('skip-to-main');
+      if (skipLink) {
+        skipLink.addEventListener('click', function (e) {
+          var targetId = state.view === 'matrix' ? 'matrix-shell' : 'map-shell';
+          var target = document.getElementById(targetId);
+          if (target) {
+            e.preventDefault();
+            skipLink.setAttribute('href', '#' + targetId);
+            target.focus();
+          }
+        });
+      }
+
       window.addEventListener('keydown', function (e) {
         if (e.key === 'Escape') {
+          if (drawerFocus.isOpen()) e.preventDefault();
           closeDrawers();
           return;
         }
+        if (drawerFocus.isOpen()) return;
         if (document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'SELECT')) {
           return;
         }

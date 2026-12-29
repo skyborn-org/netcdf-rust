@@ -6,7 +6,7 @@
 //! Uses zero-decompression raw chunk passthrough (`read_raw_chunk` -> `write_raw_chunk`)
 //! whenever source and target chunk shape, dtype, byte order, and filter pipelines match.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use hdf5_core::{FilterDescription, FILTER_SHUFFLE};
@@ -20,13 +20,14 @@ use netcdf_writer::{NcWriteFormat, NcWriteOptions, StreamingNcSchema, StreamingN
 use crate::common::{
     apply_classic_fill_attr, atomic_write_file, build_canonical_filters, check_chunk_nonzero,
     checked_product_u64, classic_write_slab_bytes, collect_groups, default_fill_bytes_le,
-    extract_fill_bytes_le, filters_embed_chunk_dims, for_each_box_row, format_label,
-    increment_coords, is_classic_format, is_coord_var, is_little_endian_datatype,
-    is_nc4_write_format, join_path, maybe_append_history_attr, nc_format_to_write, nc_type_to_h5,
-    normalize_rel_path, path_basename, read_var_all_bytes_le, read_var_slab_bytes_le,
-    refresh_filters_for_chunk_shape, resolve_dim_path_in_ancestors, resolve_h5_dataset,
-    resolve_target_nc_format, schema_add_variable, slice_for_box, split_parent_leaf,
-    validate_attr_for_format, validate_dtype_for_format, ClassicFormatVar,
+    extract_fill_bytes_le, filters_embed_chunk_dims, for_each_box_row,
+    for_each_manifest_chunk_batch, format_label, increment_coords, is_classic_format, is_coord_var,
+    is_little_endian_datatype, is_nc4_write_format, join_path, maybe_append_history_attr,
+    nc_format_to_write, nc_type_to_h5, normalize_rel_path, path_basename, raw_chunk_batch_budget,
+    read_var_all_bytes_le, read_var_slab_bytes_le, refresh_filters_for_chunk_shape,
+    resolve_dim_path_in_ancestors, resolve_h5_dataset, resolve_target_nc_format,
+    schema_add_variable, slice_for_box, split_parent_leaf, validate_attr_for_format,
+    validate_dtype_for_format, ClassicFormatVar,
 };
 use crate::nc4_sink::{Nc4SinkBuilder, SinkVar};
 use crate::telemetry::{log_message, LogLevel};
@@ -1223,24 +1224,30 @@ fn concat_nc4(
                         } else {
                             0
                         };
-                        for chunk in &manifest.chunks {
-                            let Some(raw_chunk) = ds.read_raw_chunk(&chunk.chunk_coords)? else {
-                                continue;
-                            };
-                            let mut dst_coords = chunk.chunk_coords.clone();
-                            if opts.mode == ConcatMode::NewDim && agg_axis == Some(0) {
-                                dst_coords.insert(0, chunk_off0);
-                            } else if agg_axis == Some(0) {
-                                dst_coords[0] = chunk_off0.saturating_add(dst_coords[0]);
-                            }
-                            sink.write_raw_chunk(
-                                vidx,
-                                &dst_coords,
-                                raw_chunk.filter_mask,
-                                &raw_chunk.data,
-                            )?;
-                            raw_copied = raw_copied.saturating_add(1);
-                        }
+                        for_each_manifest_chunk_batch(
+                            &manifest.chunks,
+                            opts.max_mem_bytes,
+                            h5_file.max_read_bytes(),
+                            |batch| {
+                                let raw_chunks = ds.read_raw_chunks_from_manifest(batch)?;
+                                for (chunk, raw_chunk) in batch.iter().zip(raw_chunks) {
+                                    let mut dst_coords = chunk.chunk_coords.clone();
+                                    if opts.mode == ConcatMode::NewDim && agg_axis == Some(0) {
+                                        dst_coords.insert(0, chunk_off0);
+                                    } else if agg_axis == Some(0) {
+                                        dst_coords[0] = chunk_off0.saturating_add(dst_coords[0]);
+                                    }
+                                    sink.write_raw_chunk(
+                                        vidx,
+                                        &dst_coords,
+                                        raw_chunk.filter_mask,
+                                        &raw_chunk.data,
+                                    )?;
+                                    raw_copied = raw_copied.saturating_add(1);
+                                }
+                                Ok(())
+                            },
+                        )?;
                         continue;
                     }
                 }
@@ -1797,6 +1804,45 @@ fn subset_write_nc4(
                             })
                             .collect();
                         if !grid_extents.contains(&0) {
+                            let budget =
+                                raw_chunk_batch_budget(max_mem_bytes, h5_file.max_read_bytes());
+                            let manifest = ds.chunk_manifest()?;
+                            let manifest_by_coords: HashMap<&[u64], &hdf5_reader::ManifestChunk> =
+                                manifest
+                                    .chunks
+                                    .iter()
+                                    .map(|c| (c.chunk_coords.as_slice(), c))
+                                    .collect();
+                            let mut pending_chunks: Vec<hdf5_reader::ManifestChunk> = Vec::new();
+                            let mut pending_dst_coords: Vec<Vec<u64>> = Vec::new();
+                            let mut pending_bytes = 0usize;
+                            let flush_pending = |pending_chunks: &mut Vec<
+                                hdf5_reader::ManifestChunk,
+                            >,
+                                                 pending_dst_coords: &mut Vec<Vec<u64>>,
+                                                 pending_bytes: &mut usize,
+                                                 sink: &mut crate::nc4_sink::Nc4Sink<'_>,
+                                                 raw_copied: &mut u64|
+                             -> Result<()> {
+                                if pending_chunks.is_empty() {
+                                    return Ok(());
+                                }
+                                let raw_chunks =
+                                    ds.read_raw_chunks_from_manifest(pending_chunks)?;
+                                for (dst, raw_chunk) in pending_dst_coords.iter().zip(raw_chunks) {
+                                    sink.write_raw_chunk(
+                                        vidx,
+                                        dst,
+                                        raw_chunk.filter_mask,
+                                        &raw_chunk.data,
+                                    )?;
+                                    *raw_copied = raw_copied.saturating_add(1);
+                                }
+                                pending_chunks.clear();
+                                pending_dst_coords.clear();
+                                *pending_bytes = 0;
+                                Ok(())
+                            };
                             let mut dst_coords = vec![0u64; grid_extents.len()];
                             loop {
                                 let src_coords: Vec<u64> = dst_coords
@@ -1815,16 +1861,42 @@ fn subset_write_nc4(
                                         chunk_end <= stop
                                     });
                                 if fully_covered {
-                                    if let Some(raw_chunk) = ds.read_raw_chunk(&src_coords)? {
-                                        sink.write_raw_chunk(
-                                            vidx,
-                                            &dst_coords,
-                                            raw_chunk.filter_mask,
-                                            &raw_chunk.data,
-                                        )?;
-                                        raw_copied = raw_copied.saturating_add(1);
+                                    if let Some(&mc) = manifest_by_coords.get(src_coords.as_slice())
+                                    {
+                                        let chunk_len =
+                                            usize::try_from(mc.length).unwrap_or(usize::MAX);
+                                        if !pending_chunks.is_empty()
+                                            && pending_bytes.saturating_add(chunk_len) > budget
+                                        {
+                                            flush_pending(
+                                                &mut pending_chunks,
+                                                &mut pending_dst_coords,
+                                                &mut pending_bytes,
+                                                &mut sink,
+                                                &mut raw_copied,
+                                            )?;
+                                        }
+                                        pending_chunks.push(mc.clone());
+                                        pending_dst_coords.push(dst_coords.clone());
+                                        pending_bytes = pending_bytes.saturating_add(chunk_len);
+                                        if pending_bytes >= budget {
+                                            flush_pending(
+                                                &mut pending_chunks,
+                                                &mut pending_dst_coords,
+                                                &mut pending_bytes,
+                                                &mut sink,
+                                                &mut raw_copied,
+                                            )?;
+                                        }
                                     }
                                 } else {
+                                    flush_pending(
+                                        &mut pending_chunks,
+                                        &mut pending_dst_coords,
+                                        &mut pending_bytes,
+                                        &mut sink,
+                                        &mut raw_copied,
+                                    )?;
                                     // Decode only this boundary chunk slice.
                                     let origin_out: Vec<u64> = dst_coords
                                         .iter()
@@ -1855,6 +1927,13 @@ fn subset_write_nc4(
                                     break;
                                 }
                             }
+                            flush_pending(
+                                &mut pending_chunks,
+                                &mut pending_dst_coords,
+                                &mut pending_bytes,
+                                &mut sink,
+                                &mut raw_copied,
+                            )?;
                         }
                         continue;
                     }
@@ -2145,17 +2224,24 @@ fn convert_netcdf_inner(
                     if let Some(h5_file) = h5 {
                         let ds = resolve_h5_dataset(h5_file, &lv.rel_path)?;
                         let manifest = ds.chunk_manifest()?;
-                        for chunk in &manifest.chunks {
-                            if let Some(raw_chunk) = ds.read_raw_chunk(&chunk.chunk_coords)? {
-                                sink.write_raw_chunk(
-                                    vidx,
-                                    &chunk.chunk_coords,
-                                    raw_chunk.filter_mask,
-                                    &raw_chunk.data,
-                                )?;
-                                rc = rc.saturating_add(1);
-                            }
-                        }
+                        for_each_manifest_chunk_batch(
+                            &manifest.chunks,
+                            opts.max_mem_bytes,
+                            h5_file.max_read_bytes(),
+                            |batch| {
+                                let raw_chunks = ds.read_raw_chunks_from_manifest(batch)?;
+                                for (chunk, raw_chunk) in batch.iter().zip(raw_chunks) {
+                                    sink.write_raw_chunk(
+                                        vidx,
+                                        &chunk.chunk_coords,
+                                        raw_chunk.filter_mask,
+                                        &raw_chunk.data,
+                                    )?;
+                                    rc = rc.saturating_add(1);
+                                }
+                                Ok(())
+                            },
+                        )?;
                         continue;
                     }
                 }

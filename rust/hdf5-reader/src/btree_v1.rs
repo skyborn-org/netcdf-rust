@@ -32,6 +32,10 @@ const BTREE_V1_SIGNATURE: [u8; 4] = *b"TREE";
 const MAX_BTREE_V1_RECURSION_DEPTH: usize = 256;
 /// Upper bound on collected v1 B-tree leaf entries per traversal.
 const MAX_BTREE_V1_COLLECTED_ENTRIES: usize = 1_048_576;
+/// Default HDF5 v1 B-tree `K` parameter when the superblock does not provide one.
+const DEFAULT_BTREE_V1_K: u16 = 32;
+/// Maximum byte budget allocated per `read_ranges_into` batch in v1 B-tree traversal.
+const MAX_BTREE_V1_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 fn check_btree_v1_entry_budget(current: usize, adding: usize) -> Result<()> {
     match current.checked_add(adding) {
@@ -262,9 +266,35 @@ pub fn collect_btree_v1_leaves_storage(
     chunk_dims: &[u32],
     chunk_bounds: Option<(&[u64], &[u64])>,
 ) -> Result<Vec<(BTreeV1Key, u64)>> {
-    let mut results = Vec::new();
-    let mut visited = BTreeMap::new();
-    collect_recursive_storage(
+    collect_btree_v1_leaves_storage_with_k(
+        storage,
+        root_address,
+        offset_size,
+        length_size,
+        ndims,
+        chunk_dims,
+        chunk_bounds,
+        None,
+    )
+}
+
+/// Walk a v1 B-tree from random-access storage using an optional superblock `K`
+/// hint for single-read node sizing.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal v1 B-tree storage walker with optional K hint"
+)]
+pub(crate) fn collect_btree_v1_leaves_storage_with_k(
+    storage: &dyn Storage,
+    root_address: u64,
+    offset_size: u8,
+    length_size: u8,
+    ndims: Option<u32>,
+    chunk_dims: &[u32],
+    chunk_bounds: Option<(&[u64], &[u64])>,
+    node_k: Option<u16>,
+) -> Result<Vec<(BTreeV1Key, u64)>> {
+    collect_levels_storage(
         BTreeV1CollectContextStorage {
             storage,
             offset_size,
@@ -273,19 +303,20 @@ pub fn collect_btree_v1_leaves_storage(
             chunk_dims,
             chunk_bounds,
             chunk_set: None,
+            node_k,
         },
         root_address,
-        MAX_BTREE_V1_RECURSION_DEPTH,
-        &mut visited,
-        &mut results,
-    )?;
-    Ok(results)
+    )
 }
 
 /// Walk a v1 chunk B-tree from random-access storage and collect the leaf
 /// entries of the chunks in `set`, entering only the nodes whose key range
 /// may hold a selected chunk (child `i` of a node holds the chunks from key
 /// `i` up to key `i + 1`, as libhdf5's lookups assume).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal v1 chunk B-tree storage walker with optional K hint"
+)]
 pub(crate) fn collect_btree_v1_chunk_leaves_in_set_storage(
     storage: &dyn Storage,
     root_address: u64,
@@ -294,10 +325,9 @@ pub(crate) fn collect_btree_v1_chunk_leaves_in_set_storage(
     ndims: u32,
     chunk_dims: &[u32],
     set: &ChunkSet,
+    node_k: Option<u16>,
 ) -> Result<Vec<(BTreeV1Key, u64)>> {
-    let mut results = Vec::new();
-    let mut visited = BTreeMap::new();
-    collect_recursive_storage(
+    collect_levels_storage(
         BTreeV1CollectContextStorage {
             storage,
             offset_size,
@@ -306,13 +336,10 @@ pub(crate) fn collect_btree_v1_chunk_leaves_in_set_storage(
             chunk_dims,
             chunk_bounds: None,
             chunk_set: Some(set),
+            node_k,
         },
         root_address,
-        MAX_BTREE_V1_RECURSION_DEPTH,
-        &mut visited,
-        &mut results,
-    )?;
-    Ok(results)
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -334,6 +361,7 @@ struct BTreeV1CollectContextStorage<'a> {
     chunk_dims: &'a [u32],
     chunk_bounds: Option<(&'a [u64], &'a [u64])>,
     chunk_set: Option<&'a ChunkSet>,
+    node_k: Option<u16>,
 }
 
 /// Recursive helper for tree traversal.
@@ -431,162 +459,485 @@ fn collect_recursive(
     Ok(())
 }
 
-fn collect_recursive_storage(
-    context: BTreeV1CollectContextStorage<'_>,
-    address: u64,
-    depth_remaining: usize,
-    visited: &mut BTreeMap<u64, u64>,
-    results: &mut Vec<(BTreeV1Key, u64)>,
-) -> Result<()> {
-    if Cursor::is_undefined_offset(address, context.offset_size) {
-        return Ok(());
+enum BTreeV1Slot {
+    Node(u64),
+    LeafEntries(Vec<(BTreeV1Key, u64)>),
+}
+
+enum V1InitialBatchBytes {
+    Single(crate::storage::StorageBuffer),
+    Multi {
+        buf: Vec<u8>,
+        spans: Vec<(usize, usize)>,
+    },
+}
+
+impl V1InitialBatchBytes {
+    fn slice(&self, index: usize) -> Option<&[u8]> {
+        match self {
+            Self::Single(buf) => (index == 0).then_some(buf.as_ref()),
+            Self::Multi { buf, spans } => {
+                let &(start, end) = spans.get(index)?;
+                buf.get(start..end)
+            }
+        }
     }
-    if depth_remaining == 0 {
-        return Err(Error::InvalidData(
-            "B-tree v1 traversal exceeded recursion limit".into(),
+}
+
+fn btree_v1_header_len(offset_size: u8) -> usize {
+    8usize.saturating_add(usize::from(offset_size).saturating_mul(2))
+}
+
+fn btree_v1_raw_data_key_size(ndims: Option<u32>) -> Result<usize> {
+    let ndims = ndims.ok_or_else(|| {
+        Error::InvalidData("ndims required for raw data chunk B-tree keys".into())
+    })?;
+    // chunk_size (4) + filter_mask (4), then (ndims + 1) dimension
+    // offsets at a fixed 8 bytes each — NOT size_of_offsets (HDF5 spec).
+    usize::try_from(ndims)
+        .ok()
+        .and_then(|n| n.checked_add(1))
+        .and_then(|n| n.checked_mul(8))
+        .and_then(|n| n.checked_add(8))
+        .ok_or_else(|| Error::InvalidData("B-tree v1 ndims exceeds platform usize capacity".into()))
+}
+
+fn btree_v1_speculative_node_len(
+    context: BTreeV1CollectContextStorage<'_>,
+    header_len: usize,
+) -> usize {
+    if !context.storage.supports_speculative_peek() && !context.storage.is_block_cached() {
+        return header_len;
+    }
+    let k = match context.node_k {
+        Some(k) if k > 0 => k,
+        _ => DEFAULT_BTREE_V1_K,
+    };
+    let predicted_entries = k.saturating_mul(2);
+    let predicted_key_size = match context.ndims {
+        Some(ndims) => btree_v1_raw_data_key_size(Some(ndims)).ok(),
+        None => Some(usize::from(context.length_size)),
+    };
+    predicted_key_size
+        .and_then(|key_size| {
+            btree_v1_node_byte_len(predicted_entries, context.offset_size, key_size).ok()
+        })
+        .unwrap_or(header_len)
+        .clamp(header_len, crate::DEFAULT_MAX_OBJECT_HEADER_BYTES)
+}
+
+fn clamp_v1_initial_read_len(
+    storage_len: u64,
+    address: u64,
+    header_len: usize,
+    speculative_len: usize,
+) -> usize {
+    let available = storage_len.saturating_sub(address);
+    if available < usize_to_u64(header_len) {
+        header_len
+    } else {
+        speculative_len
+            .min(usize::try_from(available).unwrap_or(usize::MAX))
+            .max(header_len)
+    }
+}
+
+fn read_v1_initial_batch(
+    storage: &dyn Storage,
+    reads: &[(u64, usize)],
+) -> Result<V1InitialBatchBytes> {
+    if let [(address, read_len)] = reads {
+        return Ok(V1InitialBatchBytes::Single(
+            storage.read_range(*address, *read_len)?,
         ));
     }
-    if visited.contains_key(&address) {
-        return Err(Error::InvalidData(format!(
-            "B-tree v1 traversal revisits node at offset {address:#x}"
-        )));
+
+    let mut total_bytes = 0usize;
+    let mut spans = Vec::with_capacity(reads.len());
+    for &(_, read_len) in reads {
+        let end = total_bytes.checked_add(read_len).ok_or_else(|| {
+            Error::InvalidData("B-tree v1 batch buffer size overflows usize".into())
+        })?;
+        spans.push((total_bytes, end));
+        total_bytes = end;
     }
 
-    let header_len = 8usize.saturating_add(usize::from(context.offset_size).saturating_mul(2));
-    let header = context.storage.read_range(address, header_len)?;
-    let mut header_cursor = Cursor::new(header.as_ref());
-    let sig = header_cursor.read_bytes(4)?;
-    if sig != BTREE_V1_SIGNATURE {
-        return Err(Error::InvalidBTreeSignature);
-    }
-
-    let node_type = header_cursor.read_u8()?;
-    let _level = header_cursor.read_u8()?;
-    let entries_used = header_cursor.read_u16_le()?;
-    let key_size = match node_type {
-        0 => usize::from(context.length_size),
-        1 => {
-            let ndims = context.ndims.ok_or_else(|| {
-                Error::InvalidData("ndims required for raw data chunk B-tree keys".into())
+    let mut buf = vec![0u8; total_bytes];
+    {
+        let mut ops = Vec::with_capacity(reads.len());
+        let mut rest = buf.as_mut_slice();
+        for &(address, read_len) in reads {
+            let (head, tail) = rest.split_at_mut_checked(read_len).ok_or_else(|| {
+                Error::InvalidData("B-tree v1 batch buffer split out of bounds".into())
             })?;
-            // chunk_size (4) + filter_mask (4), then (ndims + 1) dimension
-            // offsets at a fixed 8 bytes each — NOT size_of_offsets (HDF5 spec).
-            usize::try_from(ndims)
-                .ok()
-                .and_then(|n| n.checked_add(1))
-                .and_then(|n| n.checked_mul(8))
-                .and_then(|n| n.checked_add(8))
-                .ok_or_else(|| {
-                    Error::InvalidData("B-tree v1 ndims exceeds platform usize capacity".into())
-                })?
+            ops.push((address, head));
+            rest = tail;
         }
-        _ => {
-            return Err(Error::InvalidData(format!(
-                "unknown v1 B-tree node type: {node_type}"
-            )));
-        }
-    };
-    let node_len = btree_v1_node_byte_len(entries_used, context.offset_size, key_size)?;
-    record_non_overlapping_range(
-        visited,
-        address,
-        usize_to_u64(node_len),
-        "B-tree v1 traversal",
-    )?;
-    let tail_offset = address
-        .checked_add(usize_to_u64(header_len))
-        .ok_or(Error::OffsetOutOfBounds(address))?;
-    let tail_len = node_len.saturating_sub(header_len);
-    let available = context.storage.len().saturating_sub(tail_offset);
-    if usize_to_u64(tail_len) > available {
-        return Err(Error::UnexpectedEof {
-            offset: tail_offset,
-            needed: usize_to_u64(tail_len),
-            available,
-        });
+        storage.read_ranges_into(&mut ops)?;
     }
-    let mut node_bytes = Vec::with_capacity(node_len);
-    node_bytes.extend_from_slice(header.as_ref());
-    if tail_len > 0 {
-        node_bytes.resize(node_len, 0);
-        if let Some(tail) = node_bytes.get_mut(header_len..node_len) {
-            context.storage.read_range_into(tail_offset, tail)?;
-        }
-    }
-    let mut cursor = Cursor::new(&node_bytes);
-    let node = BTreeV1Node::parse(
-        &mut cursor,
-        context.offset_size,
-        context.length_size,
-        context.ndims,
-    )?;
 
-    if node.level == 0 {
-        for (i, child_addr) in node.children.iter().enumerate() {
-            let key = node.keys.get(i).ok_or_else(|| {
-                Error::InvalidData("B-tree v1 node has fewer keys than children".into())
-            })?;
-            let include = match key {
-                BTreeV1Key::RawData { offsets, .. } => {
-                    context.chunk_bounds.is_none_or(|(first, last)| {
-                        offsets
-                            .iter()
-                            .zip(context.chunk_dims.iter())
-                            .enumerate()
-                            .all(|(dim, (offset, chunk_dim))| {
-                                let chunk_index =
-                                    offset.checked_div(u64::from(*chunk_dim)).unwrap_or(0);
-                                match (first.get(dim), last.get(dim)) {
-                                    (Some(lo), Some(hi)) => {
-                                        chunk_index >= *lo && chunk_index <= *hi
-                                    }
-                                    _ => false,
-                                }
-                            })
-                    })
-                }
-                _ => true,
-            };
+    Ok(V1InitialBatchBytes::Multi { buf, spans })
+}
 
-            let selected = match (key, context.chunk_set) {
-                (BTreeV1Key::RawData { offsets, .. }, Some(set)) => {
-                    set.contains_offsets(offsets, context.chunk_dims)
-                }
-                _ => true,
-            };
+struct V1TailRequest {
+    batch_index: usize,
+    tail_offset: u64,
+    initial_len: usize,
+    node_len: usize,
+}
 
-            if include && selected {
-                check_btree_v1_entry_budget(results.len(), 1)?;
-                results.push((key.clone(), *child_addr));
+fn read_v1_tail_batches(
+    storage: &dyn Storage,
+    initial_bytes: &V1InitialBatchBytes,
+    requests: &[V1TailRequest],
+) -> Result<BTreeMap<usize, Vec<u8>>> {
+    let mut grown_nodes = BTreeMap::new();
+    let mut start = 0usize;
+    while start < requests.len() {
+        let mut end = start;
+        let mut batch_bytes = 0usize;
+        while let Some(req) = requests.get(end) {
+            let tail_len = req.node_len.saturating_sub(req.initial_len);
+            if end > start && batch_bytes.saturating_add(tail_len) > MAX_BTREE_V1_BATCH_BYTES {
+                break;
             }
+            batch_bytes = batch_bytes.saturating_add(tail_len);
+            end = end.saturating_add(1);
         }
-    } else {
-        for (i, child_addr) in node.children.iter().enumerate() {
-            if context.chunk_set.is_some() || context.chunk_bounds.is_some() {
-                let low = raw_data_key_offsets(node.keys.get(i));
-                let high = raw_data_key_offsets(node.keys.get(i.saturating_add(1)));
-                if let Some(set) = context.chunk_set {
-                    if !set.may_contain_between(low, high, context.chunk_dims) {
-                        continue;
-                    }
-                }
-                if let Some(bounds) = context.chunk_bounds {
-                    if !bounds_may_contain_between(bounds, low, high, context.chunk_dims) {
-                        continue;
-                    }
+        let sub = requests
+            .get(start..end)
+            .ok_or_else(|| Error::InvalidData("B-tree v1 tail batch slice out of bounds".into()))?;
+
+        let mut bufs: Vec<(usize, u64, usize, Vec<u8>)> = Vec::with_capacity(sub.len());
+        for req in sub {
+            let prefix = initial_bytes.slice(req.batch_index).ok_or_else(|| {
+                Error::InvalidData("B-tree v1 initial node slice out of bounds".into())
+            })?;
+            let mut node_buf = Vec::with_capacity(req.node_len);
+            node_buf.extend_from_slice(prefix);
+            node_buf.resize(req.node_len, 0);
+            bufs.push((req.batch_index, req.tail_offset, req.initial_len, node_buf));
+        }
+
+        if let [(_, tail_offset, initial_len, node_buf)] = bufs.as_mut_slice() {
+            if let Some(tail) = node_buf.get_mut(*initial_len..) {
+                storage.read_range_into(*tail_offset, tail)?;
+            }
+        } else {
+            let mut tail_ops = Vec::with_capacity(bufs.len());
+            for (_, tail_offset, initial_len, node_buf) in &mut bufs {
+                if let Some(tail) = node_buf.get_mut(*initial_len..) {
+                    tail_ops.push((*tail_offset, tail));
                 }
             }
-            collect_recursive_storage(
-                context,
-                *child_addr,
-                depth_remaining.saturating_sub(1),
-                visited,
-                results,
-            )?;
+            storage.read_ranges_into(&mut tail_ops)?;
         }
+
+        for (batch_index, _, _, node_buf) in bufs {
+            grown_nodes.insert(batch_index, node_buf);
+        }
+        start = end;
     }
 
+    Ok(grown_nodes)
+}
+
+fn collect_v1_leaf_node_entries(
+    context: BTreeV1CollectContextStorage<'_>,
+    node: &BTreeV1Node,
+    total_collected: &mut usize,
+    out: &mut Vec<(BTreeV1Key, u64)>,
+) -> Result<()> {
+    for (i, child_addr) in node.children.iter().enumerate() {
+        let key = node.keys.get(i).ok_or_else(|| {
+            Error::InvalidData("B-tree v1 node has fewer keys than children".into())
+        })?;
+        let include = match key {
+            BTreeV1Key::RawData { offsets, .. } => {
+                context.chunk_bounds.is_none_or(|(first, last)| {
+                    offsets
+                        .iter()
+                        .zip(context.chunk_dims.iter())
+                        .enumerate()
+                        .all(|(dim, (offset, chunk_dim))| {
+                            let chunk_index =
+                                offset.checked_div(u64::from(*chunk_dim)).unwrap_or(0);
+                            match (first.get(dim), last.get(dim)) {
+                                (Some(lo), Some(hi)) => chunk_index >= *lo && chunk_index <= *hi,
+                                _ => false,
+                            }
+                        })
+                })
+            }
+            _ => true,
+        };
+
+        let selected = match (key, context.chunk_set) {
+            (BTreeV1Key::RawData { offsets, .. }, Some(set)) => {
+                set.contains_offsets(offsets, context.chunk_dims)
+            }
+            _ => true,
+        };
+
+        if include && selected {
+            check_btree_v1_entry_budget(*total_collected, 1)?;
+            *total_collected = total_collected.saturating_add(1);
+            out.push((key.clone(), *child_addr));
+        }
+    }
     Ok(())
+}
+
+fn collect_levels_storage(
+    context: BTreeV1CollectContextStorage<'_>,
+    root_address: u64,
+) -> Result<Vec<(BTreeV1Key, u64)>> {
+    if Cursor::is_undefined_offset(root_address, context.offset_size) {
+        return Ok(Vec::new());
+    }
+
+    let header_len = btree_v1_header_len(context.offset_size);
+    let speculative_len = btree_v1_speculative_node_len(context, header_len);
+    let storage_len = context.storage.len();
+
+    let mut visited = BTreeMap::new();
+    let mut results = Vec::new();
+    let mut total_collected = 0usize;
+    let mut slots = vec![BTreeV1Slot::Node(root_address)];
+    let mut depth = 0usize;
+
+    while !slots.is_empty() {
+        let mut level_nodes: Vec<(u64, usize)> = Vec::new();
+        for slot in &slots {
+            if let BTreeV1Slot::Node(address) = *slot {
+                if Cursor::is_undefined_offset(address, context.offset_size) {
+                    continue;
+                }
+                if depth >= MAX_BTREE_V1_RECURSION_DEPTH {
+                    return Err(Error::InvalidData(
+                        "B-tree v1 traversal exceeded recursion limit".into(),
+                    ));
+                }
+                if visited.contains_key(&address) {
+                    return Err(Error::InvalidData(format!(
+                        "B-tree v1 traversal revisits node at offset {address:#x}"
+                    )));
+                }
+                let read_len =
+                    clamp_v1_initial_read_len(storage_len, address, header_len, speculative_len);
+                level_nodes.push((address, read_len));
+            }
+        }
+
+        if level_nodes.is_empty() {
+            for slot in slots {
+                if let BTreeV1Slot::LeafEntries(entries) = slot {
+                    results.extend(entries);
+                }
+            }
+            break;
+        }
+
+        let mut next_slots: Vec<BTreeV1Slot> = Vec::new();
+        let mut slot_iter = slots.into_iter();
+        let mut node_start = 0usize;
+
+        while node_start < level_nodes.len() {
+            let mut node_end = node_start;
+            let mut batch_bytes = 0usize;
+            while let Some(&(_, read_len)) = level_nodes.get(node_end) {
+                if node_end > node_start
+                    && batch_bytes.saturating_add(read_len) > MAX_BTREE_V1_BATCH_BYTES
+                {
+                    break;
+                }
+                batch_bytes = batch_bytes.saturating_add(read_len);
+                node_end = node_end.saturating_add(1);
+            }
+
+            let chunk = level_nodes.get(node_start..node_end).ok_or_else(|| {
+                Error::InvalidData("B-tree v1 frontier chunk out of bounds".into())
+            })?;
+            let initial_bytes = read_v1_initial_batch(context.storage, chunk)?;
+
+            let mut node_lens = Vec::with_capacity(chunk.len());
+            let mut tail_requests = Vec::new();
+            for (idx, &(address, initial_len)) in chunk.iter().enumerate() {
+                let prefix = initial_bytes.slice(idx).ok_or_else(|| {
+                    Error::InvalidData("B-tree v1 initial read slice out of bounds".into())
+                })?;
+                let mut header_cursor = Cursor::new(prefix);
+                let sig = header_cursor.read_bytes(4)?;
+                if sig != BTREE_V1_SIGNATURE {
+                    return Err(Error::InvalidBTreeSignature);
+                }
+                let node_type = header_cursor.read_u8()?;
+                let _level = header_cursor.read_u8()?;
+                let entries_used = header_cursor.read_u16_le()?;
+                let key_size = match node_type {
+                    0 => usize::from(context.length_size),
+                    1 => btree_v1_raw_data_key_size(context.ndims)?,
+                    _ => {
+                        return Err(Error::InvalidData(format!(
+                            "unknown v1 B-tree node type: {node_type}"
+                        )));
+                    }
+                };
+                let node_len = btree_v1_node_byte_len(entries_used, context.offset_size, key_size)?;
+                record_non_overlapping_range(
+                    &mut visited,
+                    address,
+                    usize_to_u64(node_len),
+                    "B-tree v1 traversal",
+                )?;
+                node_lens.push(node_len);
+
+                if node_len > initial_len {
+                    let tail_offset = address
+                        .checked_add(usize_to_u64(initial_len))
+                        .ok_or(Error::OffsetOutOfBounds(address))?;
+                    let tail_len = node_len.saturating_sub(initial_len);
+                    let available = storage_len.saturating_sub(tail_offset);
+                    if usize_to_u64(tail_len) > available {
+                        return Err(Error::UnexpectedEof {
+                            offset: tail_offset,
+                            needed: usize_to_u64(tail_len),
+                            available,
+                        });
+                    }
+                    crate::io::check_metadata_read_len(
+                        node_len,
+                        crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
+                        None,
+                        "B-tree v1 node",
+                    )?;
+                    tail_requests.push(V1TailRequest {
+                        batch_index: idx,
+                        tail_offset,
+                        initial_len,
+                        node_len,
+                    });
+                }
+            }
+
+            let grown_nodes = if tail_requests.is_empty() {
+                BTreeMap::new()
+            } else {
+                read_v1_tail_batches(context.storage, &initial_bytes, &tail_requests)?
+            };
+
+            let mut consumed_in_chunk = 0usize;
+            while consumed_in_chunk < chunk.len() {
+                let Some(slot) = slot_iter.next() else {
+                    break;
+                };
+                match slot {
+                    BTreeV1Slot::LeafEntries(entries) => {
+                        if next_slots.is_empty() {
+                            results.extend(entries);
+                        } else {
+                            next_slots.push(BTreeV1Slot::LeafEntries(entries));
+                        }
+                    }
+                    BTreeV1Slot::Node(address) => {
+                        if Cursor::is_undefined_offset(address, context.offset_size) {
+                            continue;
+                        }
+                        let idx = consumed_in_chunk;
+                        consumed_in_chunk = consumed_in_chunk.saturating_add(1);
+                        let node_len = *node_lens.get(idx).ok_or_else(|| {
+                            Error::InvalidData("B-tree v1 node length index out of bounds".into())
+                        })?;
+                        let node_slice = if let Some(grown) = grown_nodes.get(&idx) {
+                            grown.as_slice()
+                        } else {
+                            initial_bytes
+                                .slice(idx)
+                                .and_then(|s| s.get(..node_len))
+                                .ok_or_else(|| {
+                                    Error::InvalidData(
+                                        "B-tree v1 node buffer shorter than parsed node".into(),
+                                    )
+                                })?
+                        };
+                        let mut cursor = Cursor::new(node_slice);
+                        let node = BTreeV1Node::parse(
+                            &mut cursor,
+                            context.offset_size,
+                            context.length_size,
+                            context.ndims,
+                        )?;
+
+                        if node.level == 0 {
+                            if next_slots.is_empty() {
+                                collect_v1_leaf_node_entries(
+                                    context,
+                                    &node,
+                                    &mut total_collected,
+                                    &mut results,
+                                )?;
+                            } else {
+                                let mut leaf_entries = Vec::new();
+                                collect_v1_leaf_node_entries(
+                                    context,
+                                    &node,
+                                    &mut total_collected,
+                                    &mut leaf_entries,
+                                )?;
+                                if !leaf_entries.is_empty() {
+                                    next_slots.push(BTreeV1Slot::LeafEntries(leaf_entries));
+                                }
+                            }
+                        } else {
+                            for (i, child_addr) in node.children.iter().enumerate() {
+                                if Cursor::is_undefined_offset(*child_addr, context.offset_size) {
+                                    continue;
+                                }
+                                if context.chunk_set.is_some() || context.chunk_bounds.is_some() {
+                                    let low = raw_data_key_offsets(node.keys.get(i));
+                                    let high =
+                                        raw_data_key_offsets(node.keys.get(i.saturating_add(1)));
+                                    if let Some(set) = context.chunk_set {
+                                        if !set.may_contain_between(low, high, context.chunk_dims) {
+                                            continue;
+                                        }
+                                    }
+                                    if let Some(bounds) = context.chunk_bounds {
+                                        if !bounds_may_contain_between(
+                                            bounds,
+                                            low,
+                                            high,
+                                            context.chunk_dims,
+                                        ) {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                next_slots.push(BTreeV1Slot::Node(*child_addr));
+                            }
+                        }
+                    }
+                }
+            }
+
+            node_start = node_end;
+        }
+
+        for slot in slot_iter {
+            if let BTreeV1Slot::LeafEntries(entries) = slot {
+                if next_slots.is_empty() {
+                    results.extend(entries);
+                } else {
+                    next_slots.push(BTreeV1Slot::LeafEntries(entries));
+                }
+            }
+        }
+
+        slots = next_slots;
+        depth = depth.saturating_add(1);
+    }
+
+    Ok(results)
 }
 
 /// Whether a chunk-index hyper-rectangle `first..=last` may contain any chunk
@@ -671,7 +1022,7 @@ fn raw_data_key_offsets(key: Option<&BTreeV1Key>) -> Option<&[u64]> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Build a v1 B-tree node (type 0, group) from the given parameters.
@@ -1157,6 +1508,296 @@ mod tests {
             *spy.1.lock().unwrap(),
             0,
             "must not call read_range_into past EOF"
+        );
+    }
+
+    pub(crate) struct CountingLatencyStorage {
+        inner: crate::storage::BytesStorage,
+        rtt: std::time::Duration,
+        pub(crate) read_range_calls: std::sync::Mutex<usize>,
+        pub(crate) read_range_into_calls: std::sync::Mutex<usize>,
+        pub(crate) read_ranges_into_sizes: std::sync::Mutex<Vec<usize>>,
+    }
+
+    impl CountingLatencyStorage {
+        pub(crate) fn new(data: Vec<u8>, rtt: std::time::Duration) -> Self {
+            Self {
+                inner: crate::storage::BytesStorage::new(data),
+                rtt,
+                read_range_calls: std::sync::Mutex::new(0),
+                read_range_into_calls: std::sync::Mutex::new(0),
+                read_ranges_into_sizes: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        pub(crate) fn total_round_trips(&self) -> usize {
+            *self.read_range_calls.lock().unwrap()
+                + *self.read_range_into_calls.lock().unwrap()
+                + self.read_ranges_into_sizes.lock().unwrap().len()
+        }
+    }
+
+    impl Storage for CountingLatencyStorage {
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+
+        fn supports_speculative_peek(&self) -> bool {
+            true
+        }
+
+        fn read_range(&self, offset: u64, len: usize) -> Result<crate::storage::StorageBuffer> {
+            if !self.rtt.is_zero() {
+                std::thread::sleep(self.rtt);
+            }
+            *self.read_range_calls.lock().unwrap() += 1;
+            self.inner.read_range(offset, len)
+        }
+
+        fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+            if !self.rtt.is_zero() {
+                std::thread::sleep(self.rtt);
+            }
+            *self.read_range_into_calls.lock().unwrap() += 1;
+            self.inner.read_range_into(offset, dst)
+        }
+
+        fn read_ranges_into(&self, ops: &mut [(u64, &mut [u8])]) -> Result<()> {
+            if !self.rtt.is_zero() {
+                std::thread::sleep(self.rtt);
+            }
+            self.read_ranges_into_sizes.lock().unwrap().push(ops.len());
+            self.inner.read_ranges_into(ops)
+        }
+    }
+
+    /// Build a 3-level raw-data B-tree v1 (root -> `fanout` internals -> `fanout^2` leaves),
+    /// with 2 chunks per leaf and stride 4 along a single dimension.
+    fn build_three_level_rawdata_tree(fanout: usize) -> Vec<u8> {
+        let undef8 = u64::MAX;
+        let stride = 512usize;
+        let num_internals = fanout;
+        let num_leaves = fanout * fanout;
+        let total_nodes = 1 + num_internals + num_leaves;
+        let mut image = vec![0u8; total_nodes * stride];
+
+        let mut internal_addrs = Vec::with_capacity(num_internals);
+        let mut internal_first_keys = Vec::with_capacity(num_internals + 1);
+        let mut next_chunk_idx = 0u64;
+
+        for int_i in 0..num_internals {
+            let mut leaf_addrs = Vec::with_capacity(fanout);
+            let mut leaf_keys = Vec::with_capacity(fanout + 1);
+            let int_start_chunk = next_chunk_idx;
+
+            for leaf_j in 0..fanout {
+                let leaf_slot = 1 + num_internals + int_i * fanout + leaf_j;
+                let leaf_addr = (leaf_slot * stride) as u64;
+                leaf_addrs.push(leaf_addr);
+                leaf_keys.push((0, 0, vec![next_chunk_idx * 4, 0]));
+
+                let c0 = next_chunk_idx;
+                let c1 = next_chunk_idx + 1;
+                let c_end = next_chunk_idx + 2;
+                next_chunk_idx = c_end;
+
+                let leaf = build_rawdata_node(
+                    0,
+                    2,
+                    undef8,
+                    undef8,
+                    &[
+                        (16, 0, vec![c0 * 4, 0]),
+                        (16, 0, vec![c1 * 4, 0]),
+                        (16, 0, vec![c_end * 4, 0]),
+                    ],
+                    &[0x10_000 + c0 * 16, 0x10_000 + c1 * 16],
+                    8,
+                );
+                let start = leaf_addr as usize;
+                image[start..start + leaf.len()].copy_from_slice(&leaf);
+            }
+            leaf_keys.push((0, 0, vec![next_chunk_idx * 4, 0]));
+
+            let int_slot = 1 + int_i;
+            let int_addr = (int_slot * stride) as u64;
+            internal_addrs.push(int_addr);
+            internal_first_keys.push((0, 0, vec![int_start_chunk * 4, 0]));
+
+            let internal =
+                build_rawdata_node(1, fanout as u16, undef8, undef8, &leaf_keys, &leaf_addrs, 8);
+            let start = int_addr as usize;
+            image[start..start + internal.len()].copy_from_slice(&internal);
+        }
+        internal_first_keys.push((0, 0, vec![next_chunk_idx * 4, 0]));
+
+        let root = build_rawdata_node(
+            2,
+            num_internals as u16,
+            undef8,
+            undef8,
+            &internal_first_keys,
+            &internal_addrs,
+            8,
+        );
+        image[..root.len()].copy_from_slice(&root);
+        image
+    }
+
+    fn rawdata_summary(entries: &[(BTreeV1Key, u64)]) -> Vec<(u64, u64)> {
+        entries
+            .iter()
+            .map(|(k, addr)| match k {
+                BTreeV1Key::RawData { offsets, .. } => (offsets[0], *addr),
+                _ => panic!("expected RawData key"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn level_grouped_reads_use_read_ranges_into_once_per_level_for_v1_tree() {
+        let image = build_three_level_rawdata_tree(3);
+        let expected = collect_btree_v1_leaves(&image, 0, 8, 8, Some(1), &[4], None).unwrap();
+        assert_eq!(expected.len(), 18);
+
+        let spy = CountingLatencyStorage::new(image, std::time::Duration::ZERO);
+        let actual = collect_btree_v1_leaves_storage(&spy, 0, 8, 8, Some(1), &[4], None).unwrap();
+
+        assert_eq!(rawdata_summary(&actual), rawdata_summary(&expected));
+        assert_eq!(*spy.read_range_calls.lock().unwrap(), 1);
+        assert_eq!(*spy.read_range_into_calls.lock().unwrap(), 0);
+        assert_eq!(*spy.read_ranges_into_sizes.lock().unwrap(), vec![3, 9]);
+        assert_eq!(spy.total_round_trips(), 3);
+    }
+
+    #[test]
+    fn oversized_v1_nodes_and_near_eof_nodes_parse_without_out_of_bounds() {
+        let undef8 = u64::MAX;
+        let leaf_a = build_rawdata_node(
+            0,
+            4,
+            undef8,
+            undef8,
+            &[
+                (16, 0, vec![0, 0]),
+                (16, 0, vec![4, 0]),
+                (16, 0, vec![8, 0]),
+                (16, 0, vec![12, 0]),
+                (16, 0, vec![16, 0]),
+            ],
+            &[0x1000, 0x2000, 0x3000, 0x4000],
+            8,
+        );
+        let leaf_b = build_rawdata_node(
+            0,
+            4,
+            undef8,
+            undef8,
+            &[
+                (16, 0, vec![16, 0]),
+                (16, 0, vec![20, 0]),
+                (16, 0, vec![24, 0]),
+                (16, 0, vec![28, 0]),
+                (16, 0, vec![32, 0]),
+            ],
+            &[0x5000, 0x6000, 0x7000, 0x8000],
+            8,
+        );
+        let leaf_a_addr = 512usize;
+        let leaf_b_addr = leaf_a_addr + leaf_a.len();
+        let root = build_rawdata_node(
+            1,
+            2,
+            undef8,
+            undef8,
+            &[(0, 0, vec![0, 0]), (0, 0, vec![16, 0]), (0, 0, vec![32, 0])],
+            &[leaf_a_addr as u64, leaf_b_addr as u64],
+            8,
+        );
+        // Place leaf_b right against exact EOF with zero trailing bytes.
+        let mut image = vec![0u8; leaf_b_addr + leaf_b.len()];
+        image[..root.len()].copy_from_slice(&root);
+        image[leaf_a_addr..leaf_a_addr + leaf_a.len()].copy_from_slice(&leaf_a);
+        image[leaf_b_addr..leaf_b_addr + leaf_b.len()].copy_from_slice(&leaf_b);
+
+        let expected = collect_btree_v1_leaves(&image, 0, 8, 8, Some(1), &[4], None).unwrap();
+        assert_eq!(expected.len(), 8);
+
+        // With K=1 (2*K = 2 entries < 4 entries_used), both leaves require a grouped tail read.
+        let spy_small_k = CountingLatencyStorage::new(image.clone(), std::time::Duration::ZERO);
+        let actual_small_k = collect_btree_v1_leaves_storage_with_k(
+            &spy_small_k,
+            0,
+            8,
+            8,
+            Some(1),
+            &[4],
+            None,
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(rawdata_summary(&actual_small_k), rawdata_summary(&expected));
+        assert_eq!(
+            *spy_small_k.read_ranges_into_sizes.lock().unwrap(),
+            vec![2, 2],
+            "expected one initial grouped read and one grouped tail read for oversized leaves"
+        );
+
+        // With default K=32, speculative read exceeds remaining file length and must clamp cleanly.
+        let spy_default_k = CountingLatencyStorage::new(image, std::time::Duration::ZERO);
+        let actual_default_k =
+            collect_btree_v1_leaves_storage(&spy_default_k, 0, 8, 8, Some(1), &[4], None).unwrap();
+        assert_eq!(
+            rawdata_summary(&actual_default_k),
+            rawdata_summary(&expected)
+        );
+        assert_eq!(*spy_default_k.read_range_into_calls.lock().unwrap(), 0);
+        assert_eq!(
+            *spy_default_k.read_ranges_into_sizes.lock().unwrap(),
+            vec![2]
+        );
+    }
+
+    #[test]
+    fn chunk_set_pruning_uses_level_grouped_reads_and_matches_full_walk() {
+        let image = build_three_level_rawdata_tree(3);
+        let full = collect_btree_v1_leaves(&image, 0, 8, 8, Some(1), &[4], None).unwrap();
+        // Select chunks in branch 0 (chunk 0) and branch 2 (chunks 13 and 17), skipping branch 1.
+        let set = ChunkSet::new(vec![vec![0, 13, 17]]);
+        let expected: Vec<(u64, u64)> = rawdata_summary(&full)
+            .into_iter()
+            .filter(|(off, _)| matches!(off / 4, 0 | 13 | 17))
+            .collect();
+
+        let spy = CountingLatencyStorage::new(image, std::time::Duration::ZERO);
+        let actual =
+            collect_btree_v1_chunk_leaves_in_set_storage(&spy, 0, 8, 8, 1, &[4], &set, Some(32))
+                .unwrap();
+
+        assert_eq!(rawdata_summary(&actual), expected);
+        assert_eq!(
+            *spy.read_ranges_into_sizes.lock().unwrap(),
+            vec![2, 3],
+            "only the 2 matching internal nodes and 3 matching leaf nodes should be fetched"
+        );
+    }
+
+    #[test]
+    fn latency_injected_v1_chunk_discovery_reduces_round_trips_to_tree_depth() {
+        let image = build_three_level_rawdata_tree(4); // 1 root + 4 internals + 16 leaves = 21 nodes
+        let rtt = std::time::Duration::from_millis(2);
+        let spy = CountingLatencyStorage::new(image, rtt);
+
+        let started = std::time::Instant::now();
+        let entries = collect_btree_v1_leaves_storage(&spy, 0, 8, 8, Some(1), &[4], None).unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(entries.len(), 32);
+        assert_eq!(spy.total_round_trips(), 3);
+        assert_eq!(*spy.read_ranges_into_sizes.lock().unwrap(), vec![4, 16]);
+        eprintln!(
+            "btree_v1 21-node (depth 3) discovery: round_trips={} (sequential baseline=42), elapsed={elapsed:?}",
+            spy.total_round_trips()
         );
     }
 }

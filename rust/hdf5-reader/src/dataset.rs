@@ -1808,9 +1808,44 @@ impl Dataset {
             });
         }
 
+        let buffers = self.read_manifest_chunk_payloads(&manifest.chunks)?;
+        for c in &mut manifest.chunks {
+            c.offset = c.offset.saturating_add(base_addr);
+        }
+        Ok(RawChunkBatch {
+            manifest,
+            payloads: Some(buffers),
+        })
+    }
+
+    /// Read raw on-disk chunk payloads for an explicit slice of resolved
+    /// [`ManifestChunk`] entries without re-traversing the HDF5 chunk index.
+    ///
+    /// Offsets in `chunks` must be relative to the superblock base address
+    /// (matching [`Dataset::chunk_manifest`]). Payloads are read in a single
+    /// offset-sorted [`crate::storage::Storage::read_ranges_into`] pass while
+    /// enforcing `max_chunk_bytes`, `max_read_bytes`, and `security_limits`
+    /// before allocation.
+    pub fn read_raw_chunks_from_manifest(&self, chunks: &[ManifestChunk]) -> Result<Vec<RawChunk>> {
+        let payloads = self.read_manifest_chunk_payloads(chunks)?;
+        Ok(chunks
+            .iter()
+            .zip(payloads)
+            .map(|(chunk, data)| RawChunk {
+                filter_mask: chunk.filter_mask,
+                data,
+            })
+            .collect())
+    }
+
+    fn read_manifest_chunk_payloads(&self, chunks: &[ManifestChunk]) -> Result<Vec<Vec<u8>>> {
+        if chunks.is_empty() {
+            return Ok(Vec::new());
+        }
+
         let mut total_bytes = 0usize;
-        let mut lengths: Vec<usize> = Vec::with_capacity(manifest.chunks.len());
-        for c in &manifest.chunks {
+        let mut lengths: Vec<usize> = Vec::with_capacity(chunks.len());
+        for c in chunks {
             let len = check_encoded_chunk_budget(
                 c.length,
                 self.context.max_chunk_bytes,
@@ -1847,12 +1882,12 @@ impl Dataset {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let mut read_order: Vec<usize> = (0..manifest.chunks.len()).collect();
-        read_order.sort_by_key(|&i| manifest.chunks[i].offset);
-        let mut sorted_bufs: Vec<(u64, Vec<u8>)> = Vec::with_capacity(manifest.chunks.len());
+        let mut read_order: Vec<usize> = (0..chunks.len()).collect();
+        read_order.sort_by_key(|&i| chunks[i].offset);
+        let mut sorted_bufs: Vec<(u64, Vec<u8>)> = Vec::with_capacity(chunks.len());
         for &idx in &read_order {
             let buf = std::mem::take(&mut buffers[idx]);
-            sorted_bufs.push((manifest.chunks[idx].offset, buf));
+            sorted_bufs.push((chunks[idx].offset, buf));
         }
         {
             let mut ops: Vec<(u64, &mut [u8])> = sorted_bufs
@@ -1864,13 +1899,7 @@ impl Dataset {
         for (&idx, (_, buf)) in read_order.iter().zip(sorted_bufs.into_iter()) {
             buffers[idx] = buf;
         }
-        for c in &mut manifest.chunks {
-            c.offset = c.offset.saturating_add(base_addr);
-        }
-        Ok(RawChunkBatch {
-            manifest,
-            payloads: Some(buffers),
-        })
+        Ok(buffers)
     }
 
     /// Extract a metadata-only [`ChunkManifest`] for this dataset without
@@ -3629,7 +3658,7 @@ impl Dataset {
         chunk_dims: &[u32],
         chunk_bounds: Option<(&[u64], &[u64])>,
     ) -> Result<Vec<chunk_index::ChunkEntry>> {
-        let leaves = crate::btree_v1::collect_btree_v1_leaves_storage(
+        let leaves = crate::btree_v1::collect_btree_v1_leaves_storage_with_k(
             self.context.storage.as_ref(),
             btree_address,
             self.offset_size(),
@@ -3637,6 +3666,7 @@ impl Dataset {
             Some(ndim as u32),
             chunk_dims,
             chunk_bounds,
+            Some(self.context.superblock.indexed_storage_k),
         )?;
         btree_v1_chunk_entries(&leaves, ndim)
     }
@@ -3668,6 +3698,7 @@ impl Dataset {
                     ndim as u32,
                     chunk_dims,
                     set,
+                    Some(self.context.superblock.indexed_storage_k),
                 )?,
                 ndim,
             ),
