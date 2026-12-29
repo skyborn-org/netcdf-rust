@@ -154,6 +154,14 @@
     button { font: inherit; color: inherit; background: none; border: none; padding: 0; cursor: pointer; }
     code, pre { font-family: var(--font-mono); }
 
+    button:focus-visible,
+    a:focus-visible,
+    select:focus-visible,
+    .viewport:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: -2px;
+    }
+
     .hud-label {
       font-family: var(--font-mono);
       font-size: 11px;
@@ -196,6 +204,7 @@
       border-right: 1px solid var(--line);
       flex-shrink: 0;
       cursor: pointer;
+      text-align: left;
       transition: background-color 140ms ease;
     }
 
@@ -370,6 +379,28 @@
     }
 
     .tool-btn:hover { background: var(--bg-raised); }
+
+    .shortcuts-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 0 10px;
+      border-left: 1px solid var(--line);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      color: var(--ink);
+      white-space: nowrap;
+      transition: background-color 140ms ease, color 140ms ease;
+    }
+
+    .shortcuts-btn:hover { background: var(--bg-raised); }
+
+    .shortcuts-btn[aria-pressed="false"] {
+      color: var(--faint);
+      background: var(--bg-sunken);
+    }
 
     .github-cta {
       display: inline-flex;
@@ -823,13 +854,38 @@
       border: 1px solid var(--line);
       border-left-width: 3px;
       background: var(--bg-raised);
+      display: flex;
+      flex-direction: column;
+      box-shadow: var(--card-shadow);
+      transition: transform 140ms ease, box-shadow 140ms ease, border-color 140ms ease, opacity 160ms ease, background-color 140ms ease;
+    }
+
+    .node-card__trigger {
+      width: 100%;
+      height: 100%;
       padding: 8px 10px 7px 10px;
       display: flex;
       flex-direction: column;
       justify-content: space-between;
-      cursor: pointer;
-      box-shadow: var(--card-shadow);
-      transition: transform 140ms ease, box-shadow 140ms ease, border-color 140ms ease, opacity 160ms ease, background-color 140ms ease;
+      text-align: left;
+      min-width: 0;
+    }
+
+    .node-card[data-status="candidate"] .node-top {
+      padding-right: 28px;
+    }
+
+    .node-card > .wish-star {
+      position: absolute;
+      top: 6px;
+      right: 8px;
+      z-index: 2;
+    }
+
+    .node-card:has(.node-card__trigger:focus-visible) {
+      z-index: 15;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent), var(--card-shadow-hover);
     }
 
     .node-card:hover {
@@ -937,6 +993,8 @@
     }
 
     .node-title {
+      display: block;
+      max-width: 100%;
       font-family: var(--font-display);
       font-weight: 700;
       font-size: 12.5px;
@@ -949,6 +1007,8 @@
     }
 
     .node-sub {
+      display: block;
+      max-width: 100%;
       font-family: var(--font-mono);
       font-size: 10px;
       line-height: 1.28;
@@ -1181,17 +1241,38 @@
     }
 
     .m-card {
+      position: relative;
       background: var(--bg-raised);
+      display: flex;
+      flex-direction: column;
+      border-top: 3px solid transparent;
+      transition: background-color 140ms ease;
+    }
+
+    .m-card__trigger {
+      width: 100%;
+      flex: 1 1 auto;
       padding: 16px 18px 18px;
       display: flex;
       flex-direction: column;
       gap: 9px;
-      border-top: 3px solid transparent;
-      cursor: pointer;
-      transition: background-color 140ms ease;
+      text-align: left;
+      min-width: 0;
     }
 
-    .m-card:hover { background: var(--bg); }
+    .m-card[data-status="candidate"] .m-card__head {
+      padding-right: 32px;
+    }
+
+    .m-card > .wish-star {
+      position: absolute;
+      top: 14px;
+      right: 16px;
+      z-index: 2;
+    }
+
+    .m-card:hover,
+    .m-card:has(.m-card__trigger:focus-visible) { background: var(--bg); }
     .m-card[data-status="implemented"] { border-top-color: var(--st-implemented); }
     .m-card[data-status="in_progress"] { border-top-color: var(--st-in_progress); }
     .m-card[data-status="planned_issue"] { border-top-color: var(--st-planned_issue); }
@@ -1204,9 +1285,11 @@
       justify-content: space-between;
       gap: 8px;
       flex-wrap: wrap;
+      width: 100%;
     }
 
     .m-card__title {
+      display: block;
       margin: 0;
       font-family: var(--font-display);
       font-weight: 700;
@@ -1216,6 +1299,7 @@
     }
 
     .m-card__en {
+      display: block;
       font-family: var(--font-mono);
       font-size: 11px;
       color: var(--faint);
@@ -1223,6 +1307,7 @@
     }
 
     .m-card__desc {
+      display: block;
       margin: 0;
       font-size: 13px;
       line-height: 1.52;
@@ -1231,6 +1316,7 @@
     }
 
     .m-card__foot {
+      width: 100%;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -1597,14 +1683,22 @@
       gap: 10px;
     }
 
-    .wish-item__main { min-width: 0; cursor: pointer; }
+    .wish-item__main {
+      flex: 1 1 auto;
+      display: block;
+      min-width: 0;
+      text-align: left;
+      cursor: pointer;
+    }
     .wish-item__title {
+      display: block;
       font-family: var(--font-display);
       font-weight: 700;
       font-size: 13.5px;
       color: var(--ink-strong);
     }
     .wish-item__meta {
+      display: block;
       font-family: var(--font-mono);
       font-size: 10.5px;
       color: var(--muted);
@@ -1678,17 +1772,17 @@
   <!-- Sticky 48px Liquid-Glass Topbar -->
   <header class="topbar">
     <div class="topbar-left">
-      <div class="brand-cell" id="brand-reset" title="Reset View">
+      <button type="button" class="brand-cell" id="brand-reset" title="Reset View" aria-label="Reset netcdf-rust Atlas view and filters">
         <img class="brand-logo" src="assets/netcdf-rust-logo.svg?v=0.3.2" alt="netcdf-rust logo" width="26" height="26" />
-        <div class="brand-title">
+        <span class="brand-title">
           <span>netcdf-<span class="accent">rust</span></span>
           <span class="brand-tag" data-i18n="brand.tag">ATLAS</span>
-        </div>
-      </div>
+        </span>
+      </button>
 
       <div class="view-switch" role="tablist" aria-label="View Switcher">
-        <button type="button" id="btn-view-map" class="view-btn is-active" data-view="map" data-i18n="view.map">Maze Map</button>
-        <button type="button" id="btn-view-matrix" class="view-btn" data-view="matrix" data-i18n="view.matrix">Matrix View</button>
+        <button type="button" id="btn-view-map" class="view-btn is-active" role="tab" aria-selected="true" data-view="map" data-i18n="view.map">Maze Map</button>
+        <button type="button" id="btn-view-matrix" class="view-btn" role="tab" aria-selected="false" data-view="matrix" data-i18n="view.matrix">Matrix View</button>
       </div>
 
       <div class="hud-stats" id="hud-stats" aria-label="Live coverage statistics"></div>
@@ -1704,6 +1798,10 @@
         <button type="button" id="lang-en" class="seg-btn hud-label is-active" data-lang="en">EN</button>
         <button type="button" id="lang-zh" class="seg-btn hud-label" data-lang="zh">中文</button>
       </div>
+
+      <button type="button" id="shortcuts-toggle" class="shortcuts-btn" aria-pressed="true" title="Toggle single-character keyboard shortcuts">
+        <span id="shortcuts-label">KEYS: ON</span>
+      </button>
 
       <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle Theme">
         <span id="theme-icon" aria-hidden="true">◐</span>
@@ -1746,7 +1844,7 @@
       </div>
     </div>
 
-    <div class="viewport" id="viewport">
+    <div class="viewport" id="viewport" tabindex="0" role="region" aria-label="Architecture Maze Map canvas">
       <div class="world" id="world">
         <svg class="conduit-svg" id="conduit-svg" viewBox="0 0 2212 1136"></svg>
         <div id="wings-layer"></div>
@@ -1755,7 +1853,7 @@
       </div>
 
       <div class="map-hint" id="map-hint" data-i18n="map.hint">
-        Wheel to zoom · Drag to pan · Click any chamber to trace conduits &amp; inspect · Double-click to fit
+        Wheel / +/- to zoom · Drag or Arrows to pan · Tab &amp; Arrows for cards · Enter to inspect · Home / 0 to fit
       </div>
 
       <div class="minimap" id="minimap" aria-label="Architecture minimap">
@@ -1775,7 +1873,7 @@
   <main class="matrix-shell" id="matrix-shell" aria-label="Architecture matrix view"></main>
 
   <!-- Backdrop -->
-  <div class="drawer-backdrop" id="drawer-backdrop"></div>
+  <div class="drawer-backdrop" id="drawer-backdrop" aria-hidden="true"></div>
 
   <!-- Slide-Over Module Inspector Drawer -->
   <aside class="drawer" id="inspector-drawer" aria-label="Module detail inspector">
@@ -1822,7 +1920,17 @@
         'btn.wishlist': '待建 Issue 清单',
         'btn.fit': '全局 Fit',
         'nav.home': '← 返回主页',
-        'map.hint': '滚轮缩放 · 拖拽平移 · 点击模块查看原理与上下游通路 · 双击画布自适应全局',
+        'map.hint': '滚轮 / +/- 缩放 · 拖拽或方向键平移 · Tab 与方向键切换模块 · Enter 查看详情 · Home / 0 自适应全局',
+        'brand.resetAria': '重置架构图谱视图与筛选条件',
+        'viewport.aria': '架构迷宫地图画布，使用方向键平移，Home 键自适应全局',
+        'shortcuts.on': '快捷键: 开',
+        'shortcuts.off': '快捷键: 关',
+        'shortcuts.ariaOn': '单字符快捷键已开启，点击关闭（Ctrl+K 搜索始终可用）',
+        'shortcuts.ariaOff': '单字符快捷键已关闭，点击开启（Ctrl+K 搜索始终可用）',
+        'wish.openAria': '查看模块详情：{title}',
+        'wish.rmAria': '从待建 Issue 清单移出：{title}',
+        'wish.addAria': '将 {title} 加入待建 Issue 清单',
+        'wish.removeAria': '将 {title} 从待建 Issue 清单移出',
         'minimap.title': '全局缩略图',
         'wish.eyebrow': 'SKYBORN-ORG/NETCDF-RUST · ISSUE 清单生成器',
         'wish.title': '待建 Issue 选购清单',
@@ -1880,7 +1988,17 @@
         'btn.wishlist': 'Issue Wishlist',
         'btn.fit': 'Fit All',
         'nav.home': '← DOCS',
-        'map.hint': 'Wheel to zoom · Drag to pan · Click any chamber to trace conduits & inspect · Double-click to fit',
+        'map.hint': 'Wheel / +/- to zoom · Drag or Arrows to pan · Tab & Arrows for cards · Enter to inspect · Home / 0 to fit',
+        'brand.resetAria': 'Reset atlas view and filters',
+        'viewport.aria': 'Architecture Maze Map canvas. Use arrow keys to pan and Home to fit all modules.',
+        'shortcuts.on': 'KEYS: ON',
+        'shortcuts.off': 'KEYS: OFF',
+        'shortcuts.ariaOn': 'Single-character keyboard shortcuts enabled. Click to turn off (Ctrl+K search stays active).',
+        'shortcuts.ariaOff': 'Single-character keyboard shortcuts disabled. Click to turn on (Ctrl+K search stays active).',
+        'wish.openAria': 'Inspect module: {title}',
+        'wish.rmAria': 'Remove {title} from Issue Wishlist',
+        'wish.addAria': 'Add {title} to Issue Wishlist',
+        'wish.removeAria': 'Remove {title} from Issue Wishlist',
         'minimap.title': 'OVERVIEW MAP',
         'wish.eyebrow': 'SKYBORN-ORG/NETCDF-RUST · ISSUE BUILDER',
         'wish.title': 'Issue Wishlist Tray',
@@ -2953,6 +3071,17 @@
       }
     }
 
+    var STORAGE_PREFIX = 'netcdf-rust-atlas';
+
+    function getSavedShortcuts() {
+      try {
+        var stored = localStorage.getItem(STORAGE_PREFIX + '-shortcuts');
+        return stored === 'off' ? false : true;
+      } catch (e) {
+        return true;
+      }
+    }
+
     var state = {
       lang: getSavedLang(),
       theme: document.documentElement.getAttribute('data-theme') || 'light',
@@ -2962,6 +3091,10 @@
       query: '',
       selectedId: null,
       hoveredId: null,
+      focusedId: null,
+      rovingId: MODULES.length > 0 ? MODULES[0].id : null,
+      returnFocus: null,
+      shortcutsEnabled: getSavedShortcuts(),
       activeWingId: null,
       matchIds: [],
       matchCursor: 0,
@@ -3333,28 +3466,193 @@
       svg.innerHTML = html;
     }
 
+    /* ========================================================================
+       Shared Accessible Atlas Helpers (Cards, Roving Tabindex, Shortcut Guards)
+       ======================================================================== */
+    function formatNodeTag(m) {
+      return m.id.indexOf('crate_') === 0
+        ? m.id.replace('crate_', '').replace(/_/g, '-')
+        : m.shortTag.split('·')[0].trim();
+    }
+
+    function isEditableTarget(el) {
+      if (!el) return false;
+      var tag = el.tagName;
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return true;
+      if (el.isContentEditable) return true;
+      if (el.closest && el.closest('[contenteditable="true"], [contenteditable=""]')) return true;
+      return false;
+    }
+
+    function isViewportFocused() {
+      var vp = document.getElementById('viewport');
+      if (!vp || !document.activeElement) return false;
+      return document.activeElement === vp || vp.contains(document.activeElement);
+    }
+
+    function applyShortcutsState(enabled) {
+      state.shortcutsEnabled = !!enabled;
+      try { localStorage.setItem(STORAGE_PREFIX + '-shortcuts', state.shortcutsEnabled ? 'on' : 'off'); } catch (e) {}
+      var btn = document.getElementById('shortcuts-toggle');
+      var lbl = document.getElementById('shortcuts-label');
+      if (btn) {
+        btn.setAttribute('aria-pressed', state.shortcutsEnabled ? 'true' : 'false');
+        btn.setAttribute('aria-label', t(state.shortcutsEnabled ? 'shortcuts.ariaOn' : 'shortcuts.ariaOff'));
+        btn.setAttribute('title', t(state.shortcutsEnabled ? 'shortcuts.ariaOn' : 'shortcuts.ariaOff'));
+      }
+      if (lbl) {
+        lbl.textContent = t(state.shortcutsEnabled ? 'shortcuts.on' : 'shortcuts.off');
+      }
+    }
+
+    function buildWishlistStarHtml(m, mapTabIdx) {
+      if (m.status !== 'candidate') return '';
+      var added = isWishlisted(m.id);
+      var ariaLbl = t(added ? 'wish.removeAria' : 'wish.addAria').replace('{title}', modTitle(m));
+      var tabAttr = mapTabIdx !== undefined ? (' tabindex="' + mapTabIdx + '"') : '';
+      return '<button type="button" class="wish-star' + (added ? ' is-added' : '') + '" data-wish="' + m.id + '"' + tabAttr + ' aria-pressed="' + (added ? 'true' : 'false') + '" aria-label="' + escapeHtml(ariaLbl) + '" title="' + escapeHtml(ariaLbl) + '">' + (added ? '✓' : '+') + '</button>';
+    }
+
+    function setRovingNode(id, moveFocus) {
+      if (!modMap[id]) return;
+      state.rovingId = id;
+      var layer = document.getElementById('nodes-layer');
+      if (!layer) return;
+      var cards = layer.querySelectorAll('.node-card');
+      for (var i = 0; i < cards.length; i++) {
+        var cid = cards[i].getAttribute('data-id');
+        var isActive = cid === id;
+        var trigger = cards[i].querySelector('.node-card__trigger');
+        if (trigger) {
+          trigger.setAttribute('tabindex', isActive ? '0' : '-1');
+          if (moveFocus && isActive) {
+            trigger.focus({ preventScroll: true });
+          }
+        }
+        var star = cards[i].querySelector('.wish-star');
+        if (star) {
+          star.setAttribute('tabindex', isActive ? '0' : '-1');
+        }
+      }
+    }
+
+    function ensureNodeInView(id) {
+      if (state.view !== 'map') return;
+      var vp = document.getElementById('viewport');
+      var g = nodeGeom[id];
+      if (!vp || !g) return;
+      var vw = vp.clientWidth || 1200;
+      var vh = vp.clientHeight || 700;
+      var insp = document.getElementById('inspector-drawer');
+      var rightOffset = (insp && insp.classList.contains('is-open') && window.innerWidth > 960) ? 490 : 0;
+      var availW = Math.max(240, vw - rightOffset);
+      var pad = 44;
+
+      var left = state.tx + g.x * state.scale;
+      var right = state.tx + (g.x + g.w) * state.scale;
+      var top = state.ty + g.y * state.scale;
+      var bottom = state.ty + (g.y + g.h) * state.scale;
+
+      var dx = 0;
+      var dy = 0;
+      if (left < pad) dx = pad - left;
+      else if (right > availW - pad) dx = (availW - pad) - right;
+
+      if (top < pad) dy = pad - top;
+      else if (bottom > vh - pad) dy = (vh - pad) - bottom;
+
+      if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
+        state.tx += dx;
+        state.ty += dy;
+        applyTransform(true);
+      }
+    }
+
+    function captureReturnFocus(explicitTarget) {
+      var el = explicitTarget || document.activeElement;
+      if (!el) return;
+      if (el.classList && el.classList.contains('node-card__trigger')) {
+        state.returnFocus = { kind: 'map-card', id: el.getAttribute('data-id') };
+      } else if (el.classList && el.classList.contains('m-card__trigger')) {
+        state.returnFocus = { kind: 'matrix-card', id: el.getAttribute('data-id') };
+      } else if (el.id === 'btn-wishlist') {
+        state.returnFocus = { kind: 'id', id: 'btn-wishlist' };
+      } else if (el.id && document.getElementById(el.id)) {
+        state.returnFocus = { kind: 'id', id: el.id };
+      } else {
+        state.returnFocus = { kind: 'el', el: el };
+      }
+    }
+
+    function restoreReturnFocus() {
+      var rf = state.returnFocus;
+      state.returnFocus = null;
+      if (!rf) return;
+      if (rf.kind === 'map-card') {
+        setRovingNode(rf.id, true);
+      } else if (rf.kind === 'matrix-card') {
+        var mBtn = document.querySelector('.m-card[data-id="' + rf.id + '"] .m-card__trigger');
+        if (mBtn) mBtn.focus();
+      } else if (rf.kind === 'id') {
+        var byId = document.getElementById(rf.id);
+        if (byId) byId.focus();
+      } else if (rf.kind === 'el' && rf.el && document.contains(rf.el)) {
+        rf.el.focus();
+      }
+    }
+
+    function handleMapCardKeydown(ev, id) {
+      var key = ev.key;
+      if (key !== 'ArrowRight' && key !== 'ArrowDown' && key !== 'ArrowLeft' && key !== 'ArrowUp' && key !== 'Home' && key !== 'End') {
+        return;
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      var ids = MODULES.map(function (m) { return m.id; });
+      if (ids.length === 0) return;
+      var idx = ids.indexOf(id);
+      if (idx === -1) idx = 0;
+      var nextIdx = idx;
+      if (key === 'ArrowRight' || key === 'ArrowDown') {
+        nextIdx = (idx + 1) % ids.length;
+      } else if (key === 'ArrowLeft' || key === 'ArrowUp') {
+        nextIdx = (idx - 1 + ids.length) % ids.length;
+      } else if (key === 'Home') {
+        nextIdx = 0;
+      } else if (key === 'End') {
+        nextIdx = ids.length - 1;
+      }
+      setRovingNode(ids[nextIdx], true);
+    }
+
     function renderCanvasNodes() {
       var layer = document.getElementById('nodes-layer');
       if (!layer) return;
 
+      if (!state.rovingId || !modMap[state.rovingId]) {
+        state.rovingId = MODULES.length > 0 ? MODULES[0].id : null;
+      }
+
       layer.innerHTML = MODULES.map(function (m) {
         var g = nodeGeom[m.id];
-        var wishBtn = '';
-        if (m.status === 'candidate') {
-          var added = isWishlisted(m.id);
-          wishBtn = '<button type="button" class="wish-star' + (added ? ' is-added' : '') + '" data-wish="' + m.id + '" title="' + escapeHtml(added ? t('insp.removeWish') : t('insp.addWish')) + '">' + (added ? '✓' : '+') + '</button>';
-        }
+        var isSel = state.selectedId === m.id;
+        var tabIdx = state.rovingId === m.id ? '0' : '-1';
+        var wishBtn = buildWishlistStarHtml(m, tabIdx);
+        var z = zoneMap[m.zone];
+        var ariaName = modTitle(m) + ' — ' + statusLabel(m.status, false) + ' (' + z.code + ')';
 
         return '<article class="node-card" id="node-' + m.id + '" data-id="' + m.id + '" data-status="' + m.status + '" style="left:' + g.x + 'px;top:' + g.y + 'px;width:' + g.w + 'px;height:' + g.h + 'px;">'
-          + '<div class="node-top">'
-          + '  <div class="node-badge-row">'
-          + '    <span class="st-chip" data-status="' + m.status + '">' + escapeHtml(statusLabel(m.status, true)) + '</span>'
-          + '    <span class="issue-tag">' + escapeHtml(m.id.indexOf('crate_') === 0 ? m.id.replace('crate_', '').replace(/_/g, '-') : m.shortTag.split('·')[0].trim()) + '</span>'
-          + '  </div>'
-          +    wishBtn
-          + '</div>'
-          + '<div class="node-title" title="' + escapeHtml(modTitle(m)) + '">' + escapeHtml(modTitle(m)) + '</div>'
-          + '<div class="node-sub" title="' + escapeHtml(m.shortTag) + '">' + escapeHtml(m.shortTag) + '</div>'
+          + '<button type="button" class="node-card__trigger" data-id="' + m.id + '" tabindex="' + tabIdx + '" aria-pressed="' + (isSel ? 'true' : 'false') + '"' + (isSel ? ' aria-current="true"' : '') + ' aria-label="' + escapeHtml(ariaName) + '">'
+          + '  <span class="node-top">'
+          + '    <span class="node-badge-row">'
+          + '      <span class="st-chip" data-status="' + m.status + '">' + escapeHtml(statusLabel(m.status, true)) + '</span>'
+          + '      <span class="issue-tag">' + escapeHtml(formatNodeTag(m)) + '</span>'
+          + '    </span>'
+          + '  </span>'
+          + '  <span class="node-title" title="' + escapeHtml(modTitle(m)) + '">' + escapeHtml(modTitle(m)) + '</span>'
+          + '  <span class="node-sub" title="' + escapeHtml(m.shortTag) + '">' + escapeHtml(m.shortTag) + '</span>'
+          + '</button>'
+          + wishBtn
           + '</article>';
       }).join('');
 
@@ -3362,15 +3660,40 @@
       for (var i = 0; i < cards.length; i++) {
         (function (card) {
           var id = card.getAttribute('data-id');
-          card.addEventListener('click', function (ev) {
-            var wishEl = ev.target.closest ? ev.target.closest('[data-wish]') : null;
-            if (wishEl) {
+          var trigger = card.querySelector('.node-card__trigger');
+          var wishEl = card.querySelector('.wish-star');
+
+          if (trigger) {
+            trigger.addEventListener('click', function (ev) {
+              ev.stopPropagation();
+              captureReturnFocus(trigger);
+              setRovingNode(id, false);
+              selectModule(id, true);
+            });
+            trigger.addEventListener('keydown', function (ev) {
+              handleMapCardKeydown(ev, id);
+            });
+          }
+
+          if (wishEl) {
+            wishEl.addEventListener('click', function (ev) {
               ev.stopPropagation();
               toggleWishlist(id);
-              return;
+            });
+          }
+
+          card.addEventListener('focusin', function () {
+            state.focusedId = id;
+            setRovingNode(id, false);
+            updateFocusHighlight();
+            ensureNodeInView(id);
+          });
+          card.addEventListener('focusout', function (ev) {
+            if (ev.relatedTarget && card.contains(ev.relatedTarget)) return;
+            if (state.focusedId === id) {
+              state.focusedId = null;
+              updateFocusHighlight();
             }
-            ev.stopPropagation();
-            selectModule(id, true);
           });
           card.addEventListener('mouseenter', function () {
             if (!state.selectedId) {
@@ -3408,7 +3731,7 @@
 
     function updateFocusHighlight() {
       var world = document.getElementById('world');
-      var activeId = state.selectedId || state.hoveredId;
+      var activeId = state.selectedId || state.focusedId || state.hoveredId;
       var filtering = hasActiveFilter();
 
       var matchedSet = {};
@@ -3436,6 +3759,13 @@
         el.classList.toggle('is-rel-down', !isSel && isDown);
         el.classList.toggle('is-search-hit', filtering && isMatch && state.query.length > 0);
 
+        var trigger = el.querySelector('.node-card__trigger');
+        if (trigger) {
+          trigger.setAttribute('aria-pressed', isSel ? 'true' : 'false');
+          if (isSel) trigger.setAttribute('aria-current', 'true');
+          else trigger.removeAttribute('aria-current');
+        }
+
         var shouldDim = false;
         if (activeId) {
           shouldDim = !(m.id === activeId || isUp || isDown);
@@ -3444,6 +3774,15 @@
         }
         el.classList.toggle('is-dimmed', shouldDim);
       });
+
+      var mTriggers = document.querySelectorAll('.m-card__trigger');
+      for (var j = 0; j < mTriggers.length; j++) {
+        var mid = mTriggers[j].getAttribute('data-id');
+        var mSel = state.selectedId === mid;
+        mTriggers[j].setAttribute('aria-pressed', mSel ? 'true' : 'false');
+        if (mSel) mTriggers[j].setAttribute('aria-current', 'true');
+        else mTriggers[j].removeAttribute('aria-current');
+      }
 
       EDGES.forEach(function (e) {
         var path = document.getElementById('edge-' + e.idx);
@@ -3489,24 +3828,24 @@
 
         zMods.forEach(function (m) {
           var badgeHtml = '<span class="st-chip" data-status="' + m.status + '">' + escapeHtml(statusLabel(m.status, false)) + '</span>';
-          var wishHtml = '';
-          if (m.status === 'candidate') {
-            var added = isWishlisted(m.id);
-            wishHtml = '<button type="button" class="wish-star' + (added ? ' is-added' : '') + '" data-wish="' + m.id + '">' + (added ? '✓' : '+') + '</button>';
-          }
+          var wishHtml = buildWishlistStarHtml(m);
+          var isSel = state.selectedId === m.id;
+          var ariaName = modTitle(m) + ' — ' + statusLabel(m.status, false) + ' (' + z.code + ')';
 
           html += '<article class="m-card" data-id="' + m.id + '" data-status="' + m.status + '">'
-            + '<div class="m-card__head">'
-            + '  <div class="node-badge-row">' + badgeHtml + '</div>'
-            +    wishHtml
-            + '</div>'
-            + '<h3 class="m-card__title">' + escapeHtml(modTitle(m)) + '</h3>'
-            + '<div class="m-card__en">' + escapeHtml(modAltTitle(m)) + '</div>'
-            + '<p class="m-card__desc">' + escapeHtml(state.lang === 'zh' ? m.whatZh : m.whatEn) + '</p>'
-            + '<div class="m-card__foot">'
-            + '  <span>' + escapeHtml(originLabel(m.origin)) + '</span>'
-            + '  <span>' + escapeHtml(m.shortTag.split('·')[0].trim()) + '</span>'
-            + '</div>'
+            + '<button type="button" class="m-card__trigger" data-id="' + m.id + '" aria-pressed="' + (isSel ? 'true' : 'false') + '"' + (isSel ? ' aria-current="true"' : '') + ' aria-label="' + escapeHtml(ariaName) + '">'
+            + '  <span class="m-card__head">'
+            + '    <span class="node-badge-row">' + badgeHtml + '</span>'
+            + '  </span>'
+            + '  <span class="m-card__title">' + escapeHtml(modTitle(m)) + '</span>'
+            + '  <span class="m-card__en">' + escapeHtml(modAltTitle(m)) + '</span>'
+            + '  <span class="m-card__desc">' + escapeHtml(state.lang === 'zh' ? m.whatZh : m.whatEn) + '</span>'
+            + '  <span class="m-card__foot">'
+            + '    <span>' + escapeHtml(originLabel(m.origin)) + '</span>'
+            + '    <span>' + escapeHtml(m.shortTag.split('·')[0].trim()) + '</span>'
+            + '  </span>'
+            + '</button>'
+            + wishHtml
             + '</article>';
         });
 
@@ -3529,15 +3868,20 @@
       for (var i = 0; i < mCards.length; i++) {
         (function (card) {
           var id = card.getAttribute('data-id');
-          card.addEventListener('click', function (ev) {
-            var wishEl = ev.target.closest ? ev.target.closest('[data-wish]') : null;
-            if (wishEl) {
+          var trigger = card.querySelector('.m-card__trigger');
+          var wishEl = card.querySelector('.wish-star');
+          if (trigger) {
+            trigger.addEventListener('click', function () {
+              captureReturnFocus(trigger);
+              selectModule(id, true);
+            });
+          }
+          if (wishEl) {
+            wishEl.addEventListener('click', function (ev) {
               ev.stopPropagation();
               toggleWishlist(id);
-              return;
-            }
-            selectModule(id, true);
-          });
+            });
+          }
         })(mCards[i]);
       }
     }
@@ -3708,11 +4052,36 @@
         if (e && e.pointerId !== undefined) {
           try { vp.releasePointerCapture(e.pointerId); } catch (err) {}
         }
-        if (!moved) closeDrawers();
+        if (!moved) closeDrawers(false);
       }
 
       vp.addEventListener('pointerup', endDrag);
       vp.addEventListener('pointercancel', endDrag);
+
+      vp.addEventListener('keydown', function (e) {
+        if (e.target !== vp) return;
+        var step = e.shiftKey ? 180 : 60;
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          state.ty += step;
+          applyTransform(false);
+        } else if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          state.ty -= step;
+          applyTransform(false);
+        } else if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          state.tx += step;
+          applyTransform(false);
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          state.tx -= step;
+          applyTransform(false);
+        } else if (e.key === 'Home') {
+          e.preventDefault();
+          fitToViewport(true);
+        }
+      });
 
       vp.addEventListener('wheel', function (e) {
         e.preventDefault();
@@ -3891,20 +4260,38 @@
 
       if (drawer) drawer.classList.add('is-open');
       if (backdrop) backdrop.classList.add('is-open');
+      var closeBtn = document.getElementById('insp-close');
+      if (closeBtn) closeBtn.focus({ preventScroll: true });
     }
 
-    function closeDrawers() {
+    function closeDrawers(shouldRestoreFocus) {
       var insp = document.getElementById('inspector-drawer');
       var wish = document.getElementById('wishlist-drawer');
       var bd = document.getElementById('drawer-backdrop');
+      var wasOpen = !!(insp && insp.classList.contains('is-open')) || !!(wish && wish.classList.contains('is-open'));
       if (insp) insp.classList.remove('is-open');
       if (wish) wish.classList.remove('is-open');
       if (bd) bd.classList.remove('is-open');
       state.selectedId = null;
       updateFocusHighlight();
+      if (wasOpen && shouldRestoreFocus !== false) {
+        restoreReturnFocus();
+      }
     }
 
     function toggleWishlist(id) {
+      var activeEl = document.activeElement;
+      var activeWishView = null;
+      if (activeEl && activeEl.getAttribute) {
+        if (activeEl.getAttribute('data-wish') === id) {
+          activeWishView = state.view;
+        } else if (activeEl.id === 'insp-wish-toggle') {
+          activeWishView = 'inspector';
+        } else if (activeEl.getAttribute('data-rm') === id) {
+          activeWishView = 'wishlist-drawer';
+        }
+      }
+
       var idx = state.wishlist.indexOf(id);
       if (idx === -1) {
         state.wishlist.push(id);
@@ -3923,6 +4310,20 @@
       }
       var wd = document.getElementById('wishlist-drawer');
       if (wd && wd.classList.contains('is-open')) renderWishlistDrawer();
+
+      if (activeWishView === 'map') {
+        var mapStar = document.querySelector('#node-' + id + ' .wish-star');
+        if (mapStar) mapStar.focus({ preventScroll: true });
+      } else if (activeWishView === 'matrix') {
+        var matStar = document.querySelector('.m-card[data-id="' + id + '"] .wish-star');
+        if (matStar) matStar.focus();
+      } else if (activeWishView === 'inspector') {
+        var wtBtn = document.getElementById('insp-wish-toggle');
+        if (wtBtn) wtBtn.focus();
+      } else if (activeWishView === 'wishlist-drawer') {
+        var nextRm = document.querySelector('#wish-body .wish-rm') || document.getElementById('wish-close');
+        if (nextRm) nextRm.focus();
+      }
     }
 
     function buildAiIssuePrompt() {
@@ -3973,12 +4374,14 @@
       var itemsHtml = state.wishlist.map(function (id) {
         var m = modMap[id];
         var z = zoneMap[m.zone];
+        var openAria = t('wish.openAria').replace('{title}', modTitle(m));
+        var rmAria = t('wish.rmAria').replace('{title}', modTitle(m));
         return '<div class="wish-item">'
-          + '<div class="wish-item__main" data-open="' + id + '">'
-          + '  <div class="wish-item__title">' + escapeHtml(modTitle(m)) + '</div>'
-          + '  <div class="wish-item__meta">' + z.code + ' · ' + escapeHtml(m.shortTag) + '</div>'
-          + '</div>'
-          + '<button type="button" class="wish-rm" data-rm="' + id + '">×</button>'
+          + '<button type="button" class="wish-item__main" data-open="' + id + '" aria-label="' + escapeHtml(openAria) + '">'
+          + '  <span class="wish-item__title">' + escapeHtml(modTitle(m)) + '</span>'
+          + '  <span class="wish-item__meta">' + z.code + ' · ' + escapeHtml(m.shortTag) + '</span>'
+          + '</button>'
+          + '<button type="button" class="wish-rm" data-rm="' + id + '" aria-label="' + escapeHtml(rmAria) + '">×</button>'
           + '</div>';
       }).join('');
 
@@ -4002,7 +4405,13 @@
       for (var j = 0; j < opens.length; j++) {
         opens[j].addEventListener('click', function () {
           var id = this.getAttribute('data-open');
-          if (state.view === 'map') focusNode(id);
+          if (state.view === 'map') {
+            setRovingNode(id, false);
+            focusNode(id);
+            state.returnFocus = { kind: 'map-card', id: id };
+          } else {
+            state.returnFocus = { kind: 'matrix-card', id: id };
+          }
           selectModule(id, true);
         });
       }
@@ -4026,18 +4435,29 @@
       var insp = document.getElementById('inspector-drawer');
       var wish = document.getElementById('wishlist-drawer');
       var bd = document.getElementById('drawer-backdrop');
+      captureReturnFocus(document.getElementById('btn-wishlist'));
       if (insp) insp.classList.remove('is-open');
       renderWishlistDrawer();
       if (wish) wish.classList.add('is-open');
       if (bd) bd.classList.add('is-open');
+      var closeBtn = document.getElementById('wish-close');
+      if (closeBtn) closeBtn.focus({ preventScroll: true });
     }
 
     function switchView(view) {
       state.view = view === 'matrix' ? 'matrix' : 'map';
       document.body.classList.toggle('mode-map', state.view === 'map');
       document.body.classList.toggle('mode-matrix', state.view === 'matrix');
-      document.getElementById('btn-view-map').classList.toggle('is-active', state.view === 'map');
-      document.getElementById('btn-view-matrix').classList.toggle('is-active', state.view === 'matrix');
+      var mapBtn = document.getElementById('btn-view-map');
+      var matBtn = document.getElementById('btn-view-matrix');
+      if (mapBtn) {
+        mapBtn.classList.toggle('is-active', state.view === 'map');
+        mapBtn.setAttribute('aria-selected', state.view === 'map' ? 'true' : 'false');
+      }
+      if (matBtn) {
+        matBtn.classList.toggle('is-active', state.view === 'matrix');
+        matBtn.setAttribute('aria-selected', state.view === 'matrix' ? 'true' : 'false');
+      }
       if (state.view === 'matrix') {
         renderMatrixView();
       } else {
@@ -4068,6 +4488,14 @@
       var searchInp = document.getElementById('search-input');
       if (searchInp) searchInp.placeholder = t('search.placeholder');
 
+      var brandReset = document.getElementById('brand-reset');
+      if (brandReset) brandReset.setAttribute('aria-label', t('brand.resetAria'));
+
+      var vp = document.getElementById('viewport');
+      if (vp) vp.setAttribute('aria-label', t('viewport.aria'));
+
+      applyShortcutsState(state.shortcutsEnabled);
+
       document.getElementById('lang-zh').classList.toggle('is-active', state.lang === 'zh');
       document.getElementById('lang-en').classList.toggle('is-active', state.lang === 'en');
 
@@ -4094,21 +4522,24 @@
       document.getElementById('btn-view-matrix').addEventListener('click', function () { switchView('matrix'); });
       document.getElementById('brand-reset').addEventListener('click', function () {
         resetFilters();
-        closeDrawers();
+        closeDrawers(false);
         switchView('map');
         fitToViewport(true);
       });
 
       document.getElementById('lang-zh').addEventListener('click', function () { applyLanguage('zh'); });
       document.getElementById('lang-en').addEventListener('click', function () { applyLanguage('en'); });
+      document.getElementById('shortcuts-toggle').addEventListener('click', function () {
+        applyShortcutsState(!state.shortcutsEnabled);
+      });
       document.getElementById('theme-toggle').addEventListener('click', function () {
         applyTheme(state.theme === 'dark' ? 'light' : 'dark');
       });
 
       document.getElementById('btn-wishlist').addEventListener('click', openWishlistDrawer);
-      document.getElementById('insp-close').addEventListener('click', closeDrawers);
-      document.getElementById('wish-close').addEventListener('click', closeDrawers);
-      document.getElementById('drawer-backdrop').addEventListener('click', closeDrawers);
+      document.getElementById('insp-close').addEventListener('click', function () { closeDrawers(true); });
+      document.getElementById('wish-close').addEventListener('click', function () { closeDrawers(true); });
+      document.getElementById('drawer-backdrop').addEventListener('click', function () { closeDrawers(true); });
 
       document.getElementById('zoom-in').addEventListener('click', function () { zoomAt(1.22, undefined, undefined, true); });
       document.getElementById('zoom-out').addEventListener('click', function () { zoomAt(1 / 1.22, undefined, undefined, true); });
@@ -4156,21 +4587,33 @@
 
       window.addEventListener('keydown', function (e) {
         if (e.key === 'Escape') {
-          closeDrawers();
+          closeDrawers(true);
           return;
         }
-        if (document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'SELECT')) {
-          return;
-        }
-        if (e.key === '/' || (e.key === 'k' && (e.metaKey || e.ctrlKey))) {
+        if ((e.key === 'k' || e.key === 'K') && (e.metaKey || e.ctrlKey) && !e.altKey) {
           e.preventDefault();
           searchInp.focus();
           searchInp.select();
-        } else if (state.view === 'map' && (e.key === '+' || e.key === '=')) {
+          return;
+        }
+        if (isEditableTarget(document.activeElement)) {
+          return;
+        }
+        if (!state.shortcutsEnabled || e.ctrlKey || e.metaKey || e.altKey) {
+          return;
+        }
+        if (e.key === '/') {
+          e.preventDefault();
+          searchInp.focus();
+          searchInp.select();
+        } else if (state.view === 'map' && isViewportFocused() && (e.key === '+' || e.key === '=')) {
+          e.preventDefault();
           zoomAt(1.2, undefined, undefined, true);
-        } else if (state.view === 'map' && e.key === '-') {
+        } else if (state.view === 'map' && isViewportFocused() && e.key === '-') {
+          e.preventDefault();
           zoomAt(1 / 1.2, undefined, undefined, true);
-        } else if (state.view === 'map' && e.key === '0') {
+        } else if (state.view === 'map' && isViewportFocused() && e.key === '0') {
+          e.preventDefault();
           fitToViewport(true);
         }
       });
