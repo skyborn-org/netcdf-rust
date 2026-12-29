@@ -16,6 +16,11 @@
         var saved = localStorage.getItem('netcdf-rust-atlas-theme') || localStorage.getItem('netcdf-rust-theme');
         var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
         document.documentElement.setAttribute('data-theme', saved || (prefersDark ? 'dark' : 'light'));
+        var savedMotion = localStorage.getItem('netcdf-rust-atlas-motion');
+        var prefersReduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        if (savedMotion === 'paused' || prefersReduced) {
+          document.documentElement.classList.add('motion-paused');
+        }
       } catch (e) {}
     })();
   </script>
@@ -210,6 +215,7 @@
     }
 
     .brand-title {
+      margin: 0;
       font-family: var(--font-display);
       font-weight: 700;
       font-size: 15px;
@@ -370,6 +376,20 @@
     }
 
     .tool-btn:hover { background: var(--bg-raised); }
+
+    .tool-btn.motion-btn {
+      width: auto;
+      padding: 0 10px;
+      gap: 5px;
+      font-size: 11px;
+      white-space: nowrap;
+    }
+
+    .tool-btn.motion-btn[aria-pressed="true"] {
+      background: var(--bg-sunken);
+      color: var(--ink-strong);
+      font-weight: 700;
+    }
 
     .github-cta {
       display: inline-flex;
@@ -533,6 +553,13 @@
     /* ==========================================================================
        MAP VIEW: Interactive Zoomable/Pannable Blueprint Maze Stage
        ========================================================================== */
+    .atlas-main {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+    }
+
     .map-shell {
       position: relative;
       flex: 1 1 auto;
@@ -719,6 +746,36 @@
     @keyframes flowForward {
       from { stroke-dashoffset: 26; }
       to { stroke-dashoffset: 0; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *,
+      *::before,
+      *::after {
+        animation-duration: 0.001ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.001ms !important;
+      }
+
+      .edge-path.is-upstream,
+      .edge-path.is-downstream,
+      .stat-dot--pulse {
+        animation: none !important;
+      }
+    }
+
+    :root.motion-paused *,
+    :root.motion-paused *::before,
+    :root.motion-paused *::after {
+      animation-duration: 0.001ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.001ms !important;
+    }
+
+    :root.motion-paused .edge-path.is-upstream,
+    :root.motion-paused .edge-path.is-downstream,
+    :root.motion-paused .stat-dot--pulse {
+      animation: none !important;
     }
 
     .wing-box {
@@ -1680,10 +1737,10 @@
     <div class="topbar-left">
       <div class="brand-cell" id="brand-reset" title="Reset View">
         <img class="brand-logo" src="assets/netcdf-rust-logo.svg?v=0.3.2" alt="netcdf-rust logo" width="26" height="26" />
-        <div class="brand-title">
+        <h1 class="brand-title">
           <span>netcdf-<span class="accent">rust</span></span>
           <span class="brand-tag" data-i18n="brand.tag">ATLAS</span>
-        </div>
+        </h1>
       </div>
 
       <div class="view-switch" role="tablist" aria-label="View Switcher">
@@ -1704,6 +1761,11 @@
         <button type="button" id="lang-en" class="seg-btn hud-label is-active" data-lang="en">EN</button>
         <button type="button" id="lang-zh" class="seg-btn hud-label" data-lang="zh">中文</button>
       </div>
+
+      <button type="button" id="motion-toggle" class="tool-btn motion-btn hud-label" aria-pressed="false" title="Pause motion">
+        <span id="motion-icon" aria-hidden="true">⏸</span>
+        <span id="motion-label" data-i18n="btn.pauseMotion">Pause motion</span>
+      </button>
 
       <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" title="Toggle Theme">
         <span id="theme-icon" aria-hidden="true">◐</span>
@@ -1733,56 +1795,58 @@
     </div>
   </section>
 
-  <!-- VIEW 1: Interactive God's-Eye Architectural Maze Map -->
-  <main class="map-shell" id="map-shell">
-    <div class="wing-ribbon">
-      <div class="wing-tabs" id="wing-tabs"></div>
-      <div class="canvas-controls">
-        <button type="button" id="zoom-out" class="zoom-btn" title="Zoom out (-)">−</button>
-        <span id="zoom-readout" class="zoom-readout">60%</span>
-        <button type="button" id="zoom-in" class="zoom-btn" title="Zoom in (+)">+</button>
-        <button type="button" id="zoom-100" class="zoom-btn" title="100% scale">1:1</button>
-        <button type="button" id="zoom-fit" class="zoom-btn" data-i18n="btn.fit">Fit All</button>
-      </div>
-    </div>
-
-    <div class="viewport" id="viewport">
-      <div class="world" id="world">
-        <svg class="conduit-svg" id="conduit-svg" viewBox="0 0 2212 1136"></svg>
-        <div id="wings-layer"></div>
-        <div id="nodes-layer"></div>
-        <div id="plates-layer"></div>
-      </div>
-
-      <div class="map-hint" id="map-hint" data-i18n="map.hint">
-        Wheel to zoom · Drag to pan · Click any chamber to trace conduits &amp; inspect · Double-click to fit
-      </div>
-
-      <div class="minimap" id="minimap" aria-label="Architecture minimap">
-        <div class="minimap-head">
-          <span data-i18n="minimap.title">OVERVIEW MAP</span>
-          <span id="minimap-coords">2212×1136</span>
-        </div>
-        <div class="minimap-body" id="minimap-body">
-          <svg class="minimap-svg" id="minimap-svg" viewBox="0 0 2212 1136"></svg>
-          <div class="minimap-vp" id="minimap-vp"></div>
+  <main class="atlas-main" id="atlas-main">
+    <!-- VIEW 1: Interactive God's-Eye Architectural Maze Map -->
+    <section class="map-shell" id="map-shell" aria-label="Architecture maze map view">
+      <div class="wing-ribbon">
+        <div class="wing-tabs" id="wing-tabs"></div>
+        <div class="canvas-controls">
+          <button type="button" id="zoom-out" class="zoom-btn" title="Zoom out (-)">−</button>
+          <span id="zoom-readout" class="zoom-readout">60%</span>
+          <button type="button" id="zoom-in" class="zoom-btn" title="Zoom in (+)">+</button>
+          <button type="button" id="zoom-100" class="zoom-btn" title="100% scale">1:1</button>
+          <button type="button" id="zoom-fit" class="zoom-btn" data-i18n="btn.fit">Fit All</button>
         </div>
       </div>
-    </div>
+
+      <div class="viewport" id="viewport">
+        <div class="world" id="world">
+          <svg class="conduit-svg" id="conduit-svg" viewBox="0 0 2212 1136" aria-hidden="true" focusable="false"></svg>
+          <div id="wings-layer"></div>
+          <div id="nodes-layer"></div>
+          <div id="plates-layer"></div>
+        </div>
+
+        <div class="map-hint" id="map-hint" data-i18n="map.hint">
+          Wheel to zoom · Drag to pan · Click any chamber to trace conduits &amp; inspect · Double-click to fit
+        </div>
+
+        <div class="minimap" id="minimap" aria-label="Architecture minimap">
+          <div class="minimap-head">
+            <span data-i18n="minimap.title">OVERVIEW MAP</span>
+            <span id="minimap-coords">2212×1136</span>
+          </div>
+          <div class="minimap-body" id="minimap-body">
+            <svg class="minimap-svg" id="minimap-svg" viewBox="0 0 2212 1136" aria-hidden="true" focusable="false"></svg>
+            <div class="minimap-vp" id="minimap-vp"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 2: Architectural Matrix Directory -->
+    <section class="matrix-shell" id="matrix-shell" aria-label="Architecture matrix view"></section>
   </main>
-
-  <!-- VIEW 2: Architectural Matrix Directory -->
-  <main class="matrix-shell" id="matrix-shell" aria-label="Architecture matrix view"></main>
 
   <!-- Backdrop -->
   <div class="drawer-backdrop" id="drawer-backdrop"></div>
 
   <!-- Slide-Over Module Inspector Drawer -->
-  <aside class="drawer" id="inspector-drawer" aria-label="Module detail inspector">
+  <aside class="drawer" id="inspector-drawer" aria-label="Module detail inspector" aria-hidden="true" inert>
     <div class="drawer-head">
       <div style="min-width:0;">
         <div class="drawer-eyebrow" id="insp-eyebrow"></div>
-        <h2 class="drawer-title" id="insp-title"></h2>
+        <h2 class="drawer-title" id="insp-title" data-i18n="insp.defaultTitle">Module inspector</h2>
         <div class="drawer-subtitle" id="insp-subtitle"></div>
       </div>
       <button type="button" class="drawer-close" id="insp-close" aria-label="Close inspector">×</button>
@@ -1792,7 +1856,7 @@
   </aside>
 
   <!-- Slide-Over Wishlist Tray -->
-  <aside class="drawer" id="wishlist-drawer" aria-label="Issue wishlist tray">
+  <aside class="drawer" id="wishlist-drawer" aria-label="Issue wishlist tray" aria-hidden="true" inert>
     <div class="drawer-head">
       <div>
         <div class="drawer-eyebrow" data-i18n="wish.eyebrow">SKYBORN-ORG/NETCDF-RUST · ISSUE BUILDER</div>
@@ -1820,8 +1884,11 @@
         'view.map': '迷宫地图 Map',
         'view.matrix': '架构矩阵 Matrix',
         'btn.wishlist': '待建 Issue 清单',
+        'btn.pauseMotion': '暂停动画',
+        'btn.resumeMotion': '恢复动画',
         'btn.fit': '全局 Fit',
         'nav.home': '← 返回主页',
+        'insp.defaultTitle': '模块详情检查器',
         'map.hint': '滚轮缩放 · 拖拽平移 · 点击模块查看原理与上下游通路 · 双击画布自适应全局',
         'minimap.title': '全局缩略图',
         'wish.eyebrow': 'SKYBORN-ORG/NETCDF-RUST · ISSUE 清单生成器',
@@ -1878,8 +1945,11 @@
         'view.map': 'Maze Map',
         'view.matrix': 'Matrix View',
         'btn.wishlist': 'Issue Wishlist',
+        'btn.pauseMotion': 'Pause motion',
+        'btn.resumeMotion': 'Resume motion',
         'btn.fit': 'Fit All',
         'nav.home': '← DOCS',
+        'insp.defaultTitle': 'Module inspector',
         'map.hint': 'Wheel to zoom · Drag to pan · Click any chamber to trace conduits & inspect · Double-click to fit',
         'minimap.title': 'OVERVIEW MAP',
         'wish.eyebrow': 'SKYBORN-ORG/NETCDF-RUST · ISSUE BUILDER',
@@ -2953,9 +3023,20 @@
       }
     }
 
+    function getInitialMotionPaused() {
+      var prefersReduced = Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+      try {
+        var saved = localStorage.getItem('netcdf-rust-atlas-motion');
+        if (saved === 'paused') return true;
+        if (saved === 'running') return prefersReduced;
+      } catch (e) {}
+      return prefersReduced;
+    }
+
     var state = {
       lang: getSavedLang(),
       theme: document.documentElement.getAttribute('data-theme') || 'light',
+      motionPaused: getInitialMotionPaused(),
       view: 'map',
       statusFilter: 'all',
       originFilter: 'all',
@@ -3778,7 +3859,11 @@
       var drawer = document.getElementById('inspector-drawer');
       var wishDrawer = document.getElementById('wishlist-drawer');
       var backdrop = document.getElementById('drawer-backdrop');
-      if (wishDrawer) wishDrawer.classList.remove('is-open');
+      if (wishDrawer) {
+        wishDrawer.classList.remove('is-open');
+        wishDrawer.setAttribute('aria-hidden', 'true');
+        wishDrawer.inert = true;
+      }
 
       var z = zoneMap[m.zone];
       document.getElementById('insp-eyebrow').textContent = z.code + ' / ' + zoneTitle(z);
@@ -3889,7 +3974,11 @@
         });
       }
 
-      if (drawer) drawer.classList.add('is-open');
+      if (drawer) {
+        drawer.classList.add('is-open');
+        drawer.setAttribute('aria-hidden', 'false');
+        drawer.inert = false;
+      }
       if (backdrop) backdrop.classList.add('is-open');
     }
 
@@ -3897,9 +3986,19 @@
       var insp = document.getElementById('inspector-drawer');
       var wish = document.getElementById('wishlist-drawer');
       var bd = document.getElementById('drawer-backdrop');
-      if (insp) insp.classList.remove('is-open');
-      if (wish) wish.classList.remove('is-open');
+      if (insp) {
+        insp.classList.remove('is-open');
+        insp.setAttribute('aria-hidden', 'true');
+        insp.inert = true;
+      }
+      if (wish) {
+        wish.classList.remove('is-open');
+        wish.setAttribute('aria-hidden', 'true');
+        wish.inert = true;
+      }
       if (bd) bd.classList.remove('is-open');
+      var inspTitle = document.getElementById('insp-title');
+      if (inspTitle) inspTitle.textContent = t('insp.defaultTitle');
       state.selectedId = null;
       updateFocusHighlight();
     }
@@ -4026,9 +4125,17 @@
       var insp = document.getElementById('inspector-drawer');
       var wish = document.getElementById('wishlist-drawer');
       var bd = document.getElementById('drawer-backdrop');
-      if (insp) insp.classList.remove('is-open');
+      if (insp) {
+        insp.classList.remove('is-open');
+        insp.setAttribute('aria-hidden', 'true');
+        insp.inert = true;
+      }
       renderWishlistDrawer();
-      if (wish) wish.classList.add('is-open');
+      if (wish) {
+        wish.classList.add('is-open');
+        wish.setAttribute('aria-hidden', 'false');
+        wish.inert = false;
+      }
       if (bd) bd.classList.add('is-open');
     }
 
@@ -4042,6 +4149,28 @@
         renderMatrixView();
       } else {
         window.requestAnimationFrame(function () { updateMinimapViewport(); });
+      }
+    }
+
+    function applyMotionPaused(paused, persist) {
+      state.motionPaused = Boolean(paused);
+      document.documentElement.classList.toggle('motion-paused', state.motionPaused);
+      if (persist) {
+        try { localStorage.setItem('netcdf-rust-atlas-motion', state.motionPaused ? 'paused' : 'running'); } catch (e) {}
+      }
+      var btn = document.getElementById('motion-toggle');
+      var icon = document.getElementById('motion-icon');
+      var label = document.getElementById('motion-label');
+      var key = state.motionPaused ? 'btn.resumeMotion' : 'btn.pauseMotion';
+      var text = t(key);
+      if (btn) {
+        btn.setAttribute('aria-pressed', state.motionPaused ? 'true' : 'false');
+        btn.setAttribute('title', text);
+      }
+      if (icon) icon.textContent = state.motionPaused ? '▶' : '⏸';
+      if (label) {
+        label.setAttribute('data-i18n', key);
+        label.textContent = text;
       }
     }
 
@@ -4081,12 +4210,14 @@
       }
       var wd = document.getElementById('wishlist-drawer');
       if (wd && wd.classList.contains('is-open')) renderWishlistDrawer();
+      applyMotionPaused(state.motionPaused, false);
     }
 
     function init() {
       applyTheme(state.theme);
       renderConduits();
       applyLanguage(state.lang);
+      applyMotionPaused(state.motionPaused, false);
       bindCanvasEvents();
       fitToViewport(false);
 
@@ -4101,6 +4232,9 @@
 
       document.getElementById('lang-zh').addEventListener('click', function () { applyLanguage('zh'); });
       document.getElementById('lang-en').addEventListener('click', function () { applyLanguage('en'); });
+      document.getElementById('motion-toggle').addEventListener('click', function () {
+        applyMotionPaused(!state.motionPaused, true);
+      });
       document.getElementById('theme-toggle').addEventListener('click', function () {
         applyTheme(state.theme === 'dark' ? 'light' : 'dark');
       });

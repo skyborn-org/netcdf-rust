@@ -250,6 +250,7 @@
       'bexp.title': 'INTERACTIVE BENCHMARK EXPLORER',
       'bexp.mf4d': '4D MULTI-FILE (11.7×–21.8×)',
       'bexp.micro': 'MICROBENCHMARKS (2.8×–99×)',
+      'btab.caption': 'netcdf-rust vs netCDF4 multi-file 4D compressed NetCDF-4 benchmark timing, peak RSS, speedup, and parity',
       'btab.workload': 'Files &amp; Logical Shape',
       'btab.payload': 'Payload',
       'btab.nr': 'netcdf-rust',
@@ -351,6 +352,7 @@
       'bexp.title': '交互式性能对比浏览器',
       'bexp.mf4d': '4D 多文件加速 (11.7×–21.8×)',
       'bexp.micro': '合成微基准 (2.8×–99×)',
+      'btab.caption': 'netcdf-rust 与 netCDF4 多文件四维压缩 NetCDF-4 基准耗时、峰值内存、加速比与一致性对比',
       'btab.workload': '文件数与逻辑维度',
       'btab.payload': '数据载荷',
       'btab.nr': 'netcdf-rust',
@@ -704,7 +706,8 @@
           }
           var target = document.getElementById(sec.id);
           if (target) {
-            target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            var scrollBehavior = (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) ? 'auto' : 'smooth';
+            target.scrollIntoView({ behavior: scrollBehavior, block: 'start' });
           }
         });
 
@@ -1064,17 +1067,20 @@
       } else if (e.key === 'PageUp') {
         step = -window.innerHeight * 0.85;
       } else if (e.key === 'Home') {
-        window.scrollTo({ top: 0, behavior: 'smooth' });
+        var homeBehavior = (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) ? 'auto' : 'smooth';
+        window.scrollTo({ top: 0, behavior: homeBehavior });
         e.preventDefault();
         return;
       } else if (e.key === 'End') {
-        window.scrollTo({ top: getMaxScroll(), behavior: 'smooth' });
+        var endBehavior = (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) ? 'auto' : 'smooth';
+        window.scrollTo({ top: getMaxScroll(), behavior: endBehavior });
         e.preventDefault();
         return;
       }
       if (step !== 0) {
+        var stepBehavior = (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) ? 'auto' : 'smooth';
         e.preventDefault();
-        window.scrollBy({ top: step, behavior: 'smooth' });
+        window.scrollBy({ top: step, behavior: stepBehavior });
       }
     });
   }
