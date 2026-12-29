@@ -194,12 +194,14 @@
       'nav.benchmarks': 'BENCHMARKS',
       'nav.code': 'CODE',
       'nav.ref': 'API & INSTALL',
+      'nav.docs': 'DOCS',
       'nav.atlas': 'ATLAS',
       'eye.hero': '01 / NETCDF-RUST',
       'eye.heroMeta': 'PURE RUST · ZERO LIBNETCDF / LIBHDF5 · V0.3.2',
       'hero.title': 'NetCDF-3/4, <span class="accent">decoded &amp; streamed</span> in pure Rust.',
       'hero.sub': 'Zero-C-dependency NetCDF-3 (CDF-1/2/5) and NetCDF-4 (HDF5) reader, writer, CLI, and xarray backend for Python—delivering lock-free Rayon chunk decoding, 16 built-in codecs, dynamic StorageMedium probing, and 175/175 bit-exact C-oracle parity.',
       'hero.ctaInstall': 'PIP INSTALL NETCDF-RUST',
+      'hero.ctaDocs': 'DOCUMENTATION →',
       'hero.ctaAtlas': 'ARCHITECTURE ATLAS ↗',
       'hero.ctaGithub': 'VIEW ON GITHUB ↗',
       'pill.license': 'Apache-2.0',
@@ -277,7 +279,7 @@
       'get.resHead': 'RESOURCES &amp; LINKS',
       'get.resDesc': 'Explore the interactive Architecture Atlas, deep-dive guides, release wheels, security policy, and source crates across GitHub and Read the Docs.',
       'get.atlasBtn': 'ARCHITECTURE ATLAS ↗',
-      'get.docsBtn': 'READ THE DOCS ↗',
+      'get.docsBtn': 'DOCUMENTATION →',
       'get.repoBtn': 'GITHUB REPO ↗',
       'foot.copy': 'NETCDF-RUST · APACHE-2.0 · SKYBORN-ORG',
       'foot.atlas': 'ATLAS',
@@ -293,12 +295,14 @@
       'nav.benchmarks': '性能基准',
       'nav.code': '代码示例',
       'nav.ref': 'API 与安装',
+      'nav.docs': '文档',
       'nav.atlas': '架构图谱',
       'eye.hero': '01 / NETCDF-RUST',
       'eye.heroMeta': '纯 RUST · 零 LIBNETCDF / LIBHDF5 · V0.3.2',
       'hero.title': 'NetCDF-3/4，<span class="accent">纯 Rust 无锁解码与流式写入</span>。',
       'hero.sub': '零 C 依赖的 NetCDF-3（CDF-1/2/5）与 NetCDF-4（HDF5）读写引擎、CLI 及 xarray 后端：支持 Rayon 无锁并行块解码、16 种内置纯 Rust 编解码器、跨平台 StorageMedium 介质自适应防护与 175/175 比特级对拍校验。',
       'hero.ctaInstall': 'PIP INSTALL NETCDF-RUST',
+      'hero.ctaDocs': '在线文档 →',
       'hero.ctaAtlas': '交互架构图谱 ↗',
       'hero.ctaGithub': 'GITHUB 仓库 ↗',
       'pill.license': 'Apache-2.0',
@@ -376,7 +380,7 @@
       'get.resHead': '文档与源码资源',
       'get.resDesc': '前往交互架构图谱、Read the Docs 与 GitHub 浏览完整指南、预编译 Wheel、安全策略与 Rust 源码。',
       'get.atlasBtn': '交互架构图谱 ↗',
-      'get.docsBtn': 'READ THE DOCS ↗',
+      'get.docsBtn': '在线文档 →',
       'get.repoBtn': 'GITHUB 仓库 ↗',
       'foot.copy': 'NETCDF-RUST · APACHE-2.0 · SKYBORN-ORG',
       'foot.atlas': '架构图谱',
@@ -1139,6 +1143,35 @@
     if (themeBtn) {
       themeBtn.addEventListener('click', function () {
         applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+      });
+    }
+
+    var mobileNavBtn = document.getElementById('mobile-nav-toggle');
+    var primaryNav = document.getElementById('primary-nav');
+    if (mobileNavBtn && primaryNav) {
+      var setMobileNav = function (open) {
+        primaryNav.classList.toggle('is-open', open);
+        mobileNavBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      };
+      mobileNavBtn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        setMobileNav(!primaryNav.classList.contains('is-open'));
+      });
+      primaryNav.addEventListener('click', function (e) {
+        if (e.target && e.target.closest && e.target.closest('a')) {
+          setMobileNav(false);
+        }
+      });
+      document.addEventListener('click', function (e) {
+        if (primaryNav.classList.contains('is-open') && !primaryNav.contains(e.target) && e.target !== mobileNavBtn) {
+          setMobileNav(false);
+        }
+      });
+      document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape' && primaryNav.classList.contains('is-open')) {
+          setMobileNav(false);
+          mobileNavBtn.focus();
+        }
       });
     }
 
