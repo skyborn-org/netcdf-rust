@@ -817,7 +817,7 @@ impl Group {
             self.length_size(),
         )?;
 
-        let leaves = btree_v1::collect_btree_v1_leaves_storage(
+        let leaves = btree_v1::collect_btree_v1_leaves_storage_with_k(
             self.context.storage.as_ref(),
             st.btree_address,
             self.offset_size(),
@@ -825,6 +825,7 @@ impl Group {
             None,
             &[],
             None,
+            Some(self.context.superblock.group_internal_node_k),
         )?;
 
         let mut heap_bytes = None;

@@ -40,11 +40,11 @@ use netcdf_writer::{NcWriteOptions, StreamingNcSchema, StreamingNetcdfWriter};
 
 use crate::common::{
     apply_classic_fill_attr, atomic_write_file, check_chunk_nonzero, checked_bytes_usize,
-    checked_product_u64, classic_write_slab_bytes, collect_groups, format_label, is_classic_format,
-    is_hidden_dim_scale_attr, is_little_endian_datatype, join_path, make_filled_buffer,
-    nc_format_to_write, nc_type_to_h5, normalize_rel_path, read_var_slab_bytes_le,
-    recovery_fill_bytes_le, resolve_dim_path_in_ancestors, resolve_h5_dataset, schema_add_variable,
-    slice_for_box,
+    checked_product_u64, classic_write_slab_bytes, collect_groups, for_each_manifest_chunk_batch,
+    format_label, is_classic_format, is_hidden_dim_scale_attr, is_little_endian_datatype,
+    join_path, make_filled_buffer, nc_format_to_write, nc_type_to_h5, normalize_rel_path,
+    read_var_slab_bytes_le, recovery_fill_bytes_le, resolve_dim_path_in_ancestors,
+    resolve_h5_dataset, schema_add_variable, slice_for_box,
 };
 use crate::nc4_sink::{Nc4SinkBuilder, SinkVar};
 use crate::{OpsError, Result};
@@ -2627,39 +2627,106 @@ fn recover_hdf5(
                     let chunk_bytes = checked_bytes_usize(cs, *elem_sz)?;
                     let fill_buf = make_filled_buffer(chunk_bytes, fill_pat);
                     let bad_set = damaged_by_var.get(rel_path);
-                    for entry in &manifest.chunks {
-                        let flagged_bad = bad_set.is_some_and(|s| s.contains(&entry.chunk_coords));
-                        if !flagged_bad {
-                            if *le_ok {
-                                match ds.read_raw_chunk(&entry.chunk_coords) {
-                                    Ok(Some(rc)) => {
-                                        let ok = verify_chunk_integrity(
-                                            &rc.data,
-                                            filters,
-                                            rc.filter_mask,
-                                            *elem_sz,
-                                            rel_path,
-                                            &entry.chunk_coords,
-                                            entry.offset,
-                                            &opts.scan,
-                                            &registry,
-                                        )
-                                        .is_ok();
-                                        if ok {
-                                            sink.write_raw_chunk(
-                                                vidx,
-                                                &entry.chunk_coords,
-                                                rc.filter_mask,
-                                                &rc.data,
-                                            )?;
-                                            raw_copied = raw_copied.saturating_add(1);
-                                            continue;
+                    if *le_ok {
+                        let mut idx = 0usize;
+                        while idx < manifest.chunks.len() {
+                            let entry = &manifest.chunks[idx];
+                            if bad_set.is_some_and(|s| s.contains(&entry.chunk_coords)) {
+                                sink.write_chunk(vidx, &entry.chunk_coords, &fill_buf)?;
+                                filled_slices.push(FilledSlice {
+                                    variable: rel_path.clone(),
+                                    chunk_coords: Some(entry.chunk_coords.clone()),
+                                    record_index: None,
+                                    reason: "damaged or corrupt chunk replaced with _FillValue"
+                                        .into(),
+                                });
+                                idx += 1;
+                                continue;
+                            }
+                            let mut run_end = idx + 1;
+                            while run_end < manifest.chunks.len()
+                                && !bad_set.is_some_and(|s| {
+                                    s.contains(&manifest.chunks[run_end].chunk_coords)
+                                })
+                            {
+                                run_end += 1;
+                            }
+                            for_each_manifest_chunk_batch(
+                                &manifest.chunks[idx..run_end],
+                                None,
+                                h5.max_read_bytes(),
+                                |batch| {
+                                    let mut handle_raw =
+                                        |entry: &hdf5_reader::ManifestChunk,
+                                         rc: Option<hdf5_reader::RawChunk>|
+                                         -> Result<()> {
+                                            if let Some(rc) = rc {
+                                                let ok = verify_chunk_integrity(
+                                                    &rc.data,
+                                                    filters,
+                                                    rc.filter_mask,
+                                                    *elem_sz,
+                                                    rel_path,
+                                                    &entry.chunk_coords,
+                                                    entry.offset,
+                                                    &opts.scan,
+                                                    &registry,
+                                                )
+                                                .is_ok();
+                                                if ok {
+                                                    sink.write_raw_chunk(
+                                                        vidx,
+                                                        &entry.chunk_coords,
+                                                        rc.filter_mask,
+                                                        &rc.data,
+                                                    )?;
+                                                    raw_copied = raw_copied.saturating_add(1);
+                                                    return Ok(());
+                                                }
+                                            }
+                                            sink.write_chunk(vidx, &entry.chunk_coords, &fill_buf)?;
+                                            filled_slices.push(FilledSlice {
+                                                variable: rel_path.clone(),
+                                                chunk_coords: Some(entry.chunk_coords.clone()),
+                                                record_index: None,
+                                                reason: "damaged or corrupt chunk replaced with _FillValue".into(),
+                                            });
+                                            Ok(())
+                                        };
+                                    match ds.read_raw_chunks_from_manifest(batch) {
+                                        Ok(raw_chunks) => {
+                                            for (entry, rc) in batch.iter().zip(raw_chunks) {
+                                                handle_raw(entry, Some(rc))?;
+                                            }
+                                        }
+                                        Err(e) if e.is_resource_limit() => return Err(e.into()),
+                                        Err(_) => {
+                                            // Isolate the failing chunk(s) so healthy siblings in
+                                            // the same batch are still copied raw.
+                                            for entry in batch {
+                                                let single = match ds.read_raw_chunks_from_manifest(
+                                                    std::slice::from_ref(entry),
+                                                ) {
+                                                    Ok(mut v) => v.pop(),
+                                                    Err(e) if e.is_resource_limit() => {
+                                                        return Err(e.into());
+                                                    }
+                                                    Err(_) => None,
+                                                };
+                                                handle_raw(entry, single)?;
+                                            }
                                         }
                                     }
-                                    Err(e) if e.is_resource_limit() => return Err(e.into()),
-                                    Ok(None) | Err(_) => {}
-                                }
-                            } else {
+                                    Ok(())
+                                },
+                            )?;
+                            idx = run_end;
+                        }
+                    } else {
+                        for entry in &manifest.chunks {
+                            let flagged_bad =
+                                bad_set.is_some_and(|s| s.contains(&entry.chunk_coords));
+                            if !flagged_bad {
                                 // Big-endian source: decode to native LE before writing into LE sink.
                                 let origin: Vec<u64> = entry
                                     .chunk_coords
@@ -2685,14 +2752,14 @@ fn recover_hdf5(
                                     }
                                 }
                             }
+                            sink.write_chunk(vidx, &entry.chunk_coords, &fill_buf)?;
+                            filled_slices.push(FilledSlice {
+                                variable: rel_path.clone(),
+                                chunk_coords: Some(entry.chunk_coords.clone()),
+                                record_index: None,
+                                reason: "damaged or corrupt chunk replaced with _FillValue".into(),
+                            });
                         }
-                        sink.write_chunk(vidx, &entry.chunk_coords, &fill_buf)?;
-                        filled_slices.push(FilledSlice {
-                            variable: rel_path.clone(),
-                            chunk_coords: Some(entry.chunk_coords.clone()),
-                            record_index: None,
-                            reason: "damaged or corrupt chunk replaced with _FillValue".into(),
-                        });
                     }
                 } else {
                     let bytes = match ds.read_native_bytes() {
@@ -3328,4 +3395,79 @@ fn collect_raw_datasets(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use netcdf_writer::{NcFileBuilder, NcWriteFormat};
+    use tempfile::TempDir;
+
+    #[test]
+    fn recover_hdf5_falls_back_per_chunk_when_unflagged_chunk_is_truncated() {
+        let dir = TempDir::new().unwrap();
+        let src_path = dir.path().join("clean.nc");
+        let dmg_path = dir.path().join("dmg.nc");
+        let rec_path = dir.path().join("rec.nc");
+
+        let fill_val = -999.0_f32;
+        let values: Vec<f32> = (0..48).map(|i| (i + 1) as f32).collect();
+        let mut b = NcFileBuilder::new();
+        let x = b.add_unlimited_dimension("x").unwrap();
+        let v = b.add_variable::<f32>("signal", &[x]).unwrap();
+        b.set_variable_chunking(v, &[8]).unwrap();
+        b.set_variable_deflate(v, Some(1), false).unwrap();
+        b.set_variable_fill_value(v, fill_val).unwrap();
+        b.write_variable(v, &values).unwrap();
+        b.write(
+            fs::File::create(&src_path).unwrap(),
+            NcWriteOptions {
+                format: NcWriteFormat::Nc4,
+            },
+        )
+        .unwrap();
+
+        let h5 = Hdf5File::open(&src_path).unwrap();
+        let manifest = h5.dataset("/signal").unwrap().chunk_manifest().unwrap();
+        assert_eq!(manifest.chunks.len(), 6);
+        let target = manifest.chunks[2].clone();
+        drop(h5);
+
+        // Point chunk 2's B-tree v1 address past EOF while keeping the index
+        // and all 5 sibling chunks completely intact.
+        let mut bytes = fs::read(&src_path).unwrap();
+        let needle = target.offset.to_le_bytes();
+        let pos = bytes
+            .windows(8)
+            .rposition(|w| w == needle)
+            .expect("chunk address in B-tree v1 node");
+        let past_eof = (bytes.len() as u64) + 4096;
+        bytes[pos..pos + 8].copy_from_slice(&past_eof.to_le_bytes());
+        fs::write(&dmg_path, &bytes).unwrap();
+
+        // Empty HealthReport ensures no chunk is pre-flagged in `damaged_by_var`,
+        // forcing all 6 chunks into one manifest batch read that hits UnexpectedEof
+        // and exercises the per-chunk fallback.
+        let report = recover_hdf5(
+            &dmg_path,
+            &rec_path,
+            HealthReport::default(),
+            &RecoveryOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report.intact_chunks_copied_raw, 5);
+        assert_eq!(report.filled_chunks, 1);
+
+        let rec_nc = netcdf_reader::NcFile::open(&rec_path).unwrap();
+        let got = rec_nc.read_variable::<f32>("signal").unwrap();
+        let got_slice = got.as_slice().unwrap();
+        for cid in 0..6 {
+            let s = cid * 8;
+            if cid == 2 {
+                assert_eq!(&got_slice[s..s + 8], &[fill_val; 8]);
+            } else {
+                assert_eq!(&got_slice[s..s + 8], &values[s..s + 8]);
+            }
+        }
+    }
 }
