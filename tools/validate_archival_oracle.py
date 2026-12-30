@@ -451,22 +451,26 @@ def inspect_hdf5_structure(path: Path, cfg: OracleValidatorConfig) -> Structural
     h5py_mod = importlib.import_module("h5py") if importlib.util.find_spec("h5py") is not None else None
 
     if h5py_mod is not None:
-        with h5py_mod.File(path, "r") as hf:
-            if "_NCProperties" in hf.attrs:
-                raw_ncp = hf.attrs["_NCProperties"]
-                nc_properties = (
-                    raw_ncp.decode("utf-8", errors="replace")
-                    if isinstance(raw_ncp, (bytes, bytearray))
-                    else str(raw_ncp)
-                )
-                if cfg.require_sanitized_metadata and (
-                    not _NC_PROPS_CLEAN_RE.match(nc_properties) or _SANITIZATION_LEAK_RE.search(nc_properties)
-                ):
-                    errors.append(f"unsanitized _NCProperties: {sanitize_text(nc_properties)!r}")
+        try:
+            with h5py_mod.File(path, "r") as hf:
+                if "_NCProperties" in hf.attrs:
+                    raw_ncp = hf.attrs["_NCProperties"]
+                    nc_properties = (
+                        raw_ncp.decode("utf-8", errors="replace")
+                        if isinstance(raw_ncp, (bytes, bytearray))
+                        else str(raw_ncp)
+                    )
+                    if cfg.require_sanitized_metadata and (
+                        not _NC_PROPS_CLEAN_RE.match(nc_properties)
+                        or _SANITIZATION_LEAK_RE.search(nc_properties)
+                    ):
+                        errors.append(f"unsanitized _NCProperties: {sanitize_text(nc_properties)!r}")
 
-            if cfg.check_nc4_scales:
-                scales_checked = True
-                scales_ok = _check_h5py_nc4_hygiene(hf, cfg, errors)
+                if cfg.check_nc4_scales:
+                    scales_checked = True
+                    scales_ok = _check_h5py_nc4_hygiene(hf, cfg, errors)
+        except (OSError, RuntimeError) as exc:
+            errors.append(f"h5py failed to open HDF5 file: {sanitize_text(str(exc))}")
     else:
         # Fallback: inspect h5dump -p -H when available for DIMENSION_LIST / REFERENCE_LIST / _NCProperties.
         h5dump = shutil.which("h5dump")
