@@ -1453,6 +1453,12 @@
       color: var(--ink);
     }
 
+    .code-box pre:focus-visible {
+      outline: 2px solid var(--accent-ink);
+      outline-offset: -2px;
+      box-shadow: inset 0 0 0 4px var(--bg);
+    }
+
     .syn-kw { color: var(--syn-kw); font-weight: 600; }
     .syn-fn { color: var(--syn-fn); }
     .syn-str { color: var(--syn-str); }
@@ -1607,6 +1613,12 @@
       word-break: break-word;
       max-height: 210px;
       overflow-y: auto;
+    }
+
+    .wish-preview:focus-visible {
+      outline: 2px solid var(--accent-ink);
+      outline-offset: -2px;
+      box-shadow: inset 0 0 0 4px var(--bg);
     }
 
     .toast {
@@ -1974,6 +1986,8 @@
         'aria.statusFilters': '按状态筛选',
         'aria.closeInspector': '关闭详情面板',
         'aria.closeWishlist': '关闭清单面板',
+        'aria.codeExample': '调用示例 / CLI 用法',
+        'aria.wishPreview': 'AI 提示词预览',
         'status.filterFound': '匹配 {n} 个模块',
         'status.filterZero': '0 个匹配模块',
         'status.filterAll': '显示全部 {n} 个模块',
@@ -2050,6 +2064,8 @@
         'aria.statusFilters': 'Filter by status',
         'aria.closeInspector': 'Close inspector',
         'aria.closeWishlist': 'Close wishlist',
+        'aria.codeExample': 'Usage example / CLI invocation',
+        'aria.wishPreview': 'AI issue prompt preview',
         'status.filterFound': '{n} matching modules',
         'status.filterZero': '0 matching modules',
         'status.filterAll': 'Showing all {n} modules',
@@ -3151,6 +3167,13 @@
         .replace(/"/g, '&quot;');
     }
 
+    function makeScrollRegionFocusable(el, labelKey) {
+      if (!el) return;
+      el.setAttribute('tabindex', '0');
+      el.setAttribute('role', 'region');
+      el.setAttribute('aria-label', t(labelKey));
+    }
+
     function modTitle(m) { return state.lang === 'zh' ? m.titleZh : m.titleEn; }
     function modAltTitle(m) { return state.lang === 'zh' ? m.titleEn : m.titleZh; }
     function zoneTitle(z) { return state.lang === 'zh' ? z.titleZh : z.titleEn; }
@@ -4063,6 +4086,8 @@
         +    relHtml
         + '</div>';
 
+      makeScrollRegionFocusable(body.querySelector('.code-box > pre'), 'aria.codeExample');
+
       var copyBtn = document.getElementById('insp-copy-code');
       if (copyBtn) {
         copyBtn.addEventListener('click', function () {
@@ -4212,6 +4237,8 @@
         + '  <h3 class="insp-sec__title">' + escapeHtml(t('wish.preview')) + '</h3>'
         + '  <div class="wish-preview">' + escapeHtml(promptTxt) + '</div>'
         + '</div>';
+
+      makeScrollRegionFocusable(body.querySelector('.wish-preview'), 'aria.wishPreview');
 
       foot.innerHTML = ''
         + '<button type="button" id="wish-copy-btn" class="btn-block btn-block--candidate">' + escapeHtml(t('wish.copyPrompt')) + '</button>'
