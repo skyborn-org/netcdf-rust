@@ -2,6 +2,24 @@
 
 All notable changes to `netcdf-rust` are documented in this file.
 
+## [0.4.0] - 2026-12-31
+
+### Added
+
+- **Pure-Rust Read-Only HDF4-SD Engine (`#490`, `#504`)**: Added pure-Rust read-only HDF4 Scientific Data (`HDF4-SD`) format detection, `Vgroup` hierarchy traversal, `CDF0.0` root SDS visibility (verified with bit-exact global and variable attribute parity on NASA CERES `SYN1deg-Day`, `ES4`, and `ES9` datasets), and magic diagnostics, enabled in default PyO3 builds.
+- **`compat_h5netcdf` Adapter & Extended Native Write / MFDataset APIs (`#462`–`#464`)**: Added `netcdfrust.compat_h5netcdf` with `h5netcdf`-compatible `xarray` kwargs routing (`engine="netcdf-rust"`); extended native `to_netcdf` with `group`, exclusive `mode="x"`, in-memory `path=None`, and `NC_STRING` appends; and added `MFDataset` indexing, mask setters, and `master_file` parity.
+- **Unified Inspection Views, Reference Subsite & Accessibility (`#434`, `#442`, `#443`–`#486`)**: Added unified plain-text and escaped HTML inspection representations, searchable MkDocs Material `/reference/` documentation with static API and CLI extraction, curated CLI/export surfaces (`#433`), and WCAG 2.2 AA contrast, keyboard navigation, and mobile reflow compliance.
+
+### Performance
+
+- **Centralized Type-Erased Rayon Dispatch & Two-Layer ELF/Wheel Guardrails (`#508`)**: Consolidated parallel loops in `hdf5-reader`, `hdf5-writer`, `netcdf-reader`, and `netcdf-nczarr` behind `#[inline(never)]` type-erased boundaries and atomic range claiming, reducing ELF `.text` (`-263,808 B` / `-2.23%`), `.eh_frame` (`-30,672 B` / `-2.44%`), Rayon symbols (`563 -> 237`), and stripped Linux wheel size (`~5.72 MiB`), enforced by static Rayon and zero-rebuild `--elf-profile` CI guardrails (`6.50 MiB` Linux wheel cap).
+- **Batched HDF5 Traversal, Coalesced Range Reads & Parallel NCZarr Decoding (`#451`–`#453`, `#481`, `#485`)**: Batched HDF5 B-tree v1/v2 level traversal, Extensible/Fixed Array index reads, raw chunk-span reads, and range callbacks across `RangeRequestStorage`, alongside parallel NCZarr inner-chunk decoding and sharded range coalescing.
+
+### Fixed
+
+- **Unallocated Dimension Scales & Strict Filter / Quantize Validation (`#505`)**: Kept bare NetCDF-4 HDF5 dimension scales unallocated (`.unallocated()`) until coordinate data is written (`-5.08 MiB` on empty scale layouts) and aligned `least_significant_digit`, `netcdf_rust_filters`, `bitshuffle_zstd` `complevel`, and `blosc_*` default `shuffle=False` validation.
+- **HDF5/NetCDF Writer, SWMR, Lexical Scoping & Windows `io_guard` (`#418`–`#421`, `#472`, `#474`, `#484`, `#489`, `#507`)**: Backed NetCDF-4 writes with `Nc4Editor`, preserved incremental v1 B-tree copy-on-write updates for SWMR, resolved lexical ancestor `append_dim` and hidden unlimited dimension extents, enforced fail-fast `cftime`/kwargs checks, routed read-only opens via `io_guard` for POSIX/Windows atomic replace safety, and handled `h5py` open errors cleanly in `inspect_hdf5_structure` (`tools/validate_archival_oracle.py`) across legacy `archival-library-matrix` checks.
+
 ## [0.3.2] - 2026-12-26
 
 ### Added
