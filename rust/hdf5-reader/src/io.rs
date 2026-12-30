@@ -11,6 +11,108 @@
 use std::collections::BTreeMap;
 
 use crate::error::{ByteOrder, Error, Result};
+use crate::storage::{Storage, StorageBuffer};
+
+/// Maximum byte budget allocated per `read_ranges_into` batch in metadata
+/// index traversal.
+pub(crate) const MAX_METADATA_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+pub(crate) enum MetadataBatchBytes {
+    Single(StorageBuffer),
+    Multi {
+        buf: Vec<u8>,
+        spans: Vec<(usize, usize)>,
+    },
+}
+
+impl MetadataBatchBytes {
+    pub(crate) fn slice(&self, index: usize) -> Option<&[u8]> {
+        match self {
+            Self::Single(buf) => (index == 0).then_some(buf.as_ref()),
+            Self::Multi { buf, spans } => {
+                let &(start, end) = spans.get(index)?;
+                buf.get(start..end)
+            }
+        }
+    }
+}
+
+pub(crate) fn read_metadata_range_batch(
+    storage: &dyn Storage,
+    ranges: &[(u64, usize)],
+    context: &str,
+) -> Result<MetadataBatchBytes> {
+    for &(_, len) in ranges {
+        check_metadata_read_len(len, crate::DEFAULT_MAX_OBJECT_HEADER_BYTES, None, context)?;
+    }
+
+    if let &[(offset, len)] = ranges {
+        return Ok(MetadataBatchBytes::Single(storage.read_range(offset, len)?));
+    }
+
+    let mut total_bytes = 0usize;
+    let mut spans = Vec::with_capacity(ranges.len());
+    for &(_, len) in ranges {
+        let end = total_bytes.checked_add(len).ok_or_else(|| {
+            Error::InvalidData(format!("{context} exceeds platform usize capacity"))
+        })?;
+        spans.push((total_bytes, end));
+        total_bytes = end;
+    }
+
+    let mut buf = vec![0u8; total_bytes];
+    {
+        let mut ops = Vec::with_capacity(ranges.len());
+        let mut rest = buf.as_mut_slice();
+        for &(offset, len) in ranges {
+            let (head, tail) = rest.split_at_mut_checked(len).ok_or_else(|| {
+                Error::InvalidData(format!("{context} batch split out of bounds"))
+            })?;
+            ops.push((offset, head));
+            rest = tail;
+        }
+        storage.read_ranges_into(&mut ops)?;
+    }
+
+    Ok(MetadataBatchBytes::Multi { buf, spans })
+}
+
+/// Partition `ranges` into bounded-memory windows of at most `max_batch_bytes`
+/// (each window contains at least one range) and invoke `on_window(start, end, batch)`.
+pub(crate) fn for_each_metadata_batch_window<F>(
+    storage: &dyn Storage,
+    ranges: &[(u64, usize)],
+    max_batch_bytes: usize,
+    context: &str,
+    mut on_window: F,
+) -> Result<()>
+where
+    F: FnMut(usize, usize, &MetadataBatchBytes) -> Result<()>,
+{
+    for &(_, len) in ranges {
+        check_metadata_read_len(len, crate::DEFAULT_MAX_OBJECT_HEADER_BYTES, None, context)?;
+    }
+
+    let mut start = 0usize;
+    while start < ranges.len() {
+        let mut end = start;
+        let mut batch_bytes = 0usize;
+        while let Some(&(_, len)) = ranges.get(end) {
+            if end > start && batch_bytes.saturating_add(len) > max_batch_bytes {
+                break;
+            }
+            batch_bytes = batch_bytes.saturating_add(len);
+            end = end.saturating_add(1);
+        }
+        let window = ranges
+            .get(start..end)
+            .ok_or_else(|| Error::InvalidData(format!("{context} batch window out of bounds")))?;
+        let batch = read_metadata_range_batch(storage, window, context)?;
+        on_window(start, end, &batch)?;
+        start = end;
+    }
+    Ok(())
+}
 
 /// Reject metadata reads exceeding `default_cap` or an explicit `SecurityLimits` allocation cap.
 pub(crate) fn check_metadata_read_len(
@@ -412,8 +514,72 @@ impl<'a> Cursor<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) struct SpyStorage {
+        inner: crate::storage::BytesStorage,
+        rtt: std::time::Duration,
+        pub(crate) read_range_calls: std::sync::Mutex<usize>,
+        pub(crate) read_range_into_calls: std::sync::Mutex<usize>,
+        pub(crate) read_ranges_into_sizes: std::sync::Mutex<Vec<usize>>,
+    }
+
+    impl SpyStorage {
+        pub(crate) fn new(data: Vec<u8>) -> Self {
+            Self::with_rtt(data, std::time::Duration::ZERO)
+        }
+
+        pub(crate) fn with_rtt(data: Vec<u8>, rtt: std::time::Duration) -> Self {
+            Self {
+                inner: crate::storage::BytesStorage::new(data),
+                rtt,
+                read_range_calls: std::sync::Mutex::new(0),
+                read_range_into_calls: std::sync::Mutex::new(0),
+                read_ranges_into_sizes: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        pub(crate) fn total_round_trips(&self) -> usize {
+            *self.read_range_calls.lock().unwrap()
+                + *self.read_range_into_calls.lock().unwrap()
+                + self.read_ranges_into_sizes.lock().unwrap().len()
+        }
+    }
+
+    impl Storage for SpyStorage {
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+
+        fn supports_speculative_peek(&self) -> bool {
+            true
+        }
+
+        fn read_range(&self, offset: u64, len: usize) -> Result<StorageBuffer> {
+            if !self.rtt.is_zero() {
+                std::thread::sleep(self.rtt);
+            }
+            *self.read_range_calls.lock().unwrap() += 1;
+            self.inner.read_range(offset, len)
+        }
+
+        fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+            if !self.rtt.is_zero() {
+                std::thread::sleep(self.rtt);
+            }
+            *self.read_range_into_calls.lock().unwrap() += 1;
+            self.inner.read_range_into(offset, dst)
+        }
+
+        fn read_ranges_into(&self, ops: &mut [(u64, &mut [u8])]) -> Result<()> {
+            if !self.rtt.is_zero() {
+                std::thread::sleep(self.rtt);
+            }
+            self.read_ranges_into_sizes.lock().unwrap().push(ops.len());
+            self.inner.read_ranges_into(ops)
+        }
+    }
 
     #[test]
     fn cursor_reads_u8_and_advances() {

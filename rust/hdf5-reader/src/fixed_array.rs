@@ -25,7 +25,7 @@ use crate::chunk_index::{
     advance_chunk_indices, span, verify_checksum, verify_trailing_checksum, ChunkEntry, ChunkSet,
 };
 use crate::error::{Error, Result};
-use crate::io::Cursor;
+use crate::io::{for_each_metadata_batch_window, Cursor, MAX_METADATA_BATCH_BYTES};
 use crate::storage::Storage;
 
 const FAHD_SIGNATURE: [u8; 4] = *b"FAHD";
@@ -498,6 +498,22 @@ fn check_fadb_prefix(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn decode_fixed_array_raw_entry(
+    run: &[u8],
+    within: usize,
+    is_filtered: bool,
+    offset_size: u8,
+    entry_size: u8,
+) -> Result<FaRawEntry> {
+    let tail = run
+        .get(within..)
+        .ok_or_else(|| Error::InvalidData("fixed array entry lies outside its block".into()))?;
+    let mut cursor = Cursor::new(tail);
+    read_entries(&mut cursor, 1, is_filtered, offset_size, entry_size)?
+        .pop()
+        .ok_or_else(|| Error::InvalidData("missing fixed array entry".into()))
+}
+
 fn push_fixed_array_entry(
     entries: &mut Vec<ChunkEntry>,
     run: &[u8],
@@ -507,13 +523,7 @@ fn push_fixed_array_entry(
     offset_size: u8,
     entry_size: u8,
 ) -> Result<()> {
-    let tail = run
-        .get(within..)
-        .ok_or_else(|| Error::InvalidData("fixed array entry lies outside its block".into()))?;
-    let mut cursor = Cursor::new(tail);
-    let raw = read_entries(&mut cursor, 1, is_filtered, offset_size, entry_size)?
-        .pop()
-        .ok_or_else(|| Error::InvalidData("missing fixed array entry".into()))?;
+    let raw = decode_fixed_array_raw_entry(run, within, is_filtered, offset_size, entry_size)?;
     if !Cursor::is_undefined_offset(raw.address, offset_size) {
         entries.push(ChunkEntry {
             address: raw.address,
@@ -679,7 +689,9 @@ fn collect_fixed_array_chunk_entries_at_storage(
 
     let mut needed_pages: std::collections::BTreeMap<usize, (u64, usize)> =
         std::collections::BTreeMap::new();
-    for &(linear_idx, _) in &targets {
+    let mut page_targets: std::collections::BTreeMap<usize, Vec<(usize, usize)>> =
+        std::collections::BTreeMap::new();
+    for (target_slot, &(linear_idx, _)) in targets.iter().enumerate() {
         geometry.check_index(linear_idx)?;
         let page_idx = linear_idx.checked_div(per_page).unwrap_or(0);
         let Some(page_start) = page_offsets.get(page_idx).copied().flatten() else {
@@ -689,15 +701,20 @@ fn collect_fixed_array_chunk_entries_at_storage(
             let page_len = geometry.run_bytes(geometry.entries_in_page(page_idx))?;
             entry.insert((page_start, page_len));
         }
+        let within = geometry.entry_offset(linear_idx.checked_rem(per_page).unwrap_or(0))?;
+        page_targets
+            .entry(page_idx)
+            .or_default()
+            .push((target_slot, within));
     }
 
     let page_keys: Vec<usize> = needed_pages.keys().copied().collect();
     let page_ranges: Vec<(u64, usize)> = needed_pages.into_values().collect();
-    let mut pages: std::collections::BTreeMap<usize, Vec<u8>> = std::collections::BTreeMap::new();
-    crate::extensible_array::for_each_metadata_batch_window(
+    let mut resolved_raw: Vec<Option<(u64, u64, u32)>> = vec![None; targets.len()];
+    for_each_metadata_batch_window(
         storage,
         &page_ranges,
-        crate::extensible_array::MAX_EA_BATCH_BYTES,
+        MAX_METADATA_BATCH_BYTES,
         "fixed array data block",
         |start, end, batch| {
             let window_len = end.saturating_sub(start);
@@ -710,28 +727,37 @@ fn collect_fixed_array_chunk_entries_at_storage(
                 let page_idx = *page_keys.get(key_idx).ok_or_else(|| {
                     Error::InvalidData("fixed array page key out of bounds".into())
                 })?;
-                pages.insert(page_idx, bytes.to_vec());
+                if let Some(slot_targets) = page_targets.get(&page_idx) {
+                    for &(target_slot, within) in slot_targets {
+                        let raw = decode_fixed_array_raw_entry(
+                            bytes,
+                            within,
+                            is_filtered,
+                            offset_size,
+                            header.entry_size,
+                        )?;
+                        if !Cursor::is_undefined_offset(raw.address, offset_size) {
+                            if let Some(slot) = resolved_raw.get_mut(target_slot) {
+                                *slot = Some((raw.address, raw.chunk_size, raw.filter_mask));
+                            }
+                        }
+                    }
+                }
             }
             Ok(())
         },
     )?;
 
     let mut entries = Vec::new();
-    for (linear_idx, offsets) in targets {
-        let page_idx = linear_idx.checked_div(per_page).unwrap_or(0);
-        let Some(page) = pages.get(&page_idx) else {
-            continue;
-        };
-        let within = geometry.entry_offset(linear_idx.checked_rem(per_page).unwrap_or(0))?;
-        push_fixed_array_entry(
-            &mut entries,
-            page,
-            within,
-            offsets,
-            is_filtered,
-            offset_size,
-            header.entry_size,
-        )?;
+    for (raw_opt, (_linear_idx, offsets)) in resolved_raw.into_iter().zip(targets) {
+        if let Some((address, size, filter_mask)) = raw_opt {
+            entries.push(ChunkEntry {
+                address,
+                size,
+                filter_mask,
+                offsets,
+            });
+        }
     }
     Ok(entries)
 }
@@ -1280,50 +1306,7 @@ mod tests {
         assert!(!called.load(Ordering::SeqCst));
     }
 
-    struct SpyStorage {
-        inner: BytesStorage,
-        read_range_calls: std::sync::Mutex<usize>,
-        read_range_into_calls: std::sync::Mutex<usize>,
-        read_ranges_into_sizes: std::sync::Mutex<Vec<usize>>,
-    }
-
-    impl SpyStorage {
-        fn new(data: Vec<u8>) -> Self {
-            Self {
-                inner: BytesStorage::new(data),
-                read_range_calls: std::sync::Mutex::new(0),
-                read_range_into_calls: std::sync::Mutex::new(0),
-                read_ranges_into_sizes: std::sync::Mutex::new(Vec::new()),
-            }
-        }
-
-        fn total_round_trips(&self) -> usize {
-            *self.read_range_calls.lock().unwrap()
-                + *self.read_range_into_calls.lock().unwrap()
-                + self.read_ranges_into_sizes.lock().unwrap().len()
-        }
-    }
-
-    impl Storage for SpyStorage {
-        fn len(&self) -> u64 {
-            self.inner.len()
-        }
-
-        fn read_range(&self, offset: u64, len: usize) -> Result<crate::storage::StorageBuffer> {
-            *self.read_range_calls.lock().unwrap() += 1;
-            self.inner.read_range(offset, len)
-        }
-
-        fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
-            *self.read_range_into_calls.lock().unwrap() += 1;
-            self.inner.read_range_into(offset, dst)
-        }
-
-        fn read_ranges_into(&self, ops: &mut [(u64, &mut [u8])]) -> Result<()> {
-            self.read_ranges_into_sizes.lock().unwrap().push(ops.len());
-            self.inner.read_ranges_into(ops)
-        }
-    }
+    use crate::io::tests::SpyStorage;
 
     fn chunk_summary(entries: &[ChunkEntry]) -> Vec<(u64, u64, u32, Vec<u64>)> {
         entries
