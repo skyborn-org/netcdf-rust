@@ -467,19 +467,19 @@ Welcome to the searchable reference documentation for **netcdf-rust** (`v{versio
 
     Read all 9 in-site architecture, benchmark, codec (`ZFP`/`SZ3`), remote TLS, C-oracle validation, fuzzing, and writer maturity guides.
 
-    [:octicons-arrow-right-24: Browse Guides](guides/architecture.md)
+    [Browse Guides](guides/architecture.md)
 
 -   **Python API Reference**
 
     Full signatures, type annotations, and docstrings for `netcdfrust`, `netcdfx`, every public submodule, and the native `_netcdfrust_rs` Rust stub.
 
-    [:octicons-arrow-right-24: Browse Python API](api/index.md)
+    [Browse Python API](api/index.md)
 
 -   **CLI Reference ({cli_count} Commands)**
 
     Complete usage synopses, positional arguments, and option tables for every `ncx` / `netcdf-rust` subcommand (`info`, `dump`, `rechunk`, `extract`, `optimize`, `catalog`, `doctor`, and more).
 
-    [:octicons-arrow-right-24: Browse CLI Commands](cli/index.md)
+    [Browse CLI Commands](cli/index.md)
 
 -   **Landing Page & Architecture Atlas**
 
@@ -490,6 +490,14 @@ Welcome to the searchable reference documentation for **netcdf-rust** (`v{versio
 </div>
 """
     (docs_root / "index.md").write_text(home, encoding="utf-8")
+
+
+def _stage_a11y_assets(docs_root: Path) -> None:
+    for rel_path in (Path("stylesheets/a11y.css"), Path("javascripts/a11y.js")):
+        src = DOCS_DIR / rel_path
+        dst = docs_root / rel_path
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
 
 
 def _write_mkdocs_config(
@@ -564,6 +572,12 @@ markdown_extensions:
       anchor_linenums: true
   - pymdownx.superfences
 
+extra_css:
+  - stylesheets/a11y.css
+
+extra_javascript:
+  - javascripts/a11y.js
+
 nav:
   - Home: index.md
   - Guides:
@@ -592,6 +606,7 @@ def build_docs(output_dir: Path) -> None:
         api_nav = _generate_api_docs(docs_root)
         cli_nav = _generate_cli_docs(docs_root, version)
         _write_home_page(docs_root, version, cli_count=len(cli_nav) - 1)
+        _stage_a11y_assets(docs_root)
         cfg_path = _write_mkdocs_config(stage_dir, guide_nav, api_nav, cli_nav)
 
         site_dir = output_dir / "reference"

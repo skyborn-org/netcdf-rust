@@ -1,0 +1,34 @@
+/* Shared WCAG 2.2 accessibility overrides for MkDocs Material reference docs. */
+
+/* WCAG 2.2 SC 2.5.8 Target Size (Minimum): ensure >= 24x24 CSS px nav & tab targets. */
+.md-nav__link,
+.md-tabs__link,
+label.md-nav__link {
+  min-height: 24px;
+  min-width: 24px;
+  align-items: center;
+}
+
+.md-tabs__link {
+  display: inline-flex;
+  margin-top: 0.6rem;
+}
+
+.md-nav__container > label.md-nav__link {
+  display: inline-flex;
+  justify-content: center;
+}
+
+/* Prevent sticky lifted section titles from partially obscuring scrolled sidebar links. */
+@media screen and (min-width: 76.25em) {
+  .md-nav--lifted > .md-nav__list > .md-nav__item--active > .md-nav__link {
+    position: static;
+  }
+}
+
+/* WCAG 2.2 SC 2.4.7 Focus Visible: clear keyboard focus ring on scrollable tables. */
+.md-typeset__scrollwrap:focus-visible {
+  outline: 2px solid var(--md-accent-fg-color);
+  outline-offset: -2px;
+  border-radius: 2px;
+}
