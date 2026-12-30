@@ -65,14 +65,34 @@ def test_windows_long_path_unicode_and_atomic_replace(tmp_path: pathlib.Path) ->
         first_var = next(iter(ds.data_vars))
         ref_vals = ds[first_var].values.copy()
 
-    # (c) Open file in reader, overwrite atomically via os.replace, and reopen replacement.
-    replacement = uni_dir / "replacement.nc"
-    shutil.copyfile(src, replacement)
+    # (c) Open file in reader, overwrite atomically via netcdfrust.to_netcdf
+    # (which uses Rust std::fs::rename / FileRenameInfoEx POSIX semantics over
+    # FILE_SHARE_DELETE handles), and reopen the replacement.
+    updated = xr.Dataset({"temp": (("x",), np.array([1.5, 2.5, 3.5], dtype=np.float32))})
     reader = netcdfrust.open(uni_file)
     try:
-        os.replace(replacement, uni_file)
+        netcdfrust.to_netcdf(updated, uni_file, format="NETCDF4", atomic=True)
     finally:
         reader.close()
+    with xr.open_dataset(
+        uni_file, engine="netcdf-rust", mask_and_scale=False, decode_times=False
+    ) as reopened:
+        assert np.array_equal(
+            reopened["temp"].values, np.array([1.5, 2.5, 3.5], dtype=np.float32), equal_nan=True
+        )
+
+    # (d) Open file in reader, rotate it away via os.rename (requires FILE_SHARE_DELETE
+    # and would fail with WinError 32 otherwise), place a replacement at the original
+    # path via os.replace, and reopen.
+    replacement = uni_dir / "replacement.nc"
+    rotated = uni_dir / "rotated.nc"
+    shutil.copyfile(src, replacement)
+    reader2 = netcdfrust.open(uni_file)
+    try:
+        os.rename(uni_file, rotated)
+        os.replace(replacement, uni_file)
+    finally:
+        reader2.close()
     with xr.open_dataset(
         uni_file, engine="netcdf-rust", mask_and_scale=False, decode_times=False
     ) as reopened:
