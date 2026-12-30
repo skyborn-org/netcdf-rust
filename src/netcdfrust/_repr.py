@@ -12,6 +12,10 @@ MAX_ATTR_LEN = 80
 
 _STYLE = """<style>
 .ncr-card {
+  color-scheme: light dark;
+  --ncr-muted: #525252;
+  --ncr-closed-bg: #fde8e8;
+  --ncr-closed-fg: #9b1c1c;
   font-family: var(--jp-ui-font-family, system-ui, -apple-system, sans-serif);
   font-size: 13px;
   line-height: 1.45;
@@ -23,6 +27,20 @@ _STYLE = """<style>
   margin: 6px 0;
   max-width: 860px;
   overflow: hidden;
+}
+@media (prefers-color-scheme: dark) {
+  .ncr-card {
+    --ncr-muted: #b8b8b8;
+    --ncr-closed-bg: #5c1212;
+    --ncr-closed-fg: #fecaca;
+  }
+}
+@supports (color: light-dark(#000, #fff)) {
+  .ncr-card {
+    --ncr-muted: light-dark(#525252, #b8b8b8);
+    --ncr-closed-bg: light-dark(#fde8e8, #5c1212);
+    --ncr-closed-fg: light-dark(#9b1c1c, #fecaca);
+  }
 }
 .ncr-header {
   display: flex;
@@ -51,8 +69,8 @@ _STYLE = """<style>
   color: var(--jp-ui-font-color1, inherit);
 }
 .ncr-badge-closed {
-  background: rgba(200, 60, 60, 0.18);
-  color: var(--jp-error-color1, #c53030);
+  background: var(--ncr-closed-bg);
+  color: var(--ncr-closed-fg);
 }
 .ncr-body {
   padding: 8px 12px;
@@ -66,13 +84,23 @@ _STYLE = """<style>
 .ncr-section summary {
   cursor: pointer;
   font-weight: 600;
-  color: var(--jp-ui-font-color2, rgba(128, 128, 128, 0.9));
+  color: var(--jp-ui-font-color2, var(--ncr-muted));
   user-select: none;
+}
+.ncr-table-wrap {
+  overflow-x: auto;
+  max-width: 100%;
+  margin-top: 4px;
+}
+.ncr-table-wrap:focus-visible {
+  outline: 2px solid var(--jp-brand-color1, #2b6cb0);
+  outline-offset: 2px;
+  border-radius: 4px;
 }
 .ncr-table {
   width: 100%;
   border-collapse: collapse;
-  margin-top: 4px;
+  margin-top: 0;
   font-size: 12px;
 }
 .ncr-table th,
@@ -85,7 +113,7 @@ _STYLE = """<style>
 }
 .ncr-table th {
   font-weight: 600;
-  color: var(--jp-ui-font-color2, rgba(128, 128, 128, 0.9));
+  color: var(--jp-ui-font-color2, var(--ncr-muted));
 }
 .ncr-dims {
   display: flex;
@@ -96,7 +124,7 @@ _STYLE = """<style>
   font-size: 12px;
 }
 .ncr-muted {
-  color: var(--jp-ui-font-color2, rgba(128, 128, 128, 0.85));
+  color: var(--jp-ui-font-color2, var(--ncr-muted));
   font-style: italic;
 }
 </style>"""
@@ -163,7 +191,7 @@ def _render_html_table(
             f"<details class='ncr-section'{open_attr}><summary>{esc(heading)}</summary>"
             "<div class='ncr-muted'>(empty)</div></details>"
         )
-    head_cells = "".join(f"<th>{esc(c)}</th>" for c in cols)
+    head_cells = "".join(f"<th scope='col'>{esc(c)}</th>" for c in cols)
     body_rows = []
     for row in rows:
         cells = "".join(f"<td>{esc(cell)}</td>" for cell in row)
@@ -174,8 +202,9 @@ def _render_html_table(
         )
     return (
         f"<details class='ncr-section'{open_attr}><summary>{esc(heading)}</summary>"
+        f"<div class='ncr-table-wrap' tabindex='0' role='region' aria-label='{esc(heading)}'>"
         f"<table class='ncr-table'><thead><tr>{head_cells}</tr></thead>"
-        f"<tbody>{''.join(body_rows)}</tbody></table></details>"
+        f"<tbody>{''.join(body_rows)}</tbody></table></div></details>"
     )
 
 
