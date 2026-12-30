@@ -20,6 +20,7 @@ pub mod error;
 pub(crate) mod io_util;
 pub mod key;
 pub mod metadata;
+mod parallel;
 pub mod sharding;
 pub mod store;
 

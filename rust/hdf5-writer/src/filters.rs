@@ -161,10 +161,7 @@ impl CompressionBatchConfig {
         let mut limit = match self.max_batch_chunks {
             Some(explicit) => explicit,
             None => {
-                #[cfg(feature = "rayon")]
-                let threads = rayon::current_num_threads().max(1);
-                #[cfg(not(feature = "rayon"))]
-                let threads = 1usize;
+                let threads = crate::parallel::current_num_threads();
                 threads.saturating_mul(self.chunks_per_thread).max(1)
             }
         };
@@ -688,31 +685,27 @@ pub(crate) fn unshuffle_into(src: &[u8], dst: &mut Vec<u8>, element_size: usize)
     hdf5_core::shuffle::unshuffle_into(src, element_size, dst);
 }
 
-fn encode_chunk_window<F>(
+#[inline(never)]
+fn encode_chunk_window(
     start: usize,
     end: usize,
     chunk_bytes: usize,
     parallel_threshold_bytes: u64,
     deflate_profile: DeflateProfile,
-    producer: &F,
-) -> Result<Vec<Vec<u8>>>
-where
-    F: Fn(&mut FilterScratch, usize) -> Result<Vec<u8>> + Sync,
-{
+    producer: &(dyn Fn(&mut FilterScratch, usize) -> Result<Vec<u8>> + Sync),
+) -> Result<Vec<Vec<u8>>> {
     let count = end.saturating_sub(start);
     let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
     let chunk_bytes_u64 = u64::try_from(chunk_bytes).unwrap_or(u64::MAX);
     let total_work = count_u64.saturating_mul(chunk_bytes_u64);
     #[cfg(feature = "rayon")]
     if count > 1 && total_work >= parallel_threshold_bytes {
-        use rayon::prelude::*;
-        return (start..end)
-            .into_par_iter()
-            .map_init(
-                || FilterScratch::with_deflate_profile(deflate_profile),
-                |scratch, idx| producer(scratch, idx),
-            )
-            .collect::<Result<Vec<_>>>();
+        return crate::parallel::par_map_indexed_with_scratch(
+            start,
+            end,
+            &|| FilterScratch::with_deflate_profile(deflate_profile),
+            producer,
+        );
     }
 
     let _ = (total_work, parallel_threshold_bytes);
@@ -722,6 +715,38 @@ where
         results.push(producer(&mut scratch, idx)?);
     }
     Ok(results)
+}
+
+#[inline(never)]
+fn encode_chunks_batched_erased(
+    count: usize,
+    chunk_bytes: usize,
+    config: &CompressionBatchConfig,
+    producer: &(dyn Fn(&mut FilterScratch, usize) -> Result<Vec<u8>> + Sync),
+    sink: &mut dyn FnMut(usize, Vec<Vec<u8>>) -> Result<()>,
+) -> Result<usize> {
+    config.validate()?;
+    if count == 0 {
+        return Ok(0);
+    }
+    let batch_size = config.resolve_batch_size(chunk_bytes)?;
+    let mut start = 0usize;
+    let mut batches = 0usize;
+    while start < count {
+        let end = start.saturating_add(batch_size).min(count);
+        let encoded = encode_chunk_window(
+            start,
+            end,
+            chunk_bytes,
+            config.parallel_workload_threshold_bytes,
+            config.deflate_profile,
+            producer,
+        )?;
+        sink(start, encoded)?;
+        start = end;
+        batches = batches.saturating_add(1);
+    }
+    Ok(batches)
 }
 
 /// Encode `count` independent chunks produced by `producer(scratch, index)` in
@@ -742,28 +767,7 @@ where
     F: Fn(&mut FilterScratch, usize) -> Result<Vec<u8>> + Sync,
     S: FnMut(usize, Vec<Vec<u8>>) -> Result<()>,
 {
-    config.validate()?;
-    if count == 0 {
-        return Ok(0);
-    }
-    let batch_size = config.resolve_batch_size(chunk_bytes)?;
-    let mut start = 0usize;
-    let mut batches = 0usize;
-    while start < count {
-        let end = start.saturating_add(batch_size).min(count);
-        let encoded = encode_chunk_window(
-            start,
-            end,
-            chunk_bytes,
-            config.parallel_workload_threshold_bytes,
-            config.deflate_profile,
-            &producer,
-        )?;
-        sink(start, encoded)?;
-        start = end;
-        batches = batches.saturating_add(1);
-    }
-    Ok(batches)
+    encode_chunks_batched_erased(count, chunk_bytes, config, &producer, &mut sink)
 }
 
 /// Encode `count` independent chunks produced by `producer(scratch, index)`

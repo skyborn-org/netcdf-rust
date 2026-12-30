@@ -84,8 +84,9 @@ pub trait ZarrStore: Send + Sync {
             if keys.len() >= MIN_PARALLEL_STORE_KEYS
                 && netcdf_planner::should_parallelize(keys.len(), MIN_PARALLEL_STORE_KEYS)
             {
-                use rayon::prelude::*;
-                return keys.par_iter().map(|k| self.get(k)).collect();
+                return crate::parallel::par_try_map_indexed(keys.len(), &|idx| {
+                    self.get(keys[idx])
+                });
             }
         }
         keys.iter().map(|k| self.get(k)).collect()
@@ -98,11 +99,10 @@ pub trait ZarrStore: Send + Sync {
             if requests.len() >= MIN_PARALLEL_STORE_RANGES
                 && netcdf_planner::should_parallelize(requests.len(), MIN_PARALLEL_STORE_RANGES)
             {
-                use rayon::prelude::*;
-                return requests
-                    .par_iter()
-                    .map(|&(k, r)| self.get_range(k, r))
-                    .collect();
+                return crate::parallel::par_try_map_indexed(requests.len(), &|idx| {
+                    let (k, r) = requests[idx];
+                    self.get_range(k, r)
+                });
             }
         }
         requests
@@ -187,12 +187,11 @@ impl<A: ObjectStoreAdapter> ZarrStore for ObjectStore<A> {
             if requests.len() >= MIN_PARALLEL_STORE_RANGES
                 && netcdf_planner::should_parallelize(requests.len(), MIN_PARALLEL_STORE_RANGES)
             {
-                use rayon::prelude::*;
-                return valid_keys
-                    .par_iter()
-                    .zip(requests.par_iter())
-                    .map(|(valid, &(_, range))| self.adapter.get_range(valid, range))
-                    .collect();
+                return crate::parallel::par_try_map_indexed(requests.len(), &|idx| {
+                    let valid = &valid_keys[idx];
+                    let (_, range) = requests[idx];
+                    self.adapter.get_range(valid, range)
+                });
             }
         }
         valid_keys

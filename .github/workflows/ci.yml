@@ -263,12 +263,19 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip maturin numpy xarray pytest
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            export CARGO_PROFILE_RELEASE_STRIP=none
+          fi
           maturin build --release --strip --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
           WHL=$(find "$RUNNER_TEMP/wheels" -name 'netcdf_rust-*.whl' | head -n 1)
           test -n "$WHL"
           SIZE=$(python -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$WHL")
           echo "Wheel: $WHL ($SIZE bytes)"
-          test "$SIZE" -le 7340032
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            test "$SIZE" -le 6815744
+          else
+            test "$SIZE" -le 7340032
+          fi
           python -B - "$WHL" <<'PY'
           import re, sys, zipfile
           allow = re.compile(r"^(netcdfrust/py\.typed|netcdfrust/[^/]+\.(py|pyi)|netcdfrust/_netcdfrust_rs[^/]*|netcdfx/(?:__init__\.py|py\.typed)|netcdf_rust-[^/]+\.dist-info/.+)$")
@@ -290,12 +297,22 @@ jobs:
               exit 1
             fi
             nm -D "$SO" | grep -q "PyInit__netcdfrust_rs"
+            UNSTRIPPED_SO=$(find target/release -maxdepth 2 -name 'lib_netcdfrust_rs.so' | head -n 1)
+            if [ -n "$UNSTRIPPED_SO" ]; then
+              python -B tools/check_ci_guardrails.py \
+                --elf-profile "$UNSTRIPPED_SO" \
+                --wheel "$WHL" \
+                --summary "$GITHUB_STEP_SUMMARY" \
+                --max-rayon-syms 320 \
+                --max-wheel-bytes 6815744
+            fi
           fi
 
       - name: Run zero-C-library pytest suite
         shell: bash
         run: >
           python -B -m pytest -p no:cacheprovider -v
+          tests/test_ci_guardrails.py
           tests/test_imports.py
           tests/test_fast_verify.py
           tests/test_typing_and_stubs.py

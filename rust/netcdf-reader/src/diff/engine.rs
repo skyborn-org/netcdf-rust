@@ -626,10 +626,8 @@ fn elem_byte_estimate(dtype: &NcType) -> usize {
 fn run_slabs(
     ctx: &SlabCompareCtx<'_>,
     slabs: &[SlabBox],
-    pool: Option<&rayon::ThreadPool>,
+    pool: Option<&crate::parallel::ThreadPool>,
 ) -> Result<Vec<StatsAccumulator>> {
-    use rayon::prelude::*;
-
     if slabs.len() <= 1 || ctx.opts.num_threads == Some(1) || ctx.stop.limit == Some(1) {
         let mut out = Vec::with_capacity(slabs.len());
         for slab in slabs {
@@ -641,16 +639,9 @@ fn run_slabs(
         return Ok(out);
     }
 
-    let work = || {
-        slabs
-            .par_iter()
-            .map(|slab| compare_one_slab(ctx, slab))
-            .collect::<Result<Vec<_>>>()
-    };
-    match pool {
-        Some(p) => p.install(work),
-        None => work(),
-    }
+    crate::parallel::par_try_map_in_pool(pool, slabs.len(), &|idx| {
+        compare_one_slab(ctx, &slabs[idx])
+    })
 }
 
 #[cfg(not(feature = "rayon"))]
@@ -672,7 +663,7 @@ pub(crate) fn compare_variable(
     matched: &MatchedVariable,
     opts: &DiffOptions,
     remaining_global: Option<usize>,
-    #[cfg(feature = "rayon")] pool: Option<&rayon::ThreadPool>,
+    #[cfg(feature = "rayon")] pool: Option<&crate::parallel::ThreadPool>,
 ) -> Result<VariableDiffStats> {
     let shape = matched.left.shape();
     let n_elements = checked_elem_count(&shape)?;
