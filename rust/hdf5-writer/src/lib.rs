@@ -33,6 +33,7 @@ use std::io::{Cursor, Seek, SeekFrom, Write};
 pub mod alignment;
 mod append;
 pub mod archival;
+mod btree_v1_mut;
 pub mod datatypes;
 pub mod dense;
 pub mod file_space;
@@ -4118,10 +4119,10 @@ fn resolve_planned_links<'a>(
 /// Children per v1 B-tree chunk-index node (2K, where K is the indexed-storage
 /// rank). Superblock v2 files carry no K, so readers use libhdf5's default of
 /// 32.
-const BTREE_V1_CHUNK_NODE_CAPACITY: usize = 64;
+pub(crate) const BTREE_V1_CHUNK_NODE_CAPACITY: usize = 64;
 /// Node header: signature, node type, level, entries used, sibling addresses.
 const BTREE_V1_NODE_HEADER_SIZE: u64 = 4 + 1 + 1 + 2 + 2 * OFFSET_SIZE as u64;
-const BTREE_V1_RAW_DATA_NODE_TYPE: u8 = 1;
+pub(crate) const BTREE_V1_RAW_DATA_NODE_TYPE: u8 = 1;
 
 /// Byte size of one raw-data chunk key: chunk size, filter mask, and an
 /// element offset per dataset dimension plus the trailing element-size one.
