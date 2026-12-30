@@ -37,8 +37,8 @@ CI enforces this with two Clippy tiers (see `.github/workflows/ci.yml`) and
   - `pre-commit install`
   - `pre-commit run --all-files`
 - Primary verification commands (zero bytecode / zero caches):
-  - `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --skip-rust --no-pytest` (diff-aware static gate; add `--ramdisk` on macOS for light RAM-backed Cargo checks, and offload heavy Rust/pytest runs to Linux/CI or dedicated compute nodes)
-  - `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --hygiene` (direct `ruff check --no-cache src tests tools benchmarks`, `ruff format --check --no-cache src tests tools benchmarks`, `mypy --no-incremental --cache-dir /dev/null` for Python 3.10 & 3.12 on `src/netcdfrust src/netcdfx`, `actionlint`, and `tools/check_ci_guardrails.py --base-ref origin/main --cpd --cpd-threshold 0.2 --jscpd`)
+  - `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --skip-rust --no-pytest` (diff-aware static gate, including `tools/check_contrast.py` for docs, contrast script, and HTML repr edits; add `--ramdisk` on macOS for light RAM-backed Cargo checks, and offload heavy Rust/pytest runs to Linux/CI or dedicated compute nodes)
+  - `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --hygiene` (direct `ruff check --no-cache src tests tools benchmarks`, `ruff format --check --no-cache src tests tools benchmarks`, `mypy --no-incremental --cache-dir /dev/null` for Python 3.10 & 3.12 on `src/netcdfrust src/netcdfx`, `actionlint`, `tools/check_contrast.py`, and `tools/check_ci_guardrails.py --base-ref origin/main --cpd --cpd-threshold 0.2 --jscpd`)
   - `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --rust-quality --ramdisk` (on macOS wraps cargo with `./tools/with_ramdisk.sh`; runs rustfmt across workspace, `rust/netcdf-c-abi`, `rust/netcdf-wasm`, and `fuzz`; rustdoc `-D warnings`; full Clippy Tier 1 & 2 feature/target matrix; and `wasm32-unknown-unknown` check — offload heavy runs to Linux/CI or dedicated compute resources)
 - `tools/check_ci_guardrails.py` enforces privacy, lazy imports,
   `dead_code`/safety-allow bans, test naming, fuzz coverage, workflow pinning,
@@ -82,7 +82,7 @@ CI enforces this with two Clippy tiers (see `.github/workflows/ci.yml`) and
   (runs `ruff check --no-cache src tests tools benchmarks`,
   `ruff format --check --no-cache src tests tools benchmarks`, `mypy` 3.10 and
   3.12 on `src/netcdfrust src/netcdfx` with `--no-incremental --cache-dir /dev/null`,
-  `actionlint`, and `tools/check_ci_guardrails.py --cpd --cpd-threshold 0.2 --jscpd`).
+  `actionlint`, `tools/check_contrast.py`, and `tools/check_ci_guardrails.py --cpd --cpd-threshold 0.2 --jscpd`).
   To auto-format Python files locally, run `ruff format --no-cache src tests tools benchmarks`.
 - Run the zero-C-library pytest suite on Linux/CI or dedicated remote compute
   resources — or wrap with `./tools/with_ramdisk.sh` on macOS (never directly
