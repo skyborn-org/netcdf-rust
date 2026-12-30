@@ -24,12 +24,18 @@ NETCDF_RUST_EXTERNAL_VALIDATION=1 NETCDF_RUST_VALIDATOR_PYTHON=python3 \
   round-trip checks (skipped gracefully when tools are absent; non-zero exits
   fail hard).
 
-The `.github/workflows/external-oracle.yml` workflow runs this matrix across
-ABI-paired `HDF5 1.8 / 1.10 / 1.12 / 1.14` and `netcdf-c 4.4 / 4.7 / 4.9`
-environments alongside `tools/validate_archival_oracle.py` on a weekly schedule
-and via manual `workflow_dispatch`. See [Writer Compatibility & Maturity
-Matrix](writer_maturity_matrix.md) for the archival tier classification and
-dual-validation soak protocol.
+The `.github/workflows/external-oracle.yml` workflow triggers on `pull_request`
+and `push` to `main` whenever writer crates (`hdf5-writer`, `netcdf-writer`),
+their upstream workspace dependencies (`hdf5-core`, `hdf5-reader`, `io-guard`,
+`netcdf-core`, `netcdf-reader`), root `Cargo.toml`/`Cargo.lock`, or oracle
+tooling change, as well as on a weekly schedule and via manual
+`workflow_dispatch`. The archival structural & CLI hygiene step fails closed
+(exiting non-zero) if external validation succeeds without exporting fixture
+files. On `push` to `main`, weekly schedules, and manual runs, the workflow
+also runs the ABI-paired `HDF5 1.8 / 1.10 / 1.12 / 1.14` and `netcdf-c 4.4 /
+4.7 / 4.9` matrix alongside `tools/validate_archival_oracle.py`. See [Writer
+Compatibility & Maturity Matrix](writer_maturity_matrix.md) for the archival
+tier classification and dual-validation soak protocol.
 
 ## Cross-mode reader consistency
 
