@@ -7,6 +7,7 @@ This module is imported lazily so ``import netcdfrust`` never loads ``urllib``,
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import dataclasses
 import inspect
 import io
@@ -1114,17 +1115,35 @@ def _obstore_has_sync_batch(store: Any) -> bool:
     return callable(getattr(store, "get_ranges", None)) or _is_real_obstore(store)
 
 
+def _call_obstore_get_ranges(fn: Any, *args: Any, spans: Sequence[tuple[int, int]]) -> Any:
+    starts = [off for off, _ln in spans]
+    lengths = [ln for _off, ln in spans]
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        sig = None
+    if sig is not None:
+        params = sig.parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if "ends" in params and "lengths" not in params and not has_varkw:
+            ends = [off + ln for off, ln in spans]
+            return fn(*args, starts=starts, ends=ends)
+    try:
+        return fn(*args, starts=starts, lengths=lengths)
+    except TypeError:
+        ends = [off + ln for off, ln in spans]
+        return fn(*args, starts=starts, ends=ends)
+
+
 def _obstore_sync_read_ranges(store: Any, path: str, spans: Sequence[tuple[int, int]]) -> list[bytes]:
     if len(spans) <= 1:
         return [_obstore_sync_read_range(store, path, off, ln) for off, ln in spans]
-    starts = [off for off, _ln in spans]
-    lengths = [ln for _off, ln in spans]
     if callable(getattr(store, "get_ranges", None)):
-        raw_list = store.get_ranges(path, starts=starts, lengths=lengths)
+        raw_list = _call_obstore_get_ranges(store.get_ranges, path, spans=spans)
     else:
         import obstore
 
-        raw_list = obstore.get_ranges(store, path, starts=starts, lengths=lengths)
+        raw_list = _call_obstore_get_ranges(obstore.get_ranges, store, path, spans=spans)
     if len(raw_list) != len(spans):
         raise OSError(f"short remote batch range read: expected {len(spans)} ranges, got {len(raw_list)}")
     return [_validate_exact_length(buf, off, ln) for (off, ln), buf in zip(spans, raw_list, strict=True)]
@@ -1160,12 +1179,19 @@ def _fsspec_sync_read_ranges(
         starts = [off for off, _ln in spans]
         ends = [off + ln for off, ln in spans]
         raw_list = fs.cat_ranges(paths, starts, ends)
-        if len(raw_list) != len(spans):
-            raise OSError(f"short remote batch range read: expected {len(spans)} ranges, got {len(raw_list)}")
-        return [_validate_exact_length(buf, off, ln) for (off, ln), buf in zip(spans, raw_list, strict=True)]
+        raw_seq = list(raw_list.values()) if isinstance(raw_list, Mapping) else raw_list
+        if len(raw_seq) != len(spans):
+            raise OSError(f"short remote batch range read: expected {len(spans)} ranges, got {len(raw_seq)}")
+        return [_validate_exact_length(buf, off, ln) for (off, ln), buf in zip(spans, raw_seq, strict=True)]
     workers = min(len(spans), cfg.max_concurrency)
+    if workers <= 1 or getattr(fs, "thread_safe", None) is False:
+        return [_fsspec_sync_read_range(fs, path, off, ln) for off, ln in spans]
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(lambda pair: _fsspec_sync_read_range(fs, path, pair[0], pair[1]), spans))
+        futures = [
+            pool.submit(contextvars.copy_context().run, _fsspec_sync_read_range, fs, path, off, ln)
+            for off, ln in spans
+        ]
+        return [fut.result() for fut in futures]
 
 
 def _custom_read_ranges_callback(

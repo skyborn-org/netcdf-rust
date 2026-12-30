@@ -873,3 +873,121 @@ def test_open_remote_and_async_multi_range_backends_match_single_range(
             ds.close()
 
     asyncio.run(_check_async_multi())
+
+
+def test_fsspec_dict_cat_ranges_inline_fallback_and_obstore_ends_signature(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from netcdfrust import remote as remote_mod
+
+    payload, expected = _make_chunked_nc4_bytes(tmp_path, n_chunks=16, chunk_elems=1024)
+    base_cfg = RemoteRangeConfig(
+        block_size=4096,
+        max_blocks=64,
+        max_concurrency=4,
+        max_coalesce_gap=65536,
+        max_coalesce_bytes=262144,
+    )
+
+    # (a) fsspec mock whose cat_ranges returns a dict mapping paths/ranges to bytes.
+    class _FsspecDictCatRanges:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+            self.multi_calls = 0
+
+        def info(self, _path: str) -> dict[str, int]:
+            return {"size": len(self._data)}
+
+        def cat_file(self, _path: str, *, start: int, end: int) -> bytes:
+            return self._data[start:end]
+
+        def cat_ranges(
+            self, paths: list[str], starts: list[int], ends: list[int]
+        ) -> dict[tuple[str, int, int], bytes]:
+            self.multi_calls += 1
+            return {
+                (p, s, e): self._data[s:e]
+                for p, s, e in zip(paths, starts, ends, strict=True)
+            }
+
+    fs_dict = _FsspecDictCatRanges(payload)
+    h_dict = open_remote(fs_dict, path="chunked.nc", config=base_cfg)
+    assert np.array_equal(
+        h_dict.read_many([("val", None, [], None)], max_gap_bytes=0, max_coalesced_bytes=4096)[0],
+        expected,
+    )
+    assert fs_dict.multi_calls >= 1
+
+    # (b) fsspec fallback with max_concurrency=1 and thread_safe=False creates zero ThreadPoolExecutors.
+    class _FsspecNoPoolFallback:
+        def __init__(self, data: bytes, *, thread_safe: bool | None) -> None:
+            self._data = data
+            if thread_safe is not None:
+                self.thread_safe = thread_safe
+            self.single_calls = 0
+
+        def info(self, _path: str) -> dict[str, int]:
+            return {"size": len(self._data)}
+
+        def cat_file(self, _path: str, *, start: int, end: int) -> bytes:
+            self.single_calls += 1
+            return self._data[start:end]
+
+    executor_calls = 0
+
+    def _forbid_pool(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal executor_calls
+        executor_calls += 1
+        raise AssertionError("ThreadPoolExecutor must not be constructed for inline fsspec fallback")
+
+    monkeypatch.setattr(remote_mod, "ThreadPoolExecutor", _forbid_pool)
+
+    fs_one = _FsspecNoPoolFallback(payload, thread_safe=None)
+    cfg_one = RemoteRangeConfig(
+        block_size=4096,
+        max_blocks=64,
+        max_concurrency=1,
+        max_coalesce_gap=65536,
+        max_coalesce_bytes=262144,
+    )
+    h_one = open_remote(fs_one, path="chunked.nc", config=cfg_one)
+    assert np.array_equal(
+        h_one.read_many([("val", None, [], None)], max_gap_bytes=0, max_coalesced_bytes=4096)[0],
+        expected,
+    )
+    assert fs_one.single_calls >= 2
+    assert executor_calls == 0
+
+    fs_unsafe = _FsspecNoPoolFallback(payload, thread_safe=False)
+    h_unsafe = open_remote(fs_unsafe, path="chunked.nc", config=base_cfg)
+    assert np.array_equal(
+        h_unsafe.read_many([("val", None, [], None)], max_gap_bytes=0, max_coalesced_bytes=4096)[0],
+        expected,
+    )
+    assert fs_unsafe.single_calls >= 2
+    assert executor_calls == 0
+
+    # (c) obstore mock implementing get_ranges(path, *, starts, ends).
+    class _SyncObstoreEnds:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+            self.multi_calls = 0
+
+        def head(self, _path: str) -> dict[str, int]:
+            return {"size": len(self._data)}
+
+        def get_range(self, _path: str, *, start: int, length: int) -> bytes:
+            return self._data[start : start + length]
+
+        def get_ranges(self, _path: str, *, starts: list[int], ends: list[int]) -> list[bytes]:
+            self.multi_calls += 1
+            return [self._data[s:e] for s, e in zip(starts, ends, strict=True)]
+
+    ob_ends = _SyncObstoreEnds(payload)
+    h_ob_ends = open_remote(ob_ends, path="chunked.nc", config=base_cfg)
+    assert np.array_equal(
+        h_ob_ends.read_many([("val", None, [], None)], max_gap_bytes=0, max_coalesced_bytes=4096)[0],
+        expected,
+    )
+    assert ob_ends.multi_calls >= 1
