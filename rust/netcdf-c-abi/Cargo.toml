@@ -38,8 +38,9 @@ netcdf-reader = { path = "../netcdf-reader", default-features = false }
 netcdf-writer = { path = "../netcdf-writer", default-features = false }
 
 [features]
-default = ["netcdf4"]
+default = ["netcdf4", "hdf4"]
 netcdf4 = ["netcdf-reader/netcdf4", "netcdf-writer/netcdf4"]
+hdf4 = ["netcdf-reader/hdf4"]
 rayon = ["netcdf-reader/rayon", "netcdf-writer/rayon"]
 
 [profile.fast-test]

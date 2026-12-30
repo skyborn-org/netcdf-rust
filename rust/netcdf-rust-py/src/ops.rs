@@ -1898,6 +1898,7 @@ fn write_netcdf_dataset<'py>(
     };
     let out_path = path.to_string();
     if write_mode == WriteDatasetMode::Append {
+        crate::exceptions::ensure_not_hdf4(std::path::Path::new(&out_path))?;
         if let Ok(mut fh) = std::fs::File::open(&out_path) {
             use std::io::Read as _;
             let mut hdr = [0u8; 4];

@@ -45,6 +45,21 @@ pub enum NcFormat {
     Cdf5,
     Nc4,
     Nc4Classic,
+    Hdf4,
+}
+
+impl std::fmt::Display for NcFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label = match self {
+            Self::Classic => "CLASSIC",
+            Self::Offset64 => "OFFSET64",
+            Self::Cdf5 => "CDF5",
+            Self::Nc4 => "NETCDF4",
+            Self::Nc4Classic => "NETCDF4_CLASSIC",
+            Self::Hdf4 => "HDF4",
+        };
+        f.write_str(label)
+    }
 }
 
 /// NetCDF-4 metadata reconstruction policy.

@@ -497,6 +497,9 @@ impl<W: Write + Seek> StreamingNetcdfWriter<W> {
             NcFormat::Nc4 | NcFormat::Nc4Classic => Err(Error::UnsupportedFeature(
                 "NetCDF-4 streaming writing requires the netcdf4 feature".into(),
             )),
+            NcFormat::Hdf4 => Err(Error::UnsupportedFeature(
+                "HDF4 files are read-only; streaming HDF4 output is not supported".into(),
+            )),
         }
     }
 

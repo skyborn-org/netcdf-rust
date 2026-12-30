@@ -1518,6 +1518,7 @@ impl Nc4Editor {
     #[staticmethod]
     #[pyo3(signature = (path, *, swmr=false))]
     fn open(py: Python<'_>, path: &str, swmr: bool) -> PyResult<Self> {
+        crate::exceptions::ensure_not_hdf4(std::path::Path::new(path))?;
         let path_owned = path.to_string();
         let (backend, quantized) = crate::ffi_detach::detach_serial(py, || {
             let mut backend = if swmr {

@@ -81,6 +81,7 @@ pub const NC_FORMAT_64BIT_DATA: c_int = 5;
 // Extended format constants (`nc_inq_format_extended`).
 pub const NC_FORMATX_NC3: c_int = 1;
 pub const NC_FORMATX_NC_HDF5: c_int = 2;
+pub const NC_FORMATX_NC_HDF4: c_int = 3;
 
 // Variable storage layout constants (`nc_inq_var_chunking`).
 pub const NC_CHUNKED: c_int = 0;
@@ -189,6 +190,7 @@ pub fn nc_format_code(format: NcFormat) -> c_int {
         NcFormat::Cdf5 => NC_FORMAT_64BIT_DATA,
         NcFormat::Nc4 => NC_FORMAT_NETCDF4,
         NcFormat::Nc4Classic => NC_FORMAT_NETCDF4_CLASSIC,
+        NcFormat::Hdf4 => NC_FORMAT_NETCDF4,
     }
 }
 
@@ -200,6 +202,7 @@ pub fn nc_format_extended(format: NcFormat) -> (c_int, c_int) {
         NcFormat::Cdf5 => (NC_FORMATX_NC3, NC_64BIT_DATA),
         NcFormat::Nc4 => (NC_FORMATX_NC_HDF5, NC_NETCDF4),
         NcFormat::Nc4Classic => (NC_FORMATX_NC_HDF5, NC_NETCDF4 | NC_CLASSIC_MODEL),
+        NcFormat::Hdf4 => (NC_FORMATX_NC_HDF4, NC_NOWRITE),
     }
 }
 
