@@ -27,6 +27,7 @@ pub mod dataset;
 pub mod datatype_api;
 pub mod group;
 pub mod manifest;
+pub(crate) mod parallel;
 pub mod prefetch;
 pub mod reference;
 pub mod slice_plan;

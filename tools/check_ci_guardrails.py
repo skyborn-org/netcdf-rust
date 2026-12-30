@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import ast
 from bisect import bisect_right
+from collections import Counter
 import concurrent.futures
 from dataclasses import dataclass
 import json
@@ -1543,6 +1544,7 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_privacy(root))
     errors.extend(scan_lazy_imports(root))
     errors.extend(scan_dead_code_allows(root))
+    errors.extend(scan_rust_rayon_dispatch(root))
     errors.extend(scan_test_naming(root))
     errors.extend(scan_fuzz_coverage(root))
     errors.extend(scan_workflow_pinning(root))
@@ -1553,8 +1555,479 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     return errors
 
 
+RAYON_DISPATCH_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "rust/netcdf-planner/src/thread_pool.rs",
+        "rust/hdf5-reader/src/parallel.rs",
+        "rust/hdf5-writer/src/parallel.rs",
+        "rust/netcdf-reader/src/parallel.rs",
+        "rust/netcdf-nczarr/src/parallel.rs",
+    }
+)
+RAYON_DISPATCH_SKIP_DIRS: frozenset[str] = frozenset({"tests", "benches", "examples", "fuzz"})
+RAYON_DISPATCH_RE = re.compile(
+    r"(?:\.into_par_iter\b|\.par_iter(?:_mut)?\b|\.par_r?chunks(?:_exact)?(?:_mut)?\b"
+    r"|\.par_windows\b|\.par_split(?:_mut)?\b|\brayon::)"
+)
+
+
+def _blank_span(chars: list[str], start: int, end: int) -> None:
+    """Replace non-newline characters in chars[start:end] with spaces to preserve line numbers."""
+    for idx in range(start, end):
+        if chars[idx] != "\n":
+            chars[idx] = " "
+
+
+def _strip_rust_comments_and_literals(source: str) -> str:
+    """Blank out Rust comments and string/char literals while preserving newlines."""
+    n = len(source)
+    out = list(source)
+    i = 0
+    while i < n:
+        ch = source[i]
+        # Line comment
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            j = i + 2
+            while j < n and source[j] != "\n":
+                j += 1
+            _blank_span(out, i, j)
+            i = j
+            continue
+        # Nested block comment
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if source[j] == "/" and j + 1 < n and source[j + 1] == "*":
+                    depth += 1
+                    j += 2
+                elif source[j] == "*" and j + 1 < n and source[j + 1] == "/":
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            _blank_span(out, i, j)
+            i = j
+            continue
+        # Raw string: r"...", r#"..."#, br#"..."#, cr#"..."#
+        is_raw = False
+        raw_prefix_start = i
+        raw_r_pos = -1
+        if ch == "r":
+            raw_r_pos = i
+        elif ch in ("b", "c") and i + 1 < n and source[i + 1] == "r":
+            raw_r_pos = i + 1
+        if raw_r_pos != -1 and (
+            raw_prefix_start == 0
+            or not (source[raw_prefix_start - 1].isalnum() or source[raw_prefix_start - 1] == "_")
+        ):
+            j = raw_r_pos + 1
+            hashes = 0
+            while j < n and source[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and source[j] == '"':
+                is_raw = True
+                j += 1
+                closing = '"' + ("#" * hashes)
+                end = source.find(closing, j)
+                end_pos = n if end == -1 else end + len(closing)
+                _blank_span(out, raw_prefix_start, end_pos)
+                i = end_pos
+        if is_raw:
+            continue
+        # Normal / byte / C string
+        str_start = -1
+        quote_pos = -1
+        if ch == '"':
+            str_start = i
+            quote_pos = i
+        elif ch in ("b", "c") and i + 1 < n and source[i + 1] == '"':
+            if i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_"):
+                str_start = i
+                quote_pos = i + 1
+        if str_start != -1:
+            j = quote_pos + 1
+            while j < n:
+                if source[j] == "\\":
+                    j += 2
+                    continue
+                if source[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            _blank_span(out, str_start, min(j, n))
+            i = min(j, n)
+            continue
+        # Byte or char literal (distinguished from 'lifetime)
+        char_start = -1
+        tick_pos = -1
+        if ch == "'":
+            char_start = i
+            tick_pos = i
+        elif ch == "b" and i + 1 < n and source[i + 1] == "'":
+            if i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_"):
+                char_start = i
+                tick_pos = i + 1
+        if char_start != -1 and tick_pos + 1 < n:
+            if source[tick_pos + 1] == "\\":
+                j = tick_pos + 2
+                if j < n:
+                    j += 1
+                while j < n and j - tick_pos <= 14 and source[j] != "\n":
+                    if source[j] == "'":
+                        _blank_span(out, char_start, j + 1)
+                        i = j + 1
+                        char_start = -2
+                        break
+                    j += 1
+                if char_start == -2:
+                    continue
+            elif tick_pos + 2 < n and source[tick_pos + 2] == "'" and source[tick_pos + 1] not in ("'", "\n"):
+                _blank_span(out, char_start, tick_pos + 3)
+                i = tick_pos + 3
+                continue
+        i += 1
+    return "".join(out)
+
+
+def _split_top_level_args(text: str) -> list[str]:
+    """Split comma-separated arguments at parenthesis depth 0."""
+    args: list[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(text):
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif ch == "," and depth == 0:
+            part = text[start:idx].strip()
+            if part:
+                args.append(part)
+            start = idx + 1
+    tail = text[start:].strip()
+    if tail:
+        args.append(tail)
+    return args
+
+
+def _is_cfg_test_attribute(attr_inner: str) -> bool:
+    """Return True if an attribute body (inside #[...]) gates a #[cfg(test)] item."""
+    compact = re.sub(r"\s+", "", attr_inner)
+    if not (compact.startswith("cfg(") and compact.endswith(")")):
+        return False
+    inner = compact[4:-1]
+    if inner == "test":
+        return True
+    if inner.startswith("all(") and inner.endswith(")"):
+        return "test" in _split_top_level_args(inner[4:-1])
+    return False
+
+
+def strip_rust_cfg_test_blocks(source: str) -> str:
+    """Return source with comments, literals, and #[cfg(test)] items blanked out (preserving line numbers)."""
+    clean = _strip_rust_comments_and_literals(source)
+    n = len(clean)
+    out = list(clean)
+    i = 0
+    while i < n:
+        if clean[i] == "#" and i + 1 < n and clean[i + 1] == "[":
+            # Parse outer attribute #[ ... ]
+            attr_start = i
+            j = i + 2
+            bracket_depth = 1
+            while j < n and bracket_depth > 0:
+                if clean[j] == "[":
+                    bracket_depth += 1
+                elif clean[j] == "]":
+                    bracket_depth -= 1
+                j += 1
+            attr_inner = clean[attr_start + 2 : j - 1]
+            if _is_cfg_test_attribute(attr_inner):
+                # Consume any stacked attributes before the item body
+                k = j
+                while k < n:
+                    while k < n and clean[k].isspace():
+                        k += 1
+                    if k + 1 < n and clean[k] == "#" and clean[k + 1] == "[":
+                        k += 2
+                        bdepth = 1
+                        while k < n and bdepth > 0:
+                            if clean[k] == "[":
+                                bdepth += 1
+                            elif clean[k] == "]":
+                                bdepth -= 1
+                            k += 1
+                        continue
+                    break
+                # Consume item header until balanced { ... } or ;
+                brace_depth = 0
+                saw_brace = False
+                while k < n:
+                    ch = clean[k]
+                    if ch == "{":
+                        brace_depth += 1
+                        saw_brace = True
+                    elif ch == "}":
+                        if brace_depth > 0:
+                            brace_depth -= 1
+                            if saw_brace and brace_depth == 0:
+                                k += 1
+                                break
+                    elif ch == ";" and not saw_brace:
+                        k += 1
+                        break
+                    k += 1
+                _blank_span(out, attr_start, min(k, n))
+                i = min(k, n)
+                continue
+            i = j
+            continue
+        i += 1
+    return "".join(out)
+
+
+def check_rust_rayon_dispatch_source(source: str, rel_path: str) -> list[str]:
+    """Reject direct Rayon calls outside the explicit dispatcher allowlist and #[cfg(test)] items."""
+    if rel_path in RAYON_DISPATCH_ALLOWLIST:
+        return []
+    stripped = strip_rust_cfg_test_blocks(source)
+    orig_lines = source.splitlines()
+    errors: list[str] = []
+    for lineno, line in enumerate(stripped.splitlines(), 1):
+        if RAYON_DISPATCH_RE.search(line):
+            snippet = orig_lines[lineno - 1].strip() if lineno - 1 < len(orig_lines) else line.strip()
+            errors.append(
+                f"direct Rayon dispatch outside centralized parallel.rs allowlist: "
+                f"{rel_path}:{lineno}: {snippet}"
+            )
+    return errors
+
+
+def scan_rust_rayon_dispatch(root: pathlib.Path) -> list[str]:
+    """Fail if non-test Rust modules outside the allowlist invoke Rayon directly."""
+    errors: list[str] = []
+    for path in _iter_tracked_files(root, ("rust",)):
+        if path.suffix != ".rs" or path.name == "tests.rs":
+            continue
+        rel = path.relative_to(root)
+        if set(rel.parts) & RAYON_DISPATCH_SKIP_DIRS:
+            continue
+        rel_str = rel.as_posix()
+        if rel_str in RAYON_DISPATCH_ALLOWLIST:
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        errors.extend(check_rust_rayon_dispatch_source(text, rel_str))
+    return errors
+
+
+@dataclass(frozen=True)
+class ElfSymbolProfile:
+    """Parsed symbol-prefix breakdown and Rayon symbol count from `nm` output."""
+
+    total_bytes: int
+    total_symbols: int
+    rayon_symbols: int
+    top_prefixes: tuple[tuple[str, int, int], ...]
+    symbols_stripped: bool = False
+
+
+def parse_size_a_sections(text: str) -> dict[str, int]:
+    """Parse `size -A` / `llvm-size -A` output into `{section_name: bytes}`."""
+    sections: dict[str, int] = {}
+    for raw in text.splitlines():
+        parts = raw.split()
+        if len(parts) >= 2 and parts[0].startswith(".") and parts[1].isdigit():
+            sections[parts[0]] = int(parts[1])
+    return sections
+
+
+def _symbol_prefix(sym: str) -> str:
+    if sym.startswith("_R"):
+        m_crate = re.search(r"Cs[0-9A-Za-z]+_([1-9][0-9]*)([A-Za-z_][A-Za-z0-9_]*)", sym)
+        if m_crate:
+            clen = int(m_crate.group(1))
+            if len(m_crate.group(2)) >= clen:
+                return m_crate.group(2)[:clen]
+    head = sym.split("<", 1)[0].strip()
+    if head:
+        return "::".join(head.split("::")[:2])
+    if "::" in sym:
+        return "::".join(sym.lstrip("<").split("::")[:2])
+    return sym[:40]
+
+
+def parse_nm_symbol_profile(text: str, *, top_n: int = 10) -> ElfSymbolProfile:
+    """Parse `nm --defined-only --demangle --size-sort -S -t d` (or 3-col `--size-sort`) output."""
+    totals: Counter[str] = Counter()
+    counts: Counter[str] = Counter()
+    total_bytes = 0
+    total_symbols = 0
+    rayon_symbols = 0
+    for raw in text.splitlines():
+        tokens = raw.strip().split(None, 3)
+        if len(tokens) == 4 and tokens[0].isdigit() and tokens[1].isdigit() and len(tokens[2]) == 1:
+            sz = int(tokens[1])
+            sym = tokens[3]
+        elif len(tokens) >= 3 and tokens[0].isdigit() and len(tokens[1]) == 1:
+            parts3 = raw.strip().split(None, 2)
+            sz = int(parts3[0])
+            sym = parts3[2]
+        else:
+            continue
+        total_bytes += sz
+        total_symbols += 1
+        if "rayon" in sym:
+            rayon_symbols += 1
+        prefix = _symbol_prefix(sym)
+        totals[prefix] += sz
+        counts[prefix] += 1
+    top = tuple((k, v, counts[k]) for k, v in totals.most_common(top_n))
+    return ElfSymbolProfile(
+        total_bytes=total_bytes,
+        total_symbols=total_symbols,
+        rayon_symbols=rayon_symbols,
+        top_prefixes=top,
+        symbols_stripped=(total_symbols == 0),
+    )
+
+
+def evaluate_elf_profile_gate(
+    *,
+    profile: ElfSymbolProfile,
+    wheel_bytes: int | None,
+    max_rayon_syms: int | None,
+    max_wheel_bytes: int | None,
+) -> list[str]:
+    """Validate symbol-count and wheel-size budgets against parsed measurements."""
+    errors: list[str] = []
+    if max_rayon_syms is not None and not profile.symbols_stripped:
+        if profile.rayon_symbols > max_rayon_syms:
+            errors.append(f"Rayon symbol count {profile.rayon_symbols} exceeds budget {max_rayon_syms}")
+    if max_wheel_bytes is not None and wheel_bytes is not None:
+        if wheel_bytes > max_wheel_bytes:
+            errors.append(f"Wheel size {wheel_bytes} bytes exceeds budget {max_wheel_bytes} bytes")
+    return errors
+
+
+def format_elf_profile_markdown(
+    *,
+    artifact_name: str,
+    sections: dict[str, int],
+    profile: ElfSymbolProfile,
+    wheel_bytes: int | None,
+    max_rayon_syms: int | None,
+    max_wheel_bytes: int | None,
+) -> str:
+    """Render a concise Markdown summary for `$GITHUB_STEP_SUMMARY`."""
+    lines = [
+        f"### ELF Symbol & Size Profile (`{artifact_name}`)",
+        "",
+        "| Metric | Value | Budget |",
+        "| --- | ---: | ---: |",
+    ]
+    for sec in (".text", ".rodata", ".eh_frame", ".gcc_except_table"):
+        if sec in sections:
+            lines.append(f"| `{sec}` | {sections[sec] / 1024.0:.1f} KiB ({sections[sec]} B) | — |")
+    rayon_val = "stripped (no `.symtab`)" if profile.symbols_stripped else str(profile.rayon_symbols)
+    rayon_cap = str(max_rayon_syms) if max_rayon_syms is not None else "—"
+    lines.append(f"| Rayon symbols | {rayon_val} | {rayon_cap} |")
+    if wheel_bytes is not None:
+        whl_cap = (
+            f"{max_wheel_bytes / (1024.0 * 1024.0):.2f} MiB ({max_wheel_bytes} B)"
+            if max_wheel_bytes is not None
+            else "—"
+        )
+        lines.append(
+            f"| Wheel size | {wheel_bytes / (1024.0 * 1024.0):.2f} MiB ({wheel_bytes} B) | {whl_cap} |"
+        )
+    if profile.top_prefixes:
+        lines.extend(
+            [
+                "",
+                "| Top symbol prefix | Size (KiB) | Symbols |",
+                "| --- | ---: | ---: |",
+            ]
+        )
+        for prefix, sz, cnt in profile.top_prefixes:
+            lines.append(f"| `{prefix}` | {sz / 1024.0:.1f} | {cnt} |")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def run_elf_profile(
+    binary_path: pathlib.Path,
+    *,
+    wheel_path: pathlib.Path | None = None,
+    summary_path: str | None = None,
+    max_rayon_syms: int | None = None,
+    max_wheel_bytes: int | None = None,
+) -> list[str]:
+    """Profile an already-built shared object with zero rebuild and check size/symbol budgets."""
+    if not binary_path.is_file():
+        return [f"ELF profile target does not exist: {binary_path}"]
+    wheel_bytes: int | None = None
+    if wheel_path is not None:
+        if not wheel_path.is_file():
+            return [f"Wheel file does not exist: {wheel_path}"]
+        wheel_bytes = wheel_path.stat().st_size
+
+    sections: dict[str, int] = {}
+    size_cmd = shutil.which("size") or shutil.which("llvm-size")
+    if size_cmd:
+        proc = subprocess.run([size_cmd, "-A", str(binary_path)], text=True, capture_output=True, check=False)
+        if proc.returncode == 0:
+            sections = parse_size_a_sections(proc.stdout)
+
+    profile = ElfSymbolProfile(
+        total_bytes=0,
+        total_symbols=0,
+        rayon_symbols=0,
+        top_prefixes=(),
+        symbols_stripped=True,
+    )
+    nm_cmd = shutil.which("nm") or shutil.which("llvm-nm")
+    if nm_cmd:
+        proc = subprocess.run(
+            [nm_cmd, "--defined-only", "--demangle", "--size-sort", "-S", "-t", "d", str(binary_path)],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            profile = parse_nm_symbol_profile(proc.stdout, top_n=10)
+        elif "no symbols" in (proc.stderr + proc.stdout).lower():
+            print(f"[elf-profile] NOTE: {binary_path.name} has no .symtab (already stripped)")
+
+    md = format_elf_profile_markdown(
+        artifact_name=binary_path.name,
+        sections=sections,
+        profile=profile,
+        wheel_bytes=wheel_bytes,
+        max_rayon_syms=max_rayon_syms,
+        max_wheel_bytes=max_wheel_bytes,
+    )
+    print(md, flush=True)
+    if summary_path:
+        with pathlib.Path(summary_path).open("a", encoding="utf-8") as fh:
+            fh.write(md + "\n")
+
+    return evaluate_elf_profile_gate(
+        profile=profile,
+        wheel_bytes=wheel_bytes,
+        max_rayon_syms=max_rayon_syms,
+        max_wheel_bytes=max_wheel_bytes,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Run all static repository guardrails plus built-in CPD.",
+    )
     parser.add_argument(
         "--base-ref",
         default=None,
@@ -1580,8 +2053,38 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Also emit an optional advisory jscpd report if Node/jscpd is available.",
     )
+    parser.add_argument(
+        "--elf-profile",
+        default=None,
+        help="Path to an already-built shared object (.so) for zero-rebuild section & symbol profiling.",
+    )
+    parser.add_argument("--wheel", default=None, help="Optional built .whl path to check byte budget.")
+    parser.add_argument(
+        "--summary", default=None, help="Optional Markdown summary file (e.g. GITHUB_STEP_SUMMARY)."
+    )
+    parser.add_argument(
+        "--max-rayon-syms", type=int, default=None, help="Fail if Rayon symbol count exceeds N."
+    )
+    parser.add_argument(
+        "--max-wheel-bytes", type=int, default=None, help="Fail if wheel size exceeds M bytes."
+    )
     args = parser.parse_args(argv)
     root = pathlib.Path(__file__).resolve().parent.parent
+
+    if args.elf_profile and not args.all:
+        elf_errors = run_elf_profile(
+            pathlib.Path(args.elf_profile),
+            wheel_path=pathlib.Path(args.wheel) if args.wheel else None,
+            summary_path=args.summary,
+            max_rayon_syms=args.max_rayon_syms,
+            max_wheel_bytes=args.max_wheel_bytes,
+        )
+        if elf_errors:
+            for err in elf_errors:
+                print(f"ERROR: {err}", file=sys.stderr)
+            return 1
+        print("ELF_PROFILE_OK")
+        return 0
 
     errors = run_all(root, base_ref=args.base_ref)
     if args.base_ref:
@@ -1590,7 +2093,7 @@ def main(argv: list[str] | None = None) -> int:
                 errors.append(advisory)
             else:
                 print(f"ADVISORY: {advisory}")
-    if args.cpd:
+    if args.cpd or args.all:
         _, cpd_errors = run_cpd(
             root,
             min_lines=args.cpd_min_lines,
@@ -1602,6 +2105,16 @@ def main(argv: list[str] | None = None) -> int:
         errors.extend(cpd_errors)
     if args.jscpd:
         run_jscpd_advisory(root, args.cpd_threshold, args.cpd_summary)
+    if args.elf_profile:
+        errors.extend(
+            run_elf_profile(
+                pathlib.Path(args.elf_profile),
+                wheel_path=pathlib.Path(args.wheel) if args.wheel else None,
+                summary_path=args.summary,
+                max_rayon_syms=args.max_rayon_syms,
+                max_wheel_bytes=args.max_wheel_bytes,
+            )
+        )
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)

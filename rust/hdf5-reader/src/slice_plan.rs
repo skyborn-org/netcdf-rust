@@ -5,9 +5,6 @@ use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-#[cfg(feature = "rayon")]
-use rayon::prelude::*;
-
 use crate::chunk_index::ChunkEntry;
 #[cfg(feature = "rayon")]
 use crate::dataset::visit_chunks_parallel_pub;
@@ -511,16 +508,38 @@ impl ChunkSlicePlan {
     }
 }
 
-fn fill_chunks_maybe_par<T: Send>(
-    dst: &mut [T],
+fn fill_bytes_maybe_par(
+    dst: &mut [u8],
     parallel: bool,
     elem_scale: usize,
-    fill_chunk: impl Fn(&mut [T]) + Sync,
+    fill_chunk: &(dyn Fn(&mut [u8]) + Sync),
 ) {
     #[cfg(feature = "rayon")]
     if parallel && dst.len() >= FILL_PAR_MIN_ELEMS.saturating_mul(elem_scale.max(1)) {
-        dst.par_chunks_mut(FILL_PAR_CHUNK_ELEMS.saturating_mul(elem_scale.max(1)))
-            .for_each(&fill_chunk);
+        crate::parallel::par_for_each_byte_chunk_mut(
+            dst,
+            FILL_PAR_CHUNK_ELEMS.saturating_mul(elem_scale.max(1)),
+            fill_chunk,
+        );
+        return;
+    }
+    let _ = (parallel, elem_scale);
+    fill_chunk(dst);
+}
+
+fn fill_uninit_bytes_maybe_par(
+    dst: &mut [MaybeUninit<u8>],
+    parallel: bool,
+    elem_scale: usize,
+    fill_chunk: &(dyn Fn(&mut [MaybeUninit<u8>]) + Sync),
+) {
+    #[cfg(feature = "rayon")]
+    if parallel && dst.len() >= FILL_PAR_MIN_ELEMS.saturating_mul(elem_scale.max(1)) {
+        crate::parallel::par_for_each_uninit_byte_chunk_mut(
+            dst,
+            FILL_PAR_CHUNK_ELEMS.saturating_mul(elem_scale.max(1)),
+            fill_chunk,
+        );
         return;
     }
     let _ = (parallel, elem_scale);
@@ -534,10 +553,10 @@ fn fill_bytes_with_pattern(dst: &mut [u8], pattern: &[u8], parallel: bool) {
     }
     if plen == 1 {
         let byte = pattern[0];
-        fill_chunks_maybe_par(dst, parallel, 4, |chunk| chunk.fill(byte));
+        fill_bytes_maybe_par(dst, parallel, 4, &|chunk| chunk.fill(byte));
         return;
     }
-    fill_chunks_maybe_par(dst, parallel, plen, |chunk| {
+    fill_bytes_maybe_par(dst, parallel, plen, &|chunk| {
         for slot in chunk.chunks_exact_mut(plen) {
             slot.copy_from_slice(pattern);
         }
@@ -548,7 +567,7 @@ fn fill_uninit_bytes_zero(dst: &mut [MaybeUninit<u8>], parallel: bool) {
     if dst.is_empty() {
         return;
     }
-    fill_chunks_maybe_par(dst, parallel, 4, |chunk| {
+    fill_uninit_bytes_maybe_par(dst, parallel, 4, &|chunk| {
         // SAFETY: `chunk` is a valid exclusive slice of `MaybeUninit<u8>`.
         unsafe {
             std::ptr::write_bytes(chunk.as_mut_ptr(), 0, chunk.len());
@@ -567,10 +586,10 @@ fn fill_uninit_bytes_with_uninit_pattern(
     }
     if plen == 1 {
         let byte = pattern[0];
-        fill_chunks_maybe_par(dst, parallel, 4, |chunk| chunk.fill(byte));
+        fill_uninit_bytes_maybe_par(dst, parallel, 4, &|chunk| chunk.fill(byte));
         return;
     }
-    fill_chunks_maybe_par(dst, parallel, plen, |chunk| {
+    fill_uninit_bytes_maybe_par(dst, parallel, plen, &|chunk| {
         for slot in chunk.chunks_exact_mut(plen) {
             slot.copy_from_slice(pattern);
         }
@@ -1085,10 +1104,10 @@ impl Dataset {
         &self,
         selection: &SliceInfo,
         dst: &mut [T],
-        pool: &rayon::ThreadPool,
+        pool: &crate::parallel::ThreadPool,
     ) -> Result<()> {
         let mut out: Option<Result<()>> = None;
-        crate::dataset::run_in_pool_erased(pool, &mut || {
+        crate::parallel::run_in_pool_erased(pool, &mut || {
             out = Some(self.read_slice_into_impl(selection, dst, true));
         });
         match out {
@@ -1104,10 +1123,10 @@ impl Dataset {
     pub fn read_slice_in_pool<T: H5Type>(
         &self,
         selection: &SliceInfo,
-        pool: &rayon::ThreadPool,
+        pool: &crate::parallel::ThreadPool,
     ) -> Result<ndarray::ArrayD<T>> {
         let mut out: Option<Result<ndarray::ArrayD<T>>> = None;
-        crate::dataset::run_in_pool_erased(pool, &mut || {
+        crate::parallel::run_in_pool_erased(pool, &mut || {
             out = Some(self.read_slice_parallel::<T>(selection));
         });
         match out {
@@ -1131,7 +1150,7 @@ impl Dataset {
         plan.prefetch_all(self);
         #[cfg(feature = "rayon")]
         if parallel && plan.span_count() > 1 {
-            return (0..plan.span_count()).into_par_iter().try_for_each(|idx| {
+            return crate::parallel::par_try_for_each_index(plan.span_count(), &|idx| {
                 let target = dst_ptr;
                 // SAFETY: caller upholds buffer lifetime and disjoint-write invariants.
                 unsafe { plan.execute_span_into_raw(self, idx, target.ptr, target.len, None, None) }
@@ -1403,9 +1422,7 @@ impl Dataset {
         )?;
         let mut buf = alloc_uninit_vec::<Out>(total, "decoded slice")?;
         if !chunk_plan.fully_covered_unit_stride {
-            fill_chunks_maybe_par(&mut buf, parallel, 1, |chunk| {
-                chunk.fill(MaybeUninit::new(fill_decoded));
-            });
+            fill_slice_init(&mut buf, MaybeUninit::new(fill_decoded), parallel);
         }
         let dst_ptr = SendMutPtr {
             ptr: buf.as_mut_ptr().cast::<u8>(),
@@ -1414,7 +1431,7 @@ impl Dataset {
         self.execute_decoded_chunks(&prep, &chunk_plan, dst_ptr, &decode_run, parallel)?;
         let mut raw_buf = std::mem::ManuallyDrop::new(buf);
         // SAFETY: `MaybeUninit<Out>` has the exact layout of `Out`; every slot was
-        // initialized either by `fill_chunks_maybe_par` or by full chunk coverage.
+        // initialized either by `fill_slice_init` or by full chunk coverage.
         let out = unsafe {
             Vec::from_raw_parts(
                 raw_buf.as_mut_ptr().cast::<Out>(),

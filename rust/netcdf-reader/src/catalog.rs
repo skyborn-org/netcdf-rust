@@ -703,31 +703,21 @@ pub fn scan_catalog(inputs: &[PathBuf], options: &CatalogOptions) -> Result<Cata
     let outcomes: Result<Vec<FileScanOutcome>> = {
         #[cfg(feature = "rayon")]
         {
-            use rayon::prelude::*;
             if let Some(threads) = options.num_threads {
                 if threads <= 1 || files.len() <= 1 {
                     files.iter().map(|p| scan_one_file(p, options)).collect()
                 } else {
-                    let pool = rayon::ThreadPoolBuilder::new()
-                        .num_threads(threads)
-                        .build()
-                        .map_err(|err| {
-                            Error::InvalidData(format!("thread pool build failed: {err}"))
-                        })?;
-                    pool.install(|| {
-                        files
-                            .par_iter()
-                            .map(|p| scan_one_file(p, options))
-                            .collect()
+                    let pool = crate::parallel::build_pool(threads)?;
+                    crate::parallel::par_try_map_in_pool(Some(&pool), files.len(), &|idx| {
+                        scan_one_file(&files[idx], options)
                     })
                 }
             } else if files.len() <= 1 {
                 files.iter().map(|p| scan_one_file(p, options)).collect()
             } else {
-                files
-                    .par_iter()
-                    .map(|p| scan_one_file(p, options))
-                    .collect()
+                crate::parallel::par_try_map_in_pool(None, files.len(), &|idx| {
+                    scan_one_file(&files[idx], options)
+                })
             }
         }
         #[cfg(not(feature = "rayon"))]

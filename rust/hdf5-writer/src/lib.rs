@@ -45,6 +45,7 @@ pub mod layout;
 pub mod layout_v4;
 pub mod links;
 pub mod onion;
+mod parallel;
 pub mod quantize;
 mod streaming;
 pub mod swmr;
@@ -142,11 +143,7 @@ where
     }
     #[cfg(feature = "rayon")]
     if buf.len() >= threshold_bytes {
-        use rayon::prelude::*;
-        return buf
-            .par_chunks_mut(chunk_len)
-            .enumerate()
-            .try_for_each(|(idx, slice)| op(idx, slice));
+        return crate::parallel::par_try_for_each_byte_chunk_mut(buf, chunk_len, &op);
     }
     let _ = threshold_bytes;
     for (idx, slice) in buf.chunks_mut(chunk_len).enumerate() {

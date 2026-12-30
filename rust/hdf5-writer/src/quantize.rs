@@ -8,9 +8,6 @@
 
 use crate::{Error, Result};
 
-#[cfg(feature = "rayon")]
-use rayon::prelude::*;
-
 /// Explicit mantissa bits for IEEE-754 binary32 (`f32`).
 const F32_MANTISSA_BITS: u32 = 23;
 const F32_EXP_MASK: u32 = 0x7f80_0000;
@@ -624,13 +621,10 @@ pub fn quantize_f32_le_in_place(
     #[cfg(feature = "rayon")]
     if bytes.len() / 4 >= PARALLEL_THRESHOLD_ELEMS {
         let chunk_bytes = PARALLEL_CHUNK_ELEMS * 4;
-        bytes
-            .par_chunks_mut(chunk_bytes)
-            .enumerate()
-            .for_each(|(cidx, slice)| {
-                let off = element_offset.wrapping_add((cidx * PARALLEL_CHUNK_ELEMS) as u64);
-                quantize_f32_le_slice_seq(slice, config, off, exempt_bits, clear_bits, mask);
-            });
+        crate::parallel::par_for_each_byte_chunk_mut(bytes, chunk_bytes, &|cidx, slice| {
+            let off = element_offset.wrapping_add((cidx * PARALLEL_CHUNK_ELEMS) as u64);
+            quantize_f32_le_slice_seq(slice, config, off, exempt_bits, clear_bits, mask);
+        });
         return Ok(());
     }
 
@@ -666,13 +660,10 @@ pub fn quantize_f64_le_in_place(
     #[cfg(feature = "rayon")]
     if bytes.len() / 8 >= PARALLEL_THRESHOLD_ELEMS {
         let chunk_bytes = PARALLEL_CHUNK_ELEMS * 8;
-        bytes
-            .par_chunks_mut(chunk_bytes)
-            .enumerate()
-            .for_each(|(cidx, slice)| {
-                let off = element_offset.wrapping_add((cidx * PARALLEL_CHUNK_ELEMS) as u64);
-                quantize_f64_le_slice_seq(slice, config, off, exempt_bits, clear_bits, mask);
-            });
+        crate::parallel::par_for_each_byte_chunk_mut(bytes, chunk_bytes, &|cidx, slice| {
+            let off = element_offset.wrapping_add((cidx * PARALLEL_CHUNK_ELEMS) as u64);
+            quantize_f64_le_slice_seq(slice, config, off, exempt_bits, clear_bits, mask);
+        });
         return Ok(());
     }
 
