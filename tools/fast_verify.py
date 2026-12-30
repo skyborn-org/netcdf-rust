@@ -135,6 +135,8 @@ DOCS_ONLY_GLOBS: tuple[str, ...] = (
     ".github/ISSUE_TEMPLATE/**",
     ".github/dependabot.yml",
     "fuzz/README.md",
+    "tools/build_docs.py",
+    "tools/check_contrast.py",
 )
 
 DOCS_BUILD_GLOBS: tuple[str, ...] = (

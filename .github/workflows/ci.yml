@@ -7,7 +7,7 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: "27 3 * * 0"
+    - cron: "27 3 * * *"
   workflow_dispatch:
     inputs:
       full_matrix:
@@ -17,7 +17,7 @@ on:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 permissions:
   contents: read
@@ -309,6 +309,9 @@ jobs:
     needs: changes
     if: >-
       needs.changes.outputs.use_full_matrix == 'true' &&
+      (github.event_name == 'schedule' ||
+       (github.event_name == 'workflow_dispatch' && inputs.full_matrix) ||
+       (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-ci'))) &&
       (needs.changes.outputs.rust_quality == 'true' ||
        needs.changes.outputs.rust_test == 'true' ||
        needs.changes.outputs.python_test == 'true')
