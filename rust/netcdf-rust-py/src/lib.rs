@@ -2436,6 +2436,7 @@ impl NcFileHandle {
         phony_dims=None,
         filter_registry=None,
         security=None,
+        batch_reader=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
@@ -2465,6 +2466,7 @@ impl NcFileHandle {
         phony_dims: Option<&str>,
         filter_registry: Option<&filters::FilterRegistry>,
         security: Option<&Bound<'_, PyAny>>,
+        batch_reader: Option<Py<PyAny>>,
     ) -> PyResult<Self> {
         let safety = remote::RemoteOpenSafety {
             max_chunk_bytes,
@@ -2482,6 +2484,7 @@ impl NcFileHandle {
             py,
             total_len,
             reader,
+            batch_reader,
             chunk_cache_bytes,
             chunk_cache_slots,
             lossy_metadata,

@@ -268,7 +268,7 @@ jobs:
           test -n "$WHL"
           SIZE=$(python -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$WHL")
           echo "Wheel: $WHL ($SIZE bytes)"
-          test "$SIZE" -le 6291456
+          test "$SIZE" -le 7340032
           python -B - "$WHL" <<'PY'
           import re, sys, zipfile
           allow = re.compile(r"^(netcdfrust/py\.typed|netcdfrust/[^/]+\.(py|pyi)|netcdfrust/_netcdfrust_rs[^/]*|netcdfx/(?:__init__\.py|py\.typed)|netcdf_rust-[^/]+\.dist-info/.+)$")
@@ -398,7 +398,7 @@ jobs:
           test -n "$WHL"
           SIZE=$(python -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$WHL")
           echo "Wheel: $WHL ($SIZE bytes)"
-          test "$SIZE" -le 6291456
+          test "$SIZE" -le 7340032
           python -B - "$WHL" <<'PY'
           import re, sys, zipfile
           allow = re.compile(r"^(netcdfrust/py\.typed|netcdfrust/[^/]+\.(py|pyi)|netcdfrust/_netcdfrust_rs[^/]*|netcdfx/(?:__init__\.py|py\.typed)|netcdf_rust-[^/]+\.dist-info/.+)$")

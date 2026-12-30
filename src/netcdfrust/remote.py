@@ -7,6 +7,7 @@ This module is imported lazily so ``import netcdfrust`` never loads ``urllib``,
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import dataclasses
 import inspect
 import io
@@ -1110,6 +1111,44 @@ def _obstore_sync_read_range(store: Any, path: str, offset: int, length: int) ->
     return _validate_exact_length(buf, offset, length)
 
 
+def _obstore_has_sync_batch(store: Any) -> bool:
+    return callable(getattr(store, "get_ranges", None)) or _is_real_obstore(store)
+
+
+def _call_obstore_get_ranges(fn: Any, *args: Any, spans: Sequence[tuple[int, int]]) -> Any:
+    starts = [off for off, _ln in spans]
+    lengths = [ln for _off, ln in spans]
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        sig = None
+    if sig is not None:
+        params = sig.parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if "ends" in params and "lengths" not in params and not has_varkw:
+            ends = [off + ln for off, ln in spans]
+            return fn(*args, starts=starts, ends=ends)
+    try:
+        return fn(*args, starts=starts, lengths=lengths)
+    except TypeError:
+        ends = [off + ln for off, ln in spans]
+        return fn(*args, starts=starts, ends=ends)
+
+
+def _obstore_sync_read_ranges(store: Any, path: str, spans: Sequence[tuple[int, int]]) -> list[bytes]:
+    if len(spans) <= 1:
+        return [_obstore_sync_read_range(store, path, off, ln) for off, ln in spans]
+    if callable(getattr(store, "get_ranges", None)):
+        raw_list = _call_obstore_get_ranges(store.get_ranges, path, spans=spans)
+    else:
+        import obstore
+
+        raw_list = _call_obstore_get_ranges(obstore.get_ranges, store, path, spans=spans)
+    if len(raw_list) != len(spans):
+        raise OSError(f"short remote batch range read: expected {len(spans)} ranges, got {len(raw_list)}")
+    return [_validate_exact_length(buf, off, ln) for (off, ln), buf in zip(spans, raw_list, strict=True)]
+
+
 def _fsspec_sync_size(fs: Any, path: str) -> int:
     if callable(getattr(fs, "info", None)):
         info = fs.info(path)
@@ -1125,6 +1164,50 @@ def _fsspec_sync_read_range(fs: Any, path: str, offset: int, length: int) -> byt
         return b""
     buf = fs.cat_file(path, start=offset, end=offset + length)
     return _validate_exact_length(buf, offset, length)
+
+
+def _fsspec_sync_read_ranges(
+    fs: Any,
+    path: str,
+    spans: Sequence[tuple[int, int]],
+    cfg: RemoteRangeConfig,
+) -> list[bytes]:
+    if len(spans) <= 1:
+        return [_fsspec_sync_read_range(fs, path, off, ln) for off, ln in spans]
+    if callable(getattr(fs, "cat_ranges", None)):
+        paths = [path] * len(spans)
+        starts = [off for off, _ln in spans]
+        ends = [off + ln for off, ln in spans]
+        raw_list = fs.cat_ranges(paths, starts, ends)
+        raw_seq = list(raw_list.values()) if isinstance(raw_list, Mapping) else raw_list
+        if len(raw_seq) != len(spans):
+            raise OSError(f"short remote batch range read: expected {len(spans)} ranges, got {len(raw_seq)}")
+        return [_validate_exact_length(buf, off, ln) for (off, ln), buf in zip(spans, raw_seq, strict=True)]
+    workers = min(len(spans), cfg.max_concurrency)
+    if workers <= 1 or getattr(fs, "thread_safe", None) is False:
+        return [_fsspec_sync_read_range(fs, path, off, ln) for off, ln in spans]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [
+            pool.submit(contextvars.copy_context().run, _fsspec_sync_read_range, fs, path, off, ln)
+            for off, ln in spans
+        ]
+        return [fut.result() for fut in futures]
+
+
+def _custom_read_ranges_callback(
+    source: Any,
+) -> Callable[[Sequence[tuple[int, int]]], list[bytes]] | None:
+    batch_fn = getattr(source, "read_ranges", None)
+    if not callable(batch_fn):
+        return None
+
+    def _read_many(spans: Sequence[tuple[int, int]]) -> list[bytes]:
+        raw_list = batch_fn(list(spans))
+        if len(raw_list) != len(spans):
+            raise OSError(f"short remote batch range read: expected {len(spans)} ranges, got {len(raw_list)}")
+        return [_validate_exact_length(buf, off, ln) for (off, ln), buf in zip(spans, raw_list, strict=True)]
+
+    return _read_many
 
 
 def _custom_range_size(obj: Any) -> int:
@@ -1452,7 +1535,26 @@ class AsyncRangeAdapter:
                     return await res
                 return res
 
-            return cls(total_len, fetch_range=_fetch_custom, config=cfg)
+            batch_fn = getattr(source, "read_ranges", None)
+            fetch_many: Callable[[Sequence[tuple[int, int]]], Any] | None = None
+            if callable(batch_fn):
+
+                async def _fetch_custom_many(spans: Sequence[tuple[int, int]]) -> list[bytes]:
+                    res = batch_fn(list(spans))
+                    if inspect.isawaitable(res):
+                        res = await res
+                    if len(res) != len(spans):
+                        raise OSError(
+                            f"short remote batch range read: expected {len(spans)} ranges, got {len(res)}"
+                        )
+                    return [
+                        _validate_exact_length(buf, off, ln)
+                        for (off, ln), buf in zip(spans, res, strict=True)
+                    ]
+
+                fetch_many = _fetch_custom_many
+
+            return cls(total_len, fetch_range=_fetch_custom, fetch_ranges=fetch_many, config=cfg)
         raise TypeError(f"Unsupported async remote source: {type(source)!r}")
 
     @classmethod
@@ -1539,6 +1641,7 @@ def _open_from_callable_reader(
     total_len: int,
     reader: Callable[[int, int], bytes],
     *,
+    batch_reader: Callable[[list[tuple[int, int]]], Sequence[bytes]] | None = None,
     cfg: RemoteRangeConfig,
     chunk_cache_bytes: int,
     chunk_cache_slots: int,
@@ -1584,6 +1687,7 @@ def _open_from_callable_reader(
         phony_dims=phony_dims,
         filter_registry=filter_registry,
         security=security,
+        batch_reader=batch_reader,
     )
 
 
@@ -1636,10 +1740,16 @@ def open_remote(
         "security": security,
     }
 
-    def _open_cb(total_len: int, reader: Callable[[int, int], bytes]) -> Any:
+    def _open_cb(
+        total_len: int,
+        reader: Callable[[int, int], bytes],
+        *,
+        batch_reader: Callable[[list[tuple[int, int]]], Sequence[bytes]] | None = None,
+    ) -> Any:
         return _open_from_callable_reader(
             total_len,
             reader,
+            batch_reader=batch_reader,
             cfg=cfg,
             chunk_cache_bytes=chunk_cache_bytes,
             chunk_cache_slots=chunk_cache_slots,
@@ -1702,9 +1812,9 @@ def open_remote(
                     max_archive_bytes=max_archive_bytes,
                     **safety_kwargs,
                 )
-        total_len, reader, closable = _open_url_range_reader(source, cfg, so_dict)
+        total_len, reader, batch_reader, closable = _open_url_range_reader(source, cfg, so_dict)
         try:
-            handle = _open_cb(total_len, reader)
+            handle = _open_cb(total_len, reader, batch_reader=batch_reader)
         except BaseException:
             if closable is not None:
                 closable.close()
@@ -1718,9 +1828,15 @@ def open_remote(
 
     if _is_obstore_sync(source):
         obj_path = "" if path is None else path
+        ob_batch = (
+            (lambda spans: _obstore_sync_read_ranges(source, obj_path, spans))
+            if _obstore_has_sync_batch(source)
+            else None
+        )
         return _open_cb(
             _obstore_sync_size(source, obj_path),
             lambda off, ln: _obstore_sync_read_range(source, obj_path, off, ln),
+            batch_reader=ob_batch,
         )
 
     fsspec_file = _extract_fsspec_file(source)
@@ -1730,6 +1846,7 @@ def open_remote(
         return _open_cb(
             total_len,
             lambda off, ln: _fsspec_sync_read_range(fs, obj_path, off, ln),
+            batch_reader=lambda spans: _fsspec_sync_read_ranges(fs, obj_path, spans, cfg),
         )
 
     if _is_fsspec_fs(source) or (path is not None and callable(getattr(source, "cat_file", None))):
@@ -1738,12 +1855,14 @@ def open_remote(
         return _open_cb(
             _fsspec_sync_size(source, path),
             lambda off, ln: _fsspec_sync_read_range(source, path, off, ln),
+            batch_reader=lambda spans: _fsspec_sync_read_ranges(source, path, spans, cfg),
         )
 
     if is_range_reader_obj(source):
         return _open_cb(
             _custom_range_size(source),
             lambda off, ln: _validate_exact_length(source.read_range(off, ln), off, ln),
+            batch_reader=_custom_read_ranges_callback(source),
         )
 
     raise TypeError(f"Unsupported remote NetCDF source type: {type(source)!r}")
@@ -1806,20 +1925,37 @@ def _open_url_range_reader(
     url: str,
     cfg: RemoteRangeConfig,
     storage_options: Mapping[str, Any] | None = None,
-) -> tuple[int, Callable[[int, int], bytes], Any | None]:
-    """Resolve a remote URL into ``(total_len, read_range_fn, closable_or_none)``."""
+) -> tuple[
+    int,
+    Callable[[int, int], bytes],
+    Callable[[list[tuple[int, int]]], Sequence[bytes]] | None,
+    Any | None,
+]:
+    """Resolve a remote URL into ``(total_len, read_range_fn, batch_reader_or_none, closable_or_none)``."""
     backend, obj, obj_path = _resolve_remote_url_backend(url, cfg, storage_options)
     if backend == "urllib":
-        return obj.total_len, lambda off, ln: obj.read_range(off, ln), obj
+        return (
+            obj.total_len,
+            lambda off, ln: obj.read_range(off, ln),
+            lambda spans: obj.read_ranges_coalesced(spans),
+            obj,
+        )
     if backend == "obstore":
+        ob_batch = (
+            (lambda spans: _obstore_sync_read_ranges(obj, obj_path, spans))
+            if _obstore_has_sync_batch(obj)
+            else None
+        )
         return (
             _obstore_sync_size(obj, obj_path),
             lambda off, ln: _obstore_sync_read_range(obj, obj_path, off, ln),
+            ob_batch,
             None,
         )
     return (
         _fsspec_sync_size(obj, obj_path),
         lambda off, ln: _fsspec_sync_read_range(obj, obj_path, off, ln),
+        lambda spans: _fsspec_sync_read_ranges(obj, obj_path, spans, cfg),
         None,
     )
 
@@ -1828,13 +1964,17 @@ def _open_mf_range_source(
     url: str,
     remote_config: Mapping[str, Any] | RemoteRangeConfig | None = None,
     storage_options: Mapping[str, Any] | None = None,
-) -> tuple[int, Callable[[int, int], bytes]]:
-    """Return ``(total_len, read_range_fn)`` for Rust ``MfNcStore`` HTTPS/object-store fallback."""
+) -> tuple[
+    int,
+    Callable[[int, int], bytes],
+    Callable[[list[tuple[int, int]]], Sequence[bytes]] | None,
+]:
+    """Return ``(total_len, read_range_fn, batch_reader_or_none)`` for Rust ``MfNcStore`` fallback."""
     cfg = _deserialize_remote_config(remote_config)
-    total_len, reader, closable = _open_url_range_reader(url, cfg, storage_options)
+    total_len, reader, batch_reader, closable = _open_url_range_reader(url, cfg, storage_options)
     if closable is not None:
         weakref.finalize(reader, closable.close)
-    return total_len, reader
+    return total_len, reader, batch_reader
 
 
 async def open_async(
@@ -1941,7 +2081,9 @@ async def open_async(
         )
     )
 
-    def _sync_bridge(off: int, ln: int) -> bytes:
+    timeout_s = cfg.read_timeout * max(2, cfg.max_retries + 1)
+
+    def _guard_event_loop() -> None:
         try:
             running = asyncio.get_running_loop()
         except RuntimeError:
@@ -1951,14 +2093,23 @@ async def open_async(
                 "Cannot block the active event loop during a synchronous remote read; "
                 "use 'await ds.read_variable_async(name)' or run inside asyncio.to_thread(...)."
             )
+
+    def _sync_bridge(off: int, ln: int) -> bytes:
+        _guard_event_loop()
         fut = asyncio.run_coroutine_threadsafe(adapter.read_range(off, ln), loop)
-        return fut.result(timeout=cfg.read_timeout * max(2, cfg.max_retries + 1))
+        return fut.result(timeout=timeout_s)
+
+    def _sync_batch_bridge(spans: Sequence[tuple[int, int]]) -> list[bytes]:
+        _guard_event_loop()
+        fut = asyncio.run_coroutine_threadsafe(adapter.read_ranges(spans), loop)
+        return fut.result(timeout=timeout_s)
 
     try:
         handle = await asyncio.to_thread(
             _open_from_callable_reader,
             adapter.total_len,
             _sync_bridge,
+            batch_reader=_sync_batch_bridge,
             cfg=cfg,
             chunk_cache_bytes=chunk_cache_bytes,
             chunk_cache_slots=chunk_cache_slots,
