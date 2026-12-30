@@ -1087,6 +1087,10 @@ fn nc4_appender_reconciles_hidden_unlimited_scale_extent_and_appends() {
     assert_eq!(app.dimension_size("k0").unwrap(), 3);
     assert_eq!(app.dimension_size("c").unwrap(), 3);
     assert_eq!(app.dimension_size("grp/u").unwrap(), 2);
+    assert_eq!(app.variable_dimensions("x").unwrap(), vec!["t"]);
+    assert_eq!(app.variable_dimensions("grid").unwrap(), vec!["t", "k"]);
+    assert_eq!(app.variable_dimensions("grp/y").unwrap(), vec!["grp/u"]);
+    assert!(app.variable_dimensions("missing_var").is_err());
 
     let x_step1 = 3.0_f32.to_le_bytes();
     let grid_step1: Vec<u8> = [30.0_f32, 31.0, 32.0]

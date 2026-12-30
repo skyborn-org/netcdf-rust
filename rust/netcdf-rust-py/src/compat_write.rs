@@ -1893,6 +1893,12 @@ impl Nc4Editor {
         self.with_appender_detached(py, |app| app.variable_shape(name).map_err(writer_err_to_py))
     }
 
+    fn variable_dimensions(&self, py: Python<'_>, name: &str) -> PyResult<Vec<String>> {
+        self.with_appender_detached(py, |app| {
+            app.variable_dimensions(name).map_err(writer_err_to_py)
+        })
+    }
+
     #[pyo3(signature = (kind, link_path, target_path, external_file=None))]
     fn add_link(
         &self,
