@@ -70,19 +70,62 @@ pub(crate) fn par_for_each_byte_chunk_mut(
     });
 }
 
+#[cfg(feature = "rayon")]
+#[inline(never)]
+fn par_try_run_workers(
+    n_workers: usize,
+    worker: &(dyn Fn(usize, &AtomicBool) -> Result<()> + Sync),
+) -> Result<()> {
+    let aborted = AtomicBool::new(false);
+    let first_err: Mutex<Option<Error>> = Mutex::new(None);
+
+    par_run_workers(n_workers, &|worker_id| {
+        if let Err(err) = worker(worker_id, &aborted) {
+            aborted.store(true, Ordering::Release);
+            let mut guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(err);
+            }
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "rayon")]
+#[inline(never)]
+fn claim_range_loop(
+    end: usize,
+    next: &AtomicUsize,
+    aborted: &AtomicBool,
+    step: &mut dyn FnMut(usize) -> Result<()>,
+) -> Result<()> {
+    loop {
+        if aborted.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let idx = next.fetch_add(1, Ordering::Relaxed);
+        if idx >= end {
+            return Ok(());
+        }
+        step(idx)?;
+    }
+}
+
 /// Evaluate `work(&mut scratch, idx)` across `start..end` using one thread-local
 /// scratch state per Rayon worker, preserving exact input order.
 #[cfg(feature = "rayon")]
-pub(crate) fn par_map_indexed_with_scratch<S, T, Init, Work>(
+pub(crate) fn par_map_indexed_with_scratch<S, T>(
     start: usize,
     end: usize,
-    init_scratch: Init,
-    work: &Work,
+    init_scratch: &(dyn Fn() -> S + Sync),
+    work: &(dyn Fn(&mut S, usize) -> Result<T> + Sync),
 ) -> Result<Vec<T>>
 where
     T: Send,
-    Init: Fn() -> S + Sync,
-    Work: Fn(&mut S, usize) -> Result<T> + Sync,
 {
     let count = end.saturating_sub(start);
     if count == 0 {
@@ -99,46 +142,26 @@ where
     }
 
     let next = AtomicUsize::new(start);
-    let aborted = AtomicBool::new(false);
-    let first_err: Mutex<Option<Error>> = Mutex::new(None);
     let buckets: Vec<Mutex<Vec<(usize, T)>>> =
         (0..n_workers).map(|_| Mutex::new(Vec::new())).collect();
 
-    par_run_workers(n_workers, &|worker_id| {
+    par_try_run_workers(n_workers, &|worker_id, aborted| {
         let mut scratch = init_scratch();
         let mut local: Vec<(usize, T)> = Vec::new();
-        loop {
-            if aborted.load(Ordering::Acquire) {
-                break;
-            }
-            let idx = next.fetch_add(1, Ordering::Relaxed);
-            if idx >= end {
-                break;
-            }
-            match work(&mut scratch, idx) {
-                Ok(val) => local.push((idx - start, val)),
-                Err(err) => {
-                    aborted.store(true, Ordering::Release);
-                    let mut guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.is_none() {
-                        *guard = Some(err);
-                    }
-                    break;
-                }
-            }
-        }
+        let res = claim_range_loop(end, &next, aborted, &mut |idx| {
+            let val = work(&mut scratch, idx)?;
+            local.push((idx - start, val));
+            Ok(())
+        });
         drop(scratch);
-        if !aborted.load(Ordering::Acquire) {
+        if res.is_ok() && !aborted.load(Ordering::Acquire) {
             if let Some(bucket) = buckets.get(worker_id) {
                 let mut guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = local;
             }
         }
-    });
-
-    if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
-        return Err(err);
-    }
+        res
+    })?;
 
     let mut ordered: Vec<Option<T>> = Vec::with_capacity(count);
     ordered.resize_with(count, || None);

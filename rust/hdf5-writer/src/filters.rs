@@ -685,17 +685,15 @@ pub(crate) fn unshuffle_into(src: &[u8], dst: &mut Vec<u8>, element_size: usize)
     hdf5_core::shuffle::unshuffle_into(src, element_size, dst);
 }
 
-fn encode_chunk_window<F>(
+#[inline(never)]
+fn encode_chunk_window(
     start: usize,
     end: usize,
     chunk_bytes: usize,
     parallel_threshold_bytes: u64,
     deflate_profile: DeflateProfile,
-    producer: &F,
-) -> Result<Vec<Vec<u8>>>
-where
-    F: Fn(&mut FilterScratch, usize) -> Result<Vec<u8>> + Sync,
-{
+    producer: &(dyn Fn(&mut FilterScratch, usize) -> Result<Vec<u8>> + Sync),
+) -> Result<Vec<Vec<u8>>> {
     let count = end.saturating_sub(start);
     let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
     let chunk_bytes_u64 = u64::try_from(chunk_bytes).unwrap_or(u64::MAX);
@@ -705,7 +703,7 @@ where
         return crate::parallel::par_map_indexed_with_scratch(
             start,
             end,
-            || FilterScratch::with_deflate_profile(deflate_profile),
+            &|| FilterScratch::with_deflate_profile(deflate_profile),
             producer,
         );
     }
@@ -717,6 +715,38 @@ where
         results.push(producer(&mut scratch, idx)?);
     }
     Ok(results)
+}
+
+#[inline(never)]
+fn encode_chunks_batched_erased(
+    count: usize,
+    chunk_bytes: usize,
+    config: &CompressionBatchConfig,
+    producer: &(dyn Fn(&mut FilterScratch, usize) -> Result<Vec<u8>> + Sync),
+    sink: &mut dyn FnMut(usize, Vec<Vec<u8>>) -> Result<()>,
+) -> Result<usize> {
+    config.validate()?;
+    if count == 0 {
+        return Ok(0);
+    }
+    let batch_size = config.resolve_batch_size(chunk_bytes)?;
+    let mut start = 0usize;
+    let mut batches = 0usize;
+    while start < count {
+        let end = start.saturating_add(batch_size).min(count);
+        let encoded = encode_chunk_window(
+            start,
+            end,
+            chunk_bytes,
+            config.parallel_workload_threshold_bytes,
+            config.deflate_profile,
+            producer,
+        )?;
+        sink(start, encoded)?;
+        start = end;
+        batches = batches.saturating_add(1);
+    }
+    Ok(batches)
 }
 
 /// Encode `count` independent chunks produced by `producer(scratch, index)` in
@@ -737,28 +767,7 @@ where
     F: Fn(&mut FilterScratch, usize) -> Result<Vec<u8>> + Sync,
     S: FnMut(usize, Vec<Vec<u8>>) -> Result<()>,
 {
-    config.validate()?;
-    if count == 0 {
-        return Ok(0);
-    }
-    let batch_size = config.resolve_batch_size(chunk_bytes)?;
-    let mut start = 0usize;
-    let mut batches = 0usize;
-    while start < count {
-        let end = start.saturating_add(batch_size).min(count);
-        let encoded = encode_chunk_window(
-            start,
-            end,
-            chunk_bytes,
-            config.parallel_workload_threshold_bytes,
-            config.deflate_profile,
-            &producer,
-        )?;
-        sink(start, encoded)?;
-        start = end;
-        batches = batches.saturating_add(1);
-    }
-    Ok(batches)
+    encode_chunks_batched_erased(count, chunk_bytes, config, &producer, &mut sink)
 }
 
 /// Encode `count` independent chunks produced by `producer(scratch, index)`

@@ -27,6 +27,51 @@ fn par_run_workers(n_workers: usize, worker: &(dyn Fn(usize) + Sync)) {
 }
 
 #[cfg(feature = "rayon")]
+#[inline(never)]
+fn par_try_run_workers(
+    n_workers: usize,
+    worker: &(dyn Fn(usize, &AtomicBool) -> Result<()> + Sync),
+) -> Result<()> {
+    let aborted = AtomicBool::new(false);
+    let first_err: Mutex<Option<Error>> = Mutex::new(None);
+
+    par_run_workers(n_workers, &|worker_id| {
+        if let Err(err) = worker(worker_id, &aborted) {
+            aborted.store(true, Ordering::Release);
+            let mut guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(err);
+            }
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "rayon")]
+#[inline(never)]
+fn claim_range_loop(
+    len: usize,
+    next: &AtomicUsize,
+    aborted: &AtomicBool,
+    step: &mut dyn FnMut(usize) -> Result<()>,
+) -> Result<()> {
+    loop {
+        if aborted.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let idx = next.fetch_add(1, Ordering::Relaxed);
+        if idx >= len {
+            return Ok(());
+        }
+        step(idx)?;
+    }
+}
+
+#[cfg(feature = "rayon")]
 pub(crate) fn par_try_map_indexed<T: Send>(
     len: usize,
     f: &(dyn Fn(usize) -> Result<T> + Sync),
@@ -47,44 +92,24 @@ pub(crate) fn par_try_map_indexed<T: Send>(
     }
 
     let next = AtomicUsize::new(0);
-    let aborted = AtomicBool::new(false);
-    let first_err: Mutex<Option<Error>> = Mutex::new(None);
     let buckets: Vec<Mutex<Vec<(usize, T)>>> =
         (0..n_workers).map(|_| Mutex::new(Vec::new())).collect();
 
-    par_run_workers(n_workers, &|worker_id| {
+    par_try_run_workers(n_workers, &|worker_id, aborted| {
         let mut local: Vec<(usize, T)> = Vec::new();
-        loop {
-            if aborted.load(Ordering::Acquire) {
-                break;
-            }
-            let idx = next.fetch_add(1, Ordering::Relaxed);
-            if idx >= len {
-                break;
-            }
-            match f(idx) {
-                Ok(val) => local.push((idx, val)),
-                Err(err) => {
-                    aborted.store(true, Ordering::Release);
-                    let mut guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.is_none() {
-                        *guard = Some(err);
-                    }
-                    break;
-                }
-            }
-        }
-        if !aborted.load(Ordering::Acquire) {
+        let res = claim_range_loop(len, &next, aborted, &mut |idx| {
+            let val = f(idx)?;
+            local.push((idx, val));
+            Ok(())
+        });
+        if res.is_ok() && !aborted.load(Ordering::Acquire) {
             if let Some(bucket) = buckets.get(worker_id) {
                 let mut guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = local;
             }
         }
-    });
-
-    if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
-        return Err(err);
-    }
+        res
+    })?;
 
     let mut ordered: Vec<Option<T>> = Vec::with_capacity(len);
     ordered.resize_with(len, || None);

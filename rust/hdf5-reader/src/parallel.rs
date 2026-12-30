@@ -173,16 +173,15 @@ unsafe impl<T: Send> Send for SendSlicePtr<T> {}
 unsafe impl<T: Send> Sync for SendSlicePtr<T> {}
 
 #[cfg(feature = "rayon")]
-#[inline(never)]
-pub(crate) fn par_for_each_byte_chunk_mut(
-    dst: &mut [u8],
-    chunk_bytes: usize,
-    f: &(dyn Fn(&mut [u8]) + Sync),
+fn par_for_each_slice_chunk_mut<T: Send>(
+    dst: &mut [T],
+    chunk_elems: usize,
+    f: &(dyn Fn(&mut [T]) + Sync),
 ) {
     if dst.is_empty() {
         return;
     }
-    let step = chunk_bytes.max(1);
+    let step = chunk_elems.max(1);
     let n_chunks = dst.len().div_ceil(step);
     let slice = SendSlicePtr {
         ptr: dst.as_mut_ptr(),
@@ -192,10 +191,20 @@ pub(crate) fn par_for_each_byte_chunk_mut(
         let start = cidx * step;
         let len = (slice.len() - start).min(step);
         // SAFETY: `dst` outlives `par_for_each_index`, and distinct `cidx` values
-        // cover strictly disjoint byte subranges within `0..slice.len()`.
+        // cover strictly disjoint element subranges within `0..slice.len()`.
         let chunk = unsafe { std::slice::from_raw_parts_mut(slice.as_mut_ptr().add(start), len) };
         f(chunk);
     });
+}
+
+#[cfg(feature = "rayon")]
+#[inline(never)]
+pub(crate) fn par_for_each_byte_chunk_mut(
+    dst: &mut [u8],
+    chunk_bytes: usize,
+    f: &(dyn Fn(&mut [u8]) + Sync),
+) {
+    par_for_each_slice_chunk_mut(dst, chunk_bytes, f);
 }
 
 #[cfg(feature = "rayon")]
@@ -205,23 +214,7 @@ pub(crate) fn par_for_each_uninit_byte_chunk_mut(
     chunk_bytes: usize,
     f: &(dyn Fn(&mut [MaybeUninit<u8>]) + Sync),
 ) {
-    if dst.is_empty() {
-        return;
-    }
-    let step = chunk_bytes.max(1);
-    let n_chunks = dst.len().div_ceil(step);
-    let slice = SendSlicePtr {
-        ptr: dst.as_mut_ptr(),
-        len: dst.len(),
-    };
-    par_for_each_index(n_chunks, &|cidx| {
-        let start = cidx * step;
-        let len = (slice.len() - start).min(step);
-        // SAFETY: `dst` outlives `par_for_each_index`, and distinct `cidx` values
-        // cover strictly disjoint byte subranges within `0..slice.len()`.
-        let chunk = unsafe { std::slice::from_raw_parts_mut(slice.as_mut_ptr().add(start), len) };
-        f(chunk);
-    });
+    par_for_each_slice_chunk_mut(dst, chunk_bytes, f);
 }
 
 #[cfg(feature = "rayon")]
