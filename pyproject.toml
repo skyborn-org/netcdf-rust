@@ -62,6 +62,7 @@ virtualizarr = ["virtualizarr>=2.0", "zarr>=3.0"]
 
 [project.urls]
 "Homepage" = "https://github.com/skyborn-org/netcdf-rust"
+"Documentation" = "https://netcdf-rust.readthedocs.io/en/latest/"
 "Repository" = "https://github.com/skyborn-org/netcdf-rust"
 "Changelog" = "https://github.com/skyborn-org/netcdf-rust/blob/main/CHANGELOG.md"
 "Issues" = "https://github.com/skyborn-org/netcdf-rust/issues"
