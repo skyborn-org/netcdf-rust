@@ -46,7 +46,7 @@ pub struct Hdf4File {
     storage: DynStorage,
     dd_index: DdIndex,
     root_group: NcGroup,
-    vars_by_path: HashMap<String, Hdf4VarMeta>,
+    vars_by_path: HashMap<String, Arc<Hdf4VarMeta>>,
     limits: SecurityLimits,
     max_read_bytes: usize,
 }
@@ -156,7 +156,7 @@ impl Hdf4File {
             .vars_by_path
             .get(trimmed)
             .ok_or_else(|| Error::VariableNotFound(name.to_string()))?;
-        Ok((var, meta))
+        Ok((var, meta.as_ref()))
     }
 
     pub(crate) fn attr_meta(&self, var_name: Option<&str>, attr_name: &str) -> Option<NcAttrMeta> {
