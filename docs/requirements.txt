@@ -1,4 +1,4 @@
 mkdocs>=1.6.1,<2
 mkdocs-material>=9.8.3,<10
 mkdocstrings[python]>=1.0.8,<2
-griffe>=2.3.0,<3
+griffe>=2.5.0,<3
