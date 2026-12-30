@@ -2234,6 +2234,7 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
 
 class _WritableStoreState:
     __slots__ = (
+        "attrs_by_group",
         "autoclose",
         "closed",
         "dims_by_group",
@@ -2242,6 +2243,7 @@ class _WritableStoreState:
         "format",
         "lock",
         "mode",
+        "vars_by_group",
         "vars_meta",
     )
 
@@ -2263,7 +2265,77 @@ class _WritableStoreState:
         self.lock = lock if lock is not None else threading.RLock()
         self.closed = False
         self.dims_by_group: dict[str, dict[str, int]] = {"/": {}}
+        self.attrs_by_group: dict[str, dict[str, Any]] = {"/": {}}
+        self.vars_by_group: dict[str, dict[str, xr.Variable]] = {"/": {}}
         self.vars_meta: dict[str, tuple[tuple[int, ...], Any, np.dtype[Any]]] = {}
+
+
+class _NetcdfRustWritableReadArray(BackendArray):
+    """Lazy read-only array view for existing variables in an append/r+ writable store."""
+
+    def __init__(
+        self,
+        state: _WritableStoreState,
+        var_name: str,
+        shape: tuple[int, ...],
+        dtype_tag: str,
+        group_path: str | None,
+        *,
+        complex_kind: str | None = None,
+    ) -> None:
+        self._state = state
+        self._var_name = var_name
+        self.shape = shape
+        self._dtype_tag = dtype_tag
+        self._group_path = group_path
+        self.dtype = _resolve_backend_dtype(
+            dtype_tag,
+            complex_kind=complex_kind,
+            decode_complex=True,
+        )
+
+    def __getitem__(self, key: xr.core.indexing.ExplicitIndexer) -> np.ndarray:
+        return xr.core.indexing.explicit_indexing_adapter(
+            key,
+            self.shape,
+            xr.core.indexing.IndexingSupport.BASIC,
+            self._getitem,
+        )
+
+    def _getitem(self, key: tuple[Any, ...]) -> np.ndarray:
+        from ._netcdfrust_rs import Nc4Editor
+
+        with self._state.lock:
+            reopen_editor = False
+            if not self._state.closed and self._state.editor is not None:
+                self._state.editor.close()
+                self._state.editor = None
+                reopen_editor = True
+            fh: NcFileHandle | None = None
+            orig_exc: BaseException | None = None
+            try:
+                fh = NcFileHandle.open(self._state.filename)
+                return read_var_slice(
+                    fh,
+                    self._var_name,
+                    self.shape,
+                    self._dtype_tag,
+                    key,
+                    group_path=self._group_path,
+                    decode_complex=True,
+                )
+            except BaseException as exc:
+                orig_exc = exc
+                raise
+            finally:
+                del fh
+                if reopen_editor:
+                    try:
+                        self._state.editor = Nc4Editor.open(self._state.filename)
+                    except Exception:
+                        self._state.closed = True
+                        if orig_exc is None:
+                            raise
 
 
 class _NetcdfRustWritableArray:
@@ -2424,18 +2496,66 @@ class NetcdfRustWritableDataStore(WritableCFDataStore):
                 diskless_bytes=False,
             )
 
+        initial_dims: dict[str, dict[str, int]] = {"/": {}}
+        initial_attrs: dict[str, dict[str, Any]] = {"/": {}}
+        initial_vars_raw: dict[str, list[Any]] = {"/": []}
+        if eff_mode in {"a", "r+"} and os.path.exists(path_str):
+            fh = NcFileHandle.open(path_str)
+            try:
+                for gpath, gdims, gvars, gattrs, _sub in fh.walk_groups_metadata(schema_version=2):
+                    norm_g = "/" if not gpath or gpath == "/" else "/" + gpath.strip("/")
+                    initial_dims[norm_g] = {str(dn): int(dsz) for dn, dsz, _u in gdims}
+                    initial_attrs[norm_g] = dict(gattrs)
+                    initial_vars_raw[norm_g] = list(gvars)
+            finally:
+                del fh
+
         editor = Nc4Editor.open(path_str)
         state = _WritableStoreState(
             path_str, editor, mode=eff_mode, format=eff_fmt, autoclose=autoclose, lock=lock
         )
-        if eff_mode in {"a", "r+"} and os.path.exists(path_str):
-            fh = NcFileHandle.open(path_str)
-            try:
-                for gpath, gdims, _gvars, _gattrs, _sub in fh.walk_groups_metadata():
-                    norm_g = "/" if not gpath or gpath == "/" else "/" + gpath.strip("/")
-                    state.dims_by_group[norm_g] = {str(dn): int(dsz) for dn, dsz, _u in gdims}
-            finally:
-                del fh
+        state.dims_by_group = initial_dims
+        state.attrs_by_group = initial_attrs
+        for norm_g, raw_vars in initial_vars_raw.items():
+            grp_vars: dict[str, xr.Variable] = {}
+            rel_group = None if norm_g == "/" else norm_g.lstrip("/")
+            for entry in raw_vars:
+                if isinstance(entry, Mapping):
+                    vname = str(entry["name"])
+                    vdims = tuple(str(d) for d in entry["dims"])
+                    vshape = tuple(int(s) for s in entry["shape"])
+                    vdtype_tag = str(entry["dtype"])
+                    vattrs = dict(entry["attrs"])
+                    udt = entry.get("udt")
+                else:
+                    vname = str(entry[0])
+                    vdims = tuple(str(d) for d in entry[1])
+                    vshape = tuple(int(s) for s in entry[2])
+                    vdtype_tag = str(entry[3])
+                    vattrs = dict(entry[4])
+                    udt = None
+                complex_kind_raw = udt.get("complex_kind") if isinstance(udt, Mapping) else None
+                complex_kind = complex_kind_raw if isinstance(complex_kind_raw, str) else None
+                read_arr = _NetcdfRustWritableReadArray(
+                    state,
+                    vname,
+                    vshape,
+                    vdtype_tag,
+                    rel_group,
+                    complex_kind=complex_kind,
+                )
+                vencoding: dict[str, Any] = {
+                    "original_shape": vshape,
+                    "dtype": read_arr.dtype,
+                    "source": path_str,
+                }
+                grp_vars[vname] = xr.Variable(
+                    vdims,
+                    xr.core.indexing.LazilyIndexedArray(read_arr),
+                    vattrs,
+                    vencoding,
+                )
+            state.vars_by_group[norm_g] = grp_vars
         root = cls(state, group="/")
         if group and group.strip("/"):
             return root.get_child_store(group)
@@ -2456,6 +2576,8 @@ class NetcdfRustWritableDataStore(WritableCFDataStore):
             if target not in self._state.dims_by_group:
                 self._state.editor.create_group(target.lstrip("/"))
                 self._state.dims_by_group[target] = {}
+                self._state.attrs_by_group.setdefault(target, {})
+                self._state.vars_by_group.setdefault(target, {})
         return NetcdfRustWritableDataStore(self._state, group=target)
 
     def set_dimension(self, dim: str, length: int | None, is_unlimited: bool = False) -> None:
@@ -2473,6 +2595,7 @@ class NetcdfRustWritableDataStore(WritableCFDataStore):
         dt_tag, norm_val = _attr_value_and_tag(value)
         with self._state.lock:
             self._state.editor.set_attribute(self._group, str(key), norm_val, dtype_tag=dt_tag)
+            self._state.attrs_by_group.setdefault(self._group, {})[str(key)] = value
 
     def encode_variable(self, variable: xr.Variable, name: Any = None) -> xr.Variable:
         data = variable.data
@@ -2493,6 +2616,9 @@ class NetcdfRustWritableDataStore(WritableCFDataStore):
         from .compat import _normalize_write_dtype, _var_attr_tuples
         from .mfdatatree import _extract_storage_spec
         from .write import (
+            _STORAGE_ENC_KEYS,
+            _SZ3_PARAM_KEYS,
+            _ZFP_PARAM_KEYS,
             _add_nc4_editor_variable,
             _allocate_char_dim,
             _encode_scalar_fill_le,
@@ -2500,10 +2626,53 @@ class NetcdfRustWritableDataStore(WritableCFDataStore):
             _normalize_raw_dtype,
         )
 
-        _ = check_encoding
-        _ = unlimited_dims
+        if unlimited_dims is None:
+            unlim_set: set[str] = set()
+        elif isinstance(unlimited_dims, str):
+            unlim_set = {unlimited_dims}
+        else:
+            unlim_set = {str(d) for d in unlimited_dims}
+
         qname = self._qualify(name)
         enc_dict = dict(variable.encoding)
+        safe_drop_keys = frozenset({"source", "original_shape", "preferred_chunks"})
+        valid_enc_keys = (
+            _STORAGE_ENC_KEYS
+            | _ZFP_PARAM_KEYS
+            | _SZ3_PARAM_KEYS
+            | frozenset({"dtype", "_FillValue", "compression_opts"})
+        )
+        if check_encoding:
+            invalid = sorted(k for k in enc_dict if k not in valid_enc_keys and k not in safe_drop_keys)
+            if invalid:
+                raise ValueError(
+                    f"unexpected encoding parameters for 'netcdf-rust' backend: {invalid!r}. "
+                    f"Valid encodings are: {sorted(valid_enc_keys)!r}"
+                )
+        var_has_unlim_dim = any(str(d) in unlim_set for d in variable.dims)
+        if var_has_unlim_dim and bool(enc_dict.get("contiguous", False)):
+            if check_encoding:
+                raise ValueError(f"variable {name!r} with unlimited dimension cannot use contiguous=True")
+            enc_dict.pop("contiguous", None)
+
+        with self._state.lock:
+            for d_raw, d_size in zip(variable.dims, variable.shape, strict=True):
+                dim_name = str(d_raw)
+                sz = int(d_size)
+                local_dims = self._state.dims_by_group.get(self._group, {})
+                if dim_name in local_dims:
+                    continue
+                matched_ancestor = False
+                cur = self._group
+                while cur != "/":
+                    cur = cur.rsplit("/", 1)[0] or "/"
+                    anc_sz = self._state.dims_by_group.get(cur, {}).get(dim_name)
+                    if anc_sz is not None and anc_sz == sz:
+                        matched_ancestor = True
+                        break
+                if not matched_ancestor:
+                    self.set_dimension(dim_name, sz, is_unlimited=(dim_name in unlim_set))
+
         storage = _extract_storage_spec(name, enc_dict)
         vdims = [self._qualify_dim(str(d)) for d in variable.dims]
         dt = np.dtype(variable.dtype)
@@ -2581,6 +2750,12 @@ class NetcdfRustWritableDataStore(WritableCFDataStore):
                     fill_value_le=fill_le,
                     attrs=attr_tuples,
                 )
+            self._state.vars_by_group.setdefault(self._group, {})[str(name)] = xr.Variable(
+                variable.dims,
+                variable.data,
+                dict(variable.attrs),
+                dict(variable.encoding),
+            )
         target = _NetcdfRustWritableArray(
             self._state,
             qname,
@@ -2602,22 +2777,26 @@ class NetcdfRustWritableDataStore(WritableCFDataStore):
         return self._qualify(dim)
 
     def get_dimensions(self) -> xr.core.utils.Frozen[Any, Any]:
-        return xr.core.utils.Frozen(dict(self._state.dims_by_group.get(self._group, {})))
+        with self._state.lock:
+            return xr.core.utils.Frozen(dict(self._state.dims_by_group.get(self._group, {})))
 
     def get_parent_dimensions(self) -> xr.core.utils.Frozen[Any, Any]:
-        merged: dict[str, int] = {}
-        cur = self._group
-        while cur != "/":
-            cur = cur.rsplit("/", 1)[0] or "/"
-            for k, v in self._state.dims_by_group.get(cur, {}).items():
-                merged.setdefault(k, v)
-        return xr.core.utils.Frozen(merged)
+        with self._state.lock:
+            merged: dict[str, int] = {}
+            cur = self._group
+            while cur != "/":
+                cur = cur.rsplit("/", 1)[0] or "/"
+                for k, v in self._state.dims_by_group.get(cur, {}).items():
+                    merged.setdefault(k, v)
+            return xr.core.utils.Frozen(merged)
 
     def get_attrs(self) -> xr.core.utils.Frozen[Any, Any]:
-        return xr.core.utils.Frozen({})
+        with self._state.lock:
+            return xr.core.utils.Frozen(dict(self._state.attrs_by_group.get(self._group, {})))
 
     def get_variables(self) -> xr.core.utils.Frozen[Any, Any]:
-        return xr.core.utils.Frozen({})
+        with self._state.lock:
+            return xr.core.utils.Frozen(dict(self._state.vars_by_group.get(self._group, {})))
 
     def sync(self) -> None:
         pass
