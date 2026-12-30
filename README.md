@@ -39,6 +39,7 @@
   <a href="#format-codec-support">Format &amp; Codec Support</a> ·
   <a href="#engine-comparison">Engine Comparison</a> ·
   <a href="#architecture">Architecture</a> ·
+  <a href="#skyborn-ecosystem">Ecosystem</a> ·
   <a href="#license">License</a>
 </p>
 
@@ -379,6 +380,21 @@ netcdf-rust doctor --json
   </picture><br />
   <sub>15 pure-Rust crates (13 workspace + standalone optional <code>netcdf-c-abi</code> &amp; <code>netcdf-wasm</code>) with lazy module resolution and zero C library linkage.</sub>
 </p>
+
+---
+
+<a id="skyborn-ecosystem"></a>
+## Skyborn Ecosystem
+
+`netcdf-rust` is part of the [Skyborn (`skyborn-org`)](https://github.com/skyborn-org) scientific Python ecosystem. Each package is independently installable without requiring the umbrella `skyborn` package.
+
+| Package / Repo | PyPI (`pip install`) | Python Import | Core Role | Links |
+| :--- | :--- | :--- | :--- | :--- |
+| **`gribx`** | `gribx` | `import gribx` | Pure-Rust GRIB1/GRIB2 reader, writer &amp; `xarray` backend | [GitHub](https://github.com/skyborn-org/gribx) · [Docs](https://gribx.readthedocs.io/en/latest/) |
+| **`netcdf-rust`** | `netcdf-rust` | `import netcdfrust` | Pure-Rust NetCDF-3/4 (HDF5) reader, writer &amp; `xarray` backend | [GitHub](https://github.com/skyborn-org/netcdf-rust) · [Docs](https://netcdf-rust.readthedocs.io/en/latest/) |
+| **`regionmaskx`** | `regionmaskx` | `import regionmaskx` | Pure-Rust spatial masking, fractional overlap &amp; zonal reductions | [GitHub](https://github.com/skyborn-org/regionmaskx) · [Docs](https://regionmaskx.readthedocs.io/en/latest/) |
+| **`skyborn-plot`** | `skyborn-plot` | `import skybornplot` | Pure-Rust NCL-style vector, streamline, LIC, raster &amp; contour plotting | [GitHub](https://github.com/skyborn-org/skyborn-plot) · [Docs](https://skyborn-plot.readthedocs.io/en/latest/) |
+| **`skyborn-tutorials`** | — *(tutorials)* | `skyborn_tutorials` | Executed end-to-end notebooks &amp; offline synthetic scientific workflows | [GitHub](https://github.com/skyborn-org/skyborn-tutorials) |
 
 ---
 
