@@ -649,4 +649,21 @@ mod tests {
         assert_eq!(fails.load(Ordering::SeqCst), 3);
         assert!(err.to_string().contains("failed after 3 attempt(s)"));
     }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn replace_file_with_retry_overwrites_open_shared_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.nc");
+        let replacement = dir.path().join("replacement.nc");
+        std::fs::write(&target, b"old-payload").unwrap();
+        std::fs::write(&replacement, b"new-payload").unwrap();
+
+        let reader = open_readonly_shared(&target).unwrap();
+        replace_file_with_retry(&replacement, &target, AtomicReplacePolicy::default()).unwrap();
+        drop(reader);
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"new-payload");
+        assert!(!replacement.exists());
+    }
 }
