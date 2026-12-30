@@ -1543,9 +1543,11 @@ impl Storage for DirectFileStorage {
 pub struct RangeRequestStorage {
     len: u64,
     reader: Arc<RangeReader>,
+    batch_reader: Option<Arc<BatchRangeReader>>,
 }
 
 type RangeReader = dyn Fn(u64, usize) -> Result<Vec<u8>> + Send + Sync;
+type BatchRangeReader = dyn Fn(&[(u64, usize)]) -> Result<Vec<Vec<u8>>> + Send + Sync;
 
 impl RangeRequestStorage {
     /// Create a storage backend from a total length and a range reader.
@@ -1556,6 +1558,20 @@ impl RangeRequestStorage {
         Self {
             len,
             reader: Arc::new(reader),
+            batch_reader: None,
+        }
+    }
+
+    /// Create a storage backend with both single-range and batched multi-range readers.
+    pub fn with_batch_reader<F, B>(len: u64, reader: F, batch_reader: B) -> Self
+    where
+        F: Fn(u64, usize) -> Result<Vec<u8>> + Send + Sync + 'static,
+        B: Fn(&[(u64, usize)]) -> Result<Vec<Vec<u8>>> + Send + Sync + 'static,
+    {
+        Self {
+            len,
+            reader: Arc::new(reader),
+            batch_reader: Some(Arc::new(batch_reader)),
         }
     }
 }
@@ -1571,11 +1587,52 @@ impl Storage for RangeRequestStorage {
         if bytes.len() != len {
             return Err(Error::UnexpectedEof {
                 offset,
-                needed: len as u64,
-                available: bytes.len() as u64,
+                needed: u64::try_from(len).unwrap_or(u64::MAX),
+                available: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
             });
         }
         Ok(StorageBuffer::from_vec(bytes))
+    }
+
+    fn read_ranges_into(&self, ops: &mut [(u64, &mut [u8])]) -> Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let Some(batch_reader) = self.batch_reader.as_ref() else {
+            for (offset, dst) in ops.iter_mut() {
+                self.read_range_into(*offset, dst)?;
+            }
+            return Ok(());
+        };
+        if ops.len() == 1 {
+            let (offset, dst) = &mut ops[0];
+            return self.read_range_into(*offset, dst);
+        }
+        let mut spans = Vec::with_capacity(ops.len());
+        for (offset, dst) in ops.iter() {
+            check_storage_range(self.len, *offset, dst.len())?;
+            spans.push((*offset, dst.len()));
+        }
+        let results = batch_reader(&spans)?;
+        if results.len() != ops.len() {
+            let (offset, _) = ops[0];
+            return Err(Error::UnexpectedEof {
+                offset,
+                needed: u64::try_from(ops.len()).unwrap_or(u64::MAX),
+                available: u64::try_from(results.len()).unwrap_or(u64::MAX),
+            });
+        }
+        for ((offset, dst), bytes) in ops.iter_mut().zip(results) {
+            if bytes.len() != dst.len() {
+                return Err(Error::UnexpectedEof {
+                    offset: *offset,
+                    needed: u64::try_from(dst.len()).unwrap_or(u64::MAX),
+                    available: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                });
+            }
+            dst.copy_from_slice(&bytes);
+        }
+        Ok(())
     }
 
     fn storage_kind(&self) -> &'static str {
@@ -2502,5 +2559,106 @@ mod tests {
             panic!("expected UnexpectedEof");
         };
         assert!(matches!(err, Error::UnexpectedEof { .. }));
+    }
+
+    #[test]
+    fn block_cache_read_ranges_into_invokes_multi_range_callback_once() {
+        let data: Arc<[u8]> = Arc::from((0u8..64).collect::<Vec<_>>());
+        let single_calls = Arc::new(StdMutex::new(Vec::<(u64, usize)>::new()));
+        let multi_calls = Arc::new(StdMutex::new(Vec::<Vec<(u64, usize)>>::new()));
+
+        let inner = Arc::new(RangeRequestStorage::with_batch_reader(
+            data.len() as u64,
+            {
+                let data = Arc::clone(&data);
+                let single_calls = Arc::clone(&single_calls);
+                move |offset, len| {
+                    single_calls.lock().unwrap().push((offset, len));
+                    let start = usize::try_from(offset).unwrap();
+                    Ok(data[start..start + len].to_vec())
+                }
+            },
+            {
+                let data = Arc::clone(&data);
+                let multi_calls = Arc::clone(&multi_calls);
+                move |spans| {
+                    multi_calls.lock().unwrap().push(spans.to_vec());
+                    Ok(spans
+                        .iter()
+                        .map(|&(off, len)| {
+                            let start = usize::try_from(off).unwrap();
+                            data[start..start + len].to_vec()
+                        })
+                        .collect())
+                }
+            },
+        ));
+        let cache = BlockCacheStorage::new(inner, 8, 8);
+
+        let mut dst0 = [0u8; 4];
+        let mut dst1 = [0u8; 4];
+        let mut dst2 = [0u8; 4];
+        let mut ops: [(u64, &mut [u8]); 3] =
+            [(2, &mut dst0[..]), (18, &mut dst1[..]), (34, &mut dst2[..])];
+        cache.read_ranges_into(&mut ops).unwrap();
+
+        assert_eq!(&dst0, &[2, 3, 4, 5]);
+        assert_eq!(&dst1, &[18, 19, 20, 21]);
+        assert_eq!(&dst2, &[34, 35, 36, 37]);
+        assert!(
+            single_calls.lock().unwrap().is_empty(),
+            "expected zero single-range calls when multi-range callback is configured"
+        );
+        assert_eq!(
+            *multi_calls.lock().unwrap(),
+            vec![vec![(0, 8), (16, 8), (32, 8)]]
+        );
+    }
+
+    #[test]
+    fn range_request_storage_read_ranges_into_validates_bounds_and_lengths() {
+        let called = Arc::new(StdMutex::new(0usize));
+        let storage_oob =
+            RangeRequestStorage::with_batch_reader(16, |_off, len| Ok(vec![0u8; len]), {
+                let called = Arc::clone(&called);
+                move |spans| {
+                    *called.lock().unwrap() += 1;
+                    Ok(spans.iter().map(|&(_, len)| vec![0u8; len]).collect())
+                }
+            });
+        let mut a = [0u8; 4];
+        let mut b = [0u8; 8];
+        let mut ops: [(u64, &mut [u8]); 2] = [(0, &mut a[..]), (12, &mut b[..])];
+        let err = storage_oob.read_ranges_into(&mut ops).unwrap_err();
+        assert!(matches!(err, Error::UnexpectedEof { .. }));
+        assert_eq!(*called.lock().unwrap(), 0);
+
+        // Wrong vector count -> UnexpectedEof
+        let storage_short_vec = RangeRequestStorage::with_batch_reader(
+            16,
+            |_off, len| Ok(vec![0u8; len]),
+            |_spans| Ok(vec![vec![1u8; 4]]),
+        );
+        let mut c = [0u8; 4];
+        let mut d = [0u8; 4];
+        let mut ops2: [(u64, &mut [u8]); 2] = [(0, &mut c[..]), (4, &mut d[..])];
+        assert!(matches!(
+            storage_short_vec.read_ranges_into(&mut ops2),
+            Err(Error::UnexpectedEof { .. })
+        ));
+
+        // Wrong individual buffer length -> UnexpectedEof
+        let storage_short_buf = RangeRequestStorage::with_batch_reader(
+            16,
+            |_off, len| Ok(vec![0u8; len]),
+            |_spans| Ok(vec![vec![1u8; 4], vec![2u8; 2]]),
+        );
+        let mut e = [0u8; 4];
+        let mut f = [0u8; 4];
+        let mut ops3: [(u64, &mut [u8]); 2] = [(0, &mut e[..]), (4, &mut f[..])];
+        assert!(matches!(
+            storage_short_buf.read_ranges_into(&mut ops3),
+            Err(Error::UnexpectedEof { .. })
+        ));
     }
 }

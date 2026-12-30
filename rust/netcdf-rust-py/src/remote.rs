@@ -537,34 +537,58 @@ pub(crate) fn parse_http_and_object_store_config(
     })
 }
 
+fn extract_py_range_bytes(bound: &Bound<'_, PyAny>) -> hdf5_error::Result<Vec<u8>> {
+    if let Ok(py_bytes) = bound.cast::<PyBytes>() {
+        Ok(py_bytes.as_bytes().to_vec())
+    } else if let Ok(coerced) = bound.call_method0("tobytes") {
+        Ok(coerced
+            .cast::<PyBytes>()
+            .map_err(|err| py_range_err(err.into()))?
+            .as_bytes()
+            .to_vec())
+    } else {
+        bound.extract::<Vec<u8>>().map_err(py_range_err)
+    }
+}
+
 pub(crate) fn block_cache_from_py_reader(
     total_len: u64,
     reader: Py<PyAny>,
+    batch_reader: Option<Py<PyAny>>,
     block_size: usize,
     max_blocks: usize,
 ) -> Arc<BlockCacheStorage> {
     let reader_arc = Arc::new(reader);
-    let range_storage: DynStorage = Arc::new(RangeRequestStorage::new(
-        total_len,
-        move |offset: u64, len: usize| {
-            Python::attach(|py| -> hdf5_error::Result<Vec<u8>> {
-                let result = reader_arc.call1(py, (offset, len)).map_err(py_range_err)?;
-                let bound = result.bind(py);
-                let bytes: Vec<u8> = if let Ok(py_bytes) = bound.cast::<PyBytes>() {
-                    py_bytes.as_bytes().to_vec()
-                } else if let Ok(coerced) = bound.call_method0("tobytes") {
-                    coerced
-                        .cast::<PyBytes>()
-                        .map_err(|err| py_range_err(err.into()))?
-                        .as_bytes()
-                        .to_vec()
-                } else {
-                    bound.extract::<Vec<u8>>().map_err(py_range_err)?
-                };
-                Ok(bytes)
-            })
-        },
-    ));
+    let single_fn = move |offset: u64, len: usize| {
+        Python::attach(|py| -> hdf5_error::Result<Vec<u8>> {
+            let result = reader_arc.call1(py, (offset, len)).map_err(py_range_err)?;
+            extract_py_range_bytes(result.bind(py))
+        })
+    };
+    let range_storage: DynStorage = match batch_reader {
+        Some(batch_cb) => {
+            let batch_arc = Arc::new(batch_cb);
+            Arc::new(RangeRequestStorage::with_batch_reader(
+                total_len,
+                single_fn,
+                move |spans: &[(u64, usize)]| {
+                    Python::attach(|py| -> hdf5_error::Result<Vec<Vec<u8>>> {
+                        let py_spans =
+                            PyList::new(py, spans.iter().copied()).map_err(py_range_err)?;
+                        let result = batch_arc.call1(py, (py_spans,)).map_err(py_range_err)?;
+                        let bound = result.bind(py);
+                        let mut out = Vec::with_capacity(spans.len());
+                        for item in bound.try_iter().map_err(py_range_err)? {
+                            let item = item.map_err(py_range_err)?;
+                            out.push(extract_py_range_bytes(&item)?);
+                        }
+                        Ok(out)
+                    })
+                },
+            ))
+        }
+        None => Arc::new(RangeRequestStorage::new(total_len, single_fn)),
+    };
     Arc::new(BlockCacheStorage::new(
         range_storage,
         block_size,
@@ -618,17 +642,38 @@ pub(crate) fn open_remote_ncfile(
     }
 
     // Fallback for https://, cloud HTTPS object stores, or fsspec/obstore storage_options.
-    let (total_len, reader) = Python::attach(|py| -> PyResult<(u64, Py<PyAny>)> {
-        let remote_mod = py.import("netcdfrust.remote")?;
-        let rc_arg = py_rc.map_or_else(|| py.None(), |o| o.clone_ref(py));
-        let so_arg = py_so.map_or_else(|| py.None(), |o| o.clone_ref(py));
-        let res = remote_mod
-            .getattr("_open_mf_range_source")?
-            .call1((url, rc_arg, so_arg))?;
-        res.extract::<(u64, Py<PyAny>)>()
-    })?;
-    let cache =
-        block_cache_from_py_reader(total_len, reader, http_cfg.block_size, http_cfg.max_blocks);
+    let (total_len, reader, batch_reader) = Python::attach(
+        |py| -> PyResult<(u64, Py<PyAny>, Option<Py<PyAny>>)> {
+            let remote_mod = py.import("netcdfrust.remote")?;
+            let rc_arg = py_rc.map_or_else(|| py.None(), |o| o.clone_ref(py));
+            let so_arg = py_so.map_or_else(|| py.None(), |o| o.clone_ref(py));
+            let res = remote_mod
+                .getattr("_open_mf_range_source")?
+                .call1((url, rc_arg, so_arg))?;
+            let (len, r, br) =
+                if let Ok((len, r, br)) = res.extract::<(u64, Py<PyAny>, Option<Py<PyAny>>)>() {
+                    (len, r, br)
+                } else {
+                    let (len, r) = res.extract::<(u64, Py<PyAny>)>()?;
+                    (len, r, None)
+                };
+            if let Some(ref batch_cb) = br {
+                if !batch_cb.bind(py).is_callable() {
+                    return Err(PyTypeError::new_err(
+                        "batch_reader must be callable: batch_reader(ranges: list[tuple[int, int]]) -> Sequence[bytes]",
+                    ));
+                }
+            }
+            Ok((len, r, br))
+        },
+    )?;
+    let cache = block_cache_from_py_reader(
+        total_len,
+        reader,
+        batch_reader,
+        http_cfg.block_size,
+        http_cfg.max_blocks,
+    );
     NcFile::from_storage_with_options(cache as DynStorage, opts).map_err(nc_err_to_py)
 }
 
@@ -640,6 +685,7 @@ pub(crate) fn from_range_reader_impl(
     py: Python<'_>,
     total_len: u64,
     reader: Py<PyAny>,
+    batch_reader: Option<Py<PyAny>>,
     chunk_cache_bytes: usize,
     chunk_cache_slots: usize,
     lossy_metadata: bool,
@@ -657,6 +703,13 @@ pub(crate) fn from_range_reader_impl(
             "reader must be callable: reader(offset: int, length: int) -> bytes",
         ));
     }
+    if let Some(ref batch_cb) = batch_reader {
+        if !batch_cb.bind(py).is_callable() {
+            return Err(PyTypeError::new_err(
+                "batch_reader must be callable: batch_reader(ranges: list[tuple[int, int]]) -> Sequence[bytes]",
+            ));
+        }
+    }
     if block_size == 0 || max_blocks == 0 {
         return Err(PyValueError::new_err(
             "block_size and max_blocks must be >= 1",
@@ -664,7 +717,7 @@ pub(crate) fn from_range_reader_impl(
     }
     let checked_threads = validate_num_threads(num_threads)?;
     let w0 = validate_preemption(chunk_cache_preemption)?;
-    let cache = block_cache_from_py_reader(total_len, reader, block_size, max_blocks);
+    let cache = block_cache_from_py_reader(total_len, reader, batch_reader, block_size, max_blocks);
 
     let cache_dyn: DynStorage = Arc::clone(&cache) as DynStorage;
     finalize_range_handle(
