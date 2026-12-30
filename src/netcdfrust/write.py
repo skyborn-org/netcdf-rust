@@ -3058,11 +3058,18 @@ def _resolve_region_origin(
 ) -> list[int]:
     from .compat import _qualify_path
 
+    scopes = (*reversed(_group_ancestors_and_self(norm_group)), "/")
     base_origin: list[int] = []
     for ax, dn in enumerate(var_dims):
         bounds = region_bounds.get(dn)
-        if bounds is None and norm_group != "/":
-            bounds = region_bounds.get(_qualify_path(norm_group, dn))
+        if bounds is None:
+            for scope in scopes:
+                cand = _qualify_path(scope, dn)
+                bounds = region_bounds.get(cand)
+                if bounds is None:
+                    bounds = region_bounds.get(f"/{cand}")
+                if bounds is not None:
+                    break
         if bounds is not None:
             start, stop = bounds
             if stop - start != int(var_shape[ax]):
@@ -3073,6 +3080,68 @@ def _resolve_region_origin(
         else:
             base_origin.append(0)
     return base_origin
+
+
+def _resolve_nc4_scoped_append_dim(
+    editor: Any,
+    norm_group: str,
+    append_dim: str,
+    available_var_dims: set[str],
+) -> tuple[str, str]:
+    """Resolve ``append_dim`` to ``(var_dim_key, qualified_nc4_dim)`` using NetCDF-4 lexical scoping."""
+    from .compat import _qualify_path
+
+    if not isinstance(append_dim, str):
+        raise TypeError(f"append_dim must be str, got {type(append_dim).__name__}")
+    raw = append_dim.strip()
+    parts = [p for p in raw.split("/") if p]
+    if not parts or any(p in {".", ".."} for p in parts):
+        raise ValueError(f"invalid append_dim {append_dim!r}")
+    clean = "/".join(parts)
+
+    if raw.startswith("/"):
+        qdim = clean
+    else:
+        existing_dims = set(editor.dimension_names())
+        qdim = _qualify_path(norm_group, clean)
+        for scope in (*reversed(_group_ancestors_and_self(norm_group)), "/"):
+            cand = _qualify_path(scope, clean)
+            if cand in existing_dims:
+                qdim = cand
+                break
+
+    if clean in available_var_dims:
+        dim_key = clean
+    elif qdim in available_var_dims:
+        dim_key = qdim
+    elif f"/{qdim}" in available_var_dims:
+        dim_key = f"/{qdim}"
+    else:
+        dim_key = clean.rsplit("/", 1)[-1]
+    return dim_key, qdim
+
+
+def _validate_nc4_string_append_vars(
+    editor: Any,
+    norm_group: str,
+    qdim: str,
+    dim_key: str,
+    string_items: Sequence[Mapping[str, Any]],
+) -> int:
+    """Validate ``NC_STRING`` variables against ``qdim`` and return the pre-append dimension length."""
+    from .compat import _qualify_path
+
+    if not string_items:
+        return 0
+    editor.append_along_dim(qdim, 0, [])
+    base_dim_len = int(editor.dimension_size(qdim))
+    for item in string_items:
+        qname = _qualify_path(norm_group, item["name"])
+        actual_dims = editor.variable_dimensions(qname)
+        ax = item["dims"].index(dim_key)
+        if len(actual_dims) != len(item["shape"]) or actual_dims[ax] != qdim:
+            raise ValueError(f"invalid definition: variable {qname!r} does not span dimension {qdim!r}")
+    return base_dim_len
 
 
 def _apply_nc4_editor_group_and_dims(
@@ -3122,6 +3191,7 @@ def _append_via_nc4_editor(
     unlim_set = set(unlimited_dims or ())
     windows = 0
     appended_count = 0
+    resolved_append_dim: str | None = None
     editor = Nc4Editor.open(path_str)
     try:
         if region_bounds is not None:
@@ -3142,8 +3212,13 @@ def _append_via_nc4_editor(
                     editor.write_region(qname, vs["dtype"], base_origin, sh, bytes(vs["data"]))
                 windows += 1
         elif append_dim is not None:
-            dim_key = append_dim.strip("/")
-            qdim = _qualify_path(norm_group, dim_key)
+            dim_key, qdim = _resolve_nc4_scoped_append_dim(
+                editor,
+                norm_group,
+                append_dim,
+                {d for vs in vars_out for d in vs["dims"]},
+            )
+            resolved_append_dim = qdim
             app_vars = [vs for vs in vars_out if dim_key in vs["dims"]]
             if not app_vars:
                 raise ValueError(f"no input variable spans append_dim {append_dim!r}")
@@ -3161,7 +3236,7 @@ def _append_via_nc4_editor(
                     )
             string_vars = [vs for vs in app_vars if vs["dtype"] == "string"]
             non_str_vars = [vs for vs in app_vars if vs["dtype"] != "string"]
-            base_dim_len = int(editor.dimension_size(qdim)) if string_vars else 0
+            base_dim_len = _validate_nc4_string_append_vars(editor, norm_group, qdim, dim_key, string_vars)
             entries: list[tuple[str, str, Any]] = []
             for vs in non_str_vars:
                 qname = _qualify_path(norm_group, vs["name"])
@@ -3221,7 +3296,7 @@ def _append_via_nc4_editor(
         "format": "NETCDF4",
         "windows_written": windows,
         "file_space_page_size": None,
-        "appended_dim": append_dim.strip("/") if append_dim is not None else None,
+        "appended_dim": resolved_append_dim,
         "appended_count": appended_count,
     }
 
@@ -3266,6 +3341,7 @@ def _execute_streaming_append(
     region_bounds = _normalize_region(region)
     windows = 0
     appended_count = 0
+    resolved_append_dim: str | None = None
     editor = Nc4Editor.open(path_str)
     try:
         if region_bounds is not None:
@@ -3296,8 +3372,13 @@ def _execute_streaming_append(
 
                 _stream_prepared_var_slabs(item, _emit_reg, np, max_mem_bytes)
         elif append_dim is not None:
-            dim_key = append_dim.strip("/")
-            qdim = _qualify_path(norm_group, dim_key)
+            dim_key, qdim = _resolve_nc4_scoped_append_dim(
+                editor,
+                norm_group,
+                append_dim,
+                {d for item in prepared for d in item["dims"]},
+            )
+            resolved_append_dim = qdim
             app_items = [item for item in prepared if dim_key in item["dims"]]
             if not app_items:
                 raise ValueError(f"no input variable spans append_dim {append_dim!r}")
@@ -3330,7 +3411,7 @@ def _execute_streaming_append(
                 step = max(1, hard_cap_bytes // max(1, per_step_bytes))
             string_items = [it for it in app_items if it["dtype"] == "string"]
             non_str_items = [it for it in app_items if it["dtype"] != "string"]
-            base_dim_len = int(editor.dimension_size(qdim)) if string_items else 0
+            base_dim_len = _validate_nc4_string_append_vars(editor, norm_group, qdim, dim_key, string_items)
             for item in non_str_items:
                 dp = item["enc"].get("deflate_profile")
                 if dp is not None:
@@ -3421,7 +3502,7 @@ def _execute_streaming_append(
         "format": "NETCDF4",
         "windows_written": windows,
         "file_space_page_size": None,
-        "appended_dim": append_dim.strip("/") if append_dim is not None else None,
+        "appended_dim": resolved_append_dim,
         "appended_count": appended_count,
     }
 

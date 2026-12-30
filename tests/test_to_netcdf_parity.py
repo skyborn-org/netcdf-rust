@@ -685,3 +685,585 @@ def test_libnetcdf4_subgroup_and_string_hidden_unlimited_append_parity(tmp_path:
             np.array([10.0, 20.0, 30.0, 40.0, 50.0, 60.0], dtype=np.float32),
         )
         assert list(xr_grp["tag"].values) == ["g0", "g1", "g2", "g3", "g4", "g5"]
+
+
+def test_subgroup_append_inherited_root_hidden_and_coord_dim_parity(tmp_path: Path) -> None:
+    xr = pytest.importorskip("xarray")
+    da = pytest.importorskip("dask.array")
+    netCDF4 = pytest.importorskip("netCDF4")
+
+    # Part A: root unlimited non-coordinate hidden dimension scale 't' inherited by /grp/z.
+    hidden_path = tmp_path / "subgroup_inherited_hidden_root_dim.nc"
+    with netCDF4.Dataset(hidden_path, "w", format="NETCDF4") as ds:
+        ds.createDimension("t", None)
+        g = ds.createGroup("grp")
+        vz = g.createVariable("z", "f4", ("t",))
+        vz[:] = [10.0, 20.0]
+
+    rep_eager = ncr.to_netcdf(
+        xr.Dataset({"z": ("t", np.array([30.0], dtype=np.float32))}),
+        hidden_path,
+        mode="a",
+        group="grp",
+        append_dim="t",
+    )
+    assert rep_eager["appended_dim"] == "t"
+    assert rep_eager["appended_count"] == 1
+
+    # Alternating netCDF4 write on the same inherited root unlimited dimension.
+    with netCDF4.Dataset(hidden_path, "a") as ds:
+        assert len(ds.dimensions["t"]) == 3
+        ds.groups["grp"]["z"][3] = 40.0
+
+    # Tight-budget Dask streaming append proving multi-slab execution.
+    rep_stream = ncr.to_netcdf(
+        xr.Dataset(
+            {
+                "z": (
+                    "t",
+                    da.from_array(np.array([50.0, 60.0, 70.0], dtype=np.float32), chunks=(1,)),
+                )
+            }
+        ),
+        hidden_path,
+        mode="a",
+        group="grp",
+        append_dim="t",
+        max_mem_bytes=16,
+    )
+    assert rep_stream["appended_dim"] == "t"
+    assert rep_stream["appended_count"] == 3
+    assert rep_stream["windows_written"] > 1
+
+    expected_hidden_z = np.array([10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0], dtype=np.float32)
+    with netCDF4.Dataset(hidden_path, "r") as chk:
+        assert len(chk.dimensions["t"]) == 7
+        assert "t" not in chk.groups["grp"].dimensions
+        np.testing.assert_allclose(np.asarray(chk.groups["grp"]["z"][:]), expected_hidden_z, rtol=0, atol=0)
+    with _open_xr_dataset(hidden_path, group="/grp") as xr_grp:
+        assert xr_grp.sizes["t"] == 7
+        np.testing.assert_allclose(xr_grp["z"].values, expected_hidden_z, rtol=0, atol=0)
+    with ncr.Dataset(hidden_path, "r") as cds:
+        assert len(cds.dimensions["t"]) == 7
+        np.testing.assert_allclose(np.asarray(cds.groups["grp"]["z"][:]), expected_hidden_z, rtol=0, atol=0)
+
+    # Part B: root coordinate unlimited dim t(t) + root sibling /x(t) + subgroup /grp/z(t).
+    coord_path = tmp_path / "subgroup_inherited_coord_root_dim.nc"
+    with netCDF4.Dataset(coord_path, "w", format="NETCDF4") as ds:
+        ds.createDimension("t", None)
+        vt = ds.createVariable("t", "f8", ("t",))
+        vt[:] = [0.0, 1.0]
+        vx = ds.createVariable("x", "f4", ("t",))
+        vx[:] = [1.0, 2.0]
+        g = ds.createGroup("grp")
+        vz = g.createVariable("z", "f4", ("t",))
+        vz[:] = [10.0, 20.0]
+
+    rep_c1 = ncr.to_netcdf(
+        xr.Dataset({"z": ("t", np.array([30.0], dtype=np.float32))}),
+        coord_path,
+        mode="a",
+        group="/grp",
+        append_dim="t",
+    )
+    assert rep_c1["appended_dim"] == "t"
+    assert rep_c1["appended_count"] == 1
+
+    # Alternating netCDF4 write filling the newly synced index 2 and adding index 3.
+    with netCDF4.Dataset(coord_path, "a") as ds:
+        assert len(ds.dimensions["t"]) == 3
+        assert len(ds["t"]) == 3
+        assert len(ds["x"]) == 3
+        assert bool(np.ma.getmaskarray(ds["t"][:])[2]) is True
+        assert bool(np.ma.getmaskarray(ds["x"][:])[2]) is True
+        ds["t"][2] = 2.0
+        ds["x"][2] = 3.0
+        ds["t"][3] = 3.0
+        ds["x"][3] = 4.0
+        ds.groups["grp"]["z"][3] = 40.0
+
+    # Forced tight-budget streaming append along inherited coordinate dim t.
+    rep_c2 = ncr.to_netcdf(
+        xr.Dataset(
+            {
+                "z": (
+                    "t",
+                    da.from_array(np.array([50.0, 60.0, 70.0], dtype=np.float32), chunks=(1,)),
+                )
+            }
+        ),
+        coord_path,
+        mode="a",
+        group="grp",
+        append_dim="t",
+        max_mem_bytes=16,
+    )
+    assert rep_c2["appended_dim"] == "t"
+    assert rep_c2["appended_count"] == 3
+    assert rep_c2["windows_written"] > 1
+
+    expected_coord_z = np.array([10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0], dtype=np.float32)
+    with netCDF4.Dataset(coord_path, "r") as chk:
+        assert len(chk.dimensions["t"]) == 7
+        t_arr = chk["t"][:]
+        x_arr = chk["x"][:]
+        np.testing.assert_allclose(np.asarray(t_arr[:4]), np.array([0.0, 1.0, 2.0, 3.0]), rtol=0, atol=0)
+        np.testing.assert_allclose(
+            np.asarray(x_arr[:4]), np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32), rtol=0, atol=0
+        )
+        assert np.all(np.ma.getmaskarray(t_arr)[4:])
+        assert np.all(np.ma.getmaskarray(x_arr)[4:])
+        np.testing.assert_allclose(np.asarray(chk.groups["grp"]["z"][:]), expected_coord_z, rtol=0, atol=0)
+
+    with _open_xr_dataset(coord_path) as xr_root, xr.open_dataset(coord_path, engine="netcdf4") as ref_root:
+        assert xr_root.sizes["t"] == 7
+        np.testing.assert_allclose(xr_root["t"].values, ref_root["t"].values, rtol=0, atol=0, equal_nan=True)
+        np.testing.assert_allclose(xr_root["x"].values, ref_root["x"].values, rtol=0, atol=0, equal_nan=True)
+        np.testing.assert_allclose(
+            xr_root["t"].values[:4], np.array([0.0, 1.0, 2.0, 3.0], dtype=np.float64), rtol=0, atol=0
+        )
+        np.testing.assert_allclose(
+            xr_root["x"].values[:4], np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32), rtol=0, atol=0
+        )
+
+    with ncr.Dataset(coord_path, "r") as cds:
+        assert len(cds.dimensions["t"]) == 7
+        assert np.all(np.ma.getmaskarray(cds["t"][:])[4:])
+        assert np.all(np.ma.getmaskarray(cds["x"][:])[4:])
+
+    with _open_xr_dataset(coord_path, group="/grp") as xr_grp:
+        assert xr_grp.sizes["t"] == 7
+        np.testing.assert_allclose(xr_grp["z"].values, expected_coord_z, rtol=0, atol=0)
+
+
+def test_subgroup_append_nested_inherited_dims_and_region_parity(tmp_path: Path) -> None:
+    xr = pytest.importorskip("xarray")
+    da = pytest.importorskip("dask.array")
+    netCDF4 = pytest.importorskip("netCDF4")
+
+    path = tmp_path / "nested_inherited_dims.nc"
+    with netCDF4.Dataset(path, "w", format="NETCDF4") as ds:
+        ds.createDimension("t", None)
+        vx = ds.createVariable("x", "f4", ("t",))
+        vx[:] = [1.0, 2.0]
+        ga = ds.createGroup("a")
+        ga.createDimension("u", None)
+        va = ga.createVariable("a_var", "f4", ("u",))
+        va[:] = [100.0, 200.0]
+        gb = ga.createGroup("b")
+        vw = gb.createVariable("w", "f4", ("t", "u"))
+        vw[:] = [[1.0, 2.0], [3.0, 4.0]]
+
+    # Eager append along inherited root /t from /a/b.
+    rep_t = ncr.to_netcdf(
+        xr.Dataset({"w": (("t", "u"), np.array([[5.0, 6.0]], dtype=np.float32))}),
+        path,
+        mode="a",
+        group="/a/b",
+        append_dim="t",
+    )
+    assert rep_t["appended_dim"] == "t"
+    assert rep_t["appended_count"] == 1
+
+    # Eager append along inherited intermediate /a/u from /a/b (unqualified 'u').
+    rep_u = ncr.to_netcdf(
+        xr.Dataset({"w": (("t", "u"), np.array([[10.0], [20.0], [30.0]], dtype=np.float32))}),
+        path,
+        mode="a",
+        group="/a/b",
+        append_dim="u",
+    )
+    assert rep_u["appended_dim"] == "a/u"
+    assert rep_u["appended_count"] == 1
+
+    # Explicit absolute path '/a/u' and relative slash path 'a/u' from /a/b (streaming with tight budget).
+    rep_u_abs = ncr.to_netcdf(
+        xr.Dataset(
+            {
+                "w": (
+                    ("t", "u"),
+                    da.from_array(
+                        np.array([[11.0, 12.0], [21.0, 22.0], [31.0, 32.0]], dtype=np.float32),
+                        chunks=(3, 1),
+                    ),
+                )
+            }
+        ),
+        path,
+        mode="a",
+        group="/a/b",
+        append_dim="/a/u",
+        max_mem_bytes=16,
+    )
+    assert rep_u_abs["appended_dim"] == "a/u"
+    assert rep_u_abs["appended_count"] == 2
+    assert rep_u_abs["windows_written"] > 1
+
+    rep_u_rel = ncr.to_netcdf(
+        xr.Dataset({"w": (("t", "u"), np.array([[13.0], [23.0], [33.0]], dtype=np.float32))}),
+        path,
+        mode="a",
+        group="/a/b",
+        append_dim="a/u",
+    )
+    assert rep_u_rel["appended_dim"] == "a/u"
+    assert rep_u_rel["appended_count"] == 1
+
+    # Tight-budget Dask streaming append along explicit root '/t' from /a/b.
+    rep_t_stream = ncr.to_netcdf(
+        xr.Dataset(
+            {
+                "w": (
+                    ("t", "u"),
+                    da.from_array(
+                        np.array(
+                            [
+                                [40.0, 41.0, 42.0, 43.0, 44.0, 45.0],
+                                [50.0, 51.0, 52.0, 53.0, 54.0, 55.0],
+                            ],
+                            dtype=np.float32,
+                        ),
+                        chunks=(1, 6),
+                    ),
+                )
+            }
+        ),
+        path,
+        mode="a",
+        group="/a/b",
+        append_dim="/t",
+        max_mem_bytes=16,
+    )
+    assert rep_t_stream["appended_dim"] == "t"
+    assert rep_t_stream["appended_count"] == 2
+    assert rep_t_stream["windows_written"] > 1
+
+    # Qualified ancestor region key update on /a/b/w.
+    ncr.to_netcdf(
+        xr.Dataset({"w": (("t", "u"), np.array([[99.0]], dtype=np.float32))}),
+        path,
+        mode="a",
+        group="/a/b",
+        region={"/t": slice(1, 2), "/a/u": slice(2, 3)},
+    )
+
+    expected_w = np.array(
+        [
+            [1.0, 2.0, 10.0, 11.0, 12.0, 13.0],
+            [3.0, 4.0, 99.0, 21.0, 22.0, 23.0],
+            [5.0, 6.0, 30.0, 31.0, 32.0, 33.0],
+            [40.0, 41.0, 42.0, 43.0, 44.0, 45.0],
+            [50.0, 51.0, 52.0, 53.0, 54.0, 55.0],
+        ],
+        dtype=np.float32,
+    )
+    with netCDF4.Dataset(path, "r") as chk:
+        assert len(chk.dimensions["t"]) == 5
+        assert len(chk["x"]) == 5
+        assert len(chk.groups["a"].dimensions["u"]) == 6
+        assert len(chk.groups["a"]["a_var"]) == 6
+        np.testing.assert_allclose(
+            np.asarray(chk.groups["a"].groups["b"]["w"][:]), expected_w, rtol=0, atol=0
+        )
+
+    with _open_xr_dataset(path, group="/a/b") as xr_ab:
+        assert xr_ab.sizes["t"] == 5
+        assert xr_ab.sizes["u"] == 6
+        np.testing.assert_allclose(xr_ab["w"].values, expected_w, rtol=0, atol=0)
+
+
+def test_subgroup_append_shadowed_dim_and_root_override_parity(tmp_path: Path) -> None:
+    xr = pytest.importorskip("xarray")
+    da = pytest.importorskip("dask.array")
+    netCDF4 = pytest.importorskip("netCDF4")
+
+    path = tmp_path / "shadowed_dim_override.nc"
+    with netCDF4.Dataset(path, "w", format="NETCDF4") as ds:
+        ds.createDimension("u", None)
+        rv = ds.createVariable("root_v", "f4", ("u",))
+        rv[:] = [1.0, 2.0]
+        g = ds.createGroup("grp")
+        # Create variables bound to inherited root /u before defining shadowing /grp/u.
+        v_root = g.createVariable("from_root", "f4", ("u",))
+        v_root[:] = [10.0, 20.0]
+        s_root = g.createVariable("tag_root", str, ("u",))
+        s_root[0] = "r0"
+        s_root[1] = "r1"
+        # Define local shadowing unlimited dimension /grp/u with distinct length.
+        g.createDimension("u", None)
+        v_local = g.createVariable("from_local", "f4", ("u",))
+        v_local[:] = [100.0, 200.0, 300.0]
+        s_local = g.createVariable("tag_local", str, ("u",))
+        s_local[0] = "l0"
+        s_local[1] = "l1"
+        s_local[2] = "l2"
+
+    # Unqualified append_dim='u' in group='grp' resolves to local shadowing /grp/u.
+    rep_local = ncr.to_netcdf(
+        xr.Dataset(
+            {
+                "from_local": ("u", np.array([400.0], dtype=np.float32)),
+                "tag_local": ("u", np.array(["l3"], dtype=object)),
+            }
+        ),
+        path,
+        mode="a",
+        group="grp",
+        append_dim="u",
+    )
+    assert rep_local["appended_dim"] == "grp/u"
+    assert rep_local["appended_count"] == 1
+
+    # Explicit leading-slash append_dim='/u' overrides local /grp/u and targets root /u.
+    rep_root = ncr.to_netcdf(
+        xr.Dataset(
+            {
+                "from_root": ("u", np.array([30.0], dtype=np.float32)),
+                "tag_root": ("u", np.array(["r2"], dtype=object)),
+            }
+        ),
+        path,
+        mode="a",
+        group="grp",
+        append_dim="/u",
+    )
+    assert rep_root["appended_dim"] == "u"
+    assert rep_root["appended_count"] == 1
+
+    # Tight-budget Dask streaming on both shadowed local 'u' and explicit root '/u'.
+    rep_local_stream = ncr.to_netcdf(
+        xr.Dataset(
+            {
+                "from_local": (
+                    "u",
+                    da.from_array(np.array([500.0, 600.0], dtype=np.float32), chunks=(1,)),
+                ),
+                "tag_local": (
+                    "u",
+                    da.from_array(np.array(["l4", "l5"], dtype=object), chunks=(1,)),
+                ),
+            }
+        ),
+        path,
+        mode="a",
+        group="grp",
+        append_dim="u",
+        max_mem_bytes=16,
+    )
+    assert rep_local_stream["appended_dim"] == "grp/u"
+    assert rep_local_stream["appended_count"] == 2
+    assert rep_local_stream["windows_written"] > 1
+
+    rep_root_stream = ncr.to_netcdf(
+        xr.Dataset(
+            {
+                "from_root": (
+                    "u",
+                    da.from_array(np.array([40.0, 50.0], dtype=np.float32), chunks=(1,)),
+                ),
+                "tag_root": (
+                    "u",
+                    da.from_array(np.array(["r3", "r4"], dtype=object), chunks=(1,)),
+                ),
+            }
+        ),
+        path,
+        mode="a",
+        group="grp",
+        append_dim="/u",
+        max_mem_bytes=16,
+    )
+    assert rep_root_stream["appended_dim"] == "u"
+    assert rep_root_stream["appended_count"] == 2
+    assert rep_root_stream["windows_written"] > 1
+
+    # Mismatched target dim must fail cleanly without mutating either numeric or NC_STRING variables.
+    with pytest.raises(ValueError, match="does not span dimension"):
+        ncr.to_netcdf(
+            xr.Dataset({"from_local": ("u", np.array([999.0], dtype=np.float32))}),
+            path,
+            mode="a",
+            group="grp",
+            append_dim="/u",
+        )
+    with pytest.raises(ValueError, match="does not span dimension"):
+        ncr.to_netcdf(
+            xr.Dataset({"tag_local": ("u", np.array(["bad"], dtype=object))}),
+            path,
+            mode="a",
+            group="grp",
+            append_dim="/u",
+        )
+    with pytest.raises(ValueError, match="does not span dimension"):
+        ncr.to_netcdf(
+            xr.Dataset({"tag_root": ("u", np.array(["bad"], dtype=object))}),
+            path,
+            mode="a",
+            group="grp",
+            append_dim="u",
+        )
+    for bad_dim in ("", "/", "../u"):
+        with pytest.raises(ValueError, match="invalid append_dim"):
+            ncr.to_netcdf(
+                xr.Dataset({"from_local": ("u", np.array([1.0], dtype=np.float32))}),
+                path,
+                mode="a",
+                group="grp",
+                append_dim=bad_dim,
+            )
+
+    expected_local = np.array([100.0, 200.0, 300.0, 400.0, 500.0, 600.0], dtype=np.float32)
+    expected_root = np.array([10.0, 20.0, 30.0, 40.0, 50.0], dtype=np.float32)
+    with netCDF4.Dataset(path, "r") as chk:
+        root_u_len = len(chk.dimensions["u"])
+        assert root_u_len == 5
+        assert len(chk["root_v"]) == 5
+        np.testing.assert_allclose(
+            np.asarray(chk["root_v"][:2]), np.array([1.0, 2.0], dtype=np.float32), rtol=0, atol=0
+        )
+        gchk = chk.groups["grp"]
+        assert len(gchk.dimensions["u"]) == 6
+        np.testing.assert_allclose(np.asarray(gchk["from_local"][:]), expected_local, rtol=0, atol=0)
+        assert list(gchk["tag_local"][:]) == ["l0", "l1", "l2", "l3", "l4", "l5"]
+        # Bound netCDF4 slice to root dim length because netCDF4-python resolves shape by local dim name.
+        np.testing.assert_allclose(np.asarray(gchk["from_root"][:root_u_len]), expected_root, rtol=0, atol=0)
+        assert list(gchk["tag_root"][:root_u_len]) == ["r0", "r1", "r2", "r3", "r4"]
+
+    with ncr.Dataset(path, "r") as cds:
+        assert len(cds.dimensions["u"]) == 5
+        gcds = cds.groups["grp"]
+        assert len(gcds.dimensions["u"]) == 6
+        np.testing.assert_allclose(np.asarray(gcds["from_local"][:]), expected_local, rtol=0, atol=0)
+        assert list(gcds["tag_local"][:]) == ["l0", "l1", "l2", "l3", "l4", "l5"]
+        np.testing.assert_allclose(np.asarray(gcds["from_root"][:]), expected_root, rtol=0, atol=0)
+        assert list(gcds["tag_root"][:]) == ["r0", "r1", "r2", "r3", "r4"]
+
+    # Explicit leading-slash '/v' must NOT fall back into child group /only_child/v.
+    child_only_path = tmp_path / "child_only_dim.nc"
+    with netCDF4.Dataset(child_only_path, "w", format="NETCDF4") as ds:
+        g = ds.createGroup("only_child")
+        g.createDimension("v", None)
+        vv = g.createVariable("y", "f4", ("v",))
+        vv[:] = [1.0, 2.0]
+
+    with pytest.raises(ValueError, match="dimension 'v' not found"):
+        ncr.to_netcdf(
+            xr.Dataset({"y": ("v", np.array([3.0], dtype=np.float32))}),
+            child_only_path,
+            mode="a",
+            group="only_child",
+            append_dim="/v",
+        )
+
+    # mode='a' without append_dim still creates a local shadowing dimension in a new subgroup.
+    ncr.to_netcdf(
+        xr.Dataset({"local_new": ("u", np.array([7.0, 8.0, 9.0, 10.0], dtype=np.float32))}),
+        path,
+        mode="a",
+        group="/other_shadow",
+    )
+    with netCDF4.Dataset(path, "r") as chk:
+        assert len(chk.dimensions["u"]) == 5
+        assert len(chk.groups["other_shadow"].dimensions["u"]) == 4
+        np.testing.assert_allclose(
+            np.asarray(chk.groups["other_shadow"]["local_new"][:]),
+            np.array([7.0, 8.0, 9.0, 10.0], dtype=np.float32),
+            rtol=0,
+            atol=0,
+        )
+
+
+def test_subgroup_append_inherited_dim_nc_string_and_streaming_parity(tmp_path: Path) -> None:
+    xr = pytest.importorskip("xarray")
+    da = pytest.importorskip("dask.array")
+    netCDF4 = pytest.importorskip("netCDF4")
+
+    path = tmp_path / "subgroup_inherited_string.nc"
+    with netCDF4.Dataset(path, "w", format="NETCDF4") as ds:
+        ds.createDimension("t", None)
+        ds.createDimension("fixed_x", 2)
+        rx = ds.createVariable("rx", "f4", ("t",))
+        rx[:] = [1.0, 2.0]
+        g = ds.createGroup("grp")
+        gs = g.createVariable("msg", str, ("t",))
+        gs[0] = "s0"
+        gs[1] = "s1"
+        gfix = g.createVariable("fixed_msg", str, ("fixed_x",))
+        gfix[0] = "f0"
+        gfix[1] = "f1"
+
+    # Fixed-size inherited dimension must be rejected for string-only append_dim.
+    with pytest.raises(ValueError, match="fixed-size"):
+        ncr.to_netcdf(
+            xr.Dataset({"fixed_msg": ("fixed_x", np.array(["f2"], dtype=object))}),
+            path,
+            mode="a",
+            group="grp",
+            append_dim="fixed_x",
+        )
+
+    # Eager string-only append along inherited root unlimited dim 't'.
+    rep_eager = ncr.to_netcdf(
+        xr.Dataset({"msg": ("t", np.array(["s2"], dtype=object))}),
+        path,
+        mode="a",
+        group="grp",
+        append_dim="t",
+    )
+    assert rep_eager["appended_dim"] == "t"
+    assert rep_eager["appended_count"] == 1
+
+    # Alternating netCDF4 append on /grp/msg and root /rx.
+    with netCDF4.Dataset(path, "a") as ds:
+        assert len(ds.dimensions["t"]) == 3
+        assert len(ds["rx"]) == 3
+        ds["rx"][2] = 3.0
+        ds["rx"][3] = 4.0
+        ds.groups["grp"]["msg"][3] = "s3"
+
+    # Forced tight-budget Dask streaming string-only append proving multi-slab execution.
+    rep_stream = ncr.to_netcdf(
+        xr.Dataset(
+            {
+                "msg": (
+                    "t",
+                    da.from_array(np.array(["s4", "s5", "s6"], dtype=object), chunks=(1,)),
+                )
+            }
+        ),
+        path,
+        mode="a",
+        group="grp",
+        append_dim="t",
+        max_mem_bytes=16,
+    )
+    assert rep_stream["appended_dim"] == "t"
+    assert rep_stream["appended_count"] == 3
+    assert rep_stream["windows_written"] > 1
+
+    expected_msgs = ["s0", "s1", "s2", "s3", "s4", "s5", "s6"]
+    with netCDF4.Dataset(path, "r") as chk:
+        assert len(chk.dimensions["t"]) == 7
+        assert len(chk["rx"]) == 7
+        np.testing.assert_allclose(
+            np.asarray(chk["rx"][:4]), np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32), rtol=0, atol=0
+        )
+        assert np.all(np.ma.getmaskarray(chk["rx"][:])[4:])
+        assert list(chk.groups["grp"]["msg"][:]) == expected_msgs
+
+    with _open_xr_dataset(path, group="/grp") as xr_grp:
+        assert xr_grp.sizes["t"] == 7
+        assert list(xr_grp["msg"].values) == expected_msgs
+
+    with _open_xr_dataset(path) as xr_root, xr.open_dataset(path, engine="netcdf4") as ref_root:
+        assert xr_root.sizes["t"] == 7
+        np.testing.assert_allclose(
+            xr_root["rx"].values, ref_root["rx"].values, rtol=0, atol=0, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            xr_root["rx"].values[:4], np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32), rtol=0, atol=0
+        )
+
+    with ncr.Dataset(path, "r") as cds:
+        assert len(cds.dimensions["t"]) == 7
+        assert np.all(np.ma.getmaskarray(cds["rx"][:])[4:])
