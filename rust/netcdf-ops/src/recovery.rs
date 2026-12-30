@@ -506,9 +506,9 @@ fn push_event(report: &mut HealthReport, opts: &ScanOptions, ev: DamageEvent) {
 
 fn scan_hdf4(storage: Arc<dyn Storage>, opts: &ScanOptions, report: &mut HealthReport) {
     let phys = storage.len();
-    match netcdf_reader::hdf4::audit_hdf4_dd_chain(storage.as_ref(), &opts.security_limits) {
-        Ok(audit) => {
-            for (tag, ref_id, off, len) in audit.out_of_bounds_dds {
+    match netcdf_reader::hdf4::scan_hdf4_dd_chain(storage.as_ref(), &opts.security_limits) {
+        Ok(scan) => {
+            for (tag, ref_id, off, len) in scan.out_of_bounds_dds {
                 push_event(
                     report,
                     opts,

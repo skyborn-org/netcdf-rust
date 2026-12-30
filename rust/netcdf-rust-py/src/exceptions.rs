@@ -283,6 +283,19 @@ pub(crate) fn nc_err_to_py(err: NcError) -> PyErr {
     }
 }
 
+pub(crate) fn ensure_not_hdf4(path: &std::path::Path) -> PyResult<()> {
+    if let Ok(mut fh) = std::fs::File::open(path) {
+        use std::io::Read as _;
+        let mut hdr = [0u8; 4];
+        if fh.read_exact(&mut hdr).is_ok() && hdr == netcdf_reader::HDF4_MAGIC {
+            return Err(PyPermissionError::new_err(
+                "HDF4-SD datasets are read-only (NC_EPERM)",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     m.add("NetcdfError", py.get_type::<NetcdfError>())?;

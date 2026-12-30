@@ -395,3 +395,363 @@ fn hdf4_external_special_element_and_ddh_cycle_limits() {
         .expect("cyclic DDH must fail");
     assert!(matches!(cyc_err, Error::InvalidData(_)), "{cyc_err:?}");
 }
+
+#[test]
+fn hdf4_partial_axis_slices_contiguous_and_linked() {
+    // Contiguous [4, 6] f32 (`toa_lw` in ceres_like) and SPECIAL_LINKED [4, 5] i32 (`unlim_a` in linked)
+    let ceres = NcFile::from_bytes(&gunzip(CERES_GZ)).unwrap();
+    let full_toa = ceres.read_variable::<f32>("toa_lw").unwrap();
+
+    // [:, 1:4]
+    let sel_inner_partial = NcSliceInfo {
+        selections: vec![
+            NcSliceInfoElem::Slice {
+                start: 0,
+                end: 4,
+                step: 1,
+            },
+            NcSliceInfoElem::Slice {
+                start: 1,
+                end: 4,
+                step: 1,
+            },
+        ],
+    };
+    let got = ceres
+        .read_variable_slice::<f32>("toa_lw", &sel_inner_partial)
+        .unwrap();
+    assert_eq!(got.shape(), &[4, 3]);
+    for r in 0..4 {
+        for c in 0..3 {
+            assert_eq!(got[[r, c]], full_toa[[r, c + 1]]);
+        }
+    }
+
+    // [1:3, :]
+    let sel_outer_partial = NcSliceInfo {
+        selections: vec![
+            NcSliceInfoElem::Slice {
+                start: 1,
+                end: 3,
+                step: 1,
+            },
+            NcSliceInfoElem::Slice {
+                start: 0,
+                end: 6,
+                step: 1,
+            },
+        ],
+    };
+    let got_outer = ceres
+        .read_variable_slice::<f32>("toa_lw", &sel_outer_partial)
+        .unwrap();
+    assert_eq!(got_outer.shape(), &[2, 6]);
+    for r in 0..2 {
+        for c in 0..6 {
+            assert_eq!(got_outer[[r, c]], full_toa[[r + 1, c]]);
+        }
+    }
+
+    // [:, ::2]
+    let sel_strided = NcSliceInfo {
+        selections: vec![
+            NcSliceInfoElem::Slice {
+                start: 0,
+                end: 4,
+                step: 1,
+            },
+            NcSliceInfoElem::Slice {
+                start: 0,
+                end: 6,
+                step: 2,
+            },
+        ],
+    };
+    let got_strided = ceres
+        .read_variable_slice::<f32>("toa_lw", &sel_strided)
+        .unwrap();
+    assert_eq!(got_strided.shape(), &[4, 3]);
+    for r in 0..4 {
+        for c in 0..3 {
+            assert_eq!(got_strided[[r, c]], full_toa[[r, c * 2]]);
+        }
+    }
+
+    // SPECIAL_LINKED [4, 5] i32: [:, 1:4], [1:3, :], [:, ::2]
+    let linked = NcFile::from_bytes(&gunzip(LINKED_GZ)).unwrap();
+    let full_linked = linked.read_variable::<i32>("unlim_a").unwrap();
+    let got_l1 = linked
+        .read_variable_slice::<i32>("unlim_a", &sel_inner_partial)
+        .unwrap();
+    assert_eq!(got_l1.shape(), &[4, 3]);
+    for r in 0..4 {
+        for c in 0..3 {
+            assert_eq!(got_l1[[r, c]], full_linked[[r, c + 1]]);
+        }
+    }
+    let sel_l2 = NcSliceInfo {
+        selections: vec![
+            NcSliceInfoElem::Slice {
+                start: 1,
+                end: 3,
+                step: 1,
+            },
+            NcSliceInfoElem::Slice {
+                start: 0,
+                end: 5,
+                step: 1,
+            },
+        ],
+    };
+    let got_l2 = linked
+        .read_variable_slice::<i32>("unlim_a", &sel_l2)
+        .unwrap();
+    assert_eq!(got_l2.shape(), &[2, 5]);
+    for r in 0..2 {
+        for c in 0..5 {
+            assert_eq!(got_l2[[r, c]], full_linked[[r + 1, c]]);
+        }
+    }
+    let sel_l3 = NcSliceInfo {
+        selections: vec![
+            NcSliceInfoElem::Slice {
+                start: 0,
+                end: 4,
+                step: 1,
+            },
+            NcSliceInfoElem::Slice {
+                start: 0,
+                end: 5,
+                step: 2,
+            },
+        ],
+    };
+    let got_l3 = linked
+        .read_variable_slice::<i32>("unlim_a", &sel_l3)
+        .unwrap();
+    assert_eq!(got_l3.shape(), &[4, 3]);
+    for r in 0..4 {
+        for c in 0..3 {
+            assert_eq!(got_l3[[r, c]], full_linked[[r, c * 2]]);
+        }
+    }
+
+    // Contiguous 3-D [2, 3, 4] i32: [0:1, :, 1:3] and [:, 1:3, :]
+    let mut b = Hdf4SyntheticBuilder::new();
+    b.add(106, 1, nt_be(24)); // DFNT_INT32 BE
+    b.add(701, 1, make_sdd(&[2, 3, 4], 1));
+    let mut raw3d = Vec::new();
+    for i in 0..24i32 {
+        raw3d.extend_from_slice(&i.to_be_bytes());
+    }
+    b.add(702, 1, raw3d);
+    b.add(704, 1, b"cube\0z\0y\0x\0".to_vec());
+    let mut ndg = Vec::new();
+    for (t, r) in [(701u16, 1u16), (106, 1), (702, 1), (704, 1)] {
+        ndg.extend_from_slice(&t.to_be_bytes());
+        ndg.extend_from_slice(&r.to_be_bytes());
+    }
+    b.add(720, 1, ndg);
+    let nc3d = NcFile::from_bytes(&b.build()).unwrap();
+
+    let s3a = NcSliceInfo {
+        selections: vec![
+            NcSliceInfoElem::Slice {
+                start: 0,
+                end: 1,
+                step: 1,
+            },
+            NcSliceInfoElem::Slice {
+                start: 0,
+                end: 3,
+                step: 1,
+            },
+            NcSliceInfoElem::Slice {
+                start: 1,
+                end: 3,
+                step: 1,
+            },
+        ],
+    };
+    let got_3a = nc3d.read_variable_slice::<i32>("cube", &s3a).unwrap();
+    assert_eq!(got_3a.shape(), &[1, 3, 2]);
+    assert_eq!(got_3a.as_slice().unwrap(), &[1, 2, 5, 6, 9, 10]);
+
+    let s3b = NcSliceInfo {
+        selections: vec![
+            NcSliceInfoElem::Slice {
+                start: 0,
+                end: 2,
+                step: 1,
+            },
+            NcSliceInfoElem::Slice {
+                start: 1,
+                end: 3,
+                step: 1,
+            },
+            NcSliceInfoElem::Slice {
+                start: 0,
+                end: 4,
+                step: 1,
+            },
+        ],
+    };
+    let got_3b = nc3d.read_variable_slice::<i32>("cube", &s3b).unwrap();
+    assert_eq!(got_3b.shape(), &[2, 2, 4]);
+    assert_eq!(
+        got_3b.as_slice().unwrap(),
+        &[4, 5, 6, 7, 8, 9, 10, 11, 16, 17, 18, 19, 20, 21, 22, 23]
+    );
+}
+
+#[test]
+fn hdf4_security_limits_enforced_for_chunks_and_ddhs() {
+    // 1. Tight max_chunk_bytes rejects oversized SPECIAL_CHUNKED chunks with ResourceLimit
+    let mut limits = SecurityLimits::default();
+    limits.max_chunk_bytes = 16; // chunk_sparse_f4 chunks are 2x4x4 = 32 bytes
+    let opts = NcOpenOptions::default().with_security_limits(limits);
+    let chunked = NcFile::from_bytes_with_options(&gunzip(CHUNKED_GZ), opts).unwrap();
+    let err = chunked
+        .read_variable::<f32>("chunk_sparse_f4")
+        .err()
+        .expect("tight max_chunk_bytes must reject 32-byte chunk");
+    assert!(
+        err.is_resource_limit(),
+        "expected resource limit, got {err:?}"
+    );
+
+    // 2. Tight max_visited_objects rejects non-cyclic DDH chain exceeding the limit
+    let mut chain = Vec::new();
+    chain.extend_from_slice(&[0x0E, 0x03, 0x13, 0x01]);
+    // 5 linked empty DDH blocks at offsets 4, 10, 16, 22, 28
+    for idx in 0..5u32 {
+        let next = if idx < 4 { 4 + (idx + 1) * 6 } else { 0 };
+        chain.extend_from_slice(&0u16.to_be_bytes());
+        chain.extend_from_slice(&next.to_be_bytes());
+    }
+    let mut ddh_limits = SecurityLimits::default();
+    ddh_limits.max_visited_objects = 3;
+    let ddh_opts = NcOpenOptions::default().with_security_limits(ddh_limits);
+    let ddh_err = NcFile::from_bytes_with_options(&chain, ddh_opts)
+        .err()
+        .expect("tight max_visited_objects must reject 5-block DDH chain");
+    assert!(
+        ddh_err.is_resource_limit(),
+        "expected resource limit, got {ddh_err:?}"
+    );
+}
+
+#[test]
+fn hdf4_unwritten_chunk_dd_preserves_fill_value() {
+    // 1-D i32[4] chunked with chunk_length=2; chunk [0] is written [10, 20],
+    // chunk [1] points to an unwritten placeholder DD (offset=u32::MAX, len=0) -> fill -777.
+    let mut dds: Vec<(u16, u16, u32, u32, Option<Vec<u8>>)> = Vec::new();
+    dds.push((106, 1, 0, 0, Some(nt_be(24)))); // DFNT_INT32 BE
+    dds.push((701, 1, 0, 0, Some(make_sdd(&[4], 1))));
+    // Written chunk [0] (tag=61, ref=10)
+    let mut c0 = Vec::new();
+    c0.extend_from_slice(&10i32.to_be_bytes());
+    c0.extend_from_slice(&20i32.to_be_bytes());
+    dds.push((61, 10, 0, 0, Some(c0)));
+    // Unwritten placeholder chunk [1] (tag=61, ref=11)
+    dds.push((61, 11, u32::MAX, 0, None));
+
+    // Chunk table Vdata (_HDF_CHK_TBL_): interlace=0, 2 entries, 10 bytes/entry ([u32 origin, u16 tag, u16 ref] -> 8 bytes)
+    let mut vh = Vec::new();
+    vh.extend_from_slice(&0u16.to_be_bytes()); // interlace = FULL_INTERLACE
+    vh.extend_from_slice(&2u32.to_be_bytes()); // nentries = 2
+    vh.extend_from_slice(&8u16.to_be_bytes()); // vsize = 8
+    vh.extend_from_slice(&3u16.to_be_bytes()); // nfields = 3
+                                               // field_types: [25 (u32), 23 (u16), 23 (u16)]
+    for ft in [25u16, 23, 23] {
+        vh.extend_from_slice(&ft.to_be_bytes());
+    }
+    // isize_bytes: [4, 2, 2]
+    for sz in [4u16, 2, 2] {
+        vh.extend_from_slice(&sz.to_be_bytes());
+    }
+    // offsets: [0, 4, 6]
+    for off in [0u16, 4, 6] {
+        vh.extend_from_slice(&off.to_be_bytes());
+    }
+    // orders: [1, 1, 1]
+    for ord in [1u16, 1, 1] {
+        vh.extend_from_slice(&ord.to_be_bytes());
+    }
+    for fname in ["origin", "chk_tag", "chk_ref"] {
+        vh.extend_from_slice(&(fname.len() as u16).to_be_bytes());
+        vh.extend_from_slice(fname.as_bytes());
+    }
+    let tbl_name = b"_HDF_CHK_TBL_";
+    vh.extend_from_slice(&(tbl_name.len() as u16).to_be_bytes());
+    vh.extend_from_slice(tbl_name);
+    vh.extend_from_slice(&(tbl_name.len() as u16).to_be_bytes());
+    vh.extend_from_slice(tbl_name);
+    dds.push((1962, 5, 0, 0, Some(vh)));
+
+    let mut vs = Vec::new();
+    // entry 0: origin=0, tag=61, ref=10
+    vs.extend_from_slice(&0u32.to_be_bytes());
+    vs.extend_from_slice(&61u16.to_be_bytes());
+    vs.extend_from_slice(&10u16.to_be_bytes());
+    // entry 1: origin=1, tag=61, ref=11 (unwritten DD)
+    vs.extend_from_slice(&1u32.to_be_bytes());
+    vs.extend_from_slice(&61u16.to_be_bytes());
+    vs.extend_from_slice(&11u16.to_be_bytes());
+    dds.push((1963, 5, 0, 0, Some(vs)));
+
+    // SPECIAL_CHUNKED header (tag=0x4000|702, ref=1)
+    let mut sp_chk = Vec::new();
+    sp_chk.extend_from_slice(&5u16.to_be_bytes()); // 0..2: SPECIAL_CHUNKED
+    sp_chk.extend_from_slice(&0u8.to_be_bytes()); // 2..3: version=0
+    sp_chk.extend_from_slice(&0u32.to_be_bytes()); // 3..7: header_len / misc
+    sp_chk.extend_from_slice(&0u32.to_be_bytes()); // 7..11: flag (no comp)
+    sp_chk.extend_from_slice(&16u32.to_be_bytes()); // 11..15: logical_len = 16
+    sp_chk.extend_from_slice(&0u64.to_be_bytes()); // 15..23
+    sp_chk.extend_from_slice(&0u16.to_be_bytes()); // 23..25
+    sp_chk.extend_from_slice(&5u16.to_be_bytes()); // 25..27: chunk_table_ref = 5
+    sp_chk.extend_from_slice(&0u32.to_be_bytes()); // bytes 27..31
+    sp_chk.extend_from_slice(&1u32.to_be_bytes()); // ndims = 1
+                                                   // dim record: [u32 flag, u32 dim_len, u32 chunk_len]
+    sp_chk.extend_from_slice(&0u32.to_be_bytes());
+    sp_chk.extend_from_slice(&4u32.to_be_bytes());
+    sp_chk.extend_from_slice(&2u32.to_be_bytes());
+    // fill_val_len = 4, fill = -777i32
+    sp_chk.extend_from_slice(&4u32.to_be_bytes());
+    sp_chk.extend_from_slice(&(-777i32).to_be_bytes());
+    dds.push((0x4000 | 702, 1, 0, 0, Some(sp_chk)));
+
+    dds.push((704, 1, 0, 0, Some(b"sparse_unwritten\0x\0".to_vec())));
+    let mut ndg = Vec::new();
+    for (t, r) in [(701u16, 1u16), (106, 1), (702, 1), (704, 1)] {
+        ndg.extend_from_slice(&t.to_be_bytes());
+        ndg.extend_from_slice(&r.to_be_bytes());
+    }
+    dds.push((720, 1, 0, 0, Some(ndg)));
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0x0E, 0x03, 0x13, 0x01]);
+    out.extend_from_slice(&(dds.len() as u16).to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    let dd_start = out.len();
+    out.resize(dd_start + dds.len() * 12, 0);
+    for (i, (t, r, un_off, un_len, data_opt)) in dds.into_iter().enumerate() {
+        let (off, len) = if let Some(data) = data_opt {
+            let o = out.len() as u32;
+            let l = data.len() as u32;
+            out.extend_from_slice(&data);
+            (o, l)
+        } else {
+            (un_off, un_len)
+        };
+        let slot = dd_start + i * 12;
+        out[slot..slot + 2].copy_from_slice(&t.to_be_bytes());
+        out[slot + 2..slot + 4].copy_from_slice(&r.to_be_bytes());
+        out[slot + 4..slot + 8].copy_from_slice(&off.to_be_bytes());
+        out[slot + 8..slot + 12].copy_from_slice(&len.to_be_bytes());
+    }
+
+    let nc = NcFile::from_bytes(&out).unwrap();
+    let arr = nc.read_variable::<i32>("sparse_unwritten").unwrap();
+    assert_eq!(arr.as_slice().unwrap(), &[10, 20, -777, -777]);
+}

@@ -2,10 +2,7 @@
 //!
 //! Every decoder operates strictly on `&[u8]` -> `Vec<u8>` without generic monomorphization.
 
-use std::io::Read;
-
-use flate2::read::ZlibDecoder;
-use hdf5_reader::filters::szip;
+use hdf5_reader::filters::{deflate, szip};
 
 use crate::error::{Error, Result};
 
@@ -405,23 +402,9 @@ pub(crate) fn decompress_skphuff(
     Ok(out)
 }
 
-/// HDF4 zlib DEFLATE decoder.
+/// HDF4 zlib DEFLATE decoder delegating to `hdf5_reader::filters::deflate`.
 pub(crate) fn decompress_deflate(src: &[u8], expected_len: usize) -> Result<Vec<u8>> {
-    let mut decoder = ZlibDecoder::new(src);
-    let mut out = Vec::new();
-    out.try_reserve_exact(expected_len).map_err(|_| {
-        Error::InvalidData(format!(
-            "cannot allocate {expected_len} bytes for HDF4 DEFLATE"
-        ))
-    })?;
-    let cap = u64::try_from(expected_len)
-        .unwrap_or(u64::MAX)
-        .saturating_add(1);
-    decoder
-        .by_ref()
-        .take(cap)
-        .read_to_end(&mut out)
-        .map_err(|e| Error::InvalidData(format!("HDF4 DEFLATE decompression failed: {e}")))?;
+    let out = deflate::decompress_with_limit(src, expected_len)?;
     if out.len() != expected_len {
         return Err(Error::InvalidData(format!(
             "HDF4 DEFLATE output length mismatch: expected {expected_len}, got {}",

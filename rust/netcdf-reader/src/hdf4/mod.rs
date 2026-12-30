@@ -39,7 +39,7 @@ use storage::{
     read_tag_ref_bytes, read_var_raw_bytes, read_var_raw_bytes_slice, Hdf4VarLayout,
 };
 
-pub use dd::{audit_hdf4_dd_chain, Hdf4ChainAudit, HDF4_MAGIC};
+pub use dd::{scan_hdf4_dd_chain, Hdf4ChainScan, HDF4_MAGIC};
 
 /// An opened HDF4-SD dataset handle.
 pub struct Hdf4File {

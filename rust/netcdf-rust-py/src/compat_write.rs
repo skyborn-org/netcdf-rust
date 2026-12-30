@@ -20,7 +20,7 @@ use netcdf_ops::writer::{
     NcWriteFormat, NcWriteOptions, QuantizeConfig, QuantizeFloatType, QuantizeMode, VariableId,
     H5_FILTER_DEFLATE, H5_FILTER_SZIP,
 };
-use pyo3::exceptions::{PyPermissionError, PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
@@ -1518,15 +1518,7 @@ impl Nc4Editor {
     #[staticmethod]
     #[pyo3(signature = (path, *, swmr=false))]
     fn open(py: Python<'_>, path: &str, swmr: bool) -> PyResult<Self> {
-        if let Ok(mut fh) = File::open(path) {
-            use std::io::Read as _;
-            let mut hdr = [0u8; 4];
-            if fh.read_exact(&mut hdr).is_ok() && hdr == [0x0E, 0x03, 0x13, 0x01] {
-                return Err(PyPermissionError::new_err(
-                    "HDF4-SD datasets are read-only (NC_EPERM)",
-                ));
-            }
-        }
+        crate::exceptions::ensure_not_hdf4(std::path::Path::new(path))?;
         let path_owned = path.to_string();
         let (backend, quantized) = crate::ffi_detach::detach_serial(py, || {
             let mut backend = if swmr {

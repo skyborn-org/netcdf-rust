@@ -138,6 +138,53 @@ fn read_dim_vgroup(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared HDF4 DFTAG_FV / DFTAG_CAL attribute decoder across Var0.0 and NDG schemas"
+)]
+fn append_fv_and_cal_attrs(
+    storage: &dyn Storage,
+    dd_index: &DdIndex,
+    limits: &SecurityLimits,
+    dtype: &NcType,
+    byte_order: NcByteOrder,
+    fv_ref: Option<u16>,
+    cal_ref: Option<u16>,
+    attributes: &mut Vec<NcAttribute>,
+) {
+    if let Some(r) = fv_ref {
+        if !attributes.iter().any(|a| a.name == "_FillValue") {
+            if let Ok(fv_bytes) = read_tag_ref_bytes(storage, dd_index, DFTAG_FV, r, limits, 64) {
+                if let Ok(val) = decode_bytes_as_attr_value(&fv_bytes, dtype, byte_order) {
+                    attributes.push(NcAttribute {
+                        name: "_FillValue".to_string(),
+                        value: val,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(r) = cal_ref {
+        if let Ok(cal_bytes) = read_tag_ref_bytes(storage, dd_index, DFTAG_CAL, r, limits, 128) {
+            if let Ok(cal) = parse_cal(&cal_bytes) {
+                if !attributes.iter().any(|a| a.name == "scale_factor") {
+                    attributes.push(NcAttribute {
+                        name: "scale_factor".to_string(),
+                        value: NcAttrValue::Doubles(vec![cal.scale_factor]),
+                    });
+                }
+                if !attributes.iter().any(|a| a.name == "add_offset") {
+                    attributes.push(NcAttribute {
+                        name: "add_offset".to_string(),
+                        value: NcAttrValue::Doubles(vec![cal.add_offset]),
+                    });
+                }
+            }
+        }
+    }
+}
+
 fn parse_var_vgroup(
     storage: &dyn Storage,
     dd_index: &DdIndex,
@@ -217,37 +264,16 @@ fn parse_var_vgroup(
         None => (NcType::Float, NcByteOrder::Big),
     };
 
-    if let Some(r) = fv_ref {
-        if !attributes.iter().any(|a| a.name == "_FillValue") {
-            if let Ok(fv_bytes) = read_tag_ref_bytes(storage, dd_index, DFTAG_FV, r, limits, 64) {
-                if let Ok(val) = decode_bytes_as_attr_value(&fv_bytes, &dtype, byte_order) {
-                    attributes.push(NcAttribute {
-                        name: "_FillValue".to_string(),
-                        value: val,
-                    });
-                }
-            }
-        }
-    }
-
-    if let Some(r) = cal_ref {
-        if let Ok(cal_bytes) = read_tag_ref_bytes(storage, dd_index, DFTAG_CAL, r, limits, 128) {
-            if let Ok(cal) = parse_cal(&cal_bytes) {
-                if !attributes.iter().any(|a| a.name == "scale_factor") {
-                    attributes.push(NcAttribute {
-                        name: "scale_factor".to_string(),
-                        value: NcAttrValue::Doubles(vec![cal.scale_factor]),
-                    });
-                }
-                if !attributes.iter().any(|a| a.name == "add_offset") {
-                    attributes.push(NcAttribute {
-                        name: "add_offset".to_string(),
-                        value: NcAttrValue::Doubles(vec![cal.add_offset]),
-                    });
-                }
-            }
-        }
-    }
+    append_fv_and_cal_attrs(
+        storage,
+        dd_index,
+        limits,
+        &dtype,
+        byte_order,
+        fv_ref,
+        cal_ref,
+        &mut attributes,
+    );
 
     let mut dimensions = Vec::new();
     let mut updated_dims = Vec::new();
@@ -626,30 +652,16 @@ fn build_standalone_ndg_schema(
                 }
             }
         }
-        if let Some(r) = fv_ref {
-            if let Ok(b) = read_tag_ref_bytes(storage, dd_index, DFTAG_FV, r, limits, 64) {
-                if let Ok(v) = decode_bytes_as_attr_value(&b, &dtype, byte_order) {
-                    attributes.push(NcAttribute {
-                        name: "_FillValue".to_string(),
-                        value: v,
-                    });
-                }
-            }
-        }
-        if let Some(r) = cal_ref {
-            if let Ok(b) = read_tag_ref_bytes(storage, dd_index, DFTAG_CAL, r, limits, 128) {
-                if let Ok(cal) = parse_cal(&b) {
-                    attributes.push(NcAttribute {
-                        name: "scale_factor".to_string(),
-                        value: NcAttrValue::Doubles(vec![cal.scale_factor]),
-                    });
-                    attributes.push(NcAttribute {
-                        name: "add_offset".to_string(),
-                        value: NcAttrValue::Doubles(vec![cal.add_offset]),
-                    });
-                }
-            }
-        }
+        append_fv_and_cal_attrs(
+            storage,
+            dd_index,
+            limits,
+            &dtype,
+            byte_order,
+            fv_ref,
+            cal_ref,
+            &mut attributes,
+        );
 
         let mut var_dims = Vec::with_capacity(sdd.dims.len());
         for (ax, &dsz) in sdd.dims.iter().enumerate() {

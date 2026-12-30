@@ -225,6 +225,19 @@ pub(crate) struct VgroupInfo {
     pub(crate) class: String,
 }
 
+fn read_len_prefixed_str(bytes: &[u8], pos: &mut usize, what: &str) -> Result<String> {
+    let len = usize::from(read_u16_be(bytes, *pos)?);
+    *pos += 2;
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| Error::InvalidData(format!("{what} length overflow")))?;
+    let slice = bytes
+        .get(*pos..end)
+        .ok_or_else(|| Error::InvalidData(format!("{what} truncated")))?;
+    *pos = end;
+    Ok(decode_bytes_lossless(trim_trailing_nuls(slice), None))
+}
+
 pub(crate) fn parse_vgroup(bytes: &[u8]) -> Result<VgroupInfo> {
     let n_entries = usize::from(read_u16_be(bytes, 0)?);
     let refs_off =
@@ -247,26 +260,8 @@ pub(crate) fn parse_vgroup(bytes: &[u8]) -> Result<VgroupInfo> {
         members.push((tag, ref_id));
     }
 
-    let name_len = usize::from(read_u16_be(bytes, pos)?);
-    pos += 2;
-    let name_end = pos
-        .checked_add(name_len)
-        .ok_or_else(|| Error::InvalidData("HDF4 Vgroup name length overflow".to_string()))?;
-    let name_bytes = bytes
-        .get(pos..name_end)
-        .ok_or_else(|| Error::InvalidData("HDF4 Vgroup name truncated".to_string()))?;
-    let name = decode_bytes_lossless(trim_trailing_nuls(name_bytes), None);
-    pos = name_end;
-
-    let class_len = usize::from(read_u16_be(bytes, pos)?);
-    pos += 2;
-    let class_end = pos
-        .checked_add(class_len)
-        .ok_or_else(|| Error::InvalidData("HDF4 Vgroup class length overflow".to_string()))?;
-    let class_bytes = bytes
-        .get(pos..class_end)
-        .ok_or_else(|| Error::InvalidData("HDF4 Vgroup class truncated".to_string()))?;
-    let class = decode_bytes_lossless(trim_trailing_nuls(class_bytes), None);
+    let name = read_len_prefixed_str(bytes, &mut pos, "HDF4 Vgroup name")?;
+    let class = read_len_prefixed_str(bytes, &mut pos, "HDF4 Vgroup class")?;
 
     Ok(VgroupInfo {
         members,
@@ -331,38 +326,11 @@ pub(crate) fn parse_vdata_header(bytes: &[u8]) -> Result<VdataHeader> {
     }
 
     for field in &mut fields {
-        let flen = usize::from(read_u16_be(bytes, pos)?);
-        pos += 2;
-        let fend = pos
-            .checked_add(flen)
-            .ok_or_else(|| Error::InvalidData("HDF4 VH field name length overflow".into()))?;
-        let fbytes = bytes
-            .get(pos..fend)
-            .ok_or_else(|| Error::InvalidData("HDF4 VH field name truncated".into()))?;
-        field.name = decode_bytes_lossless(trim_trailing_nuls(fbytes), None);
-        pos = fend;
+        field.name = read_len_prefixed_str(bytes, &mut pos, "HDF4 VH field name")?;
     }
 
-    let name_len = usize::from(read_u16_be(bytes, pos)?);
-    pos += 2;
-    let name_end = pos
-        .checked_add(name_len)
-        .ok_or_else(|| Error::InvalidData("HDF4 VH name length overflow".into()))?;
-    let name_bytes = bytes
-        .get(pos..name_end)
-        .ok_or_else(|| Error::InvalidData("HDF4 VH name truncated".into()))?;
-    let name = decode_bytes_lossless(trim_trailing_nuls(name_bytes), None);
-    pos = name_end;
-
-    let class_len = usize::from(read_u16_be(bytes, pos)?);
-    pos += 2;
-    let class_end = pos
-        .checked_add(class_len)
-        .ok_or_else(|| Error::InvalidData("HDF4 VH class length overflow".into()))?;
-    let class_bytes = bytes
-        .get(pos..class_end)
-        .ok_or_else(|| Error::InvalidData("HDF4 VH class truncated".into()))?;
-    let class = decode_bytes_lossless(trim_trailing_nuls(class_bytes), None);
+    let name = read_len_prefixed_str(bytes, &mut pos, "HDF4 VH name")?;
+    let class = read_len_prefixed_str(bytes, &mut pos, "HDF4 VH class")?;
 
     Ok(VdataHeader {
         interlace,

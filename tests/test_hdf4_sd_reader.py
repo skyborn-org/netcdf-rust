@@ -182,3 +182,19 @@ def test_hdf4_readonly_guards_and_cli_repack(tmp_path: Path) -> None:
         assert out_ds.file_format == "NETCDF4"
         assert out_ds["toa_lw"].shape == (4, 6)
         assert out_ds["toa_lw"][0, 1] == 102.5
+
+
+def test_hdf4_partial_axis_slices(tmp_path: Path) -> None:
+    ceres = _unpack_fixture(tmp_path, "ceres_like")
+    with netcdfrust.open(ceres) as ds:
+        full = ds["toa_lw"][:]
+        np.testing.assert_array_equal(ds["toa_lw"][:, 1:4], full[:, 1:4])
+        np.testing.assert_array_equal(ds["toa_lw"][1:3, :], full[1:3, :])
+        np.testing.assert_array_equal(ds["toa_lw"][:, ::2], full[:, ::2])
+
+    linked = _unpack_fixture(tmp_path, "linked")
+    with netcdfrust.open(linked) as ds:
+        full = ds["unlim_a"][:]
+        np.testing.assert_array_equal(ds["unlim_a"][:, 1:4], full[:, 1:4])
+        np.testing.assert_array_equal(ds["unlim_a"][1:3, :], full[1:3, :])
+        np.testing.assert_array_equal(ds["unlim_a"][:, ::2], full[:, ::2])

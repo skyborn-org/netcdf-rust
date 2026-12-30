@@ -64,8 +64,8 @@ impl DdIndex {
             });
         }
 
-        let max_ddhs = limits.max_visited_objects.max(65_536);
-        let max_dds = limits.max_visited_objects.max(262_144);
+        let max_ddhs = limits.max_visited_objects;
+        let max_dds = limits.max_visited_objects;
 
         let mut visited_ddhs = HashSet::new();
         let mut entries = Vec::new();
@@ -81,8 +81,8 @@ impl DdIndex {
             }
             ddh_count = ddh_count.saturating_add(1);
             if ddh_count > max_ddhs {
-                return Err(Error::InvalidData(format!(
-                    "HDF4 DDH chain length exceeds limit ({max_ddhs})"
+                return Err(Error::Hdf5(hdf5_reader::error::Error::ResourceLimit(
+                    format!("HDF4 DDH chain length ({ddh_count}) exceeds limit ({max_ddhs})"),
                 )));
             }
             if ddh_offset.saturating_add(DDH_HEADER_LEN as u64) > total_len {
@@ -100,8 +100,11 @@ impl DdIndex {
                 u32::from_be_bytes([hdr_bytes[2], hdr_bytes[3], hdr_bytes[4], hdr_bytes[5]]);
 
             if entries.len().saturating_add(num_dds) > max_dds {
-                return Err(Error::InvalidData(format!(
-                    "HDF4 DD count exceeds limit ({max_dds})"
+                return Err(Error::Hdf5(hdf5_reader::error::Error::ResourceLimit(
+                    format!(
+                        "HDF4 DD count ({}) exceeds limit ({max_dds})",
+                        entries.len().saturating_add(num_dds)
+                    ),
                 )));
             }
 
@@ -206,17 +209,14 @@ impl DdIndex {
 
 /// Summary of an HDF4 DDH/DD chain integrity check for corruption scanning.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Hdf4ChainAudit {
+pub struct Hdf4ChainScan {
     pub ddh_blocks: usize,
     pub active_dds: usize,
     pub out_of_bounds_dds: Vec<(u16, u16, u64, u64)>,
 }
 
 /// Validate an HDF4 DDH/DD chain and report any active DDs whose extents exceed `storage.len()`.
-pub fn audit_hdf4_dd_chain(
-    storage: &dyn Storage,
-    limits: &SecurityLimits,
-) -> Result<Hdf4ChainAudit> {
+pub fn scan_hdf4_dd_chain(storage: &dyn Storage, limits: &SecurityLimits) -> Result<Hdf4ChainScan> {
     let index = DdIndex::parse(storage, limits)?;
     let phys = storage.len();
     let mut oob = Vec::new();
@@ -230,7 +230,7 @@ pub fn audit_hdf4_dd_chain(
             oob.push((dd.base_tag, dd.ref_id, start, len));
         }
     }
-    Ok(Hdf4ChainAudit {
+    Ok(Hdf4ChainScan {
         ddh_blocks: index.ddh_count,
         active_dds: index.entries.len(),
         out_of_bounds_dds: oob,

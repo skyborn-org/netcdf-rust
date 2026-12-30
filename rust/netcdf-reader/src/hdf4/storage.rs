@@ -153,58 +153,70 @@ fn parse_comp_params(comp_type: u16, body: &[u8]) -> Result<CompSpec> {
     }
 }
 
-fn parse_linked_spans(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared linked/vlinked table traversal parameterized by entry parser"
+)]
+fn parse_linked_table_spans(
     storage: &dyn Storage,
     dd_index: &DdIndex,
     logical_len: u64,
-    first_link_ref: u16,
+    first_ref: u16,
+    table_tag: u16,
+    blk_tag: u16,
+    entry_size: usize,
+    parse_entry: fn(&[u8], u64) -> (u64, u16),
     limits: &SecurityLimits,
 ) -> Result<Vec<LinkedSpan>> {
-    let max_tables = limits.max_visited_objects.max(65_536);
+    let max_tables = limits.max_visited_objects;
     let mut visited = HashSet::new();
     let mut spans = Vec::new();
     let mut cur_stream_off = 0u64;
-    let mut cur_ref = first_link_ref;
+    let mut cur_ref = first_ref;
     let mut table_count = 0usize;
 
     while cur_ref != 0 && cur_stream_off < logical_len {
         if !visited.insert(cur_ref) {
             return Err(Error::InvalidData(format!(
-                "cycle detected in HDF4 DFTAG_LINKED table at ref={cur_ref}"
+                "cycle detected in HDF4 linked table (tag={table_tag}) at ref={cur_ref}"
             )));
         }
         table_count += 1;
         if table_count > max_tables {
-            return Err(Error::InvalidData(format!(
-                "HDF4 linked block table chain exceeds limit ({max_tables})"
+            return Err(Error::Hdf5(hdf5_reader::error::Error::ResourceLimit(
+                format!("HDF4 linked table chain ({table_count}) exceeds limit ({max_tables})"),
             )));
         }
-        let table_dd = dd_index.get(DFTAG_LINKED, cur_ref).ok_or_else(|| {
-            Error::InvalidData(format!("missing HDF4 DFTAG_LINKED table ref={cur_ref}"))
+        let table_dd = dd_index.get(table_tag, cur_ref).ok_or_else(|| {
+            Error::InvalidData(format!(
+                "missing HDF4 linked table tag={table_tag} ref={cur_ref}"
+            ))
         })?;
         let table_bytes = dd_index.read_dd_payload(storage, table_dd, 4 * 1024 * 1024)?;
         if table_bytes.len() < 2 {
-            return Err(Error::InvalidData(
-                "HDF4 DFTAG_LINKED table shorter than 2 bytes".to_string(),
-            ));
+            return Err(Error::InvalidData(format!(
+                "HDF4 linked table (tag={table_tag}) shorter than 2 bytes"
+            )));
         }
         let next_ref = read_u16_be(&table_bytes, 0)?;
-        for entry in table_bytes[2..].chunks_exact(2) {
+        for entry in table_bytes[2..].chunks_exact(entry_size) {
             if cur_stream_off >= logical_len {
                 break;
             }
-            let blk_ref = u16::from_be_bytes([entry[0], entry[1]]);
-            if blk_ref == 0 {
+            let remaining = logical_len.saturating_sub(cur_stream_off);
+            let (declared_len, blk_ref) = parse_entry(entry, remaining);
+            if blk_ref == 0 || declared_len == 0 {
                 continue;
             }
-            let blk_dd = dd_index.get(DFTAG_LINKED, blk_ref).ok_or_else(|| {
-                Error::InvalidData(format!("missing HDF4 DFTAG_LINKED block ref={blk_ref}"))
+            let blk_dd = dd_index.get(blk_tag, blk_ref).ok_or_else(|| {
+                Error::InvalidData(format!(
+                    "missing HDF4 linked block tag={blk_tag} ref={blk_ref}"
+                ))
             })?;
             if blk_dd.is_unwritten() {
                 continue;
             }
-            let remaining = logical_len.saturating_sub(cur_stream_off);
-            let take = u64::from(blk_dd.length).min(remaining);
+            let take = declared_len.min(u64::from(blk_dd.length)).min(remaining);
             if take == 0 {
                 continue;
             }
@@ -228,6 +240,26 @@ fn parse_linked_spans(
     Ok(spans)
 }
 
+fn parse_linked_spans(
+    storage: &dyn Storage,
+    dd_index: &DdIndex,
+    logical_len: u64,
+    first_link_ref: u16,
+    limits: &SecurityLimits,
+) -> Result<Vec<LinkedSpan>> {
+    parse_linked_table_spans(
+        storage,
+        dd_index,
+        logical_len,
+        first_link_ref,
+        DFTAG_LINKED,
+        DFTAG_LINKED,
+        2,
+        |entry, remaining| (remaining, u16::from_be_bytes([entry[0], entry[1]])),
+        limits,
+    )
+}
+
 fn parse_vlinked_spans(
     storage: &dyn Storage,
     dd_index: &DdIndex,
@@ -235,76 +267,22 @@ fn parse_vlinked_spans(
     first_ref: u16,
     limits: &SecurityLimits,
 ) -> Result<Vec<LinkedSpan>> {
-    let max_tables = limits.max_visited_objects.max(65_536);
-    let mut visited = HashSet::new();
-    let mut spans = Vec::new();
-    let mut cur_stream_off = 0u64;
-    let mut cur_ref = first_ref;
-    let mut table_count = 0usize;
-
-    while cur_ref != 0 && cur_stream_off < logical_len {
-        if !visited.insert(cur_ref) {
-            return Err(Error::InvalidData(format!(
-                "cycle detected in HDF4 DFTAG_VLINKED table at ref={cur_ref}"
-            )));
-        }
-        table_count += 1;
-        if table_count > max_tables {
-            return Err(Error::InvalidData(format!(
-                "HDF4 VLINKED table chain exceeds limit ({max_tables})"
-            )));
-        }
-        let table_dd = dd_index.get(DFTAG_VLINKED, cur_ref).ok_or_else(|| {
-            Error::InvalidData(format!("missing HDF4 DFTAG_VLINKED table ref={cur_ref}"))
-        })?;
-        let table_bytes = dd_index.read_dd_payload(storage, table_dd, 4 * 1024 * 1024)?;
-        if table_bytes.len() < 2 {
-            return Err(Error::InvalidData(
-                "HDF4 DFTAG_VLINKED table shorter than 2 bytes".to_string(),
-            ));
-        }
-        let next_ref = read_u16_be(&table_bytes, 0)?;
-        for entry in table_bytes[2..].chunks_exact(6) {
-            if cur_stream_off >= logical_len {
-                break;
-            }
+    parse_linked_table_spans(
+        storage,
+        dd_index,
+        logical_len,
+        first_ref,
+        DFTAG_VLINKED,
+        DFTAG_VLINKED_DATA,
+        6,
+        |entry, _remaining| {
             let declared_len =
                 u64::from(u32::from_be_bytes([entry[0], entry[1], entry[2], entry[3]]));
             let blk_ref = u16::from_be_bytes([entry[4], entry[5]]);
-            if blk_ref == 0 || declared_len == 0 {
-                continue;
-            }
-            let blk_dd = dd_index.get(DFTAG_VLINKED_DATA, blk_ref).ok_or_else(|| {
-                Error::InvalidData(format!(
-                    "missing HDF4 DFTAG_VLINKED_DATA block ref={blk_ref}"
-                ))
-            })?;
-            if blk_dd.is_unwritten() {
-                continue;
-            }
-            let remaining = logical_len.saturating_sub(cur_stream_off);
-            let take = declared_len.min(u64::from(blk_dd.length)).min(remaining);
-            if take == 0 {
-                continue;
-            }
-            let file_offset = u64::from(blk_dd.offset);
-            if file_offset.saturating_add(take) > storage.len() {
-                return Err(Error::UnexpectedEof {
-                    offset: file_offset,
-                    needed: take,
-                    available: storage.len().saturating_sub(file_offset),
-                });
-            }
-            spans.push(LinkedSpan {
-                stream_start: cur_stream_off,
-                stream_end: cur_stream_off.saturating_add(take),
-                file_offset,
-            });
-            cur_stream_off = cur_stream_off.saturating_add(take);
-        }
-        cur_ref = next_ref;
-    }
-    Ok(spans)
+            (declared_len, blk_ref)
+        },
+        limits,
+    )
 }
 
 /// Parse an HDF4 DD into its physical [`Hdf4VarLayout`].
@@ -808,14 +786,6 @@ fn resolve_selection(
     Ok((axes, result_shape, result_elements))
 }
 
-fn row_major_strides_usize(dims: &[usize]) -> Vec<usize> {
-    let mut strides = vec![1usize; dims.len()];
-    for d in (0..dims.len().saturating_sub(1)).rev() {
-        strides[d] = strides[d + 1].saturating_mul(dims[d + 1]);
-    }
-    strides
-}
-
 fn row_major_strides_u64(dims: &[u64]) -> Result<Vec<u64>> {
     netcdf_core::row_major_strides(dims).map_err(Into::into)
 }
@@ -947,6 +917,42 @@ pub(crate) fn read_var_raw_bytes_slice(
         return Ok((Vec::new(), result_shape));
     }
 
+    let is_full_slice = axes
+        .iter()
+        .all(|a| !a.indexed && a.start == 0 && a.step == 1)
+        && axes.iter().zip(&shape).all(|(a, &d)| a.count as u64 == d);
+
+    if let Hdf4VarLayout::Compressed { .. } = layout {
+        let full_elems = checked_shape_elements(&shape, "HDF4 compressed element count")?;
+        let full_bytes = checked_usize_from_u64(
+            checked_mul_u64(full_elems, elem_size as u64, "HDF4 compressed byte length")?,
+            "HDF4 compressed buffer size",
+        )?;
+        let mut decomp =
+            read_layout_all_bytes_depth(storage, dd_index, layout, limits, max_read_bytes, 0)?;
+        if decomp.len() < full_bytes {
+            return Err(Error::InvalidData(format!(
+                "HDF4 variable '{}' decompressed length {} < expected {full_bytes}",
+                var.name,
+                decomp.len()
+            )));
+        }
+        if is_full_slice {
+            decomp.truncate(total_bytes);
+            return Ok((decomp, result_shape));
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(total_bytes).map_err(|_| {
+            Error::InvalidData(format!(
+                "cannot allocate {total_bytes} bytes for HDF4 variable '{}'",
+                var.name
+            ))
+        })?;
+        out.resize(total_bytes, 0);
+        scatter_strided_from_slice(&decomp, &shape, &axes, elem_size, &mut out)?;
+        return Ok((out, result_shape));
+    }
+
     let chunk_fill = match layout {
         Hdf4VarLayout::Chunked { spec, .. } if !spec.fill_value.is_empty() => {
             Some(spec.fill_value.as_slice())
@@ -966,7 +972,9 @@ pub(crate) fn read_var_raw_bytes_slice(
 
     match layout {
         Hdf4VarLayout::Unwritten => {
-            fill_pattern_buffer(&mut out, &fill_pattern);
+            if fill_pattern.iter().any(|&b| b != 0) {
+                fill_pattern_buffer(&mut out, &fill_pattern);
+            }
         }
         Hdf4VarLayout::Contiguous { length, .. }
         | Hdf4VarLayout::Linked {
@@ -976,15 +984,10 @@ pub(crate) fn read_var_raw_bytes_slice(
             let full_elems = checked_shape_elements(&shape, "HDF4 variable element count")?;
             let expected_full_bytes =
                 checked_mul_u64(full_elems, elem_size as u64, "HDF4 variable byte length")?;
-            if *length < expected_full_bytes {
+            if *length < expected_full_bytes && fill_pattern.iter().any(|&b| b != 0) {
                 fill_pattern_buffer(&mut out, &fill_pattern);
             }
-            if axes
-                .iter()
-                .all(|a| !a.indexed && a.start == 0 && a.step == 1)
-                && axes.iter().zip(&shape).all(|(a, &d)| a.count as u64 == d)
-                && *length >= expected_full_bytes
-            {
+            if is_full_slice && *length >= expected_full_bytes {
                 read_linear_byte_range(storage, layout, 0, &mut out)?;
             } else {
                 extract_strided_linear(
@@ -999,38 +1002,16 @@ pub(crate) fn read_var_raw_bytes_slice(
                 )?;
             }
         }
-        Hdf4VarLayout::Compressed { .. } => {
-            let full_elems = checked_shape_elements(&shape, "HDF4 compressed element count")?;
-            let full_bytes = checked_usize_from_u64(
-                checked_mul_u64(full_elems, elem_size as u64, "HDF4 compressed byte length")?,
-                "HDF4 compressed buffer size",
-            )?;
-            let decomp =
-                read_layout_all_bytes_depth(storage, dd_index, layout, limits, max_read_bytes, 0)?;
-            if decomp.len() < full_bytes {
-                return Err(Error::InvalidData(format!(
-                    "HDF4 variable '{}' decompressed length {} < expected {full_bytes}",
-                    var.name,
-                    decomp.len()
-                )));
-            }
-            if axes
-                .iter()
-                .all(|a| !a.indexed && a.start == 0 && a.step == 1)
-                && axes.iter().zip(&shape).all(|(a, &d)| a.count as u64 == d)
-            {
-                out.copy_from_slice(&decomp[..total_bytes]);
-            } else {
-                scatter_strided_from_slice(&decomp, &shape, &axes, elem_size, &mut out)?;
-            }
-        }
         Hdf4VarLayout::Chunked { spec, table } => {
-            fill_pattern_buffer(&mut out, &fill_pattern);
+            if fill_pattern.iter().any(|&b| b != 0) {
+                fill_pattern_buffer(&mut out, &fill_pattern);
+            }
             let entries = load_chunk_table(storage, dd_index, spec, table, limits)?;
             read_chunked_hyperslab(
                 storage, dd_index, spec, entries, &shape, &axes, elem_size, limits, &mut out,
             )?;
         }
+        Hdf4VarLayout::Compressed { .. } => unreachable!(),
     }
 
     Ok((out, result_shape))
@@ -1064,20 +1045,14 @@ fn extract_strided_linear(
     let mut tail_start = axes.len();
     while tail_start > 0 {
         let ax = &axes[tail_start - 1];
-        if !ax.indexed
-            && ax.step == 1
-            && (tail_start == axes.len() || ax.count as u64 == shape[tail_start - 1])
-        {
-            if tail_start == axes.len() {
-                tail_start -= 1;
-                continue;
-            }
-            if ax.start == 0 {
-                tail_start -= 1;
-                continue;
-            }
+        if ax.indexed || ax.step != 1 {
+            break;
         }
-        break;
+        tail_start -= 1;
+        let is_full = ax.start == 0 && (ax.count as u64) == shape[tail_start];
+        if !is_full {
+            break;
+        }
     }
     // Check if the innermost dimension is contiguous unit-stride; if so, merge trailing full dims.
     let tail_elems = axes[tail_start..]
@@ -1191,14 +1166,24 @@ fn read_chunked_hyperslab(
     let chunk_bytes = chunk_elems
         .checked_mul(elem_size)
         .ok_or_else(|| Error::InvalidData("HDF4 chunk byte size overflow".into()))?;
-    let chunk_strides = row_major_strides_usize(&chunk_shape_usize);
+    if (chunk_bytes as u64) > limits.max_chunk_bytes {
+        return Err(Error::Hdf5(hdf5_reader::error::Error::ResourceLimit(
+            format!(
+                "HDF4 chunk byte size ({chunk_bytes}) exceeds SecurityLimits::max_chunk_bytes ({})",
+                limits.max_chunk_bytes
+            ),
+        )));
+    }
+    let chunk_limit =
+        usize::try_from(limits.max_chunk_bytes).map_or(chunk_bytes, |lim| chunk_bytes.min(lim));
+    let chunk_strides = crate::scatter::row_major_strides(&chunk_shape_usize);
 
     let out_shape_all: Vec<usize> = axes
         .iter()
         .filter(|a| !a.indexed)
         .map(|a| a.count)
         .collect();
-    let out_strides_all = row_major_strides_usize(&out_shape_all);
+    let out_strides_all = crate::scatter::row_major_strides(&out_shape_all);
     let mut axis_out_stride = vec![0usize; ndim];
     let mut out_dim_idx = 0usize;
     for d in 0..ndim {
@@ -1255,13 +1240,19 @@ fn read_chunked_hyperslab(
             continue;
         }
 
+        if let Some(dd) = dd_index.get(entry.chk_tag, entry.chk_ref) {
+            if dd.is_unwritten() {
+                continue;
+            }
+        }
+
         let chunk_payload = read_tag_ref_bytes(
             storage,
             dd_index,
             entry.chk_tag,
             entry.chk_ref,
             limits,
-            chunk_bytes.max(1024 * 1024),
+            chunk_limit,
         )?;
         if chunk_payload.len() < chunk_bytes {
             return Err(Error::InvalidData(format!(
@@ -1304,205 +1295,120 @@ fn read_chunked_hyperslab(
     Ok(())
 }
 
-/// Non-generic promotion of packed numeric bytes in `order` to `Vec<f64>`.
-pub(crate) fn promote_bytes_to_f64(
-    raw: &[u8],
-    dtype: &NcType,
-    order: NcByteOrder,
-) -> Result<Vec<f64>> {
-    let le = order == NcByteOrder::Little;
-    match dtype {
-        NcType::Byte => Ok(raw.iter().map(|&b| f64::from(b as i8)).collect()),
-        NcType::UByte => Ok(raw.iter().map(|&b| f64::from(b)).collect()),
-        NcType::Short => Ok(raw
-            .chunks_exact(2)
-            .map(|c| {
-                f64::from(if le {
-                    i16::from_le_bytes([c[0], c[1]])
-                } else {
-                    i16::from_be_bytes([c[0], c[1]])
-                })
-            })
-            .collect()),
-        NcType::UShort => Ok(raw
-            .chunks_exact(2)
-            .map(|c| {
-                f64::from(if le {
-                    u16::from_le_bytes([c[0], c[1]])
-                } else {
-                    u16::from_be_bytes([c[0], c[1]])
-                })
-            })
-            .collect()),
-        NcType::Int => Ok(raw
-            .chunks_exact(4)
-            .map(|c| {
-                f64::from(if le {
-                    i32::from_le_bytes([c[0], c[1], c[2], c[3]])
-                } else {
-                    i32::from_be_bytes([c[0], c[1], c[2], c[3]])
-                })
-            })
-            .collect()),
-        NcType::UInt => Ok(raw
-            .chunks_exact(4)
-            .map(|c| {
-                f64::from(if le {
-                    u32::from_le_bytes([c[0], c[1], c[2], c[3]])
-                } else {
-                    u32::from_be_bytes([c[0], c[1], c[2], c[3]])
-                })
-            })
-            .collect()),
-        NcType::Int64 => Ok(raw
-            .chunks_exact(8)
-            .map(|c| {
-                let a = [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]];
-                (if le {
-                    i64::from_le_bytes(a)
-                } else {
-                    i64::from_be_bytes(a)
-                }) as f64
-            })
-            .collect()),
-        NcType::UInt64 => Ok(raw
-            .chunks_exact(8)
-            .map(|c| {
-                let a = [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]];
-                (if le {
-                    u64::from_le_bytes(a)
-                } else {
-                    u64::from_be_bytes(a)
-                }) as f64
-            })
-            .collect()),
-        NcType::Float => Ok(raw
-            .chunks_exact(4)
-            .map(|c| {
-                f64::from(if le {
-                    f32::from_le_bytes([c[0], c[1], c[2], c[3]])
-                } else {
-                    f32::from_be_bytes([c[0], c[1], c[2], c[3]])
-                })
-            })
-            .collect()),
-        NcType::Double => Ok(raw
-            .chunks_exact(8)
-            .map(|c| {
-                let a = [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]];
-                if le {
-                    f64::from_le_bytes(a)
-                } else {
-                    f64::from_be_bytes(a)
-                }
-            })
-            .collect()),
-        other => Err(Error::TypeMismatch {
-            expected: "numeric type".to_string(),
-            actual: format!("{other:?}"),
-        }),
-    }
+macro_rules! impl_promote_bytes {
+    ($fn_name:ident, $out_ty:ty, $doc:literal) => {
+        #[doc = $doc]
+        pub(crate) fn $fn_name(
+            raw: &[u8],
+            dtype: &NcType,
+            order: NcByteOrder,
+        ) -> Result<Vec<$out_ty>> {
+            let le = order == NcByteOrder::Little;
+            match dtype {
+                NcType::Byte => Ok(raw.iter().map(|&b| (b as i8) as $out_ty).collect()),
+                NcType::UByte => Ok(raw.iter().map(|&b| b as $out_ty).collect()),
+                NcType::Short => Ok(raw
+                    .chunks_exact(2)
+                    .map(|c| {
+                        (if le {
+                            i16::from_le_bytes([c[0], c[1]])
+                        } else {
+                            i16::from_be_bytes([c[0], c[1]])
+                        }) as $out_ty
+                    })
+                    .collect()),
+                NcType::UShort => Ok(raw
+                    .chunks_exact(2)
+                    .map(|c| {
+                        (if le {
+                            u16::from_le_bytes([c[0], c[1]])
+                        } else {
+                            u16::from_be_bytes([c[0], c[1]])
+                        }) as $out_ty
+                    })
+                    .collect()),
+                NcType::Int => Ok(raw
+                    .chunks_exact(4)
+                    .map(|c| {
+                        (if le {
+                            i32::from_le_bytes([c[0], c[1], c[2], c[3]])
+                        } else {
+                            i32::from_be_bytes([c[0], c[1], c[2], c[3]])
+                        }) as $out_ty
+                    })
+                    .collect()),
+                NcType::UInt => Ok(raw
+                    .chunks_exact(4)
+                    .map(|c| {
+                        (if le {
+                            u32::from_le_bytes([c[0], c[1], c[2], c[3]])
+                        } else {
+                            u32::from_be_bytes([c[0], c[1], c[2], c[3]])
+                        }) as $out_ty
+                    })
+                    .collect()),
+                NcType::Int64 => Ok(raw
+                    .chunks_exact(8)
+                    .map(|c| {
+                        let a = [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]];
+                        (if le {
+                            i64::from_le_bytes(a)
+                        } else {
+                            i64::from_be_bytes(a)
+                        }) as $out_ty
+                    })
+                    .collect()),
+                NcType::UInt64 => Ok(raw
+                    .chunks_exact(8)
+                    .map(|c| {
+                        let a = [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]];
+                        (if le {
+                            u64::from_le_bytes(a)
+                        } else {
+                            u64::from_be_bytes(a)
+                        }) as $out_ty
+                    })
+                    .collect()),
+                NcType::Float => Ok(raw
+                    .chunks_exact(4)
+                    .map(|c| {
+                        (if le {
+                            f32::from_le_bytes([c[0], c[1], c[2], c[3]])
+                        } else {
+                            f32::from_be_bytes([c[0], c[1], c[2], c[3]])
+                        }) as $out_ty
+                    })
+                    .collect()),
+                NcType::Double => Ok(raw
+                    .chunks_exact(8)
+                    .map(|c| {
+                        let a = [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]];
+                        (if le {
+                            f64::from_le_bytes(a)
+                        } else {
+                            f64::from_be_bytes(a)
+                        }) as $out_ty
+                    })
+                    .collect()),
+                other => Err(Error::TypeMismatch {
+                    expected: "numeric type".to_string(),
+                    actual: format!("{other:?}"),
+                }),
+            }
+        }
+    };
 }
 
-/// Non-generic promotion of packed numeric bytes in `order` to `Vec<f32>`.
-pub(crate) fn promote_bytes_to_f32(
-    raw: &[u8],
-    dtype: &NcType,
-    order: NcByteOrder,
-) -> Result<Vec<f32>> {
-    let le = order == NcByteOrder::Little;
-    match dtype {
-        NcType::Byte => Ok(raw.iter().map(|&b| f32::from(b as i8)).collect()),
-        NcType::UByte => Ok(raw.iter().map(|&b| f32::from(b)).collect()),
-        NcType::Short => Ok(raw
-            .chunks_exact(2)
-            .map(|c| {
-                f32::from(if le {
-                    i16::from_le_bytes([c[0], c[1]])
-                } else {
-                    i16::from_be_bytes([c[0], c[1]])
-                })
-            })
-            .collect()),
-        NcType::UShort => Ok(raw
-            .chunks_exact(2)
-            .map(|c| {
-                f32::from(if le {
-                    u16::from_le_bytes([c[0], c[1]])
-                } else {
-                    u16::from_be_bytes([c[0], c[1]])
-                })
-            })
-            .collect()),
-        NcType::Int => Ok(raw
-            .chunks_exact(4)
-            .map(|c| {
-                (if le {
-                    i32::from_le_bytes([c[0], c[1], c[2], c[3]])
-                } else {
-                    i32::from_be_bytes([c[0], c[1], c[2], c[3]])
-                }) as f32
-            })
-            .collect()),
-        NcType::UInt => Ok(raw
-            .chunks_exact(4)
-            .map(|c| {
-                (if le {
-                    u32::from_le_bytes([c[0], c[1], c[2], c[3]])
-                } else {
-                    u32::from_be_bytes([c[0], c[1], c[2], c[3]])
-                }) as f32
-            })
-            .collect()),
-        NcType::Int64 => Ok(raw
-            .chunks_exact(8)
-            .map(|c| {
-                let a = [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]];
-                (if le {
-                    i64::from_le_bytes(a)
-                } else {
-                    i64::from_be_bytes(a)
-                }) as f32
-            })
-            .collect()),
-        NcType::UInt64 => Ok(raw
-            .chunks_exact(8)
-            .map(|c| {
-                let a = [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]];
-                (if le {
-                    u64::from_le_bytes(a)
-                } else {
-                    u64::from_be_bytes(a)
-                }) as f32
-            })
-            .collect()),
-        NcType::Float => Ok(raw
-            .chunks_exact(4)
-            .map(|c| {
-                if le {
-                    f32::from_le_bytes([c[0], c[1], c[2], c[3]])
-                } else {
-                    f32::from_be_bytes([c[0], c[1], c[2], c[3]])
-                }
-            })
-            .collect()),
-        NcType::Double => Ok(raw
-            .chunks_exact(8)
-            .map(|c| {
-                let a = [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]];
-                (if le {
-                    f64::from_le_bytes(a)
-                } else {
-                    f64::from_be_bytes(a)
-                }) as f32
-            })
-            .collect()),
-        other => Err(Error::TypeMismatch {
-            expected: "numeric type".to_string(),
-            actual: format!("{other:?}"),
-        }),
-    }
-}
+impl_promote_bytes!(
+    promote_bytes_to_f64,
+    f64,
+    "Non-generic promotion of packed numeric bytes in `order` to `Vec<f64>`."
+);
+impl_promote_bytes!(
+    promote_bytes_to_f32,
+    f32,
+    "Non-generic promotion of packed numeric bytes in `order` to `Vec<f32>`."
+);
 
 /// Normalize `raw` in-place from `order` into big-endian so `NcReadType::decode_bulk_be_into`
 /// can decode via SIMD regardless of source endianness.
