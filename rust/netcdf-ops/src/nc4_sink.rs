@@ -221,6 +221,7 @@ impl Nc4SinkBuilder {
             let ds_name = dim.path.clone();
             dim_scale_path[dim_id] = Some(ds_name.clone());
             let mut def = StreamingDatasetDef::typed::<i32>(&ds_name, vec![dim.size])
+                .unallocated()
                 .fill_time(FillTime::Never)
                 .attribute(AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
                 .attribute(AttributeBuilder::fixed_string(
@@ -527,5 +528,87 @@ mod tests {
         assert_eq!(scale_ds.shape(), &[2]);
         let non_coord_ds = h5.dataset("/_nc4_non_coord_lat").unwrap();
         assert_eq!(non_coord_ds.shape(), &[2, 2]);
+    }
+
+    #[test]
+    fn bare_dimension_scales_remain_unallocated_in_nc4_sink() {
+        let mut sb = Nc4SinkBuilder::new(NcFormat::Nc4);
+        let time = sb.add_dim("time", 2, true);
+        let spec_high = sb.add_dim("spec_high", 262_144, false);
+        let f32_le = Datatype::FloatingPoint {
+            size: 4,
+            byte_order: ByteOrder::LittleEndian,
+        };
+        sb.add_var(SinkVar {
+            path: "var_high".into(),
+            datatype: f32_le,
+            dims: vec![time, spec_high],
+            shape: vec![2, 262_144],
+            chunk_shape: Some(vec![1, 262_144]),
+            filters: vec![FilterDescription {
+                id: hdf5_core::FILTER_DEFLATE,
+                name: None,
+                client_data: vec![1],
+            }],
+            fill_value: None,
+            fill_time: None,
+            attributes: vec![],
+        });
+        let mut buf = Cursor::new(Vec::new());
+        let mut sink = sb.create(&mut buf).unwrap();
+        let zero_chunk = vec![0_u8; 262_144 * 4];
+        for t in 0..2_u64 {
+            sink.write_chunk(0, &[t, 0], &zero_chunk).unwrap();
+        }
+        sink.finish().unwrap();
+
+        let bytes = buf.into_inner();
+        // Eager allocation of `spec_high = 262_144` as contiguous i32 would exceed 1 MiB.
+        assert!(
+            bytes.len() < 65_536,
+            "bare dimension scale bloated NetCDF-4 output to {} bytes",
+            bytes.len()
+        );
+
+        let h5 = hdf5_reader::Hdf5File::from_bytes(&bytes).unwrap();
+        let high_ds = h5.dataset("/spec_high").unwrap();
+        assert_eq!(high_ds.shape(), &[262_144]);
+        assert!(
+            high_ds.contiguous_extent().is_none(),
+            "fixed bare dimension scale must stay unallocated"
+        );
+        let high_manifest = high_ds.chunk_manifest().unwrap();
+        assert_eq!(
+            high_manifest.layout,
+            hdf5_reader::ManifestLayout::Contiguous
+        );
+        assert!(high_manifest.chunks.is_empty());
+        assert_eq!(
+            high_ds.attribute("CLASS").unwrap().read_string().unwrap(),
+            "DIMENSION_SCALE"
+        );
+
+        let time_ds = h5.dataset("/time").unwrap();
+        assert_eq!(time_ds.shape(), &[2]);
+        assert!(time_ds.contiguous_extent().is_none());
+        let time_manifest = time_ds.chunk_manifest().unwrap();
+        assert_eq!(time_manifest.layout, hdf5_reader::ManifestLayout::Chunked);
+        assert!(time_manifest.chunks.is_empty());
+        assert_eq!(
+            time_ds.attribute("CLASS").unwrap().read_string().unwrap(),
+            "DIMENSION_SCALE"
+        );
+
+        let nc = netcdf_reader::NcFile::from_bytes(&bytes).unwrap();
+        let dims = nc.dimensions().unwrap();
+        let time_dim = dims.iter().find(|d| d.name == "time").unwrap();
+        assert_eq!(time_dim.size, 2);
+        assert!(time_dim.is_unlimited);
+        let high_dim = dims.iter().find(|d| d.name == "spec_high").unwrap();
+        assert_eq!(high_dim.size, 262_144);
+        assert!(!high_dim.is_unlimited);
+        let got = nc.read_variable::<f32>("var_high").unwrap();
+        assert_eq!(got.shape(), &[2, 262_144]);
+        assert!(got.iter().all(|&v| v == 0.0));
     }
 }
