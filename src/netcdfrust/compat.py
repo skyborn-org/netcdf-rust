@@ -11,6 +11,7 @@ import errno
 import glob as _glob
 import importlib
 import os
+import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
@@ -25,7 +26,9 @@ from ._netcdfrust_rs import (
     Nc4Editor,
     NcFileHandle,
     classify_cf_time_units,
+    compile_cdl,
     decode_cf_times,
+    dump_cdl,
     write_nc_dataset_spec,
 )
 from .dataset import (
@@ -70,6 +73,14 @@ _FORMAT_ALIASES: dict[str, str] = {
     "OFFSET64": "NETCDF3_64BIT_OFFSET",
     "NETCDF3_64BIT_DATA": "NETCDF3_64BIT_DATA",
     "CDF5": "NETCDF3_64BIT_DATA",
+}
+
+_CDL_COMPILE_FORMATS: dict[str, str] = {
+    "NETCDF4": "netcdf4",
+    "NETCDF4_CLASSIC": "nc4_classic",
+    "NETCDF3_CLASSIC": "classic",
+    "NETCDF3_64BIT_OFFSET": "offset64",
+    "NETCDF3_64BIT_DATA": "cdf5",
 }
 
 _WRITE_DTYPE_ALIASES: dict[str, str] = {
@@ -1077,6 +1088,21 @@ _QUANTIZE_MODE_ATTRS: dict[str, str] = {
     "bit_round": "_QuantizeBitRoundNumberOfSignificantBits",
 }
 
+_QUANTIZE_CANONICAL_MODES: dict[str, str] = {
+    "bitgroom": "BitGroom",
+    "granularbitround": "GranularBitRound",
+    "granular_bitround": "GranularBitRound",
+    "granular_bit_round": "GranularBitRound",
+    "bitround": "BitRound",
+    "bit_round": "BitRound",
+}
+
+_QUANTIZE_ATTR_TO_MODE: dict[str, str] = {
+    "_QuantizeBitGroomNumberOfSignificantDigits": "BitGroom",
+    "_QuantizeGranularBitRoundNumberOfSignificantDigits": "GranularBitRound",
+    "_QuantizeBitRoundNumberOfSignificantBits": "BitRound",
+}
+
 
 def _build_extra_filter_entry(
     comp_name: str,
@@ -1338,6 +1364,42 @@ class Variable(_AttrObject):
 
     def group(self) -> Group:
         return self._group
+
+    def get_dims(self) -> tuple[Dimension, ...]:
+        if self._group._root()._closed:
+            raise RuntimeError("Dataset is closed")
+        return tuple(self._group._lookup_dimension(dname) for dname in self.dimensions)
+
+    def get_fill_value(self) -> Any:
+        return self._effective_fill_value()
+
+    def quantization(self) -> tuple[int, str] | None:
+        if self._group._root()._closed:
+            raise RuntimeError("Dataset is closed")
+        if self._write_spec is not None and self._write_spec.get("quantize_digits") is not None:
+            digits = int(self._write_spec["quantize_digits"])
+            raw_mode = self._write_spec.get("quantize_mode")
+            mode_key = (str(raw_mode) if raw_mode is not None else "bitgroom").strip().lower()
+            mode = _QUANTIZE_CANONICAL_MODES.get(
+                mode_key, str(raw_mode) if raw_mode is not None else "BitGroom"
+            )
+            return (digits, mode)
+        attrs = self._attr_store()
+        for attr_name, mode_name in _QUANTIZE_ATTR_TO_MODE.items():
+            if attr_name in attrs:
+                return (int(np.asarray(attrs[attr_name]).item()), mode_name)
+        return None
+
+    def __len__(self) -> int:
+        if self.ndim == 0:
+            raise TypeError("len() of unsized object")
+        return self.shape[0]
+
+    def __array__(self, dtype: Any = None, copy: bool | None = None) -> np.ndarray:
+        arr = np.asarray(self[...], dtype=dtype)
+        if copy:
+            return arr.copy()
+        return arr
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -3491,6 +3553,115 @@ class Dataset(Group):
     def isopen(self) -> bool:
         return not self._closed
 
+    def _dump_cdl_path(
+        self,
+        target_path: str,
+        *,
+        header_only: bool,
+        coord_data_only: bool,
+        outfile: str | os.PathLike[str] | None,
+    ) -> str | None:
+        if outfile is None:
+            return dump_cdl(
+                target_path,
+                header_only=header_only,
+                coord_data_only=coord_data_only,
+                security=self._security,
+            )
+        dump_cdl(
+            target_path,
+            header_only=header_only,
+            coord_data_only=coord_data_only,
+            output_path=os.fspath(outfile),
+            security=self._security,
+        )
+        return None
+
+    def tocdl(
+        self,
+        coordvars: bool = False,
+        data: bool = False,
+        outfile: str | os.PathLike[str] | None = None,
+    ) -> str | None:
+        if self._closed:
+            raise RuntimeError("Dataset is closed")
+        header_only = not data and not coordvars
+        coord_data_only = not data and bool(coordvars)
+        if self._mode != "r" and self._diskless and not self._persist:
+            raw = self._write_spec()
+            if raw is None:
+                raise RuntimeError("failed to serialize diskless Dataset for tocdl")
+            fd, tmp_path = tempfile.mkstemp(suffix=".nc")
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(raw)
+                return self._dump_cdl_path(
+                    tmp_path,
+                    header_only=header_only,
+                    coord_data_only=coord_data_only,
+                    outfile=outfile,
+                )
+            finally:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+        if self._mode != "r":
+            if self._editor is not None:
+                self._apply_pending_history()
+                self._editor.close()
+                object.__setattr__(self, "_editor", None)
+                orig_exc: BaseException | None = None
+                try:
+                    result = self._dump_cdl_path(
+                        self._filename,
+                        header_only=header_only,
+                        coord_data_only=coord_data_only,
+                        outfile=outfile,
+                    )
+                    object.__setattr__(self, "_dirty", False)
+                    return result
+                except BaseException as exc:
+                    orig_exc = exc
+                    raise
+                finally:
+                    try:
+                        object.__setattr__(self, "_editor", Nc4Editor.open(self._filename))
+                    except Exception:
+                        object.__setattr__(self, "_closed", True)
+                        if orig_exc is None:
+                            raise
+            if self._dirty or not (self._filename and os.path.exists(self._filename)):
+                self.sync()
+        if not self._filename or not os.path.exists(self._filename):
+            raise RuntimeError("tocdl requires a file-backed or writable Dataset")
+        return self._dump_cdl_path(
+            self._filename,
+            header_only=header_only,
+            coord_data_only=coord_data_only,
+            outfile=outfile,
+        )
+
+    @classmethod
+    def fromcdl(
+        cls,
+        cdlfilename: str | os.PathLike[str],
+        ncfilename: str | os.PathLike[str] | None = None,
+        mode: str = "a",
+        format: str = "NETCDF4",
+    ) -> Dataset:
+        cdl_path = os.fspath(cdlfilename)
+        fmt_norm = _FORMAT_ALIASES.get(format.strip().upper())
+        if fmt_norm is None or fmt_norm not in _CDL_COMPILE_FORMATS:
+            raise ValueError(f"unsupported NetCDF format {format!r}")
+        if ncfilename is None:
+            base, ext = os.path.splitext(cdl_path)
+            nc_path = f"{base}.nc" if ext.lower() == ".cdl" else f"{cdl_path}.nc"
+        else:
+            nc_path = os.fspath(ncfilename)
+        with open(cdl_path, encoding="utf-8") as fh:
+            cdl_text = fh.read()
+        compile_cdl(cdl_text, nc_path, format=_CDL_COMPILE_FORMATS[fmt_norm])
+        return cls(nc_path, mode=mode)
+
     def _apply_pending_history(self) -> None:
         if not self._history_applied and self._append_history_entry is not None:
             from .write import _prepend_history_attr
@@ -3653,6 +3824,17 @@ class _MFVariable:
         if name in self._attrs:
             return self._attrs[name]
         raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def __len__(self) -> int:
+        if not self.shape:
+            raise TypeError("len() of unsized object")
+        return self.shape[0]
+
+    def __array__(self, dtype: Any = None, copy: bool | None = None) -> np.ndarray:
+        arr = np.asarray(self[...], dtype=dtype)
+        if copy:
+            return arr.copy()
+        return arr
 
     def __getitem__(self, key: Any) -> Any:
         store = self._mf._store
