@@ -131,12 +131,22 @@ def test_hdf4_little_endian_linked_codecs_chunked_and_vgroups(tmp_path: Path) ->
         np.testing.assert_array_equal(cr, expected_cr)
 
     vg_path = _unpack_fixture(tmp_path, "vgroups")
+    expected_nested = np.array([[1.5, 2.5, 3.5], [4.5, 5.5, 6.5]], dtype=np.float64)
     with netcdfrust.open(vg_path) as ds:
+        assert "nested_var" in ds.variables
         assert "obs" in ds.groups
         assert "level1" in ds["obs"].groups
-        np.testing.assert_array_equal(
-            ds["/obs/level1/nested_var"][:],
-            np.array([[1.5, 2.5, 3.5], [4.5, 5.5, 6.5]], dtype=np.float64),
+        np.testing.assert_array_equal(ds["nested_var"][:], expected_nested)
+        np.testing.assert_array_equal(ds["nested_var"][:], ds["/obs/level1/nested_var"][:])
+
+    with Dataset(vg_path, "r") as nc:
+        assert "nested_var" in nc.variables
+        np.testing.assert_array_equal(nc.variables["nested_var"][:], expected_nested)
+
+    with xr.open_dataset(vg_path, engine="netcdf-rust") as xds:
+        assert "nested_var" in xds.data_vars
+        np.testing.assert_allclose(
+            xds["nested_var"].values, expected_nested, rtol=1e-11, atol=1e-12, equal_nan=True
         )
 
 

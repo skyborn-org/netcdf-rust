@@ -1,6 +1,8 @@
 //! HDF4-SD schema builder matching `Unidata/netcdf-c` `libhdf4` conventions.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use hdf5_reader::storage::Storage;
 use hdf5_reader::SecurityLimits;
@@ -28,7 +30,13 @@ pub(crate) struct Hdf4VarMeta {
 
 pub(crate) struct Hdf4Schema {
     pub(crate) root_group: NcGroup,
-    pub(crate) vars_by_path: HashMap<String, Hdf4VarMeta>,
+    pub(crate) vars_by_path: HashMap<String, Arc<Hdf4VarMeta>>,
+}
+
+struct CachedVarVgroup {
+    var: NcVariable,
+    meta: Arc<Hdf4VarMeta>,
+    dim_refs: Vec<u16>,
 }
 
 fn is_internal_vgroup_class(cls: &str) -> bool {
@@ -339,6 +347,75 @@ fn parse_var_vgroup(
 
 #[expect(
     clippy::too_many_arguments,
+    reason = "shared Var0.0 Vgroup parser and attachment helper"
+)]
+fn attach_var_vgroup(
+    storage: &dyn Storage,
+    dd_index: &DdIndex,
+    var_vg_ref: u16,
+    group_path: &str,
+    vg_cache: &HashMap<u16, VgroupInfo>,
+    dim_map: &mut HashMap<u16, NcDimension>,
+    parsed_vars: &mut HashMap<u16, CachedVarVgroup>,
+    local_dim_refs: &mut Vec<u16>,
+    seen_var_names: &mut HashSet<String>,
+    vars_by_path: &mut HashMap<String, Arc<Hdf4VarMeta>>,
+    variables: &mut Vec<NcVariable>,
+    limits: &SecurityLimits,
+    synth_dim_counter: &mut usize,
+) -> Result<()> {
+    let entry = match parsed_vars.entry(var_vg_ref) {
+        Entry::Occupied(o) => o.into_mut(),
+        Entry::Vacant(v) => {
+            let Some(var_vg) = vg_cache.get(&var_vg_ref) else {
+                return Ok(());
+            };
+            let mut dim_refs = Vec::new();
+            for &(mtag, mref) in &var_vg.members {
+                if mtag == DFTAG_VG {
+                    if let Some(mvg) = vg_cache.get(&mref) {
+                        if mvg.class == "Dim0.0" || mvg.class == "UDim0.0" {
+                            dim_refs.push(mref);
+                        }
+                    }
+                }
+            }
+            let (var, meta, updated) = parse_var_vgroup(
+                storage,
+                dd_index,
+                var_vg,
+                dim_map,
+                vg_cache,
+                limits,
+                synth_dim_counter,
+            )?;
+            for (dref, dim) in updated {
+                dim_map.insert(dref, dim);
+            }
+            v.insert(CachedVarVgroup {
+                var,
+                meta: Arc::new(meta),
+                dim_refs,
+            })
+        }
+    };
+    local_dim_refs.extend_from_slice(&entry.dim_refs);
+    if seen_var_names.insert(entry.var.name.clone()) {
+        let var_path = if group_path.is_empty() {
+            entry.var.name.clone()
+        } else {
+            format!("{group_path}/{}", entry.var.name)
+        };
+        vars_by_path
+            .entry(var_path)
+            .or_insert_with(|| Arc::clone(&entry.meta));
+        variables.push(entry.var.clone());
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
     reason = "recursive HDF4 Vgroup hierarchy traversal with cycle and depth limits"
 )]
 fn build_vgroup_tree(
@@ -349,9 +426,9 @@ fn build_vgroup_tree(
     group_path: &str,
     vg_cache: &HashMap<u16, VgroupInfo>,
     ndg_to_var_vg: &HashMap<u16, u16>,
-    claimed_var_vgs: &mut HashSet<u16>,
     dim_map: &mut HashMap<u16, NcDimension>,
-    vars_by_path: &mut HashMap<String, Hdf4VarMeta>,
+    parsed_vars: &mut HashMap<u16, CachedVarVgroup>,
+    vars_by_path: &mut HashMap<String, Arc<Hdf4VarMeta>>,
     visited_vgroups: &mut HashSet<u16>,
     depth: usize,
     limits: &SecurityLimits,
@@ -377,6 +454,7 @@ fn build_vgroup_tree(
     let mut variables = Vec::new();
     let mut child_groups = Vec::new();
     let mut seen_var_names: HashSet<String> = HashSet::new();
+    let mut seen_child_group_names: HashSet<String> = HashSet::new();
 
     // Pre-register any Dim0.0 / UDim0.0 declared in this group.
     for &(tag, ref_id) in &vg.members {
@@ -406,39 +484,21 @@ fn build_vgroup_tree(
             }
             DFTAG_NDG | DFTAG_SDG if !is_cdf_root => {
                 if let Some(&var_vg_ref) = ndg_to_var_vg.get(&ref_id) {
-                    if let Some(var_vg) = vg_cache.get(&var_vg_ref) {
-                        for &(mtag, mref) in &var_vg.members {
-                            if mtag == DFTAG_VG {
-                                if let Some(mvg) = vg_cache.get(&mref) {
-                                    if mvg.class == "Dim0.0" || mvg.class == "UDim0.0" {
-                                        local_dim_refs.push(mref);
-                                    }
-                                }
-                            }
-                        }
-                        let (var, meta, updated) = parse_var_vgroup(
-                            storage,
-                            dd_index,
-                            var_vg,
-                            dim_map,
-                            vg_cache,
-                            limits,
-                            synth_dim_counter,
-                        )?;
-                        for (dref, dim) in updated {
-                            dim_map.insert(dref, dim);
-                        }
-                        claimed_var_vgs.insert(var_vg_ref);
-                        if seen_var_names.insert(var.name.clone()) {
-                            let var_path = if group_path.is_empty() {
-                                var.name.clone()
-                            } else {
-                                format!("{group_path}/{}", var.name)
-                            };
-                            vars_by_path.insert(var_path, meta);
-                            variables.push(var);
-                        }
-                    }
+                    attach_var_vgroup(
+                        storage,
+                        dd_index,
+                        var_vg_ref,
+                        group_path,
+                        vg_cache,
+                        dim_map,
+                        parsed_vars,
+                        &mut local_dim_refs,
+                        &mut seen_var_names,
+                        vars_by_path,
+                        &mut variables,
+                        limits,
+                        synth_dim_counter,
+                    )?;
                 }
             }
             DFTAG_VG => {
@@ -446,36 +506,27 @@ fn build_vgroup_tree(
                     continue;
                 };
                 if child_vg.class == "Var0.0" {
-                    if is_cdf_root && claimed_var_vgs.contains(&ref_id) {
-                        continue;
-                    }
-                    if !is_cdf_root {
-                        claimed_var_vgs.insert(ref_id);
-                    }
-                    let (var, meta, updated) = parse_var_vgroup(
+                    attach_var_vgroup(
                         storage,
                         dd_index,
-                        child_vg,
-                        dim_map,
+                        ref_id,
+                        group_path,
                         vg_cache,
+                        dim_map,
+                        parsed_vars,
+                        &mut local_dim_refs,
+                        &mut seen_var_names,
+                        vars_by_path,
+                        &mut variables,
                         limits,
                         synth_dim_counter,
                     )?;
-                    for (dref, dim) in updated {
-                        dim_map.insert(dref, dim);
-                    }
-                    if seen_var_names.insert(var.name.clone()) {
-                        let var_path = if group_path.is_empty() {
-                            var.name.clone()
-                        } else {
-                            format!("{group_path}/{}", var.name)
-                        };
-                        vars_by_path.insert(var_path, meta);
-                        variables.push(var);
-                    }
                 } else if !is_internal_vgroup_class(&child_vg.class)
                     && !visited_vgroups.contains(&ref_id)
                 {
+                    if seen_child_group_names.contains(&child_vg.name) {
+                        continue;
+                    }
                     let child_path = if group_path.is_empty() {
                         child_vg.name.clone()
                     } else {
@@ -489,14 +540,15 @@ fn build_vgroup_tree(
                         &child_path,
                         vg_cache,
                         ndg_to_var_vg,
-                        claimed_var_vgs,
                         dim_map,
+                        parsed_vars,
                         vars_by_path,
                         visited_vgroups,
                         depth + 1,
                         limits,
                         synth_dim_counter,
                     )?;
+                    seen_child_group_names.insert(sub.name.clone());
                     child_groups.push(sub);
                 }
             }
@@ -508,6 +560,13 @@ fn build_vgroup_tree(
     let mut dimensions = Vec::new();
     for dref in local_dim_refs {
         if let Some(dim) = dim_map.get(&dref) {
+            if seen_dim_names.insert(dim.name.clone()) {
+                dimensions.push(dim.clone());
+            }
+        }
+    }
+    for var in &variables {
+        for dim in &var.dimensions {
             if seen_dim_names.insert(dim.name.clone()) {
                 dimensions.push(dim.clone());
             }
@@ -548,6 +607,7 @@ fn build_standalone_ndg_schema(
     let mut vars_by_path = HashMap::new();
     let mut synth_dim_counter = 0usize;
     let mut seen_sd_refs: HashSet<u16> = HashSet::new();
+    let mut seen_var_names: HashSet<String> = HashSet::new();
 
     for (idx, ndg_dd) in ndg_dds.iter().enumerate() {
         if ndg_dd.is_unwritten() {
@@ -625,6 +685,9 @@ fn build_standalone_ndg_schema(
             .filter(|s| !s.is_empty())
             .cloned()
             .unwrap_or_else(|| format!("sds_{idx}"));
+        if !seen_var_names.insert(var_name.clone()) {
+            continue;
+        }
 
         let mut attributes = Vec::new();
         if let Some(u) = units.first().filter(|s| !s.is_empty()) {
@@ -696,7 +759,9 @@ fn build_standalone_ndg_schema(
             .filter(|d| !d.is_unwritten())
             .map_or(0, |d| u64::from(d.length));
 
-        vars_by_path.insert(var_name.clone(), Hdf4VarMeta { byte_order, layout });
+        vars_by_path
+            .entry(var_name.clone())
+            .or_insert_with(|| Arc::new(Hdf4VarMeta { byte_order, layout }));
         variables.push(NcVariable {
             name: var_name,
             dimensions: var_dims,
@@ -781,37 +846,8 @@ pub(crate) fn build_hdf4_schema(
         }
         let mut vars_by_path = HashMap::new();
         let mut visited_vgroups = HashSet::new();
-        let mut claimed_var_vgs = HashSet::new();
+        let mut parsed_vars = HashMap::new();
         let mut synth_dim_counter = 0usize;
-
-        let mut extra_groups = Vec::new();
-        for uref in user_root_vgs {
-            if visited_vgroups.contains(&uref) {
-                continue;
-            }
-            let Some(uvg) = vg_cache.get(&uref) else {
-                continue;
-            };
-            let sub = build_vgroup_tree(
-                storage,
-                dd_index,
-                uref,
-                uvg.name.clone(),
-                &uvg.name,
-                &vg_cache,
-                &ndg_to_var_vg,
-                &mut claimed_var_vgs,
-                &mut dim_map,
-                &mut vars_by_path,
-                &mut visited_vgroups,
-                1,
-                limits,
-                &mut synth_dim_counter,
-            )?;
-            if !sub.variables.is_empty() || !sub.groups.is_empty() {
-                extra_groups.push(sub);
-            }
-        }
 
         let mut root_group = build_vgroup_tree(
             storage,
@@ -821,16 +857,45 @@ pub(crate) fn build_hdf4_schema(
             "",
             &vg_cache,
             &ndg_to_var_vg,
-            &mut claimed_var_vgs,
             &mut dim_map,
+            &mut parsed_vars,
             &mut vars_by_path,
             &mut visited_vgroups,
             0,
             limits,
             &mut synth_dim_counter,
         )?;
-        for sub in extra_groups {
-            if !root_group.groups.iter().any(|g| g.name == sub.name) {
+        let mut seen_root_group_names: HashSet<String> =
+            root_group.groups.iter().map(|g| g.name.clone()).collect();
+
+        for uref in user_root_vgs {
+            if visited_vgroups.contains(&uref) {
+                continue;
+            }
+            let Some(uvg) = vg_cache.get(&uref) else {
+                continue;
+            };
+            if seen_root_group_names.contains(&uvg.name) {
+                continue;
+            }
+            let sub = build_vgroup_tree(
+                storage,
+                dd_index,
+                uref,
+                uvg.name.clone(),
+                &uvg.name,
+                &vg_cache,
+                &ndg_to_var_vg,
+                &mut dim_map,
+                &mut parsed_vars,
+                &mut vars_by_path,
+                &mut visited_vgroups,
+                1,
+                limits,
+                &mut synth_dim_counter,
+            )?;
+            if !sub.variables.is_empty() || !sub.groups.is_empty() {
+                seen_root_group_names.insert(sub.name.clone());
                 root_group.groups.push(sub);
             }
         }
@@ -864,6 +929,7 @@ pub(crate) fn build_hdf4_schema(
         }
         let mut variables = Vec::new();
         let mut vars_by_path = HashMap::new();
+        let mut seen_var_names: HashSet<String> = HashSet::new();
         let mut synth_dim_counter = 0usize;
         for vref in var_vgs {
             if let Some(vvg) = vg_cache.get(&vref) {
@@ -876,8 +942,12 @@ pub(crate) fn build_hdf4_schema(
                     limits,
                     &mut synth_dim_counter,
                 )?;
-                vars_by_path.insert(var.name.clone(), meta);
-                variables.push(var);
+                if seen_var_names.insert(var.name.clone()) {
+                    vars_by_path
+                        .entry(var.name.clone())
+                        .or_insert_with(|| Arc::new(meta));
+                    variables.push(var);
+                }
             }
         }
         if !vars_by_path.is_empty() {
