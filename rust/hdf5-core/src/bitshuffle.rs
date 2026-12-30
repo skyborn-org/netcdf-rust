@@ -734,6 +734,7 @@ pub fn compress_filter(
     let group_bytes = BITSHUFFLE_GROUP_ELEMS
         .checked_mul(elem_size)
         .ok_or_else(|| CodecError::Invalid("bitshuffle: group byte size overflow".into()))?;
+    let zstd_level = client_data.get(5).copied().filter(|&lvl| lvl > 0);
     for block in input.chunks(block_bytes) {
         if block.len() < group_bytes {
             out.extend_from_slice(block);
@@ -749,7 +750,14 @@ pub fn compress_filter(
                 })?;
                 (codec.compress)(&shuffled)
             }
-            BitshuffleCompression::Zstd => zstd::compress(&shuffled, false)?,
+            BitshuffleCompression::Zstd => match zstd_level {
+                Some(lvl) => zstd::compress_with_level(
+                    &shuffled,
+                    i32::try_from(lvl).unwrap_or(i32::MAX),
+                    false,
+                )?,
+                None => zstd::compress(&shuffled, false)?,
+            },
             BitshuffleCompression::None => {
                 return Err(CodecError::Invalid(
                     "bitshuffle: unexpected uncompressed mode in block encoder".into(),
@@ -797,6 +805,26 @@ mod tests {
         let encoded = compress_filter(&data, &cd, 4, None).unwrap();
         let decoded = decompress_filter(&encoded, &cd, 4, data.len(), None).unwrap();
         assert_eq!(decoded, data);
+    }
+
+    #[test]
+    fn bitshuffle_zstd_honors_optional_level_in_client_data() {
+        let data: Vec<u8> = (0..2048u32)
+            .flat_map(|v| ((v * 17) ^ (v >> 3)).to_le_bytes())
+            .collect();
+        let cd_lvl1 = [0, 0, 4, 0, 3, 1];
+        let cd_lvl12 = [0, 0, 4, 0, 3, 12];
+        let enc1 = compress_filter(&data, &cd_lvl1, 4, None).unwrap();
+        let enc12 = compress_filter(&data, &cd_lvl12, 4, None).unwrap();
+        assert_ne!(enc1, enc12);
+        assert_eq!(
+            decompress_filter(&enc1, &cd_lvl1, 4, data.len(), None).unwrap(),
+            data
+        );
+        assert_eq!(
+            decompress_filter(&enc12, &cd_lvl12, 4, data.len(), None).unwrap(),
+            data
+        );
     }
 
     fn bit_shuffle_scalar_ref(input: &[u8], elem_size: usize, byte_shuffle_tail: bool) -> Vec<u8> {

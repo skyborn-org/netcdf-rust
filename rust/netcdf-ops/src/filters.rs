@@ -435,7 +435,14 @@ pub fn parse_compression_spec(
         "bitshuffle_zstd" => vec![FilterDescription {
             id: FILTER_BITSHUFFLE,
             name: Some("bitshuffle".into()),
-            client_data: vec![0, 0, elem_size as u32, blocksize.unwrap_or(0), 3],
+            client_data: vec![
+                0,
+                0,
+                elem_size as u32,
+                blocksize.unwrap_or(0),
+                3,
+                level.max(1),
+            ],
         }],
         "blosc" | "blosc_lz" | "blosc_blosclz" => {
             vec![make_blosc(FILTER_BLOSC, BloscCname::BloscLz)]

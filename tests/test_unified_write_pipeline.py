@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import os
 import subprocess
@@ -566,3 +567,447 @@ def test_to_netcdf_xarray_encoding_dtypes_and_classic_append(tmp_path: Path) -> 
         with nc4.Dataset(p_cls, "r") as check_cls:
             np.testing.assert_array_equal(check_cls["t"][:], [0.0, 1.0, 2.0, 3.0])
             np.testing.assert_array_equal(check_cls["v"][:], [10.0, 20.0, 30.0, 40.0])
+
+
+def _bare_dim_scale_payload() -> tuple[dict[str, Any], int, int]:
+    n_time, spec_high, spec_low = 2, 262_144, 131_072
+    row_high = np.repeat(np.arange(512, dtype=np.float32), spec_high // 512)
+    row_low = np.repeat(np.arange(256, dtype=np.float32), spec_low // 256)
+    arr_high = np.broadcast_to(row_high, (n_time, spec_high)).copy()
+    arr_low = np.broadcast_to(row_low, (n_time, spec_low)).copy()
+    payload = {
+        "dims": {"time": n_time, "spec_high": spec_high, "spec_low": spec_low},
+        "vars": {
+            "var_high": (("time", "spec_high"), arr_high),
+            "var_low": (("time", "spec_low"), arr_low),
+        },
+    }
+    return payload, spec_high, spec_low
+
+
+def _write_compat_quantize_baseline(
+    path: Path, payload: dict[str, Any], spec_high: int, spec_low: int
+) -> int:
+    with ncr.compat.Dataset(path, "w") as ds:
+        ds.createDimension("time", None)
+        ds.createDimension("spec_high", spec_high)
+        ds.createDimension("spec_low", spec_low)
+        for vname, dname, chunk_w in (
+            ("var_high", "spec_high", spec_high),
+            ("var_low", "spec_low", spec_low),
+        ):
+            var = ds.createVariable(
+                vname,
+                "f4",
+                ("time", dname),
+                zlib=True,
+                complevel=5,
+                shuffle=True,
+                chunksizes=(1, chunk_w),
+                quantize_mode="BitRound",
+                significant_digits=15,
+            )
+            var[:] = payload["vars"][vname][1]
+    return path.stat().st_size
+
+
+def _bare_dim_pair_encoding(
+    spec_high: int,
+    spec_low: int,
+    high_enc: dict[str, Any],
+    low_enc: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    low_base = high_enc if low_enc is None else low_enc
+    return {
+        "var_high": {**high_enc, "chunksizes": (1, spec_high)},
+        "var_low": {**low_base, "chunksizes": (1, spec_low)},
+    }
+
+
+def _assert_bare_dim_scales_unallocated(
+    path_or_bytes: Path | bytes, payload: dict[str, Any], spec_high: int, spec_low: int
+) -> None:
+    expected_high = payload["vars"]["var_high"][1]
+    expected_low = payload["vars"]["var_low"][1]
+    if isinstance(path_or_bytes, Path) and importlib.util.find_spec("h5py") is not None:
+        import h5py
+
+        with h5py.File(path_or_bytes, "r") as h5:
+            for dname in ("spec_high", "spec_low", "time"):
+                assert h5[dname].id.get_storage_size() == 0
+
+    with ncr.open(path_or_bytes) as ds:
+        assert ds.dimensions["spec_high"].size == spec_high
+        assert not ds.dimensions["spec_high"].isunlimited()
+        assert ds.dimensions["spec_low"].size == spec_low
+        assert not ds.dimensions["spec_low"].isunlimited()
+        assert ds.dimensions["time"].size == 2
+        assert ds.dimensions["time"].isunlimited()
+        np.testing.assert_array_equal(ds["var_high"][:], expected_high)
+        np.testing.assert_array_equal(ds["var_low"][:], expected_low)
+
+    if isinstance(path_or_bytes, Path) and importlib.util.find_spec("xarray") is not None:
+        import xarray as xr
+
+        with xr.open_dataset(path_or_bytes, engine="netcdf-rust") as xds:
+            assert xds.sizes == {"time": 2, "spec_high": spec_high, "spec_low": spec_low}
+            np.testing.assert_array_equal(xds["var_high"].values, expected_high)
+            np.testing.assert_array_equal(xds["var_low"].values, expected_low)
+
+
+def test_to_netcdf_quantize_and_non_deflate_bare_dim_scales_unallocated(tmp_path: Path) -> None:
+    payload, spec_high, spec_low = _bare_dim_scale_payload()
+    compat_size = _write_compat_quantize_baseline(
+        tmp_path / "compat_bitround15.nc", payload, spec_high, spec_low
+    )
+    max_expected_bytes = compat_size + 32_768
+
+    enc_cases = [
+        (
+            "bitround15",
+            {
+                "zlib": True,
+                "complevel": 5,
+                "shuffle": True,
+                "quantize_mode": "BitRound",
+                "significant_digits": 15,
+            },
+        ),
+        ("zstd3", {"compression": "zstd", "complevel": 3}),
+        ("lz4", {"compression": "lz4"}),
+    ]
+
+    for label, base_enc in enc_cases:
+        out = tmp_path / f"to_netcdf_{label}.nc"
+        ncr.to_netcdf(
+            payload,
+            out,
+            encoding=_bare_dim_pair_encoding(spec_high, spec_low, base_enc),
+            unlimited_dims=["time"],
+        )
+        assert out.stat().st_size < max_expected_bytes
+        _assert_bare_dim_scales_unallocated(out, payload, spec_high, spec_low)
+
+
+def test_repack_and_memory_to_netcdf_bare_dim_scales_unallocated(tmp_path: Path) -> None:
+    payload, spec_high, spec_low = _bare_dim_scale_payload()
+    compat_size = _write_compat_quantize_baseline(
+        tmp_path / "compat_bitround15.nc", payload, spec_high, spec_low
+    )
+    max_expected_bytes = compat_size + 32_768
+
+    quantize_enc = _bare_dim_pair_encoding(
+        spec_high,
+        spec_low,
+        {
+            "zlib": True,
+            "complevel": 5,
+            "shuffle": True,
+            "quantize_mode": "BitRound",
+            "significant_digits": 15,
+        },
+    )
+    mem_bytes = ncr.to_netcdf(payload, None, encoding=quantize_enc, unlimited_dims=["time"])
+    assert isinstance(mem_bytes, bytes)
+    assert len(mem_bytes) < max_expected_bytes
+    _assert_bare_dim_scales_unallocated(mem_bytes, payload, spec_high, spec_low)
+
+    deflate_enc = _bare_dim_pair_encoding(
+        spec_high, spec_low, {"zlib": True, "complevel": 5, "shuffle": True}
+    )
+    deflate_path = tmp_path / "to_netcdf_deflate.nc"
+    ncr.to_netcdf(payload, deflate_path, encoding=deflate_enc, unlimited_dims=["time"])
+    assert deflate_path.stat().st_size < max_expected_bytes
+
+    repack_path = tmp_path / "repack_deflate.nc"
+    ncr.repack_netcdf(deflate_path, repack_path, deflate_level=5, shuffle=True)
+    assert repack_path.stat().st_size < max_expected_bytes
+    _assert_bare_dim_scales_unallocated(repack_path, payload, spec_high, spec_low)
+
+    rechunk_path = tmp_path / "rechunk_deflate.nc"
+    ncr.repack_netcdf(
+        deflate_path,
+        rechunk_path,
+        variable_chunks={"var_high": (2, spec_high), "var_low": (2, spec_low)},
+        deflate_level=5,
+        shuffle=True,
+    )
+    assert rechunk_path.stat().st_size < max_expected_bytes
+    _assert_bare_dim_scales_unallocated(rechunk_path, payload, spec_high, spec_low)
+
+
+def test_extended_dtypes_and_nc_string_bare_dim_scales_unallocated(tmp_path: Path) -> None:
+    n_time, spec_high = 2, 262_144
+    row_f16 = np.repeat(np.arange(512, dtype=np.float16), spec_high // 512)
+    arr_f16 = np.broadcast_to(row_f16, (n_time, spec_high)).copy()
+    arr_c64 = arr_f16.astype(np.float32).astype(np.complex64)
+    arr_f32 = arr_f16.astype(np.float32)
+
+    cases: list[tuple[str, dict[str, Any], dict[str, Any], str | None]] = [
+        (
+            "ext_f16.nc",
+            {
+                "dims": {"time": n_time, "spec_high": spec_high},
+                "vars": {"v": (("time", "spec_high"), arr_f16)},
+            },
+            {"v": {"zlib": True, "complevel": 5, "chunksizes": (1, spec_high)}},
+            None,
+        ),
+        (
+            "ext_c64.nc",
+            {
+                "dims": {"time": n_time, "spec_high": spec_high},
+                "vars": {"v": (("time", "spec_high"), arr_c64)},
+            },
+            {
+                "v": {
+                    "zlib": True,
+                    "complevel": 5,
+                    "chunksizes": (1, spec_high),
+                    "complex_storage": "hdf5_complex",
+                }
+            },
+            None,
+        ),
+        (
+            "nc_string_bare_scale.nc",
+            {
+                "dims": {"time": n_time, "spec_high": spec_high},
+                "vars": {
+                    "v": (("time", "spec_high"), arr_f32),
+                    "lbl": (("time",), np.array(["alpha", "beta"], dtype=object)),
+                },
+            },
+            {"v": {"zlib": True, "complevel": 5, "chunksizes": (1, spec_high)}},
+            "lbl",
+        ),
+    ]
+    for fname, data_payload, enc, str_var in cases:
+        out = tmp_path / fname
+        ncr.to_netcdf(data_payload, out, encoding=enc, unlimited_dims=["time"])
+        assert out.stat().st_size < 65_536
+        with ncr.open(out) as ds:
+            assert ds.dimensions["spec_high"].size == spec_high
+            np.testing.assert_array_equal(ds["v"][:], data_payload["vars"]["v"][1])
+            if str_var is not None:
+                assert list(ds[str_var][:]) == ["alpha", "beta"]
+
+
+@pytest.mark.parametrize(
+    "label,base_enc",
+    [
+        ("blosc", {"compression": "blosc", "complevel": 5}),
+        ("blosc2", {"compression": "blosc2", "complevel": 5}),
+        ("bitshuffle_zstd", {"compression": "bitshuffle_zstd", "complevel": 4}),
+        ("bzip2", {"compression": "bzip2", "complevel": 3}),
+        ("lzf", {"compression": "lzf"}),
+        ("fletcher32", {"zlib": True, "complevel": 5, "fletcher32": True}),
+    ],
+)
+def test_bare_dim_scales_unallocated_across_codecs(
+    tmp_path: Path, label: str, base_enc: dict[str, Any]
+) -> None:
+    payload, spec_high, spec_low = _bare_dim_scale_payload()
+    out = tmp_path / f"codec_{label}.nc"
+    ncr.to_netcdf(
+        payload,
+        out,
+        encoding=_bare_dim_pair_encoding(spec_high, spec_low, base_enc),
+        unlimited_dims=["time"],
+    )
+    assert out.stat().st_size < 256 * 1024
+    _assert_bare_dim_scales_unallocated(out, payload, spec_high, spec_low)
+
+
+def test_least_significant_digit_and_default_quantize_attrs(tmp_path: Path) -> None:
+    payload, spec_high, spec_low = _bare_dim_scale_payload()
+    compat_size = _write_compat_quantize_baseline(
+        tmp_path / "compat_bitround15.nc", payload, spec_high, spec_low
+    )
+    p_lsd = tmp_path / "lsd_default_attrs.nc"
+    lsd_enc = _bare_dim_pair_encoding(
+        spec_high,
+        spec_low,
+        {
+            "zlib": True,
+            "complevel": 5,
+            "shuffle": True,
+            "quantize_mode": "BitRound",
+            "least_significant_digit": 15,
+        },
+    )
+    ncr.to_netcdf(payload, p_lsd, encoding=lsd_enc, unlimited_dims=["time"])
+    assert p_lsd.stat().st_size < compat_size + 32_768
+    with ncr.open(p_lsd) as ds:
+        assert ds["var_high"].attrs["_QuantizeBitRoundNumberOfSignificantBits"] == 15
+        assert "quantization" not in ds["var_high"].attrs
+    _assert_bare_dim_scales_unallocated(p_lsd, payload, spec_high, spec_low)
+
+    tiny_payload = {"dims": {"x": 8}, "vars": {"v": (("x",), np.arange(8, dtype=np.float32))}}
+    with pytest.raises(ValueError, match="conflicting precision aliases"):
+        ncr.to_bytes(tiny_payload, encoding={"v": {"significant_digits": 5, "least_significant_digit": 3}})
+    for key in ("significant_digits", "quantize_digits", "least_significant_digit"):
+        for bad_val in (True, 2.5, -1, 256):
+            with pytest.raises(ValueError, match="0..=255"):
+                ncr.to_bytes(tiny_payload, encoding={"v": {key: bad_val}})
+
+
+@pytest.mark.parametrize("lvl", [1, 12])
+def test_bitshuffle_zstd_complevel_parity(tmp_path: Path, lvl: int) -> None:
+    arr = (np.arange(1024, dtype=np.float32) * 0.125).reshape(4, 256)
+    payload = {"dims": {"y": 4, "x": 256}, "vars": {"v": (("y", "x"), arr)}}
+    p_to = tmp_path / f"bs_zstd_to_{lvl}.nc"
+    ncr.to_netcdf(
+        payload,
+        p_to,
+        encoding={"v": {"compression": "bitshuffle_zstd", "complevel": lvl, "chunksizes": (2, 256)}},
+    )
+    p_cmp = tmp_path / f"bs_zstd_cmp_{lvl}.nc"
+    with ncr.compat.Dataset(p_cmp, "w") as ds:
+        ds.createDimension("y", 4)
+        ds.createDimension("x", 256)
+        v = ds.createVariable(
+            "v", "f4", ("y", "x"), compression="bitshuffle_zstd", complevel=lvl, chunksizes=(2, 256)
+        )
+        v[:] = arr
+
+    for path in (p_to, p_cmp):
+        with ncr.open(path) as ds:
+            flts = ds["v"].filters()
+            assert len(flts) == 1
+            assert flts[0]["id"] == 32008
+            assert flts[0]["client_data"][4] == 3
+            assert flts[0]["client_data"][5] == lvl
+            np.testing.assert_array_equal(ds["v"][:], arr)
+
+
+@pytest.mark.parametrize("shuf_flag,expected_code", [(False, 0), (np.bool_(False), 0), (None, 1)])
+def test_blosc_shuffle_false_parity(tmp_path: Path, shuf_flag: Any, expected_code: int) -> None:
+    arr = (np.arange(1024, dtype=np.float32) * 0.125).reshape(4, 256)
+    payload = {"dims": {"y": 4, "x": 256}, "vars": {"v": (("y", "x"), arr)}}
+    enc_v: dict[str, Any] = {"compression": "blosc_zstd", "complevel": 4, "chunksizes": (2, 256)}
+    if shuf_flag is not None:
+        enc_v["shuffle"] = shuf_flag
+    p_to = tmp_path / f"blosc_shuf_{expected_code}_{type(shuf_flag).__name__}.nc"
+    ncr.to_netcdf(payload, p_to, encoding={"v": enc_v})
+    paths = [p_to]
+    if shuf_flag is not None:
+        p_cmp = tmp_path / f"blosc_cmp_{expected_code}_{type(shuf_flag).__name__}.nc"
+        with ncr.compat.Dataset(p_cmp, "w") as ds:
+            ds.createDimension("y", 4)
+            ds.createDimension("x", 256)
+            v = ds.createVariable(
+                "v",
+                "f4",
+                ("y", "x"),
+                compression="blosc_zstd",
+                complevel=4,
+                shuffle=shuf_flag,
+                chunksizes=(2, 256),
+            )
+            v[:] = arr
+        paths.append(p_cmp)
+
+    for path in paths:
+        with ncr.open(path) as ds:
+            flts = ds["v"].filters()
+            assert flts[0]["id"] == 32001
+            assert flts[0]["client_data"][5] == expected_code
+            np.testing.assert_array_equal(ds["v"][:], arr)
+
+
+def test_netcdf_rust_filters_normalization_and_validation() -> None:
+    arr = np.linspace(1.0, 50.0, 256, dtype=np.float32).reshape(4, 64)
+    payload = {"dims": {"y": 4, "x": 64}, "vars": {"v": (("y", "x"), arr)}}
+
+    raw_lz4 = ncr.to_bytes(
+        payload,
+        encoding={
+            "v": {
+                "chunksizes": (2, 64),
+                "zlib": False,
+                "complevel": 0,
+                "shuffle": False,
+                "fletcher32": False,
+                "netcdf_rust_filters": [{"id": 32004, "name": "lz4", "client_data": []}],
+            }
+        },
+    )
+    with ncr.open(raw_lz4) as ds:
+        assert _codec_ids(ds, "v") == [32004]
+        np.testing.assert_array_equal(ds["v"][:], arr)
+
+    raw_bs = ncr.to_bytes(
+        payload,
+        encoding={
+            "v": {
+                "chunksizes": (2, 64),
+                "complevel": 0,
+                "netcdf_rust_filters": [
+                    {"id": 32008, "name": "bitshuffle", "client_data": [0, 0, 4, 0, 3, 11]}
+                ],
+            }
+        },
+    )
+    with ncr.open(raw_bs) as ds:
+        flts = ds["v"].filters()
+        assert [int(f["id"]) for f in flts] == [32008]
+        assert flts[0]["client_data"][5] == 11
+        np.testing.assert_array_equal(ds["v"][:], arr)
+
+    raw_pipe = ncr.to_bytes(
+        payload,
+        encoding={
+            "v": {
+                "chunksizes": (2, 64),
+                "netcdf_rust_filters": [{"id": 2}, {"id": 1, "client_data": [5]}, {"id": 3}],
+            }
+        },
+    )
+    with ncr.open(raw_pipe) as ds:
+        assert _codec_ids(ds, "v") == [2, 1, 3]
+        assert ds["v"].filters()[1]["client_data"] == [5]
+        np.testing.assert_array_equal(ds["v"][:], arr)
+
+    raw_noshuf = ncr.to_bytes(
+        payload,
+        encoding={
+            "v": {
+                "chunksizes": (2, 64),
+                "shuffle": False,
+                "netcdf_rust_filters": [{"id": 2}, {"id": 1, "client_data": [5]}],
+            }
+        },
+    )
+    with ncr.open(raw_noshuf) as ds:
+        assert _codec_ids(ds, "v") == [1]
+
+    invalid_filter_cases: list[tuple[Any, str]] = [
+        (["not_a_dict"], "mappings"),
+        ([{"id": True, "client_data": []}], "integer"),
+        ([{"id": 32004, "client_data": "bad"}], "sequence of uint32"),
+        ([{"id": 32004, "client_data": [True]}], "integers"),
+        ([{"id": 32004, "client_data": [-1]}], "uint32 range"),
+        ([{"id": 32004, "client_data": [0x1_0000_0000]}], "uint32 range"),
+        ([{"id": 1, "client_data": [10]}], "0..=9"),
+        ([{"id": 307, "client_data": [0]}], "1..=9"),
+        ([{"id": 4, "client_data": [40, 0]}], "pixels_per_block"),
+        ([{"id": 32001, "client_data": [2, 1, 4, 0, 10, 1, 5]}], "0..=9"),
+        ([{"id": 32015, "client_data": [0]}], ">= 1"),
+        ([{"id": 32004, "client_data": []}, {"id": 32015, "client_data": [3]}], "multiple compression"),
+        ([{"id": 32011, "client_data": []}], "unsupported HDF5 filter id"),
+        ([{"id": 99999, "client_data": []}], "unsupported HDF5 filter id"),
+    ]
+    for bad_filters, pattern in invalid_filter_cases:
+        with pytest.raises(ValueError, match=pattern):
+            ncr.to_bytes(
+                payload,
+                encoding={"v": {"chunksizes": (2, 64), "netcdf_rust_filters": bad_filters}},
+            )
+
+    for extra_enc in (
+        {"compression": "zstd", "netcdf_rust_filters": [{"id": 32004, "client_data": []}]},
+        {"fletcher32": False, "netcdf_rust_filters": [{"id": 3, "client_data": []}]},
+    ):
+        with pytest.raises(ValueError, match="conflicting"):
+            ncr.to_bytes(payload, encoding={"v": {"chunksizes": (2, 64), **extra_enc}})

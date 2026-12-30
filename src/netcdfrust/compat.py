@@ -1102,11 +1102,12 @@ def _build_extra_filter_entry(
     if comp_name == "lz4":
         return {"id": 32004, "name": "lz4", "client_data": []}
     if comp_name.startswith(("blosc2", "blosc")):
+        from .write import _BLOSC_CNAME_TO_CODE
+
         cid = 32026 if comp_name.startswith("blosc2") else 32001
         b_shuf = 1 if blosc_shuffle is None else int(blosc_shuffle)
-        cname_map = {"lz4": 1, "lz4hc": 2, "zlib": 4, "zstd": 5}
         cname_code = next(
-            (code for suf, code in cname_map.items() if comp_name.endswith(f"_{suf}")),
+            (code for suf, code in _BLOSC_CNAME_TO_CODE.items() if suf and comp_name.endswith(suf)),
             0,
         )
         return {
@@ -1123,11 +1124,16 @@ def _build_extra_filter_entry(
             ],
         }
     if comp_name.startswith("bitshuffle"):
-        comp_code = 2 if comp_name == "bitshuffle_lz4" else (3 if comp_name == "bitshuffle_zstd" else 0)
+        from .write import _BITSHUFFLE_MODE_TO_CODE
+
+        comp_code = _BITSHUFFLE_MODE_TO_CODE.get(comp_name, 0)
+        client_data = [0, 0, max(1, elem_size), 0, comp_code]
+        if comp_name == "bitshuffle_zstd":
+            client_data.append(max(1, int(level)))
         return {
             "id": 32008,
             "name": comp_name,
-            "client_data": [0, 0, max(1, elem_size), 0, comp_code],
+            "client_data": client_data,
         }
     return None
 
@@ -2751,6 +2757,13 @@ class Group(_AttrObject):
                 fill_le = np.asarray(fill_value, dtype=np_dtype.newbyteorder("<")).tobytes()
 
         eff_byte_order = None if endian == "native" else endian
+        from .write import _default_blosc_shuffle
+
+        eff_blosc_shuffle = _default_blosc_shuffle(
+            eff_extra_comp,
+            int(blosc_shuffle) if blosc_shuffle is not None else None,
+            bool(shuffle),
+        )
         write_spec: dict[str, Any] = {
             "dtype_spec": dtype_spec,
             "chunks": eff_chunks,
@@ -2764,7 +2777,7 @@ class Group(_AttrObject):
             "quantize_mode": quantize_mode,
             "compression": eff_extra_comp,
             "complevel": int(complevel) if eff_extra_comp is not None else None,
-            "blosc_shuffle": int(blosc_shuffle) if blosc_shuffle is not None else None,
+            "blosc_shuffle": eff_blosc_shuffle,
             "blocksize": int(blocksize) if blocksize is not None else None,
             "endian": eff_byte_order,
         }
@@ -2786,7 +2799,7 @@ class Group(_AttrObject):
                 eff_extra_comp,
                 elem_sz,
                 complevel,
-                blosc_shuffle=int(blosc_shuffle) if blosc_shuffle is not None else None,
+                blosc_shuffle=eff_blosc_shuffle,
                 last_chunk=eff_chunks[-1] if eff_chunks else None,
             )
             if flt_entry is not None:
