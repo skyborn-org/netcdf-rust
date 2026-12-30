@@ -572,3 +572,304 @@ def test_remote_range_config_validation_and_backoff_forwarding() -> None:
         elapsed = time.monotonic() - t0
         assert handle.format == "NETCDF4"
         assert elapsed < 2.0
+
+
+def _make_chunked_nc4_bytes(
+    tmp_path: pathlib.Path, n_chunks: int = 16, chunk_elems: int = 1024
+) -> tuple[bytes, np.ndarray]:
+    data = np.arange(n_chunks * chunk_elems, dtype=np.float32).reshape(n_chunks, chunk_elems)
+    nc_path = tmp_path / "chunked_remote.nc"
+    ds = xr.Dataset({"val": (("t", "x"), data)})
+    netcdfrust.to_netcdf(
+        ds,
+        nc_path,
+        format="NETCDF4",
+        encoding={"val": {"chunksizes": (1, chunk_elems)}},
+    )
+    return nc_path.read_bytes(), data
+
+
+def test_from_range_reader_multi_range_callback_and_validation(tmp_path: pathlib.Path) -> None:
+    payload, expected = _make_chunked_nc4_bytes(tmp_path, n_chunks=16, chunk_elems=1024)
+    block_size = 4096
+
+    # Baseline single-range reader
+    h_single = NcFileHandle.from_range_reader(
+        len(payload),
+        lambda off, ln: payload[off : off + ln],
+        block_size=block_size,
+        max_blocks=64,
+    )
+    raw_single = h_single.read_raw_chunks("val")
+
+    # Spy reader with multi-range callback
+    single_calls: list[tuple[int, int]] = []
+    multi_calls: list[list[tuple[int, int]]] = []
+
+    def _spy_single(off: int, ln: int) -> bytes:
+        single_calls.append((off, ln))
+        return payload[off : off + ln]
+
+    def _spy_multi(spans: list[tuple[int, int]]) -> list[bytes]:
+        multi_calls.append(list(spans))
+        return [payload[off : off + ln] for off, ln in spans]
+
+    h_multi = NcFileHandle.from_range_reader(
+        len(payload),
+        _spy_single,
+        block_size=block_size,
+        max_blocks=64,
+        batch_reader=_spy_multi,
+    )
+    # Warm metadata/chunk index so the cold payload read hits only data blocks.
+    assert h_multi.chunk_manifest("val") is not None
+    single_calls.clear()
+    multi_calls.clear()
+    raw_multi = h_multi.read_raw_chunks("val")
+    assert len(raw_multi["data"]) == len(raw_single["data"]) == 16
+    assert raw_multi["data"] == raw_single["data"]
+    assert len(multi_calls) == 1, f"expected 1 multi-range call, got {len(multi_calls)}"
+    assert len(multi_calls[0]) >= 14, f"expected >= 14 block spans, got {len(multi_calls[0])}"
+    assert len(single_calls) <= 1, f"expected <= 1 metadata single-range call, got {len(single_calls)}"
+
+    # Verify read_many decoded equivalence on a fresh handle
+    h_many = NcFileHandle.from_range_reader(
+        len(payload),
+        lambda off, ln: payload[off : off + ln],
+        block_size=block_size,
+        max_blocks=64,
+        batch_reader=lambda spans: [payload[off : off + ln] for off, ln in spans],
+    )
+    arr_many = h_many.read_many([("val", None, [], None)])[0]
+    assert np.array_equal(arr_many, expected)
+
+    # Non-callable batch_reader rejected with TypeError
+    with pytest.raises(TypeError, match="batch_reader"):
+        NcFileHandle.from_range_reader(
+            len(payload),
+            lambda off, ln: payload[off : off + ln],
+            batch_reader="not-callable",  # type: ignore[arg-type]
+        )
+
+    # Wrong count returned from batch_reader -> OSError
+    h_bad_count = NcFileHandle.from_range_reader(
+        len(payload),
+        lambda off, ln: payload[off : off + ln],
+        block_size=block_size,
+        max_blocks=64,
+        batch_reader=lambda spans: [payload[spans[0][0] : spans[0][0] + spans[0][1]]],
+    )
+    with pytest.raises(OSError):
+        h_bad_count.read_raw_chunks("val")
+
+    # Wrong buffer length returned from batch_reader -> OSError
+    h_bad_len = NcFileHandle.from_range_reader(
+        len(payload),
+        lambda off, ln: payload[off : off + ln],
+        block_size=block_size,
+        max_blocks=64,
+        batch_reader=lambda spans: [b"x" for _ in spans],
+    )
+    with pytest.raises(OSError):
+        h_bad_len.read_raw_chunks("val")
+
+    # KeyboardInterrupt propagates cleanly through multi-range callback
+    def _interrupt_multi(_spans: list[tuple[int, int]]) -> list[bytes]:
+        raise KeyboardInterrupt("user cancelled")
+
+    h_intr = NcFileHandle.from_range_reader(
+        len(payload),
+        lambda off, ln: payload[off : off + ln],
+        block_size=block_size,
+        max_blocks=64,
+        batch_reader=_interrupt_multi,
+    )
+    with pytest.raises(KeyboardInterrupt, match="user cancelled"):
+        h_intr.read_raw_chunks("val")
+
+
+def test_open_remote_and_async_multi_range_backends_match_single_range(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from netcdfrust import remote as remote_mod
+    from netcdfrust._netcdfrust_rs import MfNcStore
+
+    payload, expected = _make_chunked_nc4_bytes(tmp_path, n_chunks=16, chunk_elems=1024)
+    cfg = RemoteRangeConfig(
+        block_size=4096,
+        max_blocks=64,
+        max_concurrency=4,
+        max_coalesce_gap=65536,
+        max_coalesce_bytes=262144,
+    )
+
+    # 1. Mock obstore with get_ranges
+    class _SyncObstore:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+            self.multi_calls = 0
+
+        def head(self, _path: str) -> dict[str, int]:
+            return {"size": len(self._data)}
+
+        def get_range(self, _path: str, *, start: int, length: int) -> bytes:
+            return self._data[start : start + length]
+
+        def get_ranges(self, _path: str, *, starts: list[int], lengths: list[int]) -> list[bytes]:
+            self.multi_calls += 1
+            return [self._data[s : s + ln] for s, ln in zip(starts, lengths, strict=True)]
+
+    ob = _SyncObstore(payload)
+    h_ob = open_remote(ob, path="chunked.nc", config=cfg)
+    assert np.array_equal(
+        h_ob.read_many([("val", None, [], None)], max_gap_bytes=0, max_coalesced_bytes=4096)[0],
+        expected,
+    )
+    assert ob.multi_calls >= 1
+
+    # 2. Mock fsspec with cat_ranges
+    class _SyncFsspecCatRanges:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+            self.multi_calls = 0
+
+        def info(self, _path: str) -> dict[str, int]:
+            return {"size": len(self._data)}
+
+        def cat_file(self, _path: str, *, start: int, end: int) -> bytes:
+            return self._data[start:end]
+
+        def cat_ranges(self, _paths: list[str], starts: list[int], ends: list[int]) -> list[bytes]:
+            self.multi_calls += 1
+            return [self._data[s:e] for s, e in zip(starts, ends, strict=True)]
+
+    fs_cat = _SyncFsspecCatRanges(payload)
+    h_fs = open_remote(fs_cat, path="chunked.nc", config=cfg)
+    assert np.array_equal(
+        h_fs.read_many([("val", None, [], None)], max_gap_bytes=0, max_coalesced_bytes=4096)[0],
+        expected,
+    )
+    assert fs_cat.multi_calls >= 1
+
+    # 3. Mock fsspec without cat_ranges (bounded thread-pool fallback)
+    class _SyncFsspecFallback:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+            self.single_calls = 0
+
+        def info(self, _path: str) -> dict[str, int]:
+            return {"size": len(self._data)}
+
+        def cat_file(self, _path: str, *, start: int, end: int) -> bytes:
+            self.single_calls += 1
+            return self._data[start:end]
+
+    fs_fb = _SyncFsspecFallback(payload)
+    h_fb = open_remote(fs_fb, path="chunked.nc", config=cfg)
+    assert np.array_equal(
+        h_fb.read_many([("val", None, [], None)], max_gap_bytes=0, max_coalesced_bytes=4096)[0],
+        expected,
+    )
+    assert fs_fb.single_calls >= 1
+
+    # 4. Custom range reader with optional read_ranges
+    class _CustomMultiReader:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+            self.total_len = len(data)
+            self.multi_calls = 0
+
+        def read_range(self, offset: int, length: int) -> bytes:
+            return self._data[offset : offset + length]
+
+        def read_ranges(self, ranges: list[tuple[int, int]]) -> list[bytes]:
+            self.multi_calls += 1
+            return [self._data[off : off + ln] for off, ln in ranges]
+
+    custom = _CustomMultiReader(payload)
+    h_custom = open_remote(custom, config=cfg)
+    assert np.array_equal(
+        h_custom.read_many([("val", None, [], None)], max_gap_bytes=0, max_coalesced_bytes=4096)[0],
+        expected,
+    )
+    assert custom.multi_calls >= 1
+
+    # 5. _UrllibRangeSource coalesced wiring via _open_url_range_reader + MfNcStore
+    with _RangeServer(payload) as srv:
+        real_url = srv.url("chunked.nc")
+        https_url = real_url.replace("http://", "https://", 1)
+        urllib_src = remote_mod._UrllibRangeSource(real_url, cfg)
+        monkeypatch.setattr(
+            remote_mod,
+            "_resolve_remote_url_backend",
+            lambda _u, _c, _so=None: ("urllib", urllib_src, ""),
+        )
+        h_https = open_remote(https_url, config=cfg)
+        srv.get_count = 0
+        raw_https = h_https.read_raw_chunks("val")
+        assert len(raw_https["data"]) == 16
+        assert srv.get_count <= 4, f"expected coalesced GETs, got {srv.get_count}"
+
+        # MfNcStore with 3-tuple _open_mf_range_source (multi-range callback)
+        mf_multi_calls = 0
+
+        def _mf_three(_url: str, _rc: Any = None, _so: Any = None) -> tuple[int, Any, Any]:
+            def _multi(spans: list[tuple[int, int]]) -> list[bytes]:
+                nonlocal mf_multi_calls
+                mf_multi_calls += 1
+                return [payload[off : off + ln] for off, ln in spans]
+
+            return len(payload), lambda off, ln: payload[off : off + ln], _multi
+
+        monkeypatch.setattr(remote_mod, "_open_mf_range_source", _mf_three)
+        store3 = MfNcStore.open([https_url], remote_config={"block_size": 4096, "max_blocks": 64})
+        res3 = store3.read_batch_chunks(
+            0, [("val", None, [], None)], max_gap_bytes=0, max_coalesced_bytes=4096
+        )
+        assert np.array_equal(res3[0], expected)
+        assert mf_multi_calls >= 1
+
+        # MfNcStore backward compatibility with 2-tuple _open_mf_range_source
+        monkeypatch.setattr(
+            remote_mod,
+            "_open_mf_range_source",
+            lambda _url, _rc=None, _so=None: (len(payload), lambda off, ln: payload[off : off + ln]),
+        )
+        store2 = MfNcStore.open([https_url], remote_config={"block_size": 4096, "max_blocks": 64})
+        res2 = store2.read_batch_chunks(
+            0, [("val", None, [], None)], max_gap_bytes=0, max_coalesced_bytes=4096
+        )
+        assert np.array_equal(res2[0], expected)
+
+    # 6. open_async multi-range bridge and event-loop guard
+    async def _check_async_multi() -> None:
+        class _AsyncMultiReader:
+            def __init__(self, data: bytes) -> None:
+                self._data = data
+                self.total_len = len(data)
+                self.multi_calls = 0
+
+            async def read_range(self, offset: int, length: int) -> bytes:
+                return self._data[offset : offset + length]
+
+            async def read_ranges(self, spans: list[tuple[int, int]]) -> list[bytes]:
+                self.multi_calls += 1
+                return [self._data[off : off + ln] for off, ln in spans]
+
+        reader = _AsyncMultiReader(payload)
+        ds = await open_async(reader, config=cfg)
+        try:
+            # Calling synchronous read on the running loop must still raise RuntimeError
+            with pytest.raises((RuntimeError, OSError), match="Cannot block the active event loop"):
+                ds._handle.read_raw_chunks("val")
+
+            raw_a = await asyncio.to_thread(ds._handle.read_raw_chunks, "val")
+            assert len(raw_a["data"]) == 16
+            assert reader.multi_calls >= 1
+            arr_a = await ds.read_variable_async("val")
+            assert np.array_equal(arr_a, expected)
+        finally:
+            ds.close()
+
+    asyncio.run(_check_async_multi())
