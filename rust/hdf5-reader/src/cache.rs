@@ -1312,7 +1312,7 @@ impl SharedChunkCache {
     /// Evict all cached chunks associated with the file currently at `path`.
     #[inline(never)]
     pub fn invalidate_path(&self, path: &Path) -> usize {
-        let Ok(file) = std::fs::File::open(path) else {
+        let Ok(file) = io_guard::open_readonly_shared(path) else {
             return 0;
         };
         let Ok(snap) = io_guard::FileSnapshot::from_file(&file) else {

@@ -210,7 +210,7 @@ fn open_swmr_storage(path: &Path) -> Result<DynStorage> {
         }
     }
 
-    let file = File::open(path)?;
+    let file = io_guard::open_readonly_shared(path)?;
     Ok(Arc::new(SwmrFileStorage {
         file,
         #[cfg(not(unix))]
