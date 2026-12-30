@@ -676,6 +676,14 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
 
         let mut var_dims = BTreeMap::new();
         let mut var_h5_paths = BTreeMap::new();
+        let mut max_extents: BTreeMap<String, u64> = BTreeMap::new();
+        let mut record_extent = |dname: &str, extent: u64| {
+            if let Some(cur) = max_extents.get_mut(dname) {
+                *cur = (*cur).max(extent);
+            } else {
+                max_extents.insert(dname.to_string(), extent);
+            }
+        };
         for path in &paths {
             let Some(info) = h5.dataset_info(path).cloned() else {
                 continue;
@@ -700,13 +708,18 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
                         dnames = parsed;
                     }
                 }
+                if dnames.len() == info.shape.len() {
+                    for (dname, &extent) in dnames.iter().zip(&info.shape) {
+                        record_extent(dname, extent);
+                    }
+                }
                 var_dims.insert(logical_name.clone(), dnames);
                 var_h5_paths.insert(logical_name, path.clone());
                 continue;
             }
             if let Some(dim_list) = info.attribute("DIMENSION_LIST") {
                 let mut resolved = Vec::new();
-                for entry in dim_list.raw_data.chunks_exact(16) {
+                for (axis, entry) in dim_list.raw_data.chunks_exact(16).enumerate() {
                     let seq_len = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
                     let gcol_addr = u64::from_le_bytes([
                         entry[4], entry[5], entry[6], entry[7], entry[8], entry[9], entry[10],
@@ -731,6 +744,9 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
                             ref_bytes[7],
                         ]);
                         if let Some(dname) = addr_to_dim_name.get(&target_addr) {
+                            if let Some(&extent) = info.shape.get(axis) {
+                                record_extent(dname, extent);
+                            }
                             resolved.push(dname.clone());
                         }
                     }
@@ -738,6 +754,14 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
                 if resolved.len() == info.shape.len() {
                     var_dims.insert(logical_name.clone(), resolved);
                     var_h5_paths.insert(logical_name, path.clone());
+                }
+            }
+        }
+
+        for dim in dims.values_mut() {
+            if dim.is_unlimited || (!dim.is_coordinate_var && dim.size == 0) {
+                if let Some(&obs) = max_extents.get(&dim.name) {
+                    dim.size = dim.size.max(obs);
                 }
             }
         }
@@ -1448,9 +1472,19 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
 
     fn extend_coord_or_scale(&mut self, dim: &DiscoveredDimension, new_size: u64) -> Result<()> {
         if !dim.is_coordinate_var {
+            let Some(info) = self.h5.dataset_info(&dim.scale_path) else {
+                return Err(Error::InvalidDefinition(format!(
+                    "dimension scale '{}' not found",
+                    dim.scale_path
+                )));
+            };
+            let old_len = info.shape.first().copied().unwrap_or(0);
+            if new_size <= old_len {
+                return Ok(());
+            }
             return self
                 .h5
-                .extend_unlimited_zeros(&dim.scale_path, new_size)
+                .extend_dataset_shape(&dim.scale_path, &[new_size])
                 .map_err(hdf5_error_to_unsupported);
         }
         let Some(info) = self.h5.dataset_info(&dim.scale_path).cloned() else {
