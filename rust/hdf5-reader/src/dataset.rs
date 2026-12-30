@@ -206,6 +206,12 @@ struct ChunkEntrySelection<'a> {
     chunk_bounds: Option<(&'a [u64], &'a [u64])>,
 }
 
+struct PreparedChunkVisit {
+    expected_len: usize,
+    filter_output_limit: usize,
+    spans: Vec<CoalescedSpan>,
+}
+
 // SAFETY: `FlatBufferPtr` has no safe dereference operations. Callers of its
 // unsafe methods must keep the allocation alive and coordinate disjoint writes.
 unsafe impl Send for FlatBufferPtr {}
@@ -239,8 +245,7 @@ impl FlatBufferPtr {
         unsafe {
             copy_selected_elements_ptr(
                 chunk_data,
-                self.ptr,
-                self.len,
+                self,
                 dim_indices,
                 chunk_strides,
                 result_strides,
@@ -4024,16 +4029,16 @@ impl Dataset {
         dataset.read_array_parallel::<T>()
     }
 
-    fn visit_chunks(
+    fn prepare_chunk_visit(
         &self,
         entries: &[chunk_index::ChunkEntry],
         dataset_addr: u64,
         chunk_shape: &[u64],
         elem_size: usize,
         on_chunk: &mut dyn FnMut(&chunk_index::ChunkEntry, &[u8]) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<Option<PreparedChunkVisit>> {
         if entries.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let (expected_len, filter_output_limit) =
             check_chunk_budget(chunk_shape, elem_size, self.context.max_chunk_bytes)?;
@@ -4060,13 +4065,36 @@ impl Dataset {
                     entries[0].address.saturating_add(entries[0].size),
                 );
             }
-            return res;
+            return res.map(|()| None);
         }
         let spans = coalesce_chunk_reads(
             entries,
             DEFAULT_COALESCE_MAX_GAP_BYTES,
             DEFAULT_COALESCE_MAX_SPAN_BYTES,
         );
+        Ok(Some(PreparedChunkVisit {
+            expected_len,
+            filter_output_limit,
+            spans,
+        }))
+    }
+
+    fn visit_chunks(
+        &self,
+        entries: &[chunk_index::ChunkEntry],
+        dataset_addr: u64,
+        chunk_shape: &[u64],
+        elem_size: usize,
+        on_chunk: &mut dyn FnMut(&chunk_index::ChunkEntry, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let Some(PreparedChunkVisit {
+            expected_len,
+            filter_output_limit,
+            spans,
+        }) = self.prepare_chunk_visit(entries, dataset_addr, chunk_shape, elem_size, on_chunk)?
+        else {
+            return Ok(());
+        };
         for span in &spans {
             if let Some(span_len) = Self::span_len_nonzero(span.start, span.end) {
                 self.context.storage.prefetch_range(span.start, span_len);
@@ -4098,41 +4126,20 @@ impl Dataset {
         elem_size: usize,
         on_chunk: &(dyn Fn(&chunk_index::ChunkEntry, &[u8]) -> Result<()> + Sync),
     ) -> Result<()> {
-        if entries.is_empty() {
-            return Ok(());
-        }
-        let (expected_len, filter_output_limit) =
-            check_chunk_budget(chunk_shape, elem_size, self.context.max_chunk_bytes)?;
-        if self.chunk_cache.capacity_bytes() == 0 {
-            self.context
-                .security_state
-                .try_reserve_alloc(expected_len, &self.context.security_limits)
-                .map_err(Error::ResourceLimit)?;
-        }
-        if entries.len() == 1 {
-            let res = self.with_exact_chunk_bytes(
-                &entries[0],
-                None,
-                dataset_addr,
-                chunk_shape,
-                elem_size,
-                expected_len,
-                filter_output_limit,
-                &mut |entry, bytes| on_chunk(entry, bytes),
-            );
-            if self.should_release_ranges() {
-                self.release_storage_range(
-                    entries[0].address,
-                    entries[0].address.saturating_add(entries[0].size),
-                );
-            }
-            return res;
-        }
-        let spans = coalesce_chunk_reads(
+        let Some(PreparedChunkVisit {
+            expected_len,
+            filter_output_limit,
+            spans,
+        }) = self.prepare_chunk_visit(
             entries,
-            DEFAULT_COALESCE_MAX_GAP_BYTES,
-            DEFAULT_COALESCE_MAX_SPAN_BYTES,
-        );
+            dataset_addr,
+            chunk_shape,
+            elem_size,
+            &mut |entry, bytes| on_chunk(entry, bytes),
+        )?
+        else {
+            return Ok(());
+        };
         for span in &spans {
             if let Some(span_len) = Self::span_len_nonzero(span.start, span.end) {
                 self.context.storage.prefetch_range(span.start, span_len);
@@ -6756,67 +6763,23 @@ fn copy_selected_elements<C: AsRef<[(usize, usize)]>>(
     elem_size: usize,
     ndim: usize,
 ) -> Result<()> {
-    if dim_indices.len() != ndim || chunk_strides.len() != ndim || result_strides.len() != ndim {
-        return Err(Error::InvalidData(format!(
-            "selected-element copy layout rank does not match rank {ndim}"
-        )));
+    // SAFETY: the mutable slice supplies a live, exclusively borrowed output
+    // allocation, and the pointer helper checks every source and destination
+    // range.
+    unsafe {
+        copy_selected_elements_ptr(
+            chunk_data,
+            FlatBufferPtr {
+                ptr: result_buf.as_mut_ptr(),
+                len: result_buf.len(),
+            },
+            dim_indices,
+            chunk_strides,
+            result_strides,
+            elem_size,
+            ndim,
+        )
     }
-
-    // Check for empty selection
-    if dim_indices.iter().any(|v| v.as_ref().is_empty()) {
-        return Ok(());
-    }
-
-    // Recursive cartesian-product iteration, but unrolled iteratively.
-    let counts: Vec<usize> = dim_indices.iter().map(|v| v.as_ref().len()).collect();
-    let total = checked_product_usize(&counts, "selected-element copy count")?;
-    let mut counters = vec![0usize; ndim];
-
-    for _ in 0..total {
-        let mut chunk_flat = 0;
-        let mut result_flat = 0;
-        for d in 0..ndim {
-            let (cl, ri) = dim_indices[d].as_ref()[counters[d]];
-            let chunk_term = checked_mul_usize(cl, chunk_strides[d], "selected chunk offset")?;
-            let result_term = checked_mul_usize(ri, result_strides[d], "selected result offset")?;
-            chunk_flat = checked_add_usize(chunk_flat, chunk_term, "selected chunk offset")?;
-            result_flat = checked_add_usize(result_flat, result_term, "selected result offset")?;
-        }
-
-        let src_start = checked_mul_usize(chunk_flat, elem_size, "selected source byte offset")?;
-        let dst_start =
-            checked_mul_usize(result_flat, elem_size, "selected destination byte offset")?;
-        let src_end = checked_add_usize(src_start, elem_size, "selected source byte end")?;
-        let dst_end = checked_add_usize(dst_start, elem_size, "selected destination byte end")?;
-
-        if src_end > chunk_data.len() || dst_end > result_buf.len() {
-            return Err(Error::InvalidData(format!(
-                "selected-element copy out of bounds: source range {}..{} of {} bytes, destination range {}..{} of {} bytes",
-                src_start,
-                src_end,
-                chunk_data.len(),
-                dst_start,
-                dst_end,
-                result_buf.len()
-            )));
-        }
-        result_buf[dst_start..dst_end].copy_from_slice(&chunk_data[src_start..src_end]);
-
-        // Increment counters (row-major)
-        let mut carry = true;
-        for d in (0..ndim).rev() {
-            if carry {
-                counters[d] += 1;
-                if counters[d] < dim_indices[d].as_ref().len() {
-                    carry = false;
-                } else {
-                    counters[d] = 0;
-                }
-            }
-        }
-    }
-
-    Ok(())
 }
 
 /// Copy selected elements from a chunk into a raw output pointer.
@@ -6826,18 +6789,13 @@ fn copy_selected_elements<C: AsRef<[(usize, usize)]>>(
 ///
 /// # Safety
 ///
-/// The caller must guarantee that no two concurrent calls write to the same
-/// byte range within `[result_ptr .. result_ptr + result_len)`.
-#[cfg(feature = "rayon")]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "parallel raw-pointer element copy helper"
-)]
+/// The caller must guarantee that `[result.ptr .. result.ptr + result.len)` is
+/// valid for writes and that no two concurrent calls write to the same byte
+/// range within it.
 #[inline(always)]
 unsafe fn copy_selected_elements_ptr<C: AsRef<[(usize, usize)]>>(
     chunk_data: &[u8],
-    result_ptr: *mut u8,
-    result_len: usize,
+    result: FlatBufferPtr,
     dim_indices: &[C],
     chunk_strides: &[usize],
     result_strides: &[usize],
@@ -6875,7 +6833,7 @@ unsafe fn copy_selected_elements_ptr<C: AsRef<[(usize, usize)]>>(
         let src_end = checked_add_usize(src_start, elem_size, "selected source byte end")?;
         let dst_end = checked_add_usize(dst_start, elem_size, "selected destination byte end")?;
 
-        if src_end > chunk_data.len() || dst_end > result_len {
+        if src_end > chunk_data.len() || dst_end > result.len {
             return Err(Error::InvalidData(format!(
                 "selected-element copy out of bounds: source range {}..{} of {} bytes, destination range {}..{} of {} bytes",
                 src_start,
@@ -6883,7 +6841,7 @@ unsafe fn copy_selected_elements_ptr<C: AsRef<[(usize, usize)]>>(
                 chunk_data.len(),
                 dst_start,
                 dst_end,
-                result_len
+                result.len
             )));
         }
         // SAFETY: both ranges were checked immediately above, and the source
@@ -6891,7 +6849,7 @@ unsafe fn copy_selected_elements_ptr<C: AsRef<[(usize, usize)]>>(
         unsafe {
             std::ptr::copy_nonoverlapping(
                 chunk_data.as_ptr().add(src_start),
-                result_ptr.add(dst_start),
+                result.ptr.add(dst_start),
                 elem_size,
             );
         }
