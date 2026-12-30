@@ -1057,17 +1057,21 @@ a.cli-chip:focus-visible {
 }
 
 .footer-ecosystem__links a span {
-  opacity: 0.72;
+  color: var(--faint);
+  font-weight: 400;
 }
 
-.footer-ecosystem__links a:hover,
-.footer-ecosystem__links a[aria-current="page"] {
+.footer-ecosystem__links a:hover {
   color: var(--ink-strong);
 }
 
 .footer-ecosystem__links a[aria-current="page"] {
   color: var(--app-ink);
   font-weight: 600;
+}
+
+.footer-ecosystem__links a[aria-current="page"] span {
+  color: var(--app-ink);
 }
 
 .footer-inner {
