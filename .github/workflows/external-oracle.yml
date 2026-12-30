@@ -1,10 +1,33 @@
 name: External Oracle Validation
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust/hdf5-core/**"
+      - "rust/hdf5-reader/**"
+      - "rust/hdf5-writer/**"
+      - "rust/io-guard/**"
+      - "rust/netcdf-core/**"
+      - "rust/netcdf-reader/**"
+      - "rust/netcdf-writer/**"
+      - "testdata/**"
+      - "tools/validate_archival_oracle.py"
+      - "requirements-oracle.txt"
+      - ".github/workflows/external-oracle.yml"
   pull_request:
     branches: [main]
     paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust/hdf5-core/**"
+      - "rust/hdf5-reader/**"
       - "rust/hdf5-writer/**"
+      - "rust/io-guard/**"
+      - "rust/netcdf-core/**"
+      - "rust/netcdf-reader/**"
       - "rust/netcdf-writer/**"
       - "testdata/**"
       - "tools/validate_archival_oracle.py"
@@ -61,6 +84,7 @@ jobs:
           python -m pip install -r requirements-oracle.txt
 
       - name: Run ${{ matrix.crate }} external validation
+        id: external-validation
         env:
           NETCDF_RUST_EXTERNAL_VALIDATION: "1"
           NETCDF_RUST_VALIDATOR_PYTHON: python
@@ -72,10 +96,15 @@ jobs:
         if: always()
         env:
           EXPORT_DIR: ${{ runner.temp }}/exported-oracle-${{ matrix.crate }}
+          VALIDATION_OUTCOME: ${{ steps.external-validation.outcome }}
         run: |
           set -euo pipefail
           if [ ! -d "$EXPORT_DIR" ] || ! find "$EXPORT_DIR" -maxdepth 1 -type f \( -name '*.nc' -o -name '*.nc4' -o -name '*.h5' -o -name '*.hdf5' \) -print -quit | grep -q .; then
-            echo "No exported fixtures found in $EXPORT_DIR; skipping archival oracle audit."
+            if [ "${VALIDATION_OUTCOME:-}" = "success" ]; then
+              echo "::error::External validation succeeded but no exported fixtures were found in $EXPORT_DIR."
+              exit 1
+            fi
+            echo "External validation did not succeed (outcome=${VALIDATION_OUTCOME:-unknown}) and no exported fixtures were found in $EXPORT_DIR; skipping archival oracle audit."
             exit 0
           fi
           python -B tools/validate_archival_oracle.py \
