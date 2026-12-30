@@ -2517,7 +2517,7 @@ mod tests {
         assert!(!called.load(Ordering::SeqCst));
     }
 
-    use crate::btree_v1::tests::CountingLatencyStorage;
+    use crate::io::tests::SpyStorage;
 
     fn build_type10_record(address: u64, chunk_idx: u64) -> Vec<u8> {
         let mut buf = Vec::with_capacity(16);
@@ -2659,7 +2659,7 @@ mod tests {
         let expected = collect_btree_v2_records(&data, &header, 8, 8, Some(1), &[4], None).unwrap();
         assert_eq!(expected.len() as u64, header.total_records);
 
-        let spy = CountingLatencyStorage::new(data, std::time::Duration::ZERO);
+        let spy = SpyStorage::new(data);
         let actual =
             collect_btree_v2_records_storage(&spy, &header, 8, 8, Some(1), &[4], None).unwrap();
 
@@ -2683,7 +2683,7 @@ mod tests {
         let expected_bounds =
             collect_btree_v2_records(&data, &header, 8, 8, Some(1), &[4], Some((&first, &last)))
                 .unwrap();
-        let spy_bounds = CountingLatencyStorage::new(data.clone(), std::time::Duration::ZERO);
+        let spy_bounds = SpyStorage::new(data.clone());
         let actual_bounds = collect_btree_v2_records_storage(
             &spy_bounds,
             &header,
@@ -2705,7 +2705,7 @@ mod tests {
             .into_iter()
             .filter(|(off, _)| matches!(off / 4, 0 | 18 | 25))
             .collect();
-        let spy_set = CountingLatencyStorage::new(data, std::time::Duration::ZERO);
+        let spy_set = SpyStorage::new(data);
         let actual_set = collect_btree_v2_records_query_storage(
             &spy_set,
             &header,
@@ -2733,7 +2733,7 @@ mod tests {
         let expected = collect_btree_v2_records(&data, &header, 8, 8, Some(1), &[4], None).unwrap();
 
         let rtt = std::time::Duration::from_millis(2);
-        let spy = CountingLatencyStorage::new(data, rtt);
+        let spy = SpyStorage::with_rtt(data, rtt);
 
         let started = std::time::Instant::now();
         let actual =
