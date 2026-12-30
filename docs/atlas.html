@@ -1786,8 +1786,8 @@
         <button type="button" id="lang-zh" class="seg-btn hud-label" aria-pressed="false" data-lang="zh">中文</button>
       </div>
 
-      <button type="button" id="contrast-toggle" class="tool-btn tool-btn--contrast" aria-label="Toggle high contrast mode" aria-pressed="false" title="Toggle High Contrast">
-        <span id="contrast-icon" aria-hidden="true">HC</span>
+      <button type="button" id="contrast-toggle" class="tool-btn tool-btn--contrast" aria-label="Toggle high contrast mode" data-i18n-aria="aria.contrastToggle" data-i18n-title="aria.contrastToggle" aria-pressed="false" title="Toggle high contrast mode">
+        <span id="contrast-icon" aria-hidden="true"><svg class="contrast-glyph" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><rect x="2" y="2" width="12" height="12" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M2.5 13.5 L13.5 2.5 L13.5 13.5 Z" fill="currentColor"/></svg></span>
       </button>
 
       <button type="button" id="theme-toggle" class="tool-btn" aria-label="Toggle color theme" data-i18n-aria="aria.themeToggle" aria-pressed="false" title="Toggle Theme">
@@ -1967,6 +1967,7 @@
         'aria.zoom100': '1:1，重置缩放为 100%',
         'aria.wishAdd': '将 {title} 加入待建 Issue 清单',
         'aria.wishRemove': '从待建 Issue 清单移除 {title}',
+        'aria.contrastToggle': '切换高对比度模式',
         'aria.themeToggle': '切换深浅色主题',
         'aria.viewSwitch': '视图切换',
         'aria.langSwitch': '语言切换',
@@ -2043,6 +2044,7 @@
         'aria.zoom100': '1:1, reset zoom to 100%',
         'aria.wishAdd': 'Add {title} to Issue Wishlist',
         'aria.wishRemove': 'Remove {title} from Issue Wishlist',
+        'aria.contrastToggle': 'Toggle high contrast mode',
         'aria.themeToggle': 'Toggle color theme',
         'aria.viewSwitch': 'View switcher',
         'aria.langSwitch': 'Language switcher',
@@ -4347,6 +4349,14 @@
         var ariaKey = ariaNodes[a].getAttribute('data-i18n-aria');
         if (dict[ariaKey] !== undefined) {
           ariaNodes[a].setAttribute('aria-label', dict[ariaKey]);
+        }
+      }
+
+      var titleNodes = document.querySelectorAll('[data-i18n-title]');
+      for (var tIdx = 0; tIdx < titleNodes.length; tIdx++) {
+        var titleKey = titleNodes[tIdx].getAttribute('data-i18n-title');
+        if (dict[titleKey] !== undefined) {
+          titleNodes[tIdx].setAttribute('title', dict[titleKey]);
         }
       }
 
