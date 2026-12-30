@@ -220,6 +220,14 @@ fn hdf4_little_endian_linked_codecs_chunked_and_vgroups() {
 
     // Nested Vgroups
     let vg = NcFile::from_bytes(&gunzip(VGROUPS_GZ)).unwrap();
+    assert!(vg.variable("nested_var").is_ok());
+    assert_eq!(
+        vg.read_variable::<f64>("nested_var")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[1.5, 2.5, 3.5, 4.5, 5.5, 6.5]
+    );
     let nested = vg.read_variable::<f64>("obs/level1/nested_var").unwrap();
     assert_eq!(nested.as_slice().unwrap(), &[1.5, 2.5, 3.5, 4.5, 5.5, 6.5]);
 
@@ -760,4 +768,230 @@ fn hdf4_unwritten_chunk_dd_preserves_fill_value() {
     let nc = NcFile::from_bytes(&out).unwrap();
     let arr = nc.read_variable::<i32>("sparse_unwritten").unwrap();
     assert_eq!(arr.as_slice().unwrap(), &[10, 20, -777, -777]);
+}
+
+fn make_vgroup(name: &str, class: &str, members: &[(u16, u16)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let n = u16::try_from(members.len()).expect("vgroup member count");
+    out.extend_from_slice(&n.to_be_bytes());
+    for &(tag, _) in members {
+        out.extend_from_slice(&tag.to_be_bytes());
+    }
+    for &(_, ref_id) in members {
+        out.extend_from_slice(&ref_id.to_be_bytes());
+    }
+    let name_len = u16::try_from(name.len()).expect("vgroup name len");
+    out.extend_from_slice(&name_len.to_be_bytes());
+    out.extend_from_slice(name.as_bytes());
+    let class_len = u16::try_from(class.len()).expect("vgroup class len");
+    out.extend_from_slice(&class_len.to_be_bytes());
+    out.extend_from_slice(class.as_bytes());
+    out
+}
+
+fn f32_be_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+fn make_dim_val_vdata(size: i32) -> (Vec<u8>, Vec<u8>) {
+    let mut vh = Vec::new();
+    vh.extend_from_slice(&0u16.to_be_bytes()); // interlace
+    vh.extend_from_slice(&1u32.to_be_bytes()); // nentries
+    vh.extend_from_slice(&4u16.to_be_bytes()); // vsize
+    vh.extend_from_slice(&1u16.to_be_bytes()); // nfields
+    vh.extend_from_slice(&24u16.to_be_bytes()); // DFNT_INT32
+    vh.extend_from_slice(&4u16.to_be_bytes()); // isize
+    vh.extend_from_slice(&0u16.to_be_bytes()); // offset
+    vh.extend_from_slice(&1u16.to_be_bytes()); // order
+    for s in ["Values", "DimVal", "DimVal0.1"] {
+        vh.extend_from_slice(&(s.len() as u16).to_be_bytes());
+        vh.extend_from_slice(s.as_bytes());
+    }
+    let vs = size.to_be_bytes().to_vec();
+    (vh, vs)
+}
+
+#[test]
+fn hdf4_cdf_root_preserves_sds_referenced_by_user_vgroups_and_duplicate_names() {
+    let mut b = Hdf4SyntheticBuilder::new();
+    b.add(106, 1, nt_be(5)); // DFNT_FLOAT32 BE
+
+    // Dimensions (Dim0.0 with DimVal0.1 VH/VS)
+    let (vh2, vs2) = make_dim_val_vdata(2);
+    b.add(1962, 20, vh2);
+    b.add(1963, 20, vs2);
+    b.add(1965, 20, make_vgroup("dim_2", "Dim0.0", &[(1962, 20)]));
+
+    let (vh3, vs3) = make_dim_val_vdata(3);
+    b.add(1962, 21, vh3);
+    b.add(1963, 21, vs3);
+    b.add(1965, 21, make_vgroup("dim_3", "Dim0.0", &[(1962, 21)]));
+
+    // SDS 1: toa_lw ([1.0, 2.0])
+    b.add(701, 1, make_sdd(&[2], 1));
+    b.add(702, 1, f32_be_bytes(&[1.0, 2.0]));
+    let mut ndg1 = Vec::new();
+    for (t, r) in [(701u16, 1u16), (106, 1), (702, 1)] {
+        ndg1.extend_from_slice(&t.to_be_bytes());
+        ndg1.extend_from_slice(&r.to_be_bytes());
+    }
+    b.add(720, 1, ndg1);
+    b.add(
+        1965,
+        10,
+        make_vgroup("toa_lw", "Var0.0", &[(1965, 20), (701, 1), (720, 1)]),
+    );
+
+    // SDS 2: flux 1 ([10.0, 20.0])
+    b.add(701, 2, make_sdd(&[2], 1));
+    b.add(702, 2, f32_be_bytes(&[10.0, 20.0]));
+    let mut ndg2 = Vec::new();
+    for (t, r) in [(701u16, 2u16), (106, 1), (702, 2)] {
+        ndg2.extend_from_slice(&t.to_be_bytes());
+        ndg2.extend_from_slice(&r.to_be_bytes());
+    }
+    b.add(720, 2, ndg2);
+    b.add(
+        1965,
+        11,
+        make_vgroup("flux", "Var0.0", &[(1965, 20), (701, 2), (720, 2)]),
+    );
+
+    // SDS 3: flux 2 ([30.0, 40.0, 50.0]) - duplicate SDS name with different shape
+    b.add(701, 3, make_sdd(&[3], 1));
+    b.add(702, 3, f32_be_bytes(&[30.0, 40.0, 50.0]));
+    let mut ndg3 = Vec::new();
+    for (t, r) in [(701u16, 3u16), (106, 1), (702, 3)] {
+        ndg3.extend_from_slice(&t.to_be_bytes());
+        ndg3.extend_from_slice(&r.to_be_bytes());
+    }
+    b.add(720, 3, ndg3);
+    b.add(
+        1965,
+        12,
+        make_vgroup("flux", "Var0.0", &[(1965, 21), (701, 3), (720, 3)]),
+    );
+
+    // CDF0.0 root containing all 3 Var0.0 SDSs
+    b.add(
+        1965,
+        1,
+        make_vgroup("CDF0.0", "CDF0.0", &[(1965, 10), (1965, 11), (1965, 12)]),
+    );
+
+    // User Vgroups:
+    // - region_a -> total_sky -> toa_lw & flux 1 via DFTAG_NDG
+    b.add(
+        1965,
+        31,
+        make_vgroup("total_sky", "UserGroup", &[(720, 1), (720, 2)]),
+    );
+    b.add(
+        1965,
+        30,
+        make_vgroup("region_a", "UserGroup", &[(1965, 31)]),
+    );
+
+    // - region_b -> total_sky -> flux 2 via DFTAG_NDG
+    b.add(1965, 33, make_vgroup("total_sky", "UserGroup", &[(720, 3)]));
+    b.add(
+        1965,
+        32,
+        make_vgroup("region_b", "UserGroup", &[(1965, 33)]),
+    );
+
+    // - Duplicate top-level sibling Vgroup region_a referencing flux 2 (must be ignored)
+    b.add(1965, 35, make_vgroup("total_sky", "UserGroup", &[(720, 3)]));
+    b.add(
+        1965,
+        34,
+        make_vgroup("region_a", "UserGroup", &[(1965, 35)]),
+    );
+
+    // - Direct-Var0.0 child Vgroup direct_cat referencing toa_lw via DFTAG_VG
+    b.add(
+        1965,
+        36,
+        make_vgroup("direct_cat", "UserGroup", &[(1965, 10)]),
+    );
+
+    let raw = b.build();
+    let nc = NcFile::from_bytes(&raw).expect("open synthetic CDF0.0 + user Vgroups HDF4");
+
+    // Root / exposes toa_lw and flux 1 (first-win), with declared root dimensions
+    assert_eq!(
+        nc.read_variable::<f32>("toa_lw")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[1.0, 2.0]
+    );
+    assert_eq!(
+        nc.read_variable::<f32>("flux").unwrap().as_slice().unwrap(),
+        &[10.0, 20.0]
+    );
+    let root_dims: Vec<&str> = nc
+        .root_group()
+        .unwrap()
+        .dimensions
+        .iter()
+        .map(|d| d.name.as_str())
+        .collect();
+    assert!(root_dims.contains(&"dim_2"));
+
+    // User Vgroup paths
+    assert_eq!(
+        nc.read_variable::<f32>("region_a/total_sky/toa_lw")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[1.0, 2.0]
+    );
+    assert_eq!(
+        nc.read_variable::<f32>("region_a/total_sky/flux")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[10.0, 20.0]
+    );
+    assert_eq!(
+        nc.read_variable::<f32>("region_b/total_sky/flux")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[30.0, 40.0, 50.0]
+    );
+
+    // Direct Var0.0 child Vgroup
+    assert_eq!(
+        nc.read_variable::<f32>("direct_cat/toa_lw")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[1.0, 2.0]
+    );
+    let direct_cat = nc.group("direct_cat").unwrap();
+    assert!(!direct_cat.dimensions.is_empty());
+    assert_eq!(direct_cat.dimensions[0].name, "dim_2");
+    assert_eq!(direct_cat.dimensions[0].size, 2);
+
+    // All variable manifests succeed with consistent shapes
+    let manifests = nc.all_variable_manifests().unwrap();
+    let manifest_map: std::collections::HashMap<String, Vec<u64>> = manifests
+        .into_iter()
+        .map(|(path, m)| (path, m.dataset_shape))
+        .collect();
+    assert_eq!(manifest_map.get("toa_lw"), Some(&vec![2]));
+    assert_eq!(manifest_map.get("flux"), Some(&vec![2]));
+    assert_eq!(
+        manifest_map.get("region_a/total_sky/toa_lw"),
+        Some(&vec![2])
+    );
+    assert_eq!(manifest_map.get("region_a/total_sky/flux"), Some(&vec![2]));
+    assert_eq!(manifest_map.get("region_b/total_sky/flux"), Some(&vec![3]));
+    assert_eq!(manifest_map.get("direct_cat/toa_lw"), Some(&vec![2]));
 }
