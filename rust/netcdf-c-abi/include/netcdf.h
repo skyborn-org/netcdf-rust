@@ -65,6 +65,7 @@ typedef int nc_type;
 /* Extended format constants (nc_inq_format_extended) */
 #define NC_FORMATX_NC3     1
 #define NC_FORMATX_NC_HDF5 2
+#define NC_FORMATX_NC_HDF4 3
 
 /* Storage layout constants (nc_inq_var_chunking) */
 #define NC_CHUNKED    0

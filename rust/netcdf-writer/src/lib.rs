@@ -2239,6 +2239,9 @@ impl NcFileBuilder {
                 self.write_classic_with_promotion(&mut writer, format)
             }
             NcFormat::Nc4 | NcFormat::Nc4Classic => self.write_nc4(&mut writer, format),
+            NcFormat::Hdf4 => Err(Error::UnsupportedFeature(
+                "HDF4 files are read-only; writing HDF4 format is not supported".into(),
+            )),
         }
     }
 
@@ -2262,6 +2265,9 @@ impl NcFileBuilder {
                 self.write_classic_with_promotion(&mut writer, format)
             }
             NcFormat::Nc4 | NcFormat::Nc4Classic => self.write_nc4_seek(writer, format),
+            NcFormat::Hdf4 => Err(Error::UnsupportedFeature(
+                "HDF4 files are read-only; writing HDF4 format is not supported".into(),
+            )),
         }
     }
 
@@ -2373,6 +2379,9 @@ impl NcFileBuilder {
                     ))
                 }
             }
+            NcFormat::Hdf4 => Err(Error::UnsupportedFeature(
+                "HDF4 files are read-only; writing HDF4 format is not supported".into(),
+            )),
         }
     }
 
@@ -2412,6 +2421,9 @@ impl NcFileBuilder {
                 }
                 Ok(())
             }
+            NcFormat::Hdf4 => Err(Error::UnsupportedFeature(
+                "HDF4 files are read-only; writing HDF4 format is not supported".into(),
+            )),
         }
     }
 
@@ -2496,6 +2508,9 @@ impl NcFileBuilder {
                     ))
                 }
             }
+            NcFormat::Hdf4 => Err(Error::UnsupportedFeature(
+                "HDF4 files are read-only; writing HDF4 format is not supported".into(),
+            )),
         }
     }
 

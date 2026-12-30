@@ -40,6 +40,16 @@ _DATA_MODEL_MAP: dict[str, str] = {
     "CDF5": "NETCDF3_64BIT_DATA",
     "NETCDF4": "NETCDF4",
     "NETCDF4_CLASSIC": "NETCDF4_CLASSIC",
+    "HDF4": "NETCDF4",
+}
+
+_DISK_FORMAT_MAP: dict[str, str] = {
+    "CLASSIC": "NETCDF3",
+    "OFFSET64": "NETCDF3",
+    "CDF5": "NETCDF3",
+    "NETCDF4": "HDF5",
+    "NETCDF4_CLASSIC": "HDF5",
+    "HDF4": "HDF4",
 }
 
 _VALID_PHONY_DIMS = frozenset({"sort", "access"})
@@ -48,6 +58,11 @@ _VALID_PHONY_DIMS = frozenset({"sort", "access"})
 def data_model_from_format(fmt: str) -> str:
     """Map internal Rust format tag to the canonical ``netCDF4`` ``data_model`` name."""
     return _DATA_MODEL_MAP.get(fmt, fmt)
+
+
+def disk_format_from_format(fmt: str) -> str:
+    """Map internal Rust format tag to ``netCDF4`` ``disk_format`` (``HDF4``, ``HDF5``, ``NETCDF3``)."""
+    return _DISK_FORMAT_MAP.get(fmt, fmt)
 
 
 def normalize_phony_dims(phony_dims: str | None) -> str | None:
@@ -66,7 +81,7 @@ _SUPPORTED_NUMPY_DTYPES = frozenset(
     {"b1", "i1", "u1", "i2", "u2", "i4", "u4", "i8", "u8", "f4", "f8", "S1", "object"}
 )
 _DTYPE_CACHE: dict[str, np.dtype[Any]] = {t: np.dtype(t) for t in _SUPPORTED_NUMPY_DTYPES}
-_NETCDF_FAST_EXTS = frozenset({".nc", ".nc4", ".cdf", ".h5", ".hdf5", ".he5"})
+_NETCDF_FAST_EXTS = frozenset({".nc", ".nc4", ".cdf", ".h5", ".hdf5", ".he5", ".hdf", ".hdf4"})
 _NCZARR_FAST_SUFFIXES = (".zarr", ".nczarr", ".zarr.zip", ".nczarr.zip", ".zip")
 
 
@@ -1340,6 +1355,12 @@ class NetcdfDataset:
         return self._handle.format
 
     @property
+    def disk_format(self) -> str:
+        if self._handle is None:
+            raise RuntimeError("NetcdfDataset is closed")
+        return disk_format_from_format(self._handle.format)
+
+    @property
     def storage_mode(self) -> str:
         """Requested storage mode label (``"auto"``, ``"file"``, ``"mmap"``, ``"block_cache"``)."""
         if self._handle is None:
@@ -1636,6 +1657,7 @@ __all__ = [
     "NetcdfDimension",
     "NetcdfVariable",
     "data_model_from_format",
+    "disk_format_from_format",
     "dtype_from_tag",
     "filter_name",
     "normalize_phony_dims",

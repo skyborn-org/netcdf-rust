@@ -36,8 +36,9 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 peak_alloc = "0.3"
 
 [features]
-default = ["netcdf4", "rayon", "archive", "remote"]
+default = ["netcdf4", "hdf4", "rayon", "archive", "remote"]
 netcdf4 = ["dep:hdf5-reader"]
+hdf4 = ["dep:hdf5-reader", "dep:flate2"]
 # Parallel reads for the classic backend do not require the HDF5 stack; when
 # `netcdf4` is also enabled, forward `rayon` to `hdf5-reader` as well.
 rayon = ["dep:rayon", "hdf5-reader?/rayon"]

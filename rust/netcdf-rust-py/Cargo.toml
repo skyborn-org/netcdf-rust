@@ -16,11 +16,11 @@ name = "_netcdfrust_rs"
 crate-type = ["cdylib"]
 
 [dependencies]
-netcdf-cdl = { workspace = true, features = ["netcdf4", "cf", "rayon"] }
+netcdf-cdl = { workspace = true, features = ["netcdf4", "hdf4", "cf", "rayon"] }
 netcdf-ops = { workspace = true }
 netcdf-core = { workspace = true }
 netcdf-planner = { workspace = true }
-netcdf-reader = { workspace = true, features = ["netcdf4", "rayon", "cf", "remote"] }
+netcdf-reader = { workspace = true, features = ["netcdf4", "hdf4", "rayon", "cf", "remote"] }
 ndarray = { workspace = true }
 numpy = { workspace = true }
 pyo3 = { workspace = true }

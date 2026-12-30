@@ -39,6 +39,8 @@ mod text;
 pub mod types;
 pub mod unpack;
 
+#[cfg(feature = "hdf4")]
+pub mod hdf4;
 #[cfg(feature = "netcdf4")]
 pub mod nc4;
 #[cfg(feature = "remote")]
@@ -62,9 +64,9 @@ pub use hdf5_reader::filters::{
 };
 #[cfg(feature = "netcdf4")]
 pub use hdf5_reader::messages::filter_pipeline::FilterDescription;
-#[cfg(feature = "netcdf4")]
+#[cfg(any(feature = "netcdf4", feature = "hdf4"))]
 pub use hdf5_reader::storage::DynStorage;
-#[cfg(feature = "netcdf4")]
+#[cfg(any(feature = "netcdf4", feature = "hdf4"))]
 pub use hdf5_reader::SecurityLimits;
 #[cfg(feature = "netcdf4")]
 pub use hdf5_reader::{
@@ -83,6 +85,8 @@ pub use hdf5_reader::{
     DEFAULT_COALESCE_MAX_SPAN_BYTES, DEFAULT_DIRECT_BOUNCE_BYTES, DEFAULT_MIN_AUTO_CACHE_SLOTS,
     DEFAULT_SHARED_CHUNK_CACHE_BYTES, DEFAULT_SHARED_CHUNK_CACHE_SLOTS,
 };
+#[cfg(all(feature = "hdf4", not(feature = "netcdf4")))]
+pub use hdf5_reader::{BytesStorage, FileStorage, Storage, StorageBuffer};
 pub use io_guard::{
     detect_storage_medium, global_registry, recommend_io_concurrency_for_medium, AccessMode,
     CacheAdvice, ConsistencyPolicy, FileAccessLease, FileAccessRegistry, FileId, FileLockingMode,
@@ -145,7 +149,7 @@ pub struct NcFile {
 }
 
 #[cfg_attr(
-    feature = "netcdf4",
+    any(feature = "netcdf4", feature = "hdf4"),
     expect(
         clippy::large_enum_variant,
         reason = "classic handle is kept inline to avoid an extra allocation on open"
@@ -155,7 +159,12 @@ enum NcFileInner {
     Classic(classic::ClassicFile),
     #[cfg(feature = "netcdf4")]
     Nc4(Box<nc4::Nc4File>),
+    #[cfg(feature = "hdf4")]
+    Hdf4(Box<hdf4::Hdf4File>),
 }
+
+/// HDF4 file magic bytes: `\x0e\x03\x13\x01`
+pub const HDF4_MAGIC: [u8; 4] = [0x0E, 0x03, 0x13, 0x01];
 
 /// HDF5 magic bytes: `\x89HDF\r\n\x1a\n`
 const HDF5_MAGIC: [u8; 8] = [0x89, b'H', b'D', b'F', 0x0D, 0x0A, 0x1A, 0x0A];
@@ -174,6 +183,16 @@ fn detect_format(data: &[u8]) -> Result<NcFormat> {
             5 => Ok(NcFormat::Cdf5),
             v => Err(Error::UnsupportedVersion(v)),
         };
+    }
+
+    // Check for HDF4 magic (4 bytes).
+    if data[..4] == HDF4_MAGIC {
+        #[cfg(feature = "hdf4")]
+        return Ok(NcFormat::Hdf4);
+        #[cfg(not(feature = "hdf4"))]
+        return Err(Error::UnsupportedFeature(
+            "HDF4 file detected (magic 0x0e031301), but 'hdf4' feature is not enabled".into(),
+        ));
     }
 
     // Check for HDF5 magic (8 bytes).
@@ -411,21 +430,21 @@ impl NcFile {
     }
 
     /// Open a NetCDF file from an owned byte vector without copying it.
-    #[cfg(feature = "netcdf4")]
+    #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
     pub fn from_vec(data: Vec<u8>) -> Result<Self> {
         Self::from_owner(data, NcOpenOptions::default())
     }
 
     /// Open a NetCDF file from shared bytes without copying them. The caller can keep its own
     /// handle, to open the same bytes again or read them otherwise.
-    #[cfg(feature = "netcdf4")]
+    #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
     pub fn from_shared_bytes(data: Arc<[u8]>) -> Result<Self> {
         Self::from_owner(data, NcOpenOptions::default())
     }
 
     /// Open a NetCDF file from the bytes of any owner (a `Vec<u8>`, an `Arc<[u8]>`, a
     /// `bytes::Bytes`, ...) with custom options, without copying them.
-    #[cfg(feature = "netcdf4")]
+    #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
     pub fn from_owner<T>(owner: T, options: NcOpenOptions) -> Result<Self>
     where
         T: AsRef<[u8]> + Send + Sync + 'static,
@@ -435,14 +454,14 @@ impl NcFile {
 
     /// Open a NetCDF file from a custom random-access storage backend.
     ///
-    /// Both NetCDF-4 and classic CDF-1/2/5 files stay range-backed.
-    #[cfg(feature = "netcdf4")]
+    /// NetCDF-4, HDF4-SD, and classic CDF-1/2/5 files stay range-backed.
+    #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
     pub fn from_storage(storage: DynStorage) -> Result<Self> {
         Self::from_storage_with_options(storage, NcOpenOptions::default())
     }
 
     /// Open a NetCDF file from a custom random-access storage backend with custom options.
-    #[cfg(feature = "netcdf4")]
+    #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
     pub fn from_storage_with_options(storage: DynStorage, options: NcOpenOptions) -> Result<Self> {
         #[cfg(feature = "archive")]
         {
@@ -470,7 +489,7 @@ impl NcFile {
         Self::from_storage_plain_with_options(storage, options)
     }
 
-    #[cfg(feature = "netcdf4")]
+    #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
     fn from_storage_plain_with_options(
         storage: DynStorage,
         options: NcOpenOptions,
@@ -493,8 +512,33 @@ impl NcFile {
                 })
             }
             NcFormat::Nc4 | NcFormat::Nc4Classic => {
-                let nc4 = nc4::Nc4File::from_storage_with_options(storage, options)?;
-                Ok(NcFile::from_nc4(nc4))
+                #[cfg(feature = "netcdf4")]
+                {
+                    let nc4 = nc4::Nc4File::from_storage_with_options(storage, options)?;
+                    Ok(NcFile::from_nc4(nc4))
+                }
+                #[cfg(not(feature = "netcdf4"))]
+                {
+                    let _ = (storage, options);
+                    Err(Error::Nc4NotEnabled)
+                }
+            }
+            NcFormat::Hdf4 => {
+                #[cfg(feature = "hdf4")]
+                {
+                    let h4 = hdf4::Hdf4File::from_storage_with_options(storage, options)?;
+                    Ok(NcFile {
+                        format: NcFormat::Hdf4,
+                        inner: NcFileInner::Hdf4(Box::new(h4)),
+                    })
+                }
+                #[cfg(not(feature = "hdf4"))]
+                {
+                    let _ = (storage, options);
+                    Err(Error::UnsupportedFeature(
+                        "HDF4 support is not enabled (enable 'hdf4' feature)".into(),
+                    ))
+                }
             }
         }
     }
@@ -552,6 +596,23 @@ impl NcFile {
                     Err(Error::Nc4NotEnabled)
                 }
             }
+            NcFormat::Hdf4 => {
+                #[cfg(feature = "hdf4")]
+                {
+                    let h4 = hdf4::Hdf4File::from_bytes_with_options(data, options)?;
+                    Ok(NcFile {
+                        format: NcFormat::Hdf4,
+                        inner: NcFileInner::Hdf4(Box::new(h4)),
+                    })
+                }
+                #[cfg(not(feature = "hdf4"))]
+                {
+                    let _ = options;
+                    Err(Error::UnsupportedFeature(
+                        "HDF4 support is not enabled (enable 'hdf4' feature)".into(),
+                    ))
+                }
+            }
         }
     }
 
@@ -566,6 +627,8 @@ impl NcFile {
         match &self.inner {
             NcFileInner::Classic(_) => None,
             NcFileInner::Nc4(n) => Some(&n.hdf5),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => None,
         }
     }
 
@@ -579,6 +642,8 @@ impl NcFile {
             NcFileInner::Classic(c) => Ok(c.root_group()),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.root_group(),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => Ok(h.root_group()),
         }
     }
 
@@ -588,6 +653,8 @@ impl NcFile {
             NcFileInner::Classic(c) => Ok(&c.root_group().dimensions),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.dimensions(),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => Ok(h.dimensions()),
         }
     }
 
@@ -597,6 +664,8 @@ impl NcFile {
             NcFileInner::Classic(c) => Ok(&c.root_group().variables),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.variables(),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => Ok(h.variables()),
         }
     }
 
@@ -606,6 +675,8 @@ impl NcFile {
             NcFileInner::Classic(c) => Ok(&c.root_group().attributes),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.global_attributes(),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => Ok(h.global_attributes()),
         }
     }
 
@@ -618,6 +689,8 @@ impl NcFile {
                 .ok_or_else(|| Error::GroupNotFound(path.to_string())),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.group(path),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.group(path),
         }
     }
 
@@ -628,6 +701,8 @@ impl NcFile {
             NcFileInner::Classic(c) => Ok(c.root_group()),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.light_root_group(),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => Ok(h.root_group()),
         }
     }
 
@@ -641,6 +716,8 @@ impl NcFile {
                 .ok_or_else(|| Error::GroupNotFound(path.to_string())),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.light_group(path),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.group(path),
         }
     }
 
@@ -654,6 +731,8 @@ impl NcFile {
                 .ok_or_else(|| Error::VariableNotFound(name.to_string())),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.light_variable(name),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.variable(name),
         }
     }
 
@@ -667,6 +746,8 @@ impl NcFile {
                 .ok_or_else(|| Error::VariableNotFound(name.to_string())),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.variable_attributes(name),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.variable(name).map(|v| v.attributes.clone()),
         }
     }
 
@@ -679,6 +760,8 @@ impl NcFile {
                 .ok_or_else(|| Error::VariableNotFound(name.to_string())),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.variable(name),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.variable(name),
         }
     }
 
@@ -691,6 +774,8 @@ impl NcFile {
                 .ok_or_else(|| Error::DimensionNotFound(name.to_string())),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.dimension(name),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.dimension(name),
         }
     }
 
@@ -769,6 +854,8 @@ impl NcFile {
                 .ok_or_else(|| Error::AttributeNotFound(name.to_string())),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.global_attribute(name),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.global_attribute(name),
         }
     }
 
@@ -783,6 +870,8 @@ impl NcFile {
             NcFileInner::Classic(c) => c.read_variable::<T>(name),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => Ok(n.read_variable::<T>(name)?),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.read_variable::<T>(name),
         }
     }
 
@@ -792,6 +881,8 @@ impl NcFile {
             NcFileInner::Classic(c) => c.read_variable_into::<T>(name, dst),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => Ok(n.read_variable_into::<T>(name, dst)?),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.read_variable_into::<T>(name, dst),
         }
     }
 
@@ -804,6 +895,11 @@ impl NcFile {
                 actual: "classic NetCDF variable".to_string(),
             }),
             NcFileInner::Nc4(n) => Ok(n.read_variable_raw_bytes(name)?),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => Err(Error::TypeMismatch {
+                expected: "NetCDF-4 variable".to_string(),
+                actual: "HDF4 variable".to_string(),
+            }),
         }
     }
 
@@ -816,6 +912,11 @@ impl NcFile {
                 actual: "classic NetCDF variable".to_string(),
             }),
             NcFileInner::Nc4(n) => Ok(n.read_variable_raw_bytes_into(name, dst)?),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => Err(Error::TypeMismatch {
+                expected: "NetCDF-4 variable".to_string(),
+                actual: "HDF4 variable".to_string(),
+            }),
         }
     }
 
@@ -828,6 +929,11 @@ impl NcFile {
                 actual: "classic NetCDF variable".to_string(),
             }),
             NcFileInner::Nc4(n) => Ok(n.read_variable_native_bytes(name)?),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => Err(Error::TypeMismatch {
+                expected: "NetCDF-4 variable".to_string(),
+                actual: "HDF4 variable".to_string(),
+            }),
         }
     }
 
@@ -840,6 +946,11 @@ impl NcFile {
                 actual: "classic NetCDF variable".to_string(),
             }),
             NcFileInner::Nc4(n) => Ok(n.read_variable_native_bytes_into(name, dst)?),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => Err(Error::TypeMismatch {
+                expected: "NetCDF-4 variable".to_string(),
+                actual: "HDF4 variable".to_string(),
+            }),
         }
     }
 
@@ -852,6 +963,11 @@ impl NcFile {
                 actual: "classic NetCDF variable".to_string(),
             }),
             NcFileInner::Nc4(n) => Ok(n.iter_variable_chunks(name)?),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => Err(Error::TypeMismatch {
+                expected: "NetCDF-4 chunked variable".to_string(),
+                actual: "HDF4 variable".to_string(),
+            }),
         }
     }
 
@@ -861,6 +977,8 @@ impl NcFile {
         match &self.inner {
             NcFileInner::Classic(_) => None,
             NcFileInner::Nc4(n) => Some(n.chunk_cache_stats()),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => None,
         }
     }
 
@@ -870,6 +988,8 @@ impl NcFile {
         match &self.inner {
             NcFileInner::Classic(_) => None,
             NcFileInner::Nc4(n) => Some(n.chunk_cache_config()),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => None,
         }
     }
 
@@ -886,6 +1006,10 @@ impl NcFile {
                 "chunk cache tuning requires a NetCDF-4 file".to_string(),
             )),
             NcFileInner::Nc4(n) => n.set_chunk_cache(max_bytes, max_slots, preemption),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => Err(Error::UnsupportedFeature(
+                "chunk cache tuning requires a NetCDF-4 file".to_string(),
+            )),
         }
     }
 
@@ -896,6 +1020,8 @@ impl NcFile {
         match &self.inner {
             NcFileInner::Classic(_) => None,
             NcFileInner::Nc4(n) => Some(n.get_chunk_cache()),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => None,
         }
     }
 
@@ -914,6 +1040,10 @@ impl NcFile {
                 "per-variable chunk cache requires a NetCDF-4 file".to_string(),
             )),
             NcFileInner::Nc4(n) => n.set_var_chunk_cache(name, max_bytes, max_slots, preemption),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => Err(Error::UnsupportedFeature(
+                "per-variable chunk cache requires a NetCDF-4 file".to_string(),
+            )),
         }
     }
 
@@ -924,6 +1054,8 @@ impl NcFile {
         match &self.inner {
             NcFileInner::Classic(_) => Ok(None),
             NcFileInner::Nc4(n) => n.get_var_chunk_cache(name).map(Some),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => Ok(None),
         }
     }
 
@@ -933,6 +1065,8 @@ impl NcFile {
         match &self.inner {
             NcFileInner::Classic(_) => Ok(None),
             NcFileInner::Nc4(n) => n.var_chunk_cache_stats(name).map(Some),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => Ok(None),
         }
     }
 
@@ -951,6 +1085,8 @@ impl NcFile {
             NcFileInner::Nc4(n) => n
                 .auto_size_var_chunk_cache(name, fastest_axis, budget_bytes, policy)
                 .map(Some),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => Ok(None),
         }
     }
 
@@ -960,6 +1096,8 @@ impl NcFile {
         match &self.inner {
             NcFileInner::Classic(_) => None,
             NcFileInner::Nc4(n) => Some(n.header_cache_stats()),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => None,
         }
     }
 
@@ -976,6 +1114,11 @@ impl NcFile {
             }
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.group_attribute_meta(group_path, attr_name),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => {
+                let _ = group_path;
+                Ok(h.attr_meta(None, attr_name))
+            }
         }
     }
 
@@ -994,6 +1137,8 @@ impl NcFile {
             NcFileInner::Classic(c) => Ok(c.variable_attribute_meta(var_name, attr_name)),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.variable_attribute_meta(var_name, attr_name),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => Ok(h.attr_meta(Some(var_name), attr_name)),
         }
     }
 
@@ -1091,6 +1236,8 @@ impl NcFile {
                     payloads: raw_batch.payloads,
                 })
             }
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.read_raw_chunks(name, chunk_coords, include_bytes),
         }
     }
 
@@ -1118,6 +1265,11 @@ impl NcFile {
                 let h5 = n.chunk_manifest(name)?;
                 let dims = var.dimensions.iter().map(|d| d.name.clone()).collect();
                 Ok(NcChunkManifest::from_hdf5(&h5, var.dtype.clone(), dims))
+            }
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => {
+                let _ = virtual_chunk_bytes;
+                h.variable_manifest(name)
             }
         }
     }
@@ -1186,6 +1338,11 @@ impl NcFile {
                 collect_nc4_manifests(n, root, "", &mut out)?;
                 Ok(out)
             }
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => {
+                let _ = virtual_chunk_bytes;
+                h.all_variable_manifests()
+            }
         }
     }
 
@@ -1196,6 +1353,8 @@ impl NcFile {
         match &self.inner {
             NcFileInner::Classic(_) => Ok(None),
             NcFileInner::Nc4(n) => n.chunk_manifest(name).map(Some),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => Ok(None),
         }
     }
 
@@ -1213,6 +1372,8 @@ impl NcFile {
         match &self.inner {
             NcFileInner::Classic(_) => Ok(Vec::new()),
             NcFileInner::Nc4(n) => n.variable_filters(name),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => Ok(Vec::new()),
         }
     }
 
@@ -1223,6 +1384,8 @@ impl NcFile {
         match &self.inner {
             NcFileInner::Classic(_) => Ok(Vec::new()),
             NcFileInner::Nc4(n) => n.chunk_manifests(),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => Ok(Vec::new()),
         }
     }
 
@@ -1233,6 +1396,8 @@ impl NcFile {
             NcFileInner::Classic(_) => Ok(false),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.has_committed_types(),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => Ok(false),
         }
     }
 
@@ -1246,6 +1411,11 @@ impl NcFile {
             }
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.group_committed_types(group_path),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => {
+                let _ = group_path;
+                Ok(Vec::new())
+            }
         }
     }
 
@@ -1296,6 +1466,11 @@ impl NcFile {
                     }
                 }
                 Ok(out)
+            }
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => {
+                let _ = group_path;
+                Ok(Vec::new())
             }
         }
     }
@@ -1359,6 +1534,8 @@ impl NcFile {
             }
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.variable_storage_info(name),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.variable_storage_info(name),
         }
     }
 
@@ -1381,6 +1558,8 @@ impl NcFile {
             }
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.variable_storage_meta(name),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.variable_storage_meta(name),
         }
     }
 
@@ -1393,6 +1572,8 @@ impl NcFile {
             NcFileInner::Classic(c) => c.read_variable_parallel::<T>(name),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => Ok(n.read_variable_parallel::<T>(name)?),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.read_variable::<T>(name),
         }
     }
 
@@ -1420,17 +1601,24 @@ impl NcFile {
             }
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => Ok(n.read_variable_in_pool::<T>(name, pool)?),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => {
+                let _ = pool;
+                h.read_variable::<T>(name)
+            }
         }
     }
 
     /// Access the underlying classic file (for reading data).
     ///
-    /// Returns `None` if this is a NetCDF-4 file.
+    /// Returns `None` if this is a NetCDF-4 or HDF4 file.
     pub fn as_classic(&self) -> Option<&classic::ClassicFile> {
         match &self.inner {
             NcFileInner::Classic(c) => Some(c),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(_) => None,
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => None,
         }
     }
 
@@ -1444,6 +1632,8 @@ impl NcFile {
             NcFileInner::Classic(c) => c.read_variable_as_f64(name),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.read_variable_as_f64(name),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.read_variable_as_f64(name),
         }
     }
 
@@ -1453,6 +1643,8 @@ impl NcFile {
             NcFileInner::Classic(c) => c.read_variable_as_f32(name),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.read_variable_as_f32(name),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.read_variable_as_f32(name),
         }
     }
 
@@ -1463,6 +1655,8 @@ impl NcFile {
             NcFileInner::Classic(c) => c.read_variable_string_bytes(name),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.read_variable_string_bytes(name),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.read_variable_string_bytes(name),
         }
     }
 
@@ -1475,6 +1669,8 @@ impl NcFile {
             NcFileInner::Classic(c) => c.read_variable_as_string(name),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.read_variable_as_string(name),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.read_variable_as_string(name),
         }
     }
 
@@ -1487,6 +1683,8 @@ impl NcFile {
             NcFileInner::Classic(c) => c.read_variable_as_strings(name),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.read_variable_as_strings(name),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.read_variable_as_strings(name),
         }
     }
 
@@ -1518,6 +1716,8 @@ impl NcFile {
                     Error::InvalidData(format!("char array shape mismatch for {name}: {e}"))
                 })
             }
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.read_char_bytes(name),
         }
     }
 
@@ -1527,6 +1727,8 @@ impl NcFile {
             NcFileInner::Classic(c) => c.read_char_slice(name, selection),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.read_char_slice(name, selection),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.read_char_slice(name, selection),
         }
     }
 
@@ -1537,6 +1739,8 @@ impl NcFile {
             NcFileInner::Classic(c) => c.read_char_bytes(name),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.read_char_bytes_parallel(name),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.read_char_bytes(name),
         }
     }
 
@@ -1551,6 +1755,8 @@ impl NcFile {
             NcFileInner::Classic(c) => c.read_char_slice(name, selection),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.read_char_slice_parallel(name, selection),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.read_char_slice(name, selection),
         }
     }
 
@@ -1565,6 +1771,8 @@ impl NcFile {
             NcFileInner::Classic(c) => c.read_variable_string_bytes_slice(name, selection),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.read_variable_string_bytes_slice(name, selection),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.read_variable_string_bytes_slice(name, selection),
         }
     }
 
@@ -1579,6 +1787,8 @@ impl NcFile {
             NcFileInner::Classic(c) => c.read_variable_strings_slice(name, selection),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.read_variable_strings_slice(name, selection),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.read_variable_strings_slice(name, selection),
         }
     }
 
@@ -1595,6 +1805,11 @@ impl NcFile {
                 actual: "classic NetCDF variable".to_string(),
             }),
             NcFileInner::Nc4(n) => n.read_variable_user_defined_slice(name, selection),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => Err(Error::TypeMismatch {
+                expected: "NetCDF-4 user-defined variable".to_string(),
+                actual: "HDF4 variable".to_string(),
+            }),
         }
     }
 
@@ -1617,6 +1832,11 @@ impl NcFile {
             NcFileInner::Nc4(n) => {
                 n.read_variable_user_defined_slice_with(name, selection, decoder)
             }
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => Err(Error::TypeMismatch {
+                expected: "NetCDF-4 user-defined variable".to_string(),
+                actual: "HDF4 variable".to_string(),
+            }),
         }
     }
 
@@ -1633,6 +1853,11 @@ impl NcFile {
                 actual: "classic NetCDF variable".to_string(),
             }),
             NcFileInner::Nc4(n) => n.read_variable_user_defined(name),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => Err(Error::TypeMismatch {
+                expected: "NetCDF-4 user-defined variable".to_string(),
+                actual: "HDF4 variable".to_string(),
+            }),
         }
     }
 
@@ -1652,6 +1877,11 @@ impl NcFile {
                 actual: "classic NetCDF variable".to_string(),
             }),
             NcFileInner::Nc4(n) => n.read_variable_user_defined_with(name, decoder),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => Err(Error::TypeMismatch {
+                expected: "NetCDF-4 user-defined variable".to_string(),
+                actual: "HDF4 variable".to_string(),
+            }),
         }
     }
 
@@ -1763,6 +1993,8 @@ impl NcFile {
             NcFileInner::Classic(c) => c.read_variable_slice::<T>(name, selection),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => Ok(n.read_variable_slice::<T>(name, selection)?),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.read_variable_slice::<T>(name, selection),
         }
     }
 
@@ -1777,6 +2009,8 @@ impl NcFile {
             NcFileInner::Classic(c) => c.read_variable_slice_into::<T>(name, selection, dst),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => Ok(n.read_variable_slice_into::<T>(name, selection, dst)?),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.read_variable_slice_into::<T>(name, selection, dst),
         }
     }
 
@@ -1804,6 +2038,11 @@ impl NcFile {
                 compute_threads,
                 max_prefetch_bytes,
             )?),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => {
+                let _ = (io_concurrency, compute_threads, max_prefetch_bytes);
+                Ok((h.read_variable_slice::<T>(name, selection)?, false))
+            }
         }
     }
 
@@ -1821,6 +2060,8 @@ impl NcFile {
             NcFileInner::Classic(c) => c.read_variable_slice_parallel::<T>(name, selection),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => Ok(n.read_variable_slice_parallel::<T>(name, selection)?),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.read_variable_slice::<T>(name, selection),
         }
     }
 
@@ -1840,6 +2081,8 @@ impl NcFile {
             NcFileInner::Nc4(n) => {
                 Ok(n.read_variable_slice_into_parallel::<T>(name, selection, dst)?)
             }
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.read_variable_slice_into::<T>(name, selection, dst),
         }
     }
 
@@ -1866,6 +2109,11 @@ impl NcFile {
             }
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => Ok(n.read_variable_slice_in_pool::<T>(name, selection, pool)?),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => {
+                let _ = pool;
+                h.read_variable_slice::<T>(name, selection)
+            }
         }
     }
 
@@ -1895,6 +2143,11 @@ impl NcFile {
             NcFileInner::Nc4(n) => {
                 Ok(n.read_variable_slice_into_in_pool::<T>(name, selection, dst, pool)?)
             }
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => {
+                let _ = pool;
+                h.read_variable_slice_into::<T>(name, selection, dst)
+            }
         }
     }
 
@@ -1914,6 +2167,8 @@ impl NcFile {
             NcFileInner::Nc4(n) => {
                 n.prepare_chunk_slice_plan::<T>(name, selection, max_gap_bytes, max_span_bytes)
             }
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => Ok(None),
         }
     }
 
@@ -1927,6 +2182,8 @@ impl NcFile {
             NcFileInner::Classic(c) => c.read_variable_slice_as_f64(name, selection),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.read_variable_slice_as_f64(name, selection),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.read_variable_slice_as_f64(name, selection),
         }
     }
 
@@ -1940,6 +2197,8 @@ impl NcFile {
             NcFileInner::Classic(c) => c.read_variable_slice_as_f32(name, selection),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.read_variable_slice_as_f32(name, selection),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.read_variable_slice_as_f32(name, selection),
         }
     }
 
@@ -2731,8 +2990,8 @@ pub struct NcOpenOptions {
     pub strict_snapshot: bool,
     /// Opt-in OS page-cache access-pattern and streaming-eviction policy.
     pub cache_advice: CacheAdvice,
-    /// Unified parser and decoder limits for untrusted HDF5 / NetCDF-4 files.
-    #[cfg(feature = "netcdf4")]
+    /// Unified parser and decoder limits for untrusted HDF5 / NetCDF-4 / HDF4 files.
+    #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
     pub security_limits: SecurityLimits,
 }
 
@@ -2854,7 +3113,7 @@ impl NcOpenOptions {
     }
 
     /// Set [`NcOpenOptions::security_limits`].
-    #[cfg(feature = "netcdf4")]
+    #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
     pub fn with_security_limits(mut self, security_limits: SecurityLimits) -> Self {
         self.security_limits = security_limits;
         self
@@ -2963,7 +3222,7 @@ impl Default for NcOpenOptions {
             retry_policy: IoRetryPolicy::default(),
             strict_snapshot: false,
             cache_advice: CacheAdvice::Default,
-            #[cfg(feature = "netcdf4")]
+            #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
             security_limits: SecurityLimits::default(),
         }
     }
@@ -2976,6 +3235,8 @@ impl NcFile {
             NcFileInner::Classic(c) => c.filesystem_kind(),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.filesystem_kind(),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.filesystem_kind(),
         }
     }
 
@@ -2985,6 +3246,8 @@ impl NcFile {
             NcFileInner::Classic(c) => c.storage_medium(),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.storage_medium(),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.storage_medium(),
         }
     }
 
@@ -2994,6 +3257,8 @@ impl NcFile {
             NcFileInner::Classic(c) => c.is_rotational_device(),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.is_rotational_device(),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.is_rotational_device(),
         }
     }
 
@@ -3003,6 +3268,8 @@ impl NcFile {
             NcFileInner::Classic(c) => c.storage_kind(),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.storage_kind(),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.storage_kind(),
         }
     }
 
@@ -3012,6 +3279,8 @@ impl NcFile {
             NcFileInner::Classic(c) => c.file_locking_mode(),
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.file_locking_mode(),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(h) => h.file_locking_mode(),
         }
     }
 
@@ -3021,6 +3290,8 @@ impl NcFile {
             NcFileInner::Classic(_) => None,
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(n) => n.file_space_page_size(),
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => None,
         }
     }
 
@@ -3208,6 +3479,50 @@ impl NcFile {
                 {
                     let _ = options;
                     Err(Error::Nc4NotEnabled)
+                }
+            }
+            NcFormat::Hdf4 => {
+                #[cfg(feature = "hdf4")]
+                {
+                    let storage: DynStorage = match options.storage_mode {
+                        NcStorageMode::BlockCache => {
+                            #[cfg(feature = "netcdf4")]
+                            {
+                                let inner: DynStorage =
+                                    Arc::new(FileStorage::from_file_with_policy(
+                                        file,
+                                        Some(path),
+                                        file_policy,
+                                    )?);
+                                Arc::new(BlockCacheStorage::with_defaults(inner))
+                            }
+                            #[cfg(not(feature = "netcdf4"))]
+                            {
+                                Arc::new(FileStorage::from_file_with_policy(
+                                    file,
+                                    Some(path),
+                                    file_policy,
+                                )?)
+                            }
+                        }
+                        _ => Arc::new(FileStorage::from_file_with_policy(
+                            file,
+                            Some(path),
+                            file_policy,
+                        )?),
+                    };
+                    let h4 = hdf4::Hdf4File::from_storage_with_options(storage, options)?;
+                    Ok(NcFile {
+                        format,
+                        inner: NcFileInner::Hdf4(Box::new(h4)),
+                    })
+                }
+                #[cfg(not(feature = "hdf4"))]
+                {
+                    let _ = options;
+                    Err(Error::UnsupportedFeature(
+                        "HDF4 support is not enabled (enable 'hdf4' feature)".into(),
+                    ))
                 }
             }
         }

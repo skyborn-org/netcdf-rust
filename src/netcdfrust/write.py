@@ -1605,6 +1605,13 @@ def _normalize_region(region: Mapping[str, slice] | None) -> dict[str, tuple[int
     return out
 
 
+def _detect_hdf4_magic(path_str: str) -> bool:
+    if not os.path.exists(path_str):
+        return False
+    with open(path_str, "rb") as fh:
+        return fh.read(4) == b"\x0e\x03\x13\x01"
+
+
 def _detect_classic_magic(path_str: str) -> bool:
     if not os.path.exists(path_str):
         return False
@@ -1636,6 +1643,8 @@ def _validate_existing_append_target(
     norm_group: str,
     has_nc_string: bool = False,
 ) -> None:
+    if _detect_hdf4_magic(path_str):
+        raise PermissionError("HDF4-SD datasets are read-only (NC_EPERM)")
     if _detect_classic_magic(path_str):
         if norm_group != "/":
             raise ValueError(

@@ -33,6 +33,7 @@ from .dataset import (
     NetcdfDimension,
     _resolve_mf_open_kwargs,
     data_model_from_format,
+    disk_format_from_format,
     dtype_from_tag,
     encode_outer_axes,
     normalize_phony_dims,
@@ -2342,6 +2343,7 @@ class Group(_AttrObject):
             "vltypes",
             "data_model",
             "file_format",
+            "disk_format",
         }
     )
     _INTERNAL_ATTRS = frozenset({"_attrs", "_auto_mask", "_auto_scale", "_always_mask"})
@@ -3362,6 +3364,7 @@ class Dataset(Group):
                 self.__dict__["_filename"] = resolved_path
             self.__dict__["_handle"] = handle
             self.__dict__["_format"] = data_model_from_format(handle.format)
+            self.__dict__["_disk_format"] = disk_format_from_format(handle.format)
             self._populate_from_handle(handle, eager=False)
             return
 
@@ -3383,8 +3386,12 @@ class Dataset(Group):
                 filter_registry=filter_registry,
                 security=security,
             )
+            if handle.format == "HDF4":
+                del handle
+                raise PermissionError("HDF4-SD datasets are read-only (NC_EPERM)")
             model = data_model_from_format(handle.format)
             self.__dict__["_format"] = model
+            self.__dict__["_disk_format"] = disk_format_from_format(handle.format)
             self.__dict__["_handle"] = handle
             self._populate_from_handle(handle, eager=True)
             if model in {"NETCDF4", "NETCDF4_CLASSIC"}:
@@ -3466,6 +3473,16 @@ class Dataset(Group):
     @property
     def file_format(self) -> str:
         return self.data_model
+
+    @property
+    def disk_format(self) -> str:
+        if self._closed:
+            raise RuntimeError("Dataset is closed")
+        cached = self.__dict__.get("_disk_format")
+        if isinstance(cached, str):
+            return cached
+        fmt = self._format
+        return "NETCDF3" if fmt.startswith("NETCDF3") else "HDF5"
 
     def filepath(self, encoding: str = "utf-8") -> str:
         _ = encoding

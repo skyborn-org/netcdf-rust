@@ -1244,7 +1244,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "netcdf4")]
+    #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
     #[test]
     fn classic_from_storage_doubles_prefix_for_attr_crossing_64kib() {
         use crate::classic::ClassicFile;

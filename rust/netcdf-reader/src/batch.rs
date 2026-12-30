@@ -1754,6 +1754,14 @@ impl NcFile {
             NcFileInner::Classic(classic) => execute_classic_batch(classic, self, &leaves, policy)?,
             #[cfg(feature = "netcdf4")]
             NcFileInner::Nc4(nc4) => execute_nc4_batch(nc4, self, &leaves, policy)?,
+            #[cfg(feature = "hdf4")]
+            NcFileInner::Hdf4(_) => {
+                let mut out = Vec::with_capacity(leaves.len());
+                for leaf in &leaves {
+                    out.push(read_leaf_fallback(self, leaf)?);
+                }
+                out
+            }
         };
         Ok(assemble_results(requests, &leaves, leaf_values))
     }

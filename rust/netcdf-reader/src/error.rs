@@ -41,7 +41,7 @@ pub enum Error {
     },
 
     #[error("HDF5 error: {0}")]
-    #[cfg(feature = "netcdf4")]
+    #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
     Hdf5(hdf5_reader::error::Error),
 
     #[error(transparent)]
@@ -51,7 +51,7 @@ pub enum Error {
     Nc4NotEnabled,
 }
 
-#[cfg(feature = "netcdf4")]
+#[cfg(any(feature = "netcdf4", feature = "hdf4"))]
 impl From<hdf5_reader::error::Error> for Error {
     fn from(err: hdf5_reader::error::Error) -> Self {
         match err {
@@ -67,7 +67,7 @@ impl Error {
     /// Return `true` if this error represents an enforced resource limit.
     pub fn is_resource_limit(&self) -> bool {
         match self {
-            #[cfg(feature = "netcdf4")]
+            #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
             Error::Hdf5(err) => err.is_resource_limit(),
             _ => false,
         }

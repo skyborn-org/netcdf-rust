@@ -224,6 +224,7 @@ fn cdl_format_name(label: &str) -> &str {
         "cdf5" => format_kind_name(NcFormat::Cdf5),
         "netcdf4" => format_kind_name(NcFormat::Nc4),
         "netcdf4_classic" => format_kind_name(NcFormat::Nc4Classic),
+        "hdf4" => format_kind_name(NcFormat::Hdf4),
         other => other,
     }
 }

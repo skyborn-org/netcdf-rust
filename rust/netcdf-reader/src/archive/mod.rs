@@ -43,7 +43,7 @@ const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 const ZIP_LOCAL_MAGIC: [u8; 4] = [b'P', b'K', 0x03, 0x04];
 const ZIP_EMPTY_MAGIC: [u8; 4] = [b'P', b'K', 0x05, 0x06];
 const ZIP_SPANNED_MAGIC: [u8; 4] = [b'P', b'K', 0x07, 0x08];
-const NETCDF_MEMBER_EXTENSIONS: &[&str] = &[".nc", ".nc4", ".cdf", ".h5", ".hdf5"];
+const NETCDF_MEMBER_EXTENSIONS: &[&str] = &[".nc", ".nc4", ".cdf", ".h5", ".hdf5", ".hdf", ".hdf4"];
 
 /// Outer file/stream container format detected from magic bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,8 +165,22 @@ pub fn resolve_max_archive_bytes(explicit: Option<usize>) -> usize {
 pub fn is_archive_extension(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     [
-        ".nc.gz", ".nc4.gz", ".cdf.gz", ".nc.zst", ".nc4.zst", ".cdf.zst", ".tar.gz", ".tgz",
-        ".tar.zst", ".tzst", ".zip", ".tar",
+        ".nc.gz",
+        ".nc4.gz",
+        ".cdf.gz",
+        ".hdf.gz",
+        ".hdf4.gz",
+        ".nc.zst",
+        ".nc4.zst",
+        ".cdf.zst",
+        ".hdf.zst",
+        ".hdf4.zst",
+        ".tar.gz",
+        ".tgz",
+        ".tar.zst",
+        ".tzst",
+        ".zip",
+        ".tar",
     ]
     .iter()
     .any(|ext| lower.ends_with(ext))

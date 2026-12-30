@@ -97,6 +97,7 @@ pub(crate) const fn nc_format_to_write(fmt: NcFormat) -> NcWriteFormat {
         NcFormat::Cdf5 => NcWriteFormat::Cdf5,
         NcFormat::Nc4 => NcWriteFormat::Nc4,
         NcFormat::Nc4Classic => NcWriteFormat::Nc4Classic,
+        NcFormat::Hdf4 => NcWriteFormat::Nc4,
     }
 }
 
@@ -109,6 +110,7 @@ pub(crate) const fn format_label(fmt: NcFormat) -> &'static str {
         NcFormat::Cdf5 => "NETCDF3_64BIT_DATA",
         NcFormat::Nc4 => "NETCDF4",
         NcFormat::Nc4Classic => "NETCDF4_CLASSIC",
+        NcFormat::Hdf4 => "HDF4",
     }
 }
 

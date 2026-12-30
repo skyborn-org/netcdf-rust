@@ -21,12 +21,13 @@ netcdf-writer = { path = "../netcdf-writer", default-features = false, optional 
 thiserror = { workspace = true }
 
 [features]
-default = ["netcdf4", "cf", "compiler", "ncml", "json"]
+default = ["netcdf4", "hdf4", "cf", "compiler", "ncml", "json"]
 parser = []
 compiler = ["parser", "dep:netcdf-writer"]
 ncml = []
 json = []
 netcdf4 = ["netcdf-reader/netcdf4", "netcdf-writer?/netcdf4"]
+hdf4 = ["netcdf-reader/hdf4"]
 cf = ["netcdf-reader/cf"]
 rayon = ["netcdf-reader/rayon", "netcdf-writer?/rayon"]
 

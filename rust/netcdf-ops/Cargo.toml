@@ -20,7 +20,7 @@ hdf5-reader = { path = "../hdf5-reader", default-features = false }
 hdf5-writer = { path = "../hdf5-writer", default-features = false }
 netcdf-core = { workspace = true }
 netcdf-planner = { workspace = true }
-netcdf-reader = { path = "../netcdf-reader", default-features = false, features = ["netcdf4"] }
+netcdf-reader = { path = "../netcdf-reader", default-features = false, features = ["netcdf4", "hdf4"] }
 netcdf-writer = { path = "../netcdf-writer", default-features = false, features = ["netcdf4"] }
 thiserror = { workspace = true }
 
