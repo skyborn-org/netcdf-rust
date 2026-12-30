@@ -1395,6 +1395,148 @@ def scan_standalone_manifest_coverage(root: pathlib.Path) -> list[str]:
     return errors
 
 
+EXTERNAL_ORACLE_REQUIRED_SAMPLE_PATHS: tuple[str, ...] = (
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust/hdf5-core/src/lib.rs",
+    "rust/hdf5-reader/src/lib.rs",
+    "rust/hdf5-writer/src/lib.rs",
+    "rust/io-guard/src/lib.rs",
+    "rust/netcdf-core/src/lib.rs",
+    "rust/netcdf-reader/src/lib.rs",
+    "rust/netcdf-writer/src/lib.rs",
+)
+EXTERNAL_VALIDATION_ID_RE = re.compile(r"^\s*id:\s*external-validation\b", re.MULTILINE)
+VALIDATION_OUTCOME_ENV_RE = re.compile(
+    r"VALIDATION_OUTCOME:\s*\$\{\{\s*steps\.external-validation\.outcome\s*\}\}"
+)
+VALIDATION_OUTCOME_SUCCESS_RE = re.compile(r"""VALIDATION_OUTCOME[^\n]*=\s*["']?success["']?""")
+
+
+def _extract_workflow_triggers(source: str) -> tuple[dict[str, dict[str, list[str]]], str]:
+    """Extract on.{push,pull_request} branches/paths and non-comment jobs text from a workflow."""
+    events: dict[str, dict[str, list[str]]] = {}
+    in_on = False
+    current_event: str | None = None
+    current_list_key: str | None = None
+    list_indent = 0
+    in_jobs = False
+    jobs_lines: list[str] = []
+
+    for raw_line in source.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if indent == 0:
+            in_on = stripped == "on:"
+            current_event = None
+            current_list_key = None
+            if stripped == "jobs:":
+                in_jobs = True
+            elif in_jobs and stripped.endswith(":"):
+                in_jobs = False
+            continue
+        if in_jobs:
+            jobs_lines.append(raw_line)
+            continue
+        if not in_on:
+            continue
+        if indent == 2 and stripped in {"push:", "pull_request:"}:
+            current_event = stripped[:-1]
+            events.setdefault(current_event, {"branches": [], "paths": []})
+            current_list_key = None
+            continue
+        if indent == 2:
+            current_event = None
+            current_list_key = None
+            continue
+        if current_event is not None:
+            if current_list_key is not None and indent <= list_indent:
+                current_list_key = None
+            if stripped in {"paths:", "branches:"}:
+                current_list_key = stripped[:-1]
+                list_indent = indent
+                continue
+            if stripped.startswith("branches:"):
+                rhs = stripped.split(":", 1)[1].split("#", 1)[0].strip()
+                if rhs.startswith("[") and rhs.endswith("]"):
+                    for item in rhs[1:-1].split(","):
+                        val = item.strip().strip("\"'")
+                        if val:
+                            events[current_event]["branches"].append(val)
+                elif rhs:
+                    events[current_event]["branches"].append(rhs.strip("\"'"))
+                continue
+            if current_list_key is not None and stripped.startswith("- "):
+                val = stripped[2:].split("#", 1)[0].strip().strip("\"'")
+                if val:
+                    events[current_event][current_list_key].append(val)
+    return events, "\n".join(jobs_lines)
+
+
+def scan_external_oracle_workflow(root: pathlib.Path) -> list[str]:
+    """Verify external-oracle.yml triggers on main pushes, covers writer deps, and fails closed."""
+    wf_path = root / ".github" / "workflows" / "external-oracle.yml"
+    if not wf_path.is_file():
+        return [".github/workflows/external-oracle.yml is missing"]
+
+    source = wf_path.read_text(encoding="utf-8")
+    events, jobs_body = _extract_workflow_triggers(source)
+    errors: list[str] = []
+
+    if "push" not in events:
+        errors.append(".github/workflows/external-oracle.yml is missing an on.push trigger for main")
+    elif "main" not in events["push"]["branches"]:
+        errors.append(".github/workflows/external-oracle.yml on.push trigger must include branch 'main'")
+
+    if "pull_request" not in events:
+        errors.append(".github/workflows/external-oracle.yml is missing an on.pull_request trigger")
+
+    for event in ("push", "pull_request"):
+        if event not in events:
+            continue
+        patterns = events[event]["paths"]
+        if patterns:
+            for sample in EXTERNAL_ORACLE_REQUIRED_SAMPLE_PATHS:
+                if not any(_glob_to_regex(pat).match(sample) for pat in patterns):
+                    errors.append(
+                        f".github/workflows/external-oracle.yml on.{event}.paths does not match '{sample}'"
+                    )
+
+    if not EXTERNAL_VALIDATION_ID_RE.search(jobs_body):
+        errors.append(
+            ".github/workflows/external-oracle.yml external validation step must define 'id: external-validation'"
+        )
+    if not VALIDATION_OUTCOME_ENV_RE.search(jobs_body):
+        errors.append(
+            ".github/workflows/external-oracle.yml archival hygiene step must pass "
+            "VALIDATION_OUTCOME from steps.external-validation.outcome"
+        )
+
+    export_guard_lines: list[str] = []
+    in_export_guard = False
+    for line in jobs_body.splitlines():
+        if 'if [ ! -d "$EXPORT_DIR" ]' in line:
+            in_export_guard = True
+        if in_export_guard:
+            export_guard_lines.append(line)
+            if "tools/validate_archival_oracle.py" in line:
+                break
+    export_guard = "\n".join(export_guard_lines)
+    if not export_guard:
+        errors.append(".github/workflows/external-oracle.yml is missing the $EXPORT_DIR empty-fixture guard")
+    elif not (
+        VALIDATION_OUTCOME_SUCCESS_RE.search(export_guard) and re.search(r"\bexit\s+1\b", export_guard)
+    ):
+        errors.append(
+            ".github/workflows/external-oracle.yml must exit 1 when $EXPORT_DIR is empty after "
+            "a passing external validation step"
+        )
+
+    return errors
+
+
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     """Run all non-CPD guardrail checks and return diagnostic messages."""
     errors: list[str] = []
@@ -1405,6 +1547,7 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_fuzz_coverage(root))
     errors.extend(scan_workflow_pinning(root))
     errors.extend(scan_standalone_manifest_coverage(root))
+    errors.extend(scan_external_oracle_workflow(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
     return errors

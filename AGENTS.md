@@ -99,13 +99,18 @@ CI enforces this with two Clippy tiers (see `.github/workflows/ci.yml`) and
   ```
 - External writer oracle validation (run on Linux/CI or dedicated compute
   resources — or wrap with `./tools/with_ramdisk.sh` on macOS — matching
-  `.github/workflows/external-oracle.yml`):
+  `.github/workflows/external-oracle.yml`, which triggers on `pull_request`
+  and `push` to `main` touching writer crates, their upstream workspace
+  dependencies `hdf5-core`/`hdf5-reader`/`io-guard`/`netcdf-core`/`netcdf-reader`,
+  and root `Cargo.toml`/`Cargo.lock`):
   - Install pinned oracle dependencies in an isolated environment: `python3 -B -m pip install -r requirements-oracle.txt`
   - Validate `hdf5-writer` against `libhdf5`/`h5py`:
     `NETCDF_RUST_EXTERNAL_VALIDATION=1 NETCDF_RUST_VALIDATOR_PYTHON=python3 NETCDF_RUST_VALIDATION_EXPORT="${TMPDIR:-.}/exported-oracle-hdf5-writer" cargo test -p hdf5-writer --test external_validation -- --ignored`
   - Validate `netcdf-writer` against `libnetcdf`/`netCDF4`:
     `NETCDF_RUST_EXTERNAL_VALIDATION=1 NETCDF_RUST_VALIDATOR_PYTHON=python3 NETCDF_RUST_VALIDATION_EXPORT="${TMPDIR:-.}/exported-oracle-netcdf-writer" cargo test -p netcdf-writer --test external_validation -- --ignored`
-  - Run archival structural & CLI audit on exported fixtures:
+  - Run archival structural & CLI audit on exported fixtures (CI fails closed
+    with exit code `1` if external validation succeeds without exporting
+    fixtures):
     `python3 -B tools/validate_archival_oracle.py "${TMPDIR:-.}/exported-oracle-hdf5-writer" --fail-on-warning --json` (and `"${TMPDIR:-.}/exported-oracle-netcdf-writer"`; add `--require-tool h5stat ...` when HDF5/NetCDF CLI tools are installed).
 - Always run Python with `-B` and avoid writing bytecode or caches.
 
