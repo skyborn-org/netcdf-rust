@@ -293,10 +293,21 @@
 
 /* High-contrast toggle button (specificity beats .tool-btn and .tool-btn:hover) */
 .tool-btn.tool-btn--contrast {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
+  color: var(--ink);
+}
+
+.tool-btn.tool-btn--contrast #contrast-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 0;
+}
+
+.tool-btn.tool-btn--contrast svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+  color: inherit;
 }
 
 .tool-btn.tool-btn--contrast[aria-pressed="true"] {
