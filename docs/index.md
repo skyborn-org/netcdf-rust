@@ -1,8 +1,8 @@
 # netcdf-rust Documentation
 
 `netcdf-rust` is a pure-Rust reader, writer, CLI, and `xarray` backend for
-NetCDF-3 (CDF-1/2/5) and NetCDF-4 (HDF5) with zero linkage to `libnetcdf` or
-`libhdf5`.
+NetCDF-3 (CDF-1/2/5), NetCDF-4 (HDF5), and read-only HDF4 Scientific Data
+(`HDF4-SD`) with zero linkage to `libnetcdf`, `libhdf5`, or `libmfhdf`.
 
 ## Guides
 
