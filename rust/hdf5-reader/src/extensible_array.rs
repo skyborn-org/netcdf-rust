@@ -35,6 +35,114 @@ const EAHD_SIGNATURE: [u8; 4] = *b"EAHD";
 const EAIB_SIGNATURE: [u8; 4] = *b"EAIB";
 const EADB_SIGNATURE: [u8; 4] = *b"EADB";
 const EASB_SIGNATURE: [u8; 4] = *b"EASB";
+/// Maximum byte budget allocated per `read_ranges_into` batch in Extensible Array
+/// and Fixed Array metadata traversal.
+pub(crate) const MAX_EA_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+pub(crate) enum MetadataBatchBytes {
+    Single(StorageBuffer),
+    Multi {
+        buf: Vec<u8>,
+        spans: Vec<(usize, usize)>,
+    },
+}
+
+impl MetadataBatchBytes {
+    pub(crate) fn slice(&self, index: usize) -> Option<&[u8]> {
+        match self {
+            Self::Single(buf) => (index == 0).then_some(buf.as_ref()),
+            Self::Multi { buf, spans } => {
+                let &(start, end) = spans.get(index)?;
+                buf.get(start..end)
+            }
+        }
+    }
+}
+
+pub(crate) fn read_metadata_range_batch(
+    storage: &dyn Storage,
+    ranges: &[(u64, usize)],
+    context: &str,
+) -> Result<MetadataBatchBytes> {
+    for &(_, len) in ranges {
+        crate::io::check_metadata_read_len(
+            len,
+            crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
+            None,
+            context,
+        )?;
+    }
+
+    if let &[(offset, len)] = ranges {
+        return Ok(MetadataBatchBytes::Single(storage.read_range(offset, len)?));
+    }
+
+    let mut total_bytes = 0usize;
+    let mut spans = Vec::with_capacity(ranges.len());
+    for &(_, len) in ranges {
+        let end = checked_add_usize(total_bytes, len, context)?;
+        spans.push((total_bytes, end));
+        total_bytes = end;
+    }
+
+    let mut buf = vec![0u8; total_bytes];
+    {
+        let mut ops = Vec::with_capacity(ranges.len());
+        let mut rest = buf.as_mut_slice();
+        for &(offset, len) in ranges {
+            let (head, tail) = rest.split_at_mut_checked(len).ok_or_else(|| {
+                Error::InvalidData(format!("{context} batch split out of bounds"))
+            })?;
+            ops.push((offset, head));
+            rest = tail;
+        }
+        storage.read_ranges_into(&mut ops)?;
+    }
+
+    Ok(MetadataBatchBytes::Multi { buf, spans })
+}
+
+/// Partition `ranges` into bounded-memory windows of at most `max_batch_bytes`
+/// (each window contains at least one range) and invoke `on_window(start, end, batch)`.
+pub(crate) fn for_each_metadata_batch_window<F>(
+    storage: &dyn Storage,
+    ranges: &[(u64, usize)],
+    max_batch_bytes: usize,
+    context: &str,
+    mut on_window: F,
+) -> Result<()>
+where
+    F: FnMut(usize, usize, &MetadataBatchBytes) -> Result<()>,
+{
+    for &(_, len) in ranges {
+        crate::io::check_metadata_read_len(
+            len,
+            crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
+            None,
+            context,
+        )?;
+    }
+
+    let mut start = 0usize;
+    while start < ranges.len() {
+        let mut end = start;
+        let mut batch_bytes = 0usize;
+        while let Some(&(_, len)) = ranges.get(end) {
+            if end > start && batch_bytes.saturating_add(len) > max_batch_bytes {
+                break;
+            }
+            batch_bytes = batch_bytes.saturating_add(len);
+            end = end.saturating_add(1);
+        }
+        let window = ranges
+            .get(start..end)
+            .ok_or_else(|| Error::InvalidData(format!("{context} batch window out of bounds")))?;
+        let batch = read_metadata_range_batch(storage, window, context)?;
+        on_window(start, end, &batch)?;
+        start = end;
+    }
+    Ok(())
+}
 
 /// Parsed Extensible Array Header.
 #[derive(Debug)]
@@ -529,13 +637,19 @@ fn parse_secondary_block(
     })
 }
 
-fn parse_secondary_block_storage(
-    storage: &dyn Storage,
+struct SecondaryBlockSpec {
+    address: u64,
+    num_dblk_addrs: usize,
+    page_bitmap_bytes: usize,
+    read_len: usize,
+}
+
+fn secondary_block_spec(
     address: u64,
     elmts_per_dblk: u64,
     num_dblks: u64,
     params: &EaParams,
-) -> Result<SecondaryBlock> {
+) -> Result<SecondaryBlockSpec> {
     let num_dblk_addrs = checked_usize_from_u64(
         num_dblks,
         "extensible array secondary block data block count",
@@ -550,50 +664,61 @@ fn parse_secondary_block_storage(
         params.sizeof_nelmts,
         page_bitmap_bytes,
     )?;
-    crate::io::check_metadata_read_len(
-        read_len,
-        crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
-        None,
-        "extensible array secondary block",
-    )?;
-    let bytes = storage.read_range(address, read_len)?;
-    parse_secondary_block(
-        bytes.as_ref(),
-        0,
+    Ok(SecondaryBlockSpec {
+        address,
         num_dblk_addrs,
-        params.offset_size,
-        params.sizeof_nelmts,
         page_bitmap_bytes,
-    )
+        read_len,
+    })
+}
+
+fn read_secondary_blocks_batched(
+    storage: &dyn Storage,
+    specs: &[SecondaryBlockSpec],
+    params: &EaParams,
+) -> Result<Vec<SecondaryBlock>> {
+    if specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ranges: Vec<(u64, usize)> = specs.iter().map(|s| (s.address, s.read_len)).collect();
+    let mut parsed = Vec::with_capacity(specs.len());
+    for_each_metadata_batch_window(
+        storage,
+        &ranges,
+        MAX_EA_BATCH_BYTES,
+        "extensible array secondary block",
+        |start, end, batch| {
+            let window_len = end.saturating_sub(start);
+            for local_idx in 0..window_len {
+                let bytes = batch.slice(local_idx).ok_or_else(|| {
+                    Error::InvalidData(
+                        "extensible array secondary block slice out of bounds".into(),
+                    )
+                })?;
+                let spec_idx = checked_add_usize(start, local_idx, "secondary block index")?;
+                let spec = specs.get(spec_idx).ok_or_else(|| {
+                    Error::InvalidData(
+                        "extensible array secondary block index out of bounds".into(),
+                    )
+                })?;
+                parsed.push(parse_secondary_block(
+                    bytes,
+                    0,
+                    spec.num_dblk_addrs,
+                    params.offset_size,
+                    params.sizeof_nelmts,
+                    spec.page_bitmap_bytes,
+                )?);
+            }
+            Ok(())
+        },
+    )?;
+    Ok(parsed)
 }
 
 /// Verified bytes of data block parts read so far, keyed by block address and
 /// page (`None` for a whole unpaged block, or for the prefix of a paged one).
 type VerifiedBlocks = BTreeMap<(u64, Option<usize>), Vec<u8>>;
-
-/// Read `len` bytes at `position` once, checking their trailing checksum.
-fn fetch_verified<'a>(
-    storage: &dyn Storage,
-    cache: &'a mut VerifiedBlocks,
-    key: (u64, Option<usize>),
-    position: u64,
-    len: usize,
-) -> Result<&'a [u8]> {
-    match cache.entry(key) {
-        Entry::Occupied(entry) => Ok(entry.into_mut().as_slice()),
-        Entry::Vacant(entry) => {
-            crate::io::check_metadata_read_len(
-                len,
-                crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
-                None,
-                "extensible array data block",
-            )?;
-            let bytes = storage.read_range(position, len)?.as_ref().to_vec();
-            verify_trailing_checksum(&bytes, "extensible array block")?;
-            Ok(entry.insert(bytes).as_slice())
-        }
-    }
-}
 
 /// Check a block's signature and version.
 fn check_block_prefix(
@@ -615,18 +740,13 @@ fn check_block_prefix(
     Ok(())
 }
 
-/// A data block's verified prefix (and, when it is not paged, all of it) and
-/// the length of the prefix.
-fn data_block_head<'a>(
-    storage: &dyn Storage,
-    cache: &'a mut VerifiedBlocks,
-    block: &DataBlockRef<'_>,
-    params: &EaParams,
-) -> Result<(&'a [u8], usize)> {
+/// Byte length of a data block's head (whole block when unpaged, or prefix + checksum
+/// when paged) and the length of its prefix.
+fn data_block_head_len(num_entries: u64, params: &EaParams) -> Result<(usize, usize)> {
     let prefix_len = ea_block_header_len(params.offset_size, params.sizeof_nelmts)?;
-    let len = if data_block_pages(params.page_nelmts, block.num_entries)? == 0 {
+    let len = if data_block_pages(params.page_nelmts, num_entries)? == 0 {
         let entries = checked_mul_usize(
-            checked_usize_from_u64(block.num_entries, "extensible array data block entries")?,
+            checked_usize_from_u64(num_entries, "extensible array data block entries")?,
             usize::from(params.entry_size),
             "extensible array data block entry bytes",
         )?;
@@ -635,7 +755,34 @@ fn data_block_head<'a>(
     } else {
         checked_add_usize(prefix_len, 4, "extensible array data block prefix length")?
     };
-    let bytes = fetch_verified(storage, cache, (block.address, None), block.address, len)?;
+    Ok((len, prefix_len))
+}
+
+/// A data block's verified prefix (and, when it is not paged, all of it) and
+/// the length of the prefix.
+#[cfg(test)]
+fn data_block_head<'a>(
+    storage: &dyn Storage,
+    cache: &'a mut VerifiedBlocks,
+    block: &DataBlockRef<'_>,
+    params: &EaParams,
+) -> Result<(&'a [u8], usize)> {
+    let (len, prefix_len) = data_block_head_len(block.num_entries, params)?;
+    let bytes = match cache.entry((block.address, None)) {
+        Entry::Occupied(entry) => entry.into_mut().as_slice(),
+        Entry::Vacant(entry) => {
+            let batch = read_metadata_range_batch(
+                storage,
+                &[(block.address, len)],
+                "extensible array data block",
+            )?;
+            let slice = batch.slice(0).ok_or_else(|| {
+                Error::InvalidData("extensible array data block slice out of bounds".into())
+            })?;
+            verify_trailing_checksum(slice, "extensible array block")?;
+            entry.insert(slice.to_vec()).as_slice()
+        }
+    };
     check_block_prefix(
         bytes,
         EADB_SIGNATURE,
@@ -685,27 +832,9 @@ fn data_block_page_size(params: &EaParams) -> Result<usize> {
     checked_add_usize(page_bytes, 4, "extensible array data block page size")
 }
 
-/// The verified bytes of page `page_idx` of a paged data block.
-fn data_block_page<'a>(
-    storage: &dyn Storage,
-    cache: &'a mut VerifiedBlocks,
-    block: &DataBlockRef<'_>,
-    prefix_len: usize,
-    page_idx: usize,
-    params: &EaParams,
-) -> Result<&'a [u8]> {
-    fetch_verified(
-        storage,
-        cache,
-        (block.address, Some(page_idx)),
-        data_block_page_position(block.address, prefix_len, page_idx, params)?,
-        data_block_page_size(params)?,
-    )
-}
-
 /// Whether page `page_idx` of a paged data block was ever written.
-fn data_block_page_initialized(block: &DataBlockRef<'_>, page_idx: usize) -> Result<bool> {
-    let Some((page_init, first_bit)) = block.page_init else {
+fn data_block_page_initialized(page_init: Option<(&[u8], usize)>, page_idx: usize) -> Result<bool> {
+    let Some((page_init, first_bit)) = page_init else {
         return Err(Error::InvalidData(
             "paged extensible array data block outside a secondary block".into(),
         ));
@@ -726,17 +855,18 @@ fn entries_from(bytes: &[u8], count: usize, params: &EaParams) -> Result<Vec<EaR
     )
 }
 
-/// Read entry `local_idx` of a data block, or `None` if it lies in a page that
-/// was never written. Every block part read is verified against its checksum.
-fn read_data_block_entry_storage(
-    storage: &dyn Storage,
-    cache: &mut VerifiedBlocks,
+/// Extract entry `local_idx` from already-verified block/page bytes.
+fn extract_verified_data_block_entry(
+    verified: &VerifiedBlocks,
     block: &DataBlockRef<'_>,
     local_idx: usize,
     params: &EaParams,
 ) -> Result<Option<EaRawEntry>> {
     let entry_size = usize::from(params.entry_size);
-    let (head, prefix_len) = data_block_head(storage, cache, block, params)?;
+    let prefix_len = ea_block_header_len(params.offset_size, params.sizeof_nelmts)?;
+    let head = verified
+        .get(&(block.address, None))
+        .ok_or_else(|| Error::InvalidData("missing verified EA data block head".into()))?;
 
     if data_block_pages(params.page_nelmts, block.num_entries)? == 0 {
         let offset = checked_mul_usize(local_idx, entry_size, "EA entry offset")?;
@@ -750,51 +880,18 @@ fn read_data_block_entry_storage(
     let page_idx = local_idx
         .checked_div(params.page_nelmts)
         .ok_or_else(|| Error::InvalidData("extensible array page size is zero".into()))?;
-    if !data_block_page_initialized(block, page_idx)? {
+    if !data_block_page_initialized(block.page_init, page_idx)? {
         return Ok(None);
     }
     let within = local_idx.checked_rem(params.page_nelmts).unwrap_or(0);
     let within_page = checked_mul_usize(within, entry_size, "EA page entry offset")?;
-    let page = data_block_page(storage, cache, block, prefix_len, page_idx, params)?;
+    let page = verified
+        .get(&(block.address, Some(page_idx)))
+        .ok_or_else(|| Error::InvalidData("missing verified EA data block page".into()))?;
     let tail = page
         .get(within_page..)
         .ok_or_else(|| Error::InvalidData("EA entry lies outside its page".into()))?;
     Ok(entries_from(tail, 1, params)?.pop())
-}
-
-/// Read entries `0..count` of a data block, each with its index in the block.
-/// Entries in pages that were never written are left out.
-fn read_data_block_storage(
-    storage: &dyn Storage,
-    block: &DataBlockRef<'_>,
-    count: usize,
-    params: &EaParams,
-) -> Result<Vec<(usize, EaRawEntry)>> {
-    let mut cache = VerifiedBlocks::new();
-    let (head, prefix_len) = data_block_head(storage, &mut cache, block, params)?;
-
-    if data_block_pages(params.page_nelmts, block.num_entries)? == 0 {
-        let tail = head
-            .get(prefix_len..)
-            .ok_or_else(|| Error::InvalidData("EA data block is shorter than its prefix".into()))?;
-        let entries = entries_from(tail, count, params)?;
-        return Ok(entries.into_iter().enumerate().collect());
-    }
-
-    let mut entries = Vec::new();
-    for page_idx in 0..count.div_ceil(params.page_nelmts) {
-        if !data_block_page_initialized(block, page_idx)? {
-            continue;
-        }
-        let first = checked_mul_usize(page_idx, params.page_nelmts, "EA page element index")?;
-        let in_page = params.page_nelmts.min(count.saturating_sub(first));
-        let page = data_block_page(storage, &mut cache, block, prefix_len, page_idx, params)?;
-        let page_entries = entries_from(page, in_page, params)?;
-        for (i, entry) in page_entries.into_iter().enumerate() {
-            entries.push((checked_add_usize(first, i, "EA element index")?, entry));
-        }
-    }
-    Ok(entries)
 }
 
 /// How the chunk index numbers a dataset's chunks (`H5D__earray_idx_get_addr`):
@@ -974,7 +1071,28 @@ fn linear_target_offsets(
     Ok(targets)
 }
 
-/// Look up the entries at `targets` (element index, chunk offsets).
+enum EaTargetLocation {
+    Inline {
+        inline_idx: usize,
+        offsets: Vec<u64>,
+    },
+    Direct {
+        dblk_addr: u64,
+        elmts_per_dblk: u64,
+        local_idx: usize,
+        offsets: Vec<u64>,
+    },
+    Secondary {
+        sec_cache_idx: usize,
+        elmts_per_dblk: u64,
+        dblk_idx: usize,
+        local_idx: usize,
+        offsets: Vec<u64>,
+    },
+}
+
+/// Look up the entries at `targets` (element index, chunk offsets) using
+/// level-grouped batched reads (secondary blocks, then data block heads & pages).
 fn collect_extensible_array_chunk_entries_at_storage(
     storage: &dyn Storage,
     header: &EaHeader,
@@ -986,96 +1104,239 @@ fn collect_extensible_array_chunk_entries_at_storage(
     let index = read_index_block_storage(storage, header, sb_layout, params)?;
     let (direct_sblks, _) = index_block_direct_blocks(header, sb_layout);
 
-    let mut secondary_block_cache: Vec<Option<SecondaryBlock>> =
-        (0..index.sblk_addrs.len()).map(|_| None).collect();
-    let mut verified = VerifiedBlocks::new();
-    let mut entries = Vec::new();
+    // Phase 1: map each target to its index/direct/secondary coordinates and
+    // deduplicate all required secondary blocks.
+    let mut resolved = Vec::with_capacity(targets.len());
+    let mut needed_sec_specs: BTreeMap<usize, SecondaryBlockSpec> = BTreeMap::new();
 
     for (linear_idx, offsets) in targets {
-        let looked_up;
-        let inline = usize::try_from(linear_idx)
+        if let Some(inline_idx) = usize::try_from(linear_idx)
             .ok()
-            .and_then(|idx| index.inline.get(idx));
-        let raw = if let Some(raw) = inline {
-            raw
-        } else {
-            // Element index past the index block's own entries.
-            let Some(mut relative_idx) = linear_idx.checked_sub(u64::from(header.idx_blk_elmts))
-            else {
-                continue;
-            };
-            let mut sb_idx = None;
-            for (candidate_idx, (elmts_per_dblk, num_dblks)) in sb_layout.iter().enumerate() {
-                let capacity = elmts_per_dblk.saturating_mul(*num_dblks);
-                if relative_idx < capacity {
-                    sb_idx = Some(candidate_idx);
-                    break;
-                }
-                relative_idx = relative_idx.saturating_sub(capacity);
+            .filter(|&idx| idx < index.inline.len())
+        {
+            resolved.push(EaTargetLocation::Inline {
+                inline_idx,
+                offsets,
+            });
+            continue;
+        }
+
+        let Some(mut relative_idx) = linear_idx.checked_sub(u64::from(header.idx_blk_elmts)) else {
+            continue;
+        };
+        let mut sb_idx = None;
+        for (candidate_idx, (elmts_per_dblk, num_dblks)) in sb_layout.iter().enumerate() {
+            let capacity = elmts_per_dblk.saturating_mul(*num_dblks);
+            if relative_idx < capacity {
+                sb_idx = Some(candidate_idx);
+                break;
             }
+            relative_idx = relative_idx.saturating_sub(capacity);
+        }
 
-            let Some(sb_idx) = sb_idx else {
+        let Some(sb_idx) = sb_idx else {
+            continue;
+        };
+        let Some(&(elmts_per_dblk, num_dblks)) = sb_layout.get(sb_idx) else {
+            continue;
+        };
+        let zero_block = || Error::InvalidData("extensible array data block is empty".into());
+        let dblk_idx = checked_usize_from_u64(
+            relative_idx
+                .checked_div(elmts_per_dblk)
+                .ok_or_else(zero_block)?,
+            "extensible array data block index",
+        )?;
+        let local_idx = checked_usize_from_u64(
+            relative_idx
+                .checked_rem(elmts_per_dblk)
+                .ok_or_else(zero_block)?,
+            "extensible array data block element index",
+        )?;
+
+        if sb_idx < direct_sblks {
+            let mut base = 0usize;
+            for (_, earlier_dblks) in sb_layout.iter().take(sb_idx) {
+                let earlier = checked_usize_from_u64(
+                    *earlier_dblks,
+                    "extensible array super block data block count",
+                )?;
+                base = checked_add_usize(base, earlier, "extensible array data block index")?;
+            }
+            let dblk_pos = checked_add_usize(base, dblk_idx, "extensible array data block index")?;
+            let dblk_addr = index.dblk_addrs.get(dblk_pos).copied().unwrap_or(u64::MAX);
+            if Cursor::is_undefined_offset(dblk_addr, offset_size) {
+                continue;
+            }
+            resolved.push(EaTargetLocation::Direct {
+                dblk_addr,
+                elmts_per_dblk,
+                local_idx,
+                offsets,
+            });
+        } else {
+            let sec_cache_idx = sb_idx.saturating_sub(direct_sblks);
+            let Some(&sec_addr) = index.sblk_addrs.get(sec_cache_idx) else {
                 continue;
             };
-            let Some(&(elmts_per_dblk, num_dblks)) = sb_layout.get(sb_idx) else {
+            if Cursor::is_undefined_offset(sec_addr, offset_size) {
                 continue;
-            };
-            let zero_block = || Error::InvalidData("extensible array data block is empty".into());
-            let dblk_idx = checked_usize_from_u64(
-                relative_idx
-                    .checked_div(elmts_per_dblk)
-                    .ok_or_else(zero_block)?,
-                "extensible array data block index",
-            )?;
-            let local_idx = checked_usize_from_u64(
-                relative_idx
-                    .checked_rem(elmts_per_dblk)
-                    .ok_or_else(zero_block)?,
-                "extensible array data block element index",
-            )?;
+            }
+            if let Entry::Vacant(entry) = needed_sec_specs.entry(sec_cache_idx) {
+                entry.insert(secondary_block_spec(
+                    sec_addr,
+                    elmts_per_dblk,
+                    num_dblks,
+                    params,
+                )?);
+            }
+            resolved.push(EaTargetLocation::Secondary {
+                sec_cache_idx,
+                elmts_per_dblk,
+                dblk_idx,
+                local_idx,
+                offsets,
+            });
+        }
+    }
 
-            let (dblk_addr, page_init) = if sb_idx < direct_sblks {
-                // Super blocks before `sb_idx` are direct too, with few data blocks.
-                let mut base = 0usize;
-                for (_, earlier_dblks) in sb_layout.iter().take(sb_idx) {
-                    let earlier = checked_usize_from_u64(
-                        *earlier_dblks,
-                        "extensible array super block data block count",
-                    )?;
-                    base = checked_add_usize(base, earlier, "extensible array data block index")?;
-                }
-                let dblk_pos =
-                    checked_add_usize(base, dblk_idx, "extensible array data block index")?;
-                let dblk_addr = index.dblk_addrs.get(dblk_pos).copied().unwrap_or(u64::MAX);
-                (dblk_addr, None)
-            } else {
-                let sec_cache_idx = sb_idx.saturating_sub(direct_sblks);
-                let Some(slot) = secondary_block_cache.get_mut(sec_cache_idx) else {
+    let sec_keys: Vec<usize> = needed_sec_specs.keys().copied().collect();
+    let sec_specs: Vec<SecondaryBlockSpec> = needed_sec_specs.into_values().collect();
+    let fetched_secondaries = read_secondary_blocks_batched(storage, &sec_specs, params)?;
+    let secondary_blocks: BTreeMap<usize, SecondaryBlock> =
+        sec_keys.into_iter().zip(fetched_secondaries).collect();
+
+    // Phase 2: resolve all required data block heads (unpaged blocks + paged prefixes)
+    // and initialized pages, deduplicate, and fetch them in one batched pass.
+    let mut needed_ranges: BTreeMap<(u64, Option<usize>), (u64, usize)> = BTreeMap::new();
+    for target in &resolved {
+        match target {
+            EaTargetLocation::Inline { .. } => {}
+            EaTargetLocation::Direct {
+                dblk_addr,
+                elmts_per_dblk,
+                ..
+            } => {
+                let (head_len, _) = data_block_head_len(*elmts_per_dblk, params)?;
+                needed_ranges
+                    .entry((*dblk_addr, None))
+                    .or_insert((*dblk_addr, head_len));
+            }
+            EaTargetLocation::Secondary {
+                sec_cache_idx,
+                elmts_per_dblk,
+                dblk_idx,
+                local_idx,
+                ..
+            } => {
+                let Some(secondary) = secondary_blocks.get(sec_cache_idx) else {
                     continue;
                 };
-                if slot.is_none() {
-                    let sec_addr = index
-                        .sblk_addrs
-                        .get(sec_cache_idx)
-                        .copied()
-                        .unwrap_or(u64::MAX);
-                    *slot = Some(if Cursor::is_undefined_offset(sec_addr, offset_size) {
-                        SecondaryBlock {
-                            dblk_addrs: Vec::new(),
-                            page_init: Vec::new(),
-                        }
-                    } else {
-                        parse_secondary_block_storage(
-                            storage,
-                            sec_addr,
-                            elmts_per_dblk,
-                            num_dblks,
-                            params,
-                        )?
-                    });
+                let dblk_addr = secondary
+                    .dblk_addrs
+                    .get(*dblk_idx)
+                    .copied()
+                    .unwrap_or(u64::MAX);
+                if Cursor::is_undefined_offset(dblk_addr, offset_size) {
+                    continue;
                 }
+                let (head_len, prefix_len) = data_block_head_len(*elmts_per_dblk, params)?;
+                needed_ranges
+                    .entry((dblk_addr, None))
+                    .or_insert((dblk_addr, head_len));
 
-                let Some(secondary) = slot.as_ref() else {
+                let pages = data_block_pages(params.page_nelmts, *elmts_per_dblk)?;
+                if pages > 0 {
+                    let page_idx = local_idx.checked_div(params.page_nelmts).ok_or_else(|| {
+                        Error::InvalidData("extensible array page size is zero".into())
+                    })?;
+                    let first_page_bit =
+                        checked_mul_usize(*dblk_idx, pages, "extensible array page bitmap index")?;
+                    let page_init = Some((secondary.page_init.as_slice(), first_page_bit));
+                    if data_block_page_initialized(page_init, page_idx)? {
+                        let page_pos =
+                            data_block_page_position(dblk_addr, prefix_len, page_idx, params)?;
+                        let page_len = data_block_page_size(params)?;
+                        needed_ranges
+                            .entry((dblk_addr, Some(page_idx)))
+                            .or_insert((page_pos, page_len));
+                    }
+                }
+            }
+        }
+    }
+
+    let range_keys: Vec<(u64, Option<usize>)> = needed_ranges.keys().copied().collect();
+    let range_spans: Vec<(u64, usize)> = needed_ranges.into_values().collect();
+    let mut verified = VerifiedBlocks::new();
+    for_each_metadata_batch_window(
+        storage,
+        &range_spans,
+        MAX_EA_BATCH_BYTES,
+        "extensible array data block",
+        |start, end, batch| {
+            let window_len = end.saturating_sub(start);
+            for local_idx in 0..window_len {
+                let bytes = batch.slice(local_idx).ok_or_else(|| {
+                    Error::InvalidData("extensible array data block slice out of bounds".into())
+                })?;
+                verify_trailing_checksum(bytes, "extensible array block")?;
+                let key_idx = checked_add_usize(start, local_idx, "data block range index")?;
+                let key = *range_keys.get(key_idx).ok_or_else(|| {
+                    Error::InvalidData("extensible array data block key out of bounds".into())
+                })?;
+                if key.1.is_none() {
+                    check_block_prefix(
+                        bytes,
+                        EADB_SIGNATURE,
+                        "data block signature mismatch",
+                        "data block",
+                    )?;
+                }
+                verified.insert(key, bytes.to_vec());
+            }
+            Ok(())
+        },
+    )?;
+
+    let mut entries = Vec::new();
+    for target in resolved {
+        let (raw_addr, raw_size, raw_filter_mask, offsets) = match target {
+            EaTargetLocation::Inline {
+                inline_idx,
+                offsets,
+            } => {
+                let Some(raw) = index.inline.get(inline_idx) else {
+                    continue;
+                };
+                (raw.address, raw.chunk_size, raw.filter_mask, offsets)
+            }
+            EaTargetLocation::Direct {
+                dblk_addr,
+                elmts_per_dblk,
+                local_idx,
+                offsets,
+            } => {
+                let block = DataBlockRef {
+                    address: dblk_addr,
+                    num_entries: elmts_per_dblk,
+                    page_init: None,
+                };
+                let Some(raw) =
+                    extract_verified_data_block_entry(&verified, &block, local_idx, params)?
+                else {
+                    continue;
+                };
+                (raw.address, raw.chunk_size, raw.filter_mask, offsets)
+            }
+            EaTargetLocation::Secondary {
+                sec_cache_idx,
+                elmts_per_dblk,
+                dblk_idx,
+                local_idx,
+                offsets,
+            } => {
+                let Some(secondary) = secondary_blocks.get(&sec_cache_idx) else {
                     continue;
                 };
                 let dblk_addr = secondary
@@ -1083,43 +1344,36 @@ fn collect_extensible_array_chunk_entries_at_storage(
                     .get(dblk_idx)
                     .copied()
                     .unwrap_or(u64::MAX);
+                if Cursor::is_undefined_offset(dblk_addr, offset_size) {
+                    continue;
+                }
                 let first_page_bit = checked_mul_usize(
                     dblk_idx,
                     data_block_pages(params.page_nelmts, elmts_per_dblk)?,
                     "extensible array page bitmap index",
                 )?;
-                (
-                    dblk_addr,
-                    Some((secondary.page_init.as_slice(), first_page_bit)),
-                )
-            };
-
-            if Cursor::is_undefined_offset(dblk_addr, offset_size) {
-                continue;
+                let block = DataBlockRef {
+                    address: dblk_addr,
+                    num_entries: elmts_per_dblk,
+                    page_init: Some((secondary.page_init.as_slice(), first_page_bit)),
+                };
+                let Some(raw) =
+                    extract_verified_data_block_entry(&verified, &block, local_idx, params)?
+                else {
+                    continue;
+                };
+                (raw.address, raw.chunk_size, raw.filter_mask, offsets)
             }
-
-            let block = DataBlockRef {
-                address: dblk_addr,
-                num_entries: elmts_per_dblk,
-                page_init,
-            };
-            let Some(raw) =
-                read_data_block_entry_storage(storage, &mut verified, &block, local_idx, params)?
-            else {
-                continue;
-            };
-            looked_up = raw;
-            &looked_up
         };
 
-        if Cursor::is_undefined_offset(raw.address, offset_size) {
+        if Cursor::is_undefined_offset(raw_addr, offset_size) {
             continue;
         }
 
         entries.push(ChunkEntry {
-            address: raw.address,
-            size: raw.chunk_size,
-            filter_mask: raw.filter_mask,
+            address: raw_addr,
+            size: raw_size,
+            filter_mask: raw_filter_mask,
             offsets,
         });
     }
@@ -1152,6 +1406,26 @@ impl Storage for SliceStorage<'_> {
             .get(start..end)
             .ok_or(Error::OffsetOutOfBounds(offset))?;
         Ok(StorageBuffer::from_vec(bytes.to_vec()))
+    }
+
+    fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+        let start = usize::try_from(offset).map_err(|_| Error::OffsetOutOfBounds(offset))?;
+        let end = start
+            .checked_add(dst.len())
+            .ok_or(Error::OffsetOutOfBounds(offset))?;
+        if end > self.0.len() {
+            return Err(Error::UnexpectedEof {
+                offset,
+                needed: dst.len() as u64,
+                available: self.len().saturating_sub(offset),
+            });
+        }
+        let bytes = self
+            .0
+            .get(start..end)
+            .ok_or(Error::OffsetOutOfBounds(offset))?;
+        dst.copy_from_slice(bytes);
+        Ok(())
     }
 }
 
@@ -1292,43 +1566,65 @@ pub fn collect_extensible_array_chunk_entries_storage(
         .collect();
 
     // Element index of the next data block's first entry.
-    let mut dblk_start = u64::from(header.idx_blk_elmts);
-    let read_data_block = |block: DataBlockRef<'_>,
-                           dblk_start: u64,
-                           all_entries: &mut Vec<(u64, EaRawEntry)>|
-     -> Result<()> {
-        if Cursor::is_undefined_offset(block.address, offset_size) {
-            return Ok(());
-        }
-        let count = checked_usize_from_u64(
-            block.num_entries.min(num_chunks.saturating_sub(dblk_start)),
-            "extensible array data block element count",
-        )?;
-        for (local_idx, raw) in read_data_block_storage(storage, &block, count, &params)? {
-            let local_idx = u64::try_from(local_idx).unwrap_or(u64::MAX);
-            all_entries.push((dblk_start.saturating_add(local_idx), raw));
-        }
-        Ok(())
-    };
+    enum FullScanSuperBlock {
+        Direct {
+            elmts_per_dblk: u64,
+            blocks: Vec<(u64, u64)>,
+        },
+        Secondary {
+            sec_batch_idx: usize,
+            elmts_per_dblk: u64,
+            start_offset: u64,
+        },
+    }
 
+    enum EaScanReadTask {
+        UnpagedBlock {
+            address: u64,
+            len: usize,
+            prefix_len: usize,
+            dblk_start: u64,
+            count: usize,
+        },
+        PagedHead {
+            address: u64,
+            len: usize,
+        },
+        Page {
+            address: u64,
+            len: usize,
+            first_linear_idx: u64,
+            count: usize,
+        },
+    }
+
+    let mut dblk_start = u64::from(header.idx_blk_elmts);
     let mut direct_dblk_addrs = index.dblk_addrs.iter().copied();
+    let mut planned_sblks = Vec::new();
+    let mut sec_specs = Vec::new();
+
     for (sb_idx, &(elmts_per_dblk, num_dblks)) in sb_layout.iter().enumerate() {
         if dblk_start >= num_chunks {
             break;
         }
 
         if sb_idx < direct_sblks {
+            let mut blocks = Vec::new();
             for _ in 0..num_dblks {
                 if dblk_start >= num_chunks {
                     break;
                 }
-                let block = DataBlockRef {
-                    address: direct_dblk_addrs.next().unwrap_or(u64::MAX),
-                    num_entries: elmts_per_dblk,
-                    page_init: None,
-                };
-                read_data_block(block, dblk_start, &mut all_entries)?;
+                let dblk_addr = direct_dblk_addrs.next().unwrap_or(u64::MAX);
+                if !Cursor::is_undefined_offset(dblk_addr, offset_size) {
+                    blocks.push((dblk_addr, dblk_start));
+                }
                 dblk_start = dblk_start.saturating_add(elmts_per_dblk);
+            }
+            if !blocks.is_empty() {
+                planned_sblks.push(FullScanSuperBlock::Direct {
+                    elmts_per_dblk,
+                    blocks,
+                });
             }
             continue;
         }
@@ -1343,29 +1639,187 @@ pub fn collect_extensible_array_chunk_entries_storage(
             continue;
         }
 
-        let secondary =
-            parse_secondary_block_storage(storage, sec_addr, elmts_per_dblk, num_dblks, &params)?;
-        let pages_per_dblk = data_block_pages(params.page_nelmts, elmts_per_dblk)?;
-        for (dblk_idx, &dblk_addr) in secondary.dblk_addrs.iter().enumerate() {
-            if dblk_start >= num_chunks {
-                break;
-            }
-            let block = DataBlockRef {
+        let sec_batch_idx = sec_specs.len();
+        sec_specs.push(secondary_block_spec(
+            sec_addr,
+            elmts_per_dblk,
+            num_dblks,
+            &params,
+        )?);
+        planned_sblks.push(FullScanSuperBlock::Secondary {
+            sec_batch_idx,
+            elmts_per_dblk,
+            start_offset: dblk_start,
+        });
+        dblk_start = dblk_start.saturating_add(elmts_per_dblk.saturating_mul(num_dblks));
+    }
+
+    // Phase 1: fetch all defined secondary blocks within `num_chunks` in bounded batches.
+    let secondaries = read_secondary_blocks_batched(storage, &sec_specs, &params)?;
+
+    // Phase 2: plan all direct/secondary data block heads and initialized pages in element order.
+    let mut tasks = Vec::new();
+    let mut push_data_block_tasks = |dblk_addr: u64,
+                                     elmts_per_dblk: u64,
+                                     block_start: u64,
+                                     page_init: Option<(&[u8], usize)>|
+     -> Result<()> {
+        if Cursor::is_undefined_offset(dblk_addr, offset_size) {
+            return Ok(());
+        }
+        let count = checked_usize_from_u64(
+            elmts_per_dblk.min(num_chunks.saturating_sub(block_start)),
+            "extensible array data block element count",
+        )?;
+        let (head_len, prefix_len) = data_block_head_len(elmts_per_dblk, &params)?;
+        if data_block_pages(params.page_nelmts, elmts_per_dblk)? == 0 {
+            tasks.push(EaScanReadTask::UnpagedBlock {
                 address: dblk_addr,
-                num_entries: elmts_per_dblk,
-                page_init: Some((
-                    secondary.page_init.as_slice(),
-                    checked_mul_usize(
+                len: head_len,
+                prefix_len,
+                dblk_start: block_start,
+                count,
+            });
+            return Ok(());
+        }
+
+        tasks.push(EaScanReadTask::PagedHead {
+            address: dblk_addr,
+            len: head_len,
+        });
+        let page_size = data_block_page_size(&params)?;
+        for page_idx in 0..count.div_ceil(params.page_nelmts) {
+            if !data_block_page_initialized(page_init, page_idx)? {
+                continue;
+            }
+            let first = checked_mul_usize(page_idx, params.page_nelmts, "EA page element index")?;
+            let in_page = params.page_nelmts.min(count.saturating_sub(first));
+            let page_pos = data_block_page_position(dblk_addr, prefix_len, page_idx, &params)?;
+            let first_u64 = u64::try_from(first).unwrap_or(u64::MAX);
+            tasks.push(EaScanReadTask::Page {
+                address: page_pos,
+                len: page_size,
+                first_linear_idx: block_start.saturating_add(first_u64),
+                count: in_page,
+            });
+        }
+        Ok(())
+    };
+
+    for planned in planned_sblks {
+        match planned {
+            FullScanSuperBlock::Direct {
+                elmts_per_dblk,
+                blocks,
+            } => {
+                for (dblk_addr, block_start) in blocks {
+                    push_data_block_tasks(dblk_addr, elmts_per_dblk, block_start, None)?;
+                }
+            }
+            FullScanSuperBlock::Secondary {
+                sec_batch_idx,
+                elmts_per_dblk,
+                start_offset,
+            } => {
+                let secondary = secondaries.get(sec_batch_idx).ok_or_else(|| {
+                    Error::InvalidData(
+                        "extensible array secondary block index out of bounds".into(),
+                    )
+                })?;
+                let pages_per_dblk = data_block_pages(params.page_nelmts, elmts_per_dblk)?;
+                let mut block_start = start_offset;
+                for (dblk_idx, &dblk_addr) in secondary.dblk_addrs.iter().enumerate() {
+                    if block_start >= num_chunks {
+                        break;
+                    }
+                    let first_bit = checked_mul_usize(
                         dblk_idx,
                         pages_per_dblk,
                         "extensible array page bitmap index",
-                    )?,
-                )),
-            };
-            read_data_block(block, dblk_start, &mut all_entries)?;
-            dblk_start = dblk_start.saturating_add(elmts_per_dblk);
+                    )?;
+                    push_data_block_tasks(
+                        dblk_addr,
+                        elmts_per_dblk,
+                        block_start,
+                        Some((secondary.page_init.as_slice(), first_bit)),
+                    )?;
+                    block_start = block_start.saturating_add(elmts_per_dblk);
+                }
+            }
         }
     }
+
+    let task_ranges: Vec<(u64, usize)> = tasks
+        .iter()
+        .map(|task| match *task {
+            EaScanReadTask::UnpagedBlock { address, len, .. }
+            | EaScanReadTask::PagedHead { address, len }
+            | EaScanReadTask::Page { address, len, .. } => (address, len),
+        })
+        .collect();
+
+    for_each_metadata_batch_window(
+        storage,
+        &task_ranges,
+        MAX_EA_BATCH_BYTES,
+        "extensible array data block",
+        |start, end, batch| {
+            let window_len = end.saturating_sub(start);
+            for local_idx in 0..window_len {
+                let bytes = batch.slice(local_idx).ok_or_else(|| {
+                    Error::InvalidData("extensible array data block slice out of bounds".into())
+                })?;
+                verify_trailing_checksum(bytes, "extensible array block")?;
+                let task_idx = checked_add_usize(start, local_idx, "data block task index")?;
+                let task = tasks.get(task_idx).ok_or_else(|| {
+                    Error::InvalidData("extensible array data block task out of bounds".into())
+                })?;
+                match *task {
+                    EaScanReadTask::UnpagedBlock {
+                        prefix_len,
+                        dblk_start: block_start,
+                        count,
+                        ..
+                    } => {
+                        check_block_prefix(
+                            bytes,
+                            EADB_SIGNATURE,
+                            "data block signature mismatch",
+                            "data block",
+                        )?;
+                        let tail = bytes.get(prefix_len..).ok_or_else(|| {
+                            Error::InvalidData("EA data block is shorter than its prefix".into())
+                        })?;
+                        for (i, raw) in entries_from(tail, count, &params)?.into_iter().enumerate()
+                        {
+                            let i_u64 = u64::try_from(i).unwrap_or(u64::MAX);
+                            all_entries.push((block_start.saturating_add(i_u64), raw));
+                        }
+                    }
+                    EaScanReadTask::PagedHead { .. } => {
+                        check_block_prefix(
+                            bytes,
+                            EADB_SIGNATURE,
+                            "data block signature mismatch",
+                            "data block",
+                        )?;
+                    }
+                    EaScanReadTask::Page {
+                        first_linear_idx,
+                        count,
+                        ..
+                    } => {
+                        for (i, raw) in entries_from(bytes, count, &params)?.into_iter().enumerate()
+                        {
+                            let i_u64 = u64::try_from(i).unwrap_or(u64::MAX);
+                            all_entries.push((first_linear_idx.saturating_add(i_u64), raw));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+    )?;
 
     let mut entries = Vec::new();
     for (linear_idx, raw) in all_entries {
@@ -2067,5 +2521,310 @@ mod tests {
         let err = data_block_head(&storage, &mut cache, &block, &params).unwrap_err();
         assert!(matches!(err, Error::ResourceLimit(_)), "{err:?}");
         assert!(!called.load(Ordering::SeqCst));
+    }
+
+    struct SpyStorage {
+        inner: crate::storage::BytesStorage,
+        read_range_calls: Mutex<usize>,
+        read_range_into_calls: Mutex<usize>,
+        read_ranges_into_sizes: Mutex<Vec<usize>>,
+    }
+
+    impl SpyStorage {
+        fn new(data: Vec<u8>) -> Self {
+            Self {
+                inner: crate::storage::BytesStorage::new(data),
+                read_range_calls: Mutex::new(0),
+                read_range_into_calls: Mutex::new(0),
+                read_ranges_into_sizes: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn total_round_trips(&self) -> usize {
+            *self.read_range_calls.lock().unwrap()
+                + *self.read_range_into_calls.lock().unwrap()
+                + self.read_ranges_into_sizes.lock().unwrap().len()
+        }
+    }
+
+    impl Storage for SpyStorage {
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+
+        fn read_range(&self, offset: u64, len: usize) -> Result<StorageBuffer> {
+            *self.read_range_calls.lock().unwrap() += 1;
+            self.inner.read_range(offset, len)
+        }
+
+        fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+            *self.read_range_into_calls.lock().unwrap() += 1;
+            self.inner.read_range_into(offset, dst)
+        }
+
+        fn read_ranges_into(&self, ops: &mut [(u64, &mut [u8])]) -> Result<()> {
+            self.read_ranges_into_sizes.lock().unwrap().push(ops.len());
+            self.inner.read_ranges_into(ops)
+        }
+    }
+
+    fn chunk_summary(entries: &[ChunkEntry]) -> Vec<(u64, u64, u32, Vec<u64>)> {
+        entries
+            .iter()
+            .map(|e| (e.address, e.size, e.filter_mask, e.offsets.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn level_grouped_reads_use_read_ranges_into_for_full_bounded_and_set_ea_queries() {
+        let fixture = storage_fixture();
+        let expected_full = collect_extensible_array_chunk_entries(
+            &fixture.data,
+            TEST_HEADER_ADDR,
+            TEST_OFFSET_SIZE,
+            TEST_LENGTH_SIZE,
+            &[31],
+            None,
+            &[1],
+            None,
+        )
+        .unwrap();
+
+        // Full scan: 1 read_range for EAHD, 1 for EAIB, then 1 read_ranges_into for 2 EASBs,
+        // then 1 read_ranges_into for 6 data block / page ranges (4 total round-trips).
+        let spy_full = SpyStorage::new(fixture.data.clone());
+        let actual_full = collect_extensible_array_chunk_entries_storage(
+            &spy_full,
+            TEST_HEADER_ADDR,
+            TEST_OFFSET_SIZE,
+            TEST_LENGTH_SIZE,
+            &[31],
+            None,
+            &[1],
+            None,
+        )
+        .unwrap();
+        assert_eq!(chunk_summary(&actual_full), chunk_summary(&expected_full));
+        assert_eq!(*spy_full.read_range_calls.lock().unwrap(), 2);
+        assert_eq!(*spy_full.read_range_into_calls.lock().unwrap(), 0);
+        assert_eq!(*spy_full.read_ranges_into_sizes.lock().unwrap(), vec![2, 6]);
+        assert_eq!(spy_full.total_round_trips(), 4);
+
+        // Bounded slice spanning direct, unpaged secondary, and both paged data blocks.
+        let expected_bounded = collect_extensible_array_chunk_entries(
+            &fixture.data,
+            TEST_HEADER_ADDR,
+            TEST_OFFSET_SIZE,
+            TEST_LENGTH_SIZE,
+            &[31],
+            None,
+            &[1],
+            Some((&[1], &[26])),
+        )
+        .unwrap();
+        let spy_bounded = SpyStorage::new(fixture.data.clone());
+        let actual_bounded = collect_extensible_array_chunk_entries_storage(
+            &spy_bounded,
+            TEST_HEADER_ADDR,
+            TEST_OFFSET_SIZE,
+            TEST_LENGTH_SIZE,
+            &[31],
+            None,
+            &[1],
+            Some((&[1], &[26])),
+        )
+        .unwrap();
+        assert_eq!(
+            chunk_summary(&actual_bounded),
+            chunk_summary(&expected_bounded)
+        );
+        assert_eq!(*spy_bounded.read_range_calls.lock().unwrap(), 2);
+        assert_eq!(*spy_bounded.read_range_into_calls.lock().unwrap(), 0);
+        assert_eq!(
+            *spy_bounded.read_ranges_into_sizes.lock().unwrap(),
+            vec![2, 6]
+        );
+        assert_eq!(spy_bounded.total_round_trips(), 4);
+
+        // ChunkSet query spanning direct, unpaged secondary, and both paged data blocks.
+        let set = ChunkSet::new(vec![vec![1, 8, 20, 24]]);
+        let spy_set = SpyStorage::new(fixture.data.clone());
+        let actual_set = collect_extensible_array_chunk_entries_in_set_storage(
+            &spy_set,
+            TEST_HEADER_ADDR,
+            TEST_OFFSET_SIZE,
+            TEST_LENGTH_SIZE,
+            &[31],
+            None,
+            &[1],
+            &set,
+        )
+        .unwrap();
+        assert_eq!(
+            entry_addresses(&actual_set),
+            vec![(1, 0x1001), (8, 0x1008), (20, 0x1014), (24, 0x1018)]
+        );
+        assert_eq!(*spy_set.read_range_calls.lock().unwrap(), 2);
+        assert_eq!(*spy_set.read_range_into_calls.lock().unwrap(), 0);
+        assert_eq!(*spy_set.read_ranges_into_sizes.lock().unwrap(), vec![2, 6]);
+        assert_eq!(spy_set.total_round_trips(), 4);
+
+        // Single-target query touching 1 secondary block and 1 data block uses read_range.
+        let spy_single = SpyStorage::new(fixture.data);
+        let actual_single = collect_extensible_array_chunk_entries_storage(
+            &spy_single,
+            TEST_HEADER_ADDR,
+            TEST_OFFSET_SIZE,
+            TEST_LENGTH_SIZE,
+            &[31],
+            None,
+            &[1],
+            Some((&[8], &[8])),
+        )
+        .unwrap();
+        assert_eq!(entry_addresses(&actual_single), vec![(8, 0x1008)]);
+        assert_eq!(*spy_single.read_range_calls.lock().unwrap(), 4);
+        assert!(spy_single.read_ranges_into_sizes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn filtered_extensible_array_level_grouped_reads_match_slice_scan() {
+        // Build a filtered EA (client_id = 1, element_size = 15: 8B addr + 3B size + 4B mask)
+        // using the same super-block layout as storage_fixture.
+        let push_filtered = |buf: &mut Vec<u8>, idx: Option<u64>| {
+            if let Some(i) = idx {
+                push_offset(buf, 0x2000 + i);
+                let size = 100u64 + i * 7;
+                buf.extend_from_slice(&size.to_le_bytes()[..3]);
+                let mask = (i as u32) & 0x3;
+                buf.extend_from_slice(&mask.to_le_bytes());
+            } else {
+                push_offset(buf, u64::MAX);
+                buf.extend_from_slice(&[0u8; 7]);
+            }
+        };
+
+        let mut data = vec![0u8; 4096];
+        let direct_addr = 256u64;
+        let sb2_addr = 512u64;
+        let db2_addr = 640u64;
+        let sb3_addr = 896u64;
+        let paged_addrs = [1024u64, 1536u64];
+
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(&EAHD_SIGNATURE);
+        hdr.push(0); // version
+        hdr.push(1); // filtered raw chunk client
+        hdr.push(15); // element size: 8 + 3 + 4
+        hdr.push(8); // max_nelmts_bits
+        hdr.push(1); // inline elements
+        hdr.push(2); // data_blk_min_elmts
+        hdr.push(2); // sec_blk_min_data_ptrs
+        hdr.push(2); // page_nelmts = 4
+        for value in [0, 0, 0, 0, 0, 31u64] {
+            push_u64(&mut hdr, value);
+        }
+        push_offset(&mut hdr, TEST_INDEX_ADDR);
+        put(&mut data, TEST_HEADER_ADDR, &seal(hdr));
+
+        let mut ib = block_prefix(EAIB_SIGNATURE);
+        ib[5] = 1; // client_id = 1
+        push_filtered(&mut ib, Some(0));
+        push_offset(&mut ib, direct_addr);
+        push_offset(&mut ib, u64::MAX);
+        push_offset(&mut ib, sb2_addr);
+        push_offset(&mut ib, sb3_addr);
+        for _ in 4..8 {
+            push_offset(&mut ib, u64::MAX);
+        }
+        put(&mut data, TEST_INDEX_ADDR, &seal(ib));
+
+        let mut direct_db = block_prefix(EADB_SIGNATURE);
+        direct_db[5] = 1;
+        direct_db.push(0);
+        push_filtered(&mut direct_db, Some(1));
+        push_filtered(&mut direct_db, Some(2));
+        put(&mut data, direct_addr, &seal(direct_db));
+
+        let mut sb2 = secondary_block_bytes(&[], &[db2_addr, u64::MAX]);
+        sb2[5] = 1;
+        sb2.truncate(sb2.len() - 4);
+        put(&mut data, sb2_addr, &seal(sb2));
+
+        let mut db2 = block_prefix(EADB_SIGNATURE);
+        db2[5] = 1;
+        db2.push(0);
+        for i in 7..11 {
+            push_filtered(&mut db2, Some(i));
+        }
+        put(&mut data, db2_addr, &seal(db2));
+
+        let mut sb3 = secondary_block_bytes(&[0b0110_0000, 0], &paged_addrs);
+        sb3[5] = 1;
+        sb3.truncate(sb3.len() - 4);
+        put(&mut data, sb3_addr, &seal(sb3));
+
+        let build_paged = |pages: [Option<u64>; 2]| -> Vec<u8> {
+            let mut head = block_prefix(EADB_SIGNATURE);
+            head[5] = 1;
+            head.push(0);
+            let mut out = seal(head);
+            for page in pages {
+                let mut pbuf = Vec::new();
+                for i in 0..4 {
+                    push_filtered(&mut pbuf, page.map(|first| first + i));
+                }
+                out.extend_from_slice(&seal(pbuf));
+            }
+            out
+        };
+        put(&mut data, paged_addrs[0], &build_paged([None, Some(19)]));
+        put(&mut data, paged_addrs[1], &build_paged([Some(23), None]));
+
+        let expected = collect_extensible_array_chunk_entries(
+            &data,
+            TEST_HEADER_ADDR,
+            TEST_OFFSET_SIZE,
+            TEST_LENGTH_SIZE,
+            &[31],
+            None,
+            &[1],
+            None,
+        )
+        .unwrap();
+        assert_eq!(expected.len(), TEST_SET_ELEMENTS.len());
+
+        let spy = SpyStorage::new(data.clone());
+        let actual_full = collect_extensible_array_chunk_entries_storage(
+            &spy,
+            TEST_HEADER_ADDR,
+            TEST_OFFSET_SIZE,
+            TEST_LENGTH_SIZE,
+            &[31],
+            None,
+            &[1],
+            None,
+        )
+        .unwrap();
+        assert_eq!(chunk_summary(&actual_full), chunk_summary(&expected));
+        assert_eq!(*spy.read_ranges_into_sizes.lock().unwrap(), vec![2, 6]);
+
+        let spy_bounded = SpyStorage::new(data);
+        let actual_bounded = collect_extensible_array_chunk_entries_storage(
+            &spy_bounded,
+            TEST_HEADER_ADDR,
+            TEST_OFFSET_SIZE,
+            TEST_LENGTH_SIZE,
+            &[31],
+            None,
+            &[1],
+            Some((&[0], &[30])),
+        )
+        .unwrap();
+        assert_eq!(chunk_summary(&actual_bounded), chunk_summary(&expected));
+        assert_eq!(
+            *spy_bounded.read_ranges_into_sizes.lock().unwrap(),
+            vec![2, 6]
+        );
     }
 }
