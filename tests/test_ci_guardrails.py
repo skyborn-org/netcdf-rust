@@ -181,3 +181,93 @@ jobs:
     )
 
     assert guardrails.scan_external_oracle_workflow(tmp_path) == []
+
+
+def test_workflow_hardening_guardrails() -> None:
+    assert guardrails.scan_workflow_pinning(REPO_ROOT) == []
+
+    missing_timeout = guardrails.check_workflow_pinning_source(
+        "jobs:\n  publish:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n",
+        ".github/workflows/build-wheels.yml",
+    )
+    assert any("timeout-minutes" in e and "publish" in e for e in missing_timeout)
+
+    step_only_timeout = guardrails.check_workflow_pinning_source(
+        "jobs:\n"
+        "  publish:\n"
+        "    runs-on: ubuntu-24.04\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+        "        timeout-minutes: 5\n",
+        ".github/workflows/build-wheels.yml",
+    )
+    assert any("timeout-minutes" in e and "publish" in e for e in step_only_timeout)
+
+    floating_ubuntu = guardrails.check_workflow_pinning_source(
+        "jobs:\n  build:\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n",
+        ".github/workflows/build-wheels.yml",
+    )
+    assert any("ubuntu-latest" in e for e in floating_ubuntu)
+
+    bare_docker_pull = guardrails.check_workflow_pinning_source(
+        "jobs:\n"
+        "  build:\n"
+        "    runs-on: ubuntu-24.04\n"
+        "    timeout-minutes: 10\n"
+        "    steps:\n"
+        "      - run: |\n"
+        '          docker pull "$IMAGE"\n',
+        ".github/workflows/build-wheels.yml",
+    )
+    assert any("docker pull" in e for e in bare_docker_pull)
+
+    missing_labeled = guardrails.check_workflow_pinning_source(
+        "on:\n"
+        "  pull_request:\n"
+        "    branches: [main]\n"
+        "jobs:\n"
+        "  build_macos:\n"
+        "    if: contains(github.event.pull_request.labels.*.name, 'full-ci')\n"
+        "    runs-on: macos-15\n"
+        "    timeout-minutes: 45\n",
+        ".github/workflows/build-wheels.yml",
+    )
+    assert any("labeled" in e for e in missing_labeled)
+
+    valid_flow = (
+        "on:\n"
+        "  pull_request:\n"
+        "    branches: [main]\n"
+        "    types: [opened, synchronize, reopened, labeled]\n"
+        "jobs:\n"
+        "  build_linux:\n"
+        "    if: contains(github.event.pull_request.labels.*.name, 'full-ci')\n"
+        "    runs-on: ubuntu-24.04\n"
+        "    timeout-minutes: 45\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          for attempt in 1 2 3; do\n"
+        '            if docker pull "$IMAGE"; then\n'
+        "              break\n"
+        "            fi\n"
+        "            sleep $((attempt * 5))\n"
+        "          done\n"
+        "  build_windows:\n"
+        "    runs-on: windows-latest\n"
+        "    timeout-minutes: 45\n"
+    )
+    assert guardrails.check_workflow_pinning_source(valid_flow, ".github/workflows/build-wheels.yml") == []
+
+    valid_block = (
+        "on:\n"
+        "  pull_request:\n"
+        "    types:\n"
+        "      - opened\n"
+        "      - labeled\n"
+        "jobs:\n"
+        "  build_macos:\n"
+        "    if: contains(github.event.pull_request.labels.*.name, 'full-ci')\n"
+        "    runs-on: macos-15\n"
+        "    timeout-minutes: 45\n"
+    )
+    assert guardrails.check_workflow_pinning_source(valid_block, ".github/workflows/build-wheels.yml") == []
