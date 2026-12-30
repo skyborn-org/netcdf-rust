@@ -1267,3 +1267,123 @@ def test_subgroup_append_inherited_dim_nc_string_and_streaming_parity(tmp_path: 
     with ncr.Dataset(path, "r") as cds:
         assert len(cds.dimensions["t"]) == 7
         assert np.all(np.ma.getmaskarray(cds["rx"][:])[4:])
+
+
+def test_subgroup_append_2d_nc_string_shape_and_dtype_validation_parity(tmp_path: Path) -> None:
+    xr = pytest.importorskip("xarray")
+    da = pytest.importorskip("dask.array")
+    netCDF4 = pytest.importorskip("netCDF4")
+
+    path = tmp_path / "subgroup_2d_string_validation.nc"
+    with netCDF4.Dataset(path, "w", format="NETCDF4") as ds:
+        ds.createDimension("t", None)
+        ds.createDimension("k", 2)
+        rx = ds.createVariable("rx", "f4", ("t",))
+        rx[:] = [1.0, 2.0]
+        g = ds.createGroup("grp")
+        gv = g.createVariable("num", "f4", ("t",))
+        gv[:] = [10.0, 20.0]
+        gs = g.createVariable("s_tk", str, ("t", "k"))
+        gs[0, 0] = "a0"
+        gs[0, 1] = "b0"
+        gs[1, 0] = "a1"
+        gs[1, 1] = "b1"
+
+    # Smaller and larger non-append axis extents must fail before any disk mutation (eager & streaming).
+    for bad_k in (1, 3):
+        bad_arr = np.array([["bad"] * bad_k], dtype=object)
+        with pytest.raises(ValueError, match="non-append extent"):
+            ncr.to_netcdf(
+                xr.Dataset(
+                    {
+                        "num": ("t", np.array([99.0], dtype=np.float32)),
+                        "s_tk": (("t", "k"), bad_arr),
+                    }
+                ),
+                path,
+                mode="a",
+                group="grp",
+                append_dim="t",
+            )
+        with pytest.raises(ValueError, match="non-append extent"):
+            ncr.to_netcdf(
+                xr.Dataset(
+                    {
+                        "num": ("t", da.from_array(np.array([99.0], dtype=np.float32), chunks=(1,))),
+                        "s_tk": (("t", "k"), da.from_array(bad_arr, chunks=(1, bad_k))),
+                    }
+                ),
+                path,
+                mode="a",
+                group="grp",
+                append_dim="t",
+                max_mem_bytes=16,
+            )
+
+    # On-disk dtype mismatch on a string input must fail before mutating sibling numeric vars.
+    with pytest.raises(TypeError, match="expected 'string'"):
+        ncr.to_netcdf(
+            xr.Dataset({"num": ("t", np.array(["not_a_float"], dtype=object))}),
+            path,
+            mode="a",
+            group="grp",
+            append_dim="t",
+        )
+
+    # Verify zero mutation occurred after all rejected calls.
+    with netCDF4.Dataset(path, "r") as chk:
+        assert len(chk.dimensions["t"]) == 2
+        np.testing.assert_allclose(
+            np.asarray(chk.groups["grp"]["num"][:]), np.array([10.0, 20.0], dtype=np.float32), rtol=0, atol=0
+        )
+        assert chk.groups["grp"]["s_tk"][:].tolist() == [["a0", "b0"], ["a1", "b1"]]
+
+    # Valid eager + tight-budget multi-slab streaming appends on 2D NC_STRING along inherited root 't'.
+    rep_eager = ncr.to_netcdf(
+        xr.Dataset(
+            {
+                "num": ("t", np.array([30.0], dtype=np.float32)),
+                "s_tk": (("t", "k"), np.array([["a2", "b2"]], dtype=object)),
+            }
+        ),
+        path,
+        mode="a",
+        group="grp",
+        append_dim="t",
+    )
+    assert rep_eager["appended_dim"] == "t"
+    assert rep_eager["appended_count"] == 1
+
+    rep_stream = ncr.to_netcdf(
+        xr.Dataset(
+            {
+                "num": ("t", da.from_array(np.array([40.0, 50.0], dtype=np.float32), chunks=(1,))),
+                "s_tk": (
+                    ("t", "k"),
+                    da.from_array(np.array([["a3", "b3"], ["a4", "b4"]], dtype=object), chunks=(1, 2)),
+                ),
+            }
+        ),
+        path,
+        mode="a",
+        group="grp",
+        append_dim="t",
+        max_mem_bytes=16,
+    )
+    assert rep_stream["appended_dim"] == "t"
+    assert rep_stream["appended_count"] == 2
+    assert rep_stream["windows_written"] > 1
+
+    expected_num = np.array([10.0, 20.0, 30.0, 40.0, 50.0], dtype=np.float32)
+    expected_s = [["a0", "b0"], ["a1", "b1"], ["a2", "b2"], ["a3", "b3"], ["a4", "b4"]]
+    with netCDF4.Dataset(path, "r") as chk:
+        assert len(chk.dimensions["t"]) == 5
+        assert len(chk["rx"]) == 5
+        np.testing.assert_allclose(np.asarray(chk.groups["grp"]["num"][:]), expected_num, rtol=0, atol=0)
+        assert chk.groups["grp"]["s_tk"][:].tolist() == expected_s
+
+    with _open_xr_dataset(path, group="/grp") as xr_grp:
+        assert xr_grp.sizes["t"] == 5
+        assert xr_grp.sizes["k"] == 2
+        np.testing.assert_allclose(xr_grp["num"].values, expected_num, rtol=0, atol=0)
+        assert xr_grp["s_tk"].values.tolist() == expected_s

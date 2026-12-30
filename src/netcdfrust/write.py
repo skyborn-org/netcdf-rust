@@ -3137,10 +3137,25 @@ def _validate_nc4_string_append_vars(
     base_dim_len = int(editor.dimension_size(qdim))
     for item in string_items:
         qname = _qualify_path(norm_group, item["name"])
+        actual_dtype = editor.variable_dtype_spec(qname)
+        if actual_dtype != "string":
+            raise TypeError(f"variable {qname!r} has on-disk dtype {actual_dtype!r}, expected 'string'")
         actual_dims = editor.variable_dimensions(qname)
+        actual_shape = editor.variable_shape(qname)
         ax = item["dims"].index(dim_key)
-        if len(actual_dims) != len(item["shape"]) or actual_dims[ax] != qdim:
+        item_shape = [int(s) for s in item["shape"]]
+        if (
+            len(actual_dims) != len(item_shape)
+            or len(actual_shape) != len(item_shape)
+            or actual_dims[ax] != qdim
+        ):
             raise ValueError(f"invalid definition: variable {qname!r} does not span dimension {qdim!r}")
+        for i, expected_extent in enumerate(actual_shape):
+            if i != ax and item_shape[i] != int(expected_extent):
+                raise ValueError(
+                    f"variable {qname!r} shape {tuple(item_shape)} does not match existing non-append "
+                    f"extent {int(expected_extent)} on axis {i} ({actual_dims[i]!r})"
+                )
     return base_dim_len
 
 
