@@ -19,17 +19,11 @@ pub use rayon::ThreadPool;
 #[cfg(feature = "rayon")]
 use crate::error::{Error, Result};
 
-/// Return the active Rayon thread-pool width (`1` when compiled without `rayon`).
+/// Return the active Rayon thread-pool width (`1` or more).
+#[cfg(feature = "rayon")]
 #[inline]
 pub(crate) fn current_num_threads() -> usize {
-    #[cfg(feature = "rayon")]
-    {
-        rayon::current_num_threads().max(1)
-    }
-    #[cfg(not(feature = "rayon"))]
-    {
-        1
-    }
+    rayon::current_num_threads().max(1)
 }
 
 /// Execute `f` inside `pool`.
