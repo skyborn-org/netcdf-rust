@@ -29,6 +29,7 @@ use hdf5_reader::superblock::Superblock;
 use hdf5_reader::{Hdf5File, OpenOptions as ReaderOpenOptions};
 use io_guard::{FileLockingMode, WriterGuards};
 
+use crate::btree_v1_mut::{apply_sibling_patches, BTreeV1Mutator};
 use crate::filters::{
     encode_chunks_batched, reverse_write_filters, CompressionBatchConfig, DeflateProfile,
 };
@@ -1353,16 +1354,32 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         btree_address: u64,
         btree_address_offset: u64,
     ) -> Result<()> {
-        let (mut chunk_map, old_btree_nodes) = if btree_address == UNDEFINED_ADDRESS {
-            (BTreeMap::new(), Vec::new())
+        let mut mutator = if btree_address == UNDEFINED_ADDRESS {
+            None
         } else {
-            read_btree_v1_chunks(
-                &mut self.file,
-                plan.file_len,
-                btree_address,
-                plan.chunk_shape,
-            )?
+            Some(BTreeV1Mutator::new(btree_address, plan.chunk_shape)?)
         };
+        let mut chunk_map = BTreeMap::new();
+        if let Some(ref mut m) = mutator {
+            let rank = plan.chunk_shape.len();
+            let total_touched = checked_usize(
+                plan.chunk_counts
+                    .iter()
+                    .try_fold(1u64, |acc, &c| checked_mul_u64(acc, c, "slab chunk count"))?,
+                "slab chunk count",
+            )?;
+            let mut rel = vec![0u64; rank];
+            let mut coords = vec![0u64; rank];
+            for _ in 0..total_touched {
+                for d in 0..rank {
+                    coords[d] = checked_add_u64(plan.first_chunk[d], rel[d], "chunk coordinate")?;
+                }
+                if let Some(loc) = m.lookup(&mut self.file, plan.file_len, &coords)? {
+                    chunk_map.insert(coords.clone(), loc);
+                }
+                increment_row_major_index(&mut rel, plan.chunk_counts);
+            }
+        }
         let (full_jobs, partial_jobs) = classify_slab_chunks(plan, &chunk_map)?;
 
         let mut pending_frees: Vec<(u64, u64)> = Vec::new();
@@ -1427,42 +1444,90 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 this.flush_or_sync()?;
             }
 
-            // Allocate and write updated v1 B-tree index (disjoint from old nodes).
-            let btree_entries: Vec<(Vec<u64>, ChunkLocation)> = chunk_map.into_iter().collect();
-            let node_size = crate::btree_v1_chunk_node_size(plan.chunk_shape.len())?;
-            let est_nodes: usize = crate::btree_v1_level_widths(btree_entries.len())
-                .into_iter()
-                .sum();
-            let est_len = checked_mul_u64(
-                u64::try_from(est_nodes).unwrap_or(0),
-                node_size,
-                "B-tree byte length",
-            )?;
-            let btree_addr = this.alloc_space(est_len)?;
-            let btree_bytes =
-                encode_btree_v1_chunk_index_abs(plan.chunk_shape, &btree_entries, btree_addr)?;
-            debug_assert_eq!(u64::try_from(btree_bytes.len()).unwrap_or(0), est_len);
-            this.file.seek(SeekFrom::Start(btree_addr))?;
-            this.file.write_all(&btree_bytes)?;
+            let (btree_addr, old_btree_nodes) = match mutator.as_mut() {
+                None => {
+                    // Initial B-tree creation for a previously empty dataset.
+                    let btree_entries: Vec<(Vec<u64>, ChunkLocation)> =
+                        chunk_map.into_iter().collect();
+                    let node_size = crate::btree_v1_chunk_node_size(plan.chunk_shape.len())?;
+                    let est_nodes: usize = crate::btree_v1_level_widths(btree_entries.len())
+                        .into_iter()
+                        .sum();
+                    let est_len = checked_mul_u64(
+                        u64::try_from(est_nodes).unwrap_or(0),
+                        node_size,
+                        "B-tree byte length",
+                    )?;
+                    let btree_addr = this.alloc_space(est_len)?;
+                    this.split_session_alloc(btree_addr, est_nodes, node_size)?;
+                    let btree_bytes = encode_btree_v1_chunk_index_abs(
+                        plan.chunk_shape,
+                        &btree_entries,
+                        btree_addr,
+                    )?;
+                    debug_assert_eq!(u64::try_from(btree_bytes.len()).unwrap_or(0), est_len);
+                    this.file.seek(SeekFrom::Start(btree_addr))?;
+                    this.file.write_all(&btree_bytes)?;
 
-            // SWMR write-before-publish stage 2: persist B-tree nodes and advance
-            // superblock EOF before publishing the new root pointer in OHDR.
-            if this.swmr_active {
-                this.update_eof(this.eof)?;
-                this.flush_or_sync()?;
-            }
+                    // SWMR write-before-publish stage 2: persist B-tree nodes and advance
+                    // superblock EOF before publishing the new root pointer in OHDR.
+                    if this.swmr_active {
+                        this.update_eof(this.eof)?;
+                        this.flush_or_sync()?;
+                    }
 
-            this.patch_dataset_shape_and_btree(
-                plan.key,
-                plan.new_shape,
-                btree_address_offset,
-                btree_addr,
-            )?;
+                    this.patch_dataset_shape_and_btree(
+                        plan.key,
+                        plan.new_shape,
+                        btree_address_offset,
+                        btree_addr,
+                    )?;
 
-            // SWMR write-before-publish stage 3: persist published OHDR before updating EOF.
-            if this.swmr_active {
-                this.flush_or_sync()?;
-            }
+                    // SWMR write-before-publish stage 3: persist published OHDR before freeing.
+                    if this.swmr_active {
+                        this.flush_or_sync()?;
+                    }
+                    (btree_addr, Vec::new())
+                }
+                Some(m) => {
+                    let swmr_cow = this.swmr_active;
+                    let read_len = plan.file_len.max(this.eof);
+                    for (coords, loc) in chunk_map {
+                        m.upsert(&mut this.file, read_len, &coords, loc, swmr_cow)?;
+                    }
+                    let flush_plan = m.plan_flush(swmr_cow, |size| this.alloc_space(size))?;
+                    for (addr, bytes) in &flush_plan.node_writes {
+                        this.file.seek(SeekFrom::Start(*addr))?;
+                        this.file.write_all(bytes)?;
+                    }
+                    if !swmr_cow {
+                        apply_sibling_patches(&mut this.file, &flush_plan.sibling_patches)?;
+                    } else {
+                        // SWMR write-before-publish stage 2: persist CoW path nodes and advance
+                        // superblock EOF before publishing the new root pointer in OHDR.
+                        this.update_eof(this.eof)?;
+                        this.flush_or_sync()?;
+                    }
+
+                    this.patch_dataset_shape_and_btree(
+                        plan.key,
+                        plan.new_shape,
+                        btree_address_offset,
+                        flush_plan.new_root_addr,
+                    )?;
+
+                    // SWMR write-before-publish stage 3: persist published OHDR before
+                    // updating untouched boundary neighbor sibling links and defer-freeing.
+                    if swmr_cow {
+                        this.flush_or_sync()?;
+                        if !flush_plan.sibling_patches.is_empty() {
+                            apply_sibling_patches(&mut this.file, &flush_plan.sibling_patches)?;
+                            this.flush_or_sync()?;
+                        }
+                    }
+                    (flush_plan.new_root_addr, flush_plan.old_nodes)
+                }
+            };
 
             // Defer freeing superseded chunks and B-tree nodes until after the
             // header pointer patch commits successfully.
@@ -2600,6 +2665,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                             "B-tree byte length",
                         )?;
                         let addr = this.alloc_space(est_len)?;
+                        this.split_session_alloc(addr, est_nodes, node_size)?;
                         let bytes = encode_btree_v1_chunk_index_abs(&chunk_shape, &entries, addr)?;
                         this.file.seek(SeekFrom::Start(addr))?;
                         this.file.write_all(&bytes)?;
@@ -4246,6 +4312,35 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             self.session_allocs.insert(addr, reserved);
         }
         Ok(addr)
+    }
+
+    fn split_session_alloc(&mut self, base: u64, count: usize, item_size: u64) -> Result<()> {
+        if count <= 1 {
+            return Ok(());
+        }
+        if let Some(reserved) = self.session_allocs.remove(&base) {
+            let count_u64 = u64::try_from(count)
+                .map_err(|_| Error::InvalidDefinition("B-tree node count overflows u64".into()))?;
+            let total = checked_mul_u64(count_u64, item_size, "B-tree session alloc span")?;
+            let tail = reserved.saturating_sub(total);
+            for i in 0..count {
+                let i_u64 = u64::try_from(i).map_err(|_| {
+                    Error::InvalidDefinition("B-tree node index overflows u64".into())
+                })?;
+                let off = checked_add_u64(
+                    base,
+                    checked_mul_u64(i_u64, item_size, "B-tree node offset")?,
+                    "B-tree node address",
+                )?;
+                let len = if i + 1 == count {
+                    checked_add_u64(item_size, tail, "B-tree node reserved size")?
+                } else {
+                    item_size
+                };
+                self.session_allocs.insert(off, len);
+            }
+        }
+        Ok(())
     }
 
     fn free_span(&mut self, addr: u64, fallback_len: u64) {
@@ -7198,5 +7293,575 @@ mod tests {
             "external reader must be blocked while open_path_with_options holds writer lease"
         );
         drop(oapp.finish().unwrap());
+    }
+
+    #[derive(Default)]
+    struct IoCounters {
+        bytes_read: std::sync::atomic::AtomicU64,
+        bytes_written: std::sync::atomic::AtomicU64,
+    }
+
+    impl IoCounters {
+        fn reset(&self) {
+            self.bytes_read
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            self.bytes_written
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn read_bytes(&self) -> u64 {
+            self.bytes_read.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn written_bytes(&self) -> u64 {
+            self.bytes_written
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    struct CountingStream<T> {
+        inner: T,
+        counters: Arc<IoCounters>,
+    }
+
+    impl<T: Read> Read for CountingStream<T> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.counters
+                .bytes_read
+                .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    impl<T: Write> Write for CountingStream<T> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = self.inner.write(buf)?;
+            self.counters
+                .bytes_written
+                .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl<T: Seek> Seek for CountingStream<T> {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    /// Walk every level of an on-disk HDF5 v1 chunk B-tree and assert strict
+    /// structural invariants: `TREE` signature, node type 1, sorted keys,
+    /// matching parent/child min & closing keys, and bidirectional
+    /// `left_sibling` / `right_sibling` chains at every level.
+    /// Returns `(total_leaf_entries, leaf_node_addresses_left_to_right)`.
+    fn verify_btree_v1_structure(
+        file_bytes: &[u8],
+        root_addr: u64,
+        chunk_shape: &[u64],
+    ) -> (usize, Vec<u64>) {
+        let rank = chunk_shape.len();
+        let key_size = usize::try_from(crate::btree_v1_chunk_key_size(rank).unwrap()).unwrap();
+        let node_size = usize::try_from(crate::btree_v1_chunk_node_size(rank).unwrap()).unwrap();
+
+        struct RawNode {
+            addr: u64,
+            level: u8,
+            left: u64,
+            right: u64,
+            keys: Vec<Vec<u64>>,
+            children: Vec<u64>,
+        }
+
+        let parse_raw = |addr: u64| -> RawNode {
+            let start = usize::try_from(addr).unwrap();
+            let buf = &file_bytes[start..start + node_size];
+            assert_eq!(&buf[..4], b"TREE", "invalid signature at {addr:#x}");
+            assert_eq!(buf[4], 1, "invalid node type at {addr:#x}");
+            let level = buf[5];
+            let entries_used = usize::from(u16::from_le_bytes([buf[6], buf[7]]));
+            assert!(
+                entries_used >= 1 && entries_used <= BTREE_V1_MAX_CHILDREN,
+                "invalid entries_used {entries_used} at {addr:#x}"
+            );
+            let left = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+            let right = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+            let mut keys = Vec::with_capacity(entries_used + 1);
+            let mut children = Vec::with_capacity(entries_used);
+            let mut pos = 24usize;
+            for i in 0..=entries_used {
+                let mut offs = Vec::with_capacity(rank);
+                for d in 0..rank {
+                    let off = u64::from_le_bytes(
+                        buf[pos + 8 + d * 8..pos + 16 + d * 8].try_into().unwrap(),
+                    );
+                    offs.push(off);
+                }
+                keys.push(offs);
+                pos += key_size;
+                if i < entries_used {
+                    let child = u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap());
+                    children.push(child);
+                    pos += 8;
+                }
+            }
+            for w in keys.windows(2) {
+                assert!(
+                    w[0] < w[1],
+                    "keys not strictly increasing at {addr:#x}: {:?} vs {:?}",
+                    w[0],
+                    w[1]
+                );
+            }
+            RawNode {
+                addr,
+                level,
+                left,
+                right,
+                keys,
+                children,
+            }
+        };
+
+        let mut level_addrs = vec![root_addr];
+
+        loop {
+            let nodes: Vec<RawNode> = level_addrs.iter().map(|&a| parse_raw(a)).collect();
+            let level = nodes[0].level;
+            for (idx, node) in nodes.iter().enumerate() {
+                assert_eq!(node.level, level, "mismatched level in sibling chain");
+                let expected_left = if idx == 0 {
+                    UNDEFINED_ADDRESS
+                } else {
+                    nodes[idx - 1].addr
+                };
+                let expected_right = if idx + 1 == nodes.len() {
+                    UNDEFINED_ADDRESS
+                } else {
+                    nodes[idx + 1].addr
+                };
+                assert_eq!(
+                    node.left, expected_left,
+                    "left_sibling mismatch at level {level}, index {idx}"
+                );
+                assert_eq!(
+                    node.right, expected_right,
+                    "right_sibling mismatch at level {level}, index {idx}"
+                );
+                if idx + 1 < nodes.len() {
+                    assert_eq!(
+                        node.keys.last().unwrap(),
+                        &nodes[idx + 1].keys[0],
+                        "closing key must match right sibling first key at level {level}, index {idx}"
+                    );
+                }
+            }
+
+            if level == 0 {
+                let total_leaves = nodes.iter().map(|n| n.children.len()).sum();
+                let leaf_addrs = nodes.iter().map(|n| n.addr).collect();
+                return (total_leaves, leaf_addrs);
+            }
+
+            let mut next_level = Vec::new();
+            for node in &nodes {
+                for (ci, &child_addr) in node.children.iter().enumerate() {
+                    let child = parse_raw(child_addr);
+                    assert_eq!(child.level, level - 1);
+                    assert_eq!(
+                        child.keys[0], node.keys[ci],
+                        "parent key[{ci}] must match child[0] key"
+                    );
+                    assert_eq!(
+                        child.keys.last().unwrap(),
+                        &node.keys[ci + 1],
+                        "parent key[{}] must match child closing key",
+                        ci + 1
+                    );
+                    next_level.push(child_addr);
+                }
+            }
+            level_addrs = next_level;
+        }
+    }
+
+    #[test]
+    fn v3_btree_incremental_appends_scale_logarithmically_and_preserve_untouched_leaves() {
+        let initial_chunks = 1_000usize;
+        let append_chunks = 200usize;
+        let chunk_elems = 16usize;
+        let chunk_shape = [1u64, chunk_elems as u64];
+        let initial_data: Vec<i32> = (0..(initial_chunks * chunk_elems) as i32).collect();
+
+        let plan = crate::Hdf5Builder::new()
+            .dataset(
+                crate::DatasetBuilder::typed_data(
+                    "series",
+                    vec![initial_chunks as u64, chunk_elems as u64],
+                    &initial_data,
+                )
+                .unwrap()
+                .max_shape(vec![UNLIMITED, chunk_elems as u64])
+                .chunked(chunk_shape.to_vec()),
+            )
+            .into_plan()
+            .unwrap();
+        let initial_bytes =
+            crate::Hdf5Writer::new(Cursor::new(Vec::new()), crate::WriteOptions::default())
+                .finish(plan)
+                .unwrap()
+                .into_inner();
+
+        let counters = Arc::new(IoCounters::default());
+        let mut opts = AppenderOptions::default();
+        opts.toggle_consistency_flags = false;
+        let mut app = Hdf5Appender::open_with_options(
+            CountingStream {
+                inner: Cursor::new(initial_bytes.clone()),
+                counters: counters.clone(),
+            },
+            opts,
+        )
+        .unwrap();
+
+        let initial_root = match app.datasets["series"].layout.kind {
+            LayoutKind::V3BTree { btree_address, .. } => btree_address,
+            ref other => panic!("expected V3BTree, got {other:?}"),
+        };
+        let node_size = usize::try_from(crate::btree_v1_chunk_node_size(2).unwrap()).unwrap();
+        let (initial_count, initial_leaves) =
+            verify_btree_v1_structure(&initial_bytes, initial_root, &chunk_shape);
+        assert_eq!(initial_count, initial_chunks);
+        assert!(initial_leaves.len() >= 16);
+
+        // Snapshot raw bytes of all leaves except the rightmost leaf (which will receive appends).
+        let untouched_snapshots: Vec<(u64, Vec<u8>)> = initial_leaves[..initial_leaves.len() - 1]
+            .iter()
+            .map(|&addr| {
+                let start = usize::try_from(addr).unwrap();
+                (addr, initial_bytes[start..start + node_size].to_vec())
+            })
+            .collect();
+
+        counters.reset();
+        let mut expected_all = initial_data;
+        for step in 0..append_chunks {
+            let base_val = ((initial_chunks + step) * chunk_elems) as i32;
+            let row: Vec<i32> = (0..chunk_elems as i32).map(|k| base_val + k).collect();
+            expected_all.extend_from_slice(&row);
+            let raw: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
+            app.write_slab(
+                "/series",
+                &[(initial_chunks + step) as u64, 0],
+                &[1, chunk_elems as u64],
+                &raw,
+            )
+            .unwrap();
+        }
+
+        let total_read = counters.read_bytes();
+        let total_written = counters.written_bytes();
+        let avg_read_per_slab = total_read / append_chunks as u64;
+        let avg_written_per_slab = total_written / append_chunks as u64;
+        let node_size_u64 = node_size as u64;
+
+        // A 1,000..1,200 chunk tree has 2 levels (root + 16..20 leaves).
+        // Full-tree reads/rewrites would transfer >= 17 * node_size (~49 KiB) per slab.
+        // Incremental updates must read and write O(log K) (~2 nodes) per slab.
+        assert!(
+            avg_read_per_slab < 3 * node_size_u64,
+            "expected O(log K) reads per slab (< {} bytes), got {} bytes",
+            3 * node_size_u64,
+            avg_read_per_slab
+        );
+        assert!(
+            avg_written_per_slab < 3 * node_size_u64,
+            "expected O(log K) writes per slab (< {} bytes), got {} bytes",
+            3 * node_size_u64,
+            avg_written_per_slab
+        );
+
+        let final_root = match app.datasets["series"].layout.kind {
+            LayoutKind::V3BTree { btree_address, .. } => btree_address,
+            ref other => panic!("expected V3BTree, got {other:?}"),
+        };
+        let stream = app.finish_verified().unwrap();
+        let final_bytes = stream.inner.into_inner();
+
+        // Untouched leaf nodes must remain byte-identical on disk.
+        for (addr, before_slice) in &untouched_snapshots {
+            let start = usize::try_from(*addr).unwrap();
+            assert_eq!(
+                &final_bytes[start..start + node_size],
+                before_slice.as_slice(),
+                "untouched leaf at {addr:#x} was modified on disk"
+            );
+        }
+
+        let (final_count, _) = verify_btree_v1_structure(&final_bytes, final_root, &chunk_shape);
+        assert_eq!(final_count, initial_chunks + append_chunks);
+
+        let reader = Hdf5File::from_bytes(&final_bytes).unwrap();
+        let actual = reader
+            .dataset("/series")
+            .unwrap()
+            .read_array::<i32>()
+            .unwrap();
+        assert_eq!(
+            actual.shape(),
+            &[initial_chunks + append_chunks, chunk_elems]
+        );
+        assert_eq!(actual.as_slice().unwrap(), expected_all.as_slice());
+    }
+
+    #[test]
+    fn v3_btree_swmr_path_cow_appends_scale_logarithmically_and_keep_sibling_links_valid() {
+        let initial_chunks = 1_000usize;
+        let append_chunks = 200usize;
+        let chunk_elems = 8usize;
+        let chunk_shape = [1u64, chunk_elems as u64];
+        let initial_data: Vec<i32> = (0..(initial_chunks * chunk_elems) as i32).collect();
+
+        let plan = crate::Hdf5Builder::new()
+            .dataset(
+                crate::DatasetBuilder::typed_data(
+                    "series",
+                    vec![initial_chunks as u64, chunk_elems as u64],
+                    &initial_data,
+                )
+                .unwrap()
+                .max_shape(vec![UNLIMITED, chunk_elems as u64])
+                .chunked(chunk_shape.to_vec()),
+            )
+            .into_plan()
+            .unwrap();
+        let initial_bytes =
+            crate::Hdf5Writer::new(Cursor::new(Vec::new()), crate::WriteOptions::default())
+                .finish(plan)
+                .unwrap()
+                .into_inner();
+        let initial_len = initial_bytes.len();
+
+        let counters = Arc::new(IoCounters::default());
+        let mut opts = AppenderOptions::default();
+        opts.toggle_consistency_flags = false;
+        let mut app = Hdf5Appender::open_with_options(
+            CountingStream {
+                inner: Cursor::new(initial_bytes),
+                counters: counters.clone(),
+            },
+            opts,
+        )
+        .unwrap();
+        app.promote_superblock_v2_to_v3().unwrap();
+        app.enter_swmr_write().unwrap();
+
+        let node_size_u64 = crate::btree_v1_chunk_node_size(2).unwrap();
+        counters.reset();
+        let mut expected_all = initial_data;
+        for step in 0..append_chunks {
+            let base_val = ((initial_chunks + step) * chunk_elems) as i32;
+            let row: Vec<i32> = (0..chunk_elems as i32).map(|k| base_val + k).collect();
+            expected_all.extend_from_slice(&row);
+            let raw: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
+            app.write_slab(
+                "/series",
+                &[(initial_chunks + step) as u64, 0],
+                &[1, chunk_elems as u64],
+                &raw,
+            )
+            .unwrap();
+        }
+
+        let avg_read_per_slab = counters.read_bytes() / append_chunks as u64;
+        let avg_written_per_slab = counters.written_bytes() / append_chunks as u64;
+        assert!(
+            avg_read_per_slab < 3 * node_size_u64,
+            "SWMR expected O(log K) reads per slab (< {} bytes), got {} bytes",
+            3 * node_size_u64,
+            avg_read_per_slab
+        );
+        assert!(
+            avg_written_per_slab < 3 * node_size_u64,
+            "SWMR expected O(log K) writes per slab (< {} bytes), got {} bytes",
+            3 * node_size_u64,
+            avg_written_per_slab
+        );
+
+        app.exit_swmr_write().unwrap();
+        let final_root = match app.datasets["series"].layout.kind {
+            LayoutKind::V3BTree { btree_address, .. } => btree_address,
+            ref other => panic!("expected V3BTree, got {other:?}"),
+        };
+        let stream = app.finish_verified().unwrap();
+        let final_bytes = stream.inner.into_inner();
+
+        // SWMR path CoW allocates ~2 nodes per append instead of ~18 nodes (full tree).
+        let growth = (final_bytes.len() - initial_len) as u64;
+        let full_tree_growth_lower_bound = 10 * node_size_u64 * append_chunks as u64;
+        assert!(
+            growth < full_tree_growth_lower_bound / 2,
+            "SWMR file growth ({growth} bytes) indicates full-tree copies instead of path CoW"
+        );
+
+        let (final_count, _) = verify_btree_v1_structure(&final_bytes, final_root, &chunk_shape);
+        assert_eq!(final_count, initial_chunks + append_chunks);
+
+        let reader = Hdf5File::from_bytes(&final_bytes).unwrap();
+        let actual = reader
+            .dataset("/series")
+            .unwrap()
+            .read_array::<i32>()
+            .unwrap();
+        assert_eq!(
+            actual.shape(),
+            &[initial_chunks + append_chunks, chunk_elems]
+        );
+        assert_eq!(actual.as_slice().unwrap(), expected_all.as_slice());
+    }
+
+    #[test]
+    fn v3_btree_incremental_overwrites_min_insert_root_split_and_shrink_resize() {
+        // Start with sparse chunks [2..=70] so we can test:
+        // 1) root split from level 0 -> level 1,
+        // 2) inserting a new global minimum coordinate (chunk 0 < current root.keys[0]),
+        // 3) full and partial overwrites of existing compressed chunks,
+        // 4) shrinking/resizing a tree with non-contiguous split nodes.
+        let chunk_shape = [4u64];
+        let plan = crate::Hdf5Builder::new()
+            .dataset(
+                crate::DatasetBuilder::typed_data::<i32>("v", vec![0], &[])
+                    .unwrap()
+                    .max_shape(vec![UNLIMITED])
+                    .chunked(chunk_shape.to_vec())
+                    .filter(FilterDescription {
+                        id: hdf5_core::FILTER_DEFLATE,
+                        name: None,
+                        client_data: vec![1],
+                    }),
+            )
+            .into_plan()
+            .unwrap();
+        let bytes = crate::Hdf5Writer::new(Cursor::new(Vec::new()), crate::WriteOptions::default())
+            .finish(plan)
+            .unwrap()
+            .into_inner();
+
+        let mut app = Hdf5Appender::open(Cursor::new(bytes)).unwrap();
+        let mut expected = vec![0_i32; 72 * 4];
+
+        // Write chunks 2..=71 one by one (triggers level 0 -> level 1 root split).
+        for c in 2..72usize {
+            let vals: Vec<i32> = (0..4).map(|k| (c * 100 + k) as i32).collect();
+            expected[c * 4..(c + 1) * 4].copy_from_slice(&vals);
+            let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            app.write_slab("/v", &[(c * 4) as u64], &[4], &raw).unwrap();
+        }
+
+        // Insert new global minimum chunk at coordinate 0 (smaller than root.keys[0] == 2).
+        let min_vals = [777_i32, 778, 779, 780];
+        expected[0..4].copy_from_slice(&min_vals);
+        let min_raw: Vec<u8> = min_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        app.write_slab("/v", &[0], &[4], &min_raw).unwrap();
+
+        // Partial overwrite inside an existing middle chunk (chunk 35, elements 1..3).
+        let patch_vals = [-10_i32, -20];
+        expected[35 * 4 + 1..35 * 4 + 3].copy_from_slice(&patch_vals);
+        let patch_raw: Vec<u8> = patch_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        app.write_slab("/v", &[(35 * 4 + 1) as u64], &[2], &patch_raw)
+            .unwrap();
+
+        // Full overwrite of an existing chunk (chunk 10).
+        let full_vals = [9001_i32, 9002, 9003, 9004];
+        expected[10 * 4..11 * 4].copy_from_slice(&full_vals);
+        let full_raw: Vec<u8> = full_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        app.write_slab("/v", &[(10 * 4) as u64], &[4], &full_raw)
+            .unwrap();
+
+        // Shrink across a chunk boundary (from 288 elements down to 142 = 35 chunks + 2 elems).
+        app.resize_dataset_shape("/v", &[142]).unwrap();
+        expected.truncate(142);
+
+        // Append one more chunk after shrinking to verify post-resize incremental mutation.
+        let tail_vals = [42_i32, 43, 44, 45];
+        expected.extend_from_slice(&tail_vals);
+        let tail_raw: Vec<u8> = tail_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        app.write_slab("/v", &[142], &[4], &tail_raw).unwrap();
+
+        let final_root = match app.datasets["v"].layout.kind {
+            LayoutKind::V3BTree { btree_address, .. } => btree_address,
+            ref other => panic!("expected V3BTree, got {other:?}"),
+        };
+        let cursor = app.finish_verified().unwrap();
+        let final_bytes = cursor.into_inner();
+        verify_btree_v1_structure(&final_bytes, final_root, &chunk_shape);
+
+        let reader = Hdf5File::from_bytes(&final_bytes).unwrap();
+        let actual = reader.dataset("/v").unwrap().read_array::<i32>().unwrap();
+        assert_eq!(actual.as_slice().unwrap(), expected.as_slice());
+    }
+
+    #[test]
+    fn v3_btree_rejects_unsorted_on_disk_chunk_keys() {
+        let chunk_shape = [4u64];
+        let initial: Vec<i32> = (0..12).collect();
+        let plan = crate::Hdf5Builder::new()
+            .dataset(
+                crate::DatasetBuilder::typed_data("v", vec![12], &initial)
+                    .unwrap()
+                    .max_shape(vec![UNLIMITED])
+                    .chunked(chunk_shape.to_vec()),
+            )
+            .into_plan()
+            .unwrap();
+        let mut bytes =
+            crate::Hdf5Writer::new(Cursor::new(Vec::new()), crate::WriteOptions::default())
+                .finish(plan)
+                .unwrap()
+                .into_inner();
+
+        let btree_addr = {
+            let app = Hdf5Appender::open(Cursor::new(bytes.clone())).unwrap();
+            match app.datasets["v"].layout.kind {
+                LayoutKind::V3BTree { btree_address, .. } => btree_address,
+                ref other => panic!("expected V3BTree, got {other:?}"),
+            }
+        };
+
+        // Swap the first two chunk keys inside the level-0 v1 B-tree node so
+        // on-disk keys are unsorted (key[0] > key[1]).
+        let node_start = usize::try_from(btree_addr).unwrap();
+        let key_size = usize::try_from(crate::btree_v1_chunk_key_size(1).unwrap()).unwrap();
+        let entry_stride = key_size + 8;
+        let k0_start = node_start + 24;
+        let k1_start = k0_start + entry_stride;
+        let k0_bytes = bytes[k0_start..k0_start + key_size].to_vec();
+        let k1_bytes = bytes[k1_start..k1_start + key_size].to_vec();
+        bytes[k0_start..k0_start + key_size].copy_from_slice(&k1_bytes);
+        bytes[k1_start..k1_start + key_size].copy_from_slice(&k0_bytes);
+
+        let file_len = u64::try_from(bytes.len()).unwrap();
+        let mut mutator = BTreeV1Mutator::new(btree_addr, &chunk_shape).unwrap();
+        let mut cursor = Cursor::new(bytes.clone());
+        let lookup_err = mutator.lookup(&mut cursor, file_len, &[0]).unwrap_err();
+        assert!(
+            matches!(lookup_err, Error::InvalidDefinition(ref msg) if msg.contains("unsorted v1 B-tree chunk keys")),
+            "expected InvalidDefinition for unsorted keys in lookup, got {lookup_err:?}"
+        );
+
+        let mut app = Hdf5Appender::open(Cursor::new(bytes)).unwrap();
+        let raw_patch: Vec<u8> = [99i32, 100, 101, 102]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let write_err = app.write_slab("/v", &[0], &[4], &raw_patch).unwrap_err();
+        assert!(
+            matches!(write_err, Error::InvalidDefinition(ref msg) if msg.contains("unsorted v1 B-tree chunk keys")),
+            "expected InvalidDefinition for unsorted keys in write_slab, got {write_err:?}"
+        );
     }
 }
