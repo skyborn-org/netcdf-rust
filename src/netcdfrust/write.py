@@ -219,6 +219,223 @@ def _normalize_deflate_profile_value(var_name: str, raw_val: Any) -> str | None:
     return norm
 
 
+_BLOSC_CNAME_TO_CODE: dict[str, int] = {
+    "": 0,
+    "_lz4": 1,
+    "_lz4hc": 2,
+    "_zlib": 4,
+    "_zstd": 5,
+}
+_CODE_TO_BLOSC_CNAME: dict[int, str] = {code: suffix for suffix, code in _BLOSC_CNAME_TO_CODE.items()}
+
+_BITSHUFFLE_MODE_TO_CODE: dict[str, int] = {
+    "bitshuffle": 0,
+    "bitshuffle_lz4": 2,
+    "bitshuffle_zstd": 3,
+}
+_CODE_TO_BITSHUFFLE_MODE: dict[int, str] = {code: mode for mode, code in _BITSHUFFLE_MODE_TO_CODE.items()}
+
+_WRITABLE_NUMERIC_FILTER_IDS: frozenset[int] = frozenset(
+    {1, 4, 307, 32000, 32001, 32004, 32008, 32013, 32015, 32024, 32026}
+)
+
+
+def _canonical_comp_family(name: str) -> str:
+    low = name.strip().lower()
+    if low in {"zlib", "deflate"}:
+        return "deflate"
+    if low in {"blosc_lz", "blosc_blosclz"}:
+        return "blosc"
+    if low in {"blosc2_lz", "blosc2_blosclz"}:
+        return "blosc2"
+    if low == "zfp" or low.startswith("zfp:"):
+        return "zfp"
+    if low == "sz3" or low.startswith("sz3:"):
+        return "sz3"
+    return low
+
+
+def _default_blosc_shuffle(
+    comp_name: str | None,
+    blosc_shuffle: int | None,
+    shuffle_opt: bool | None,
+) -> int | None:
+    if (
+        comp_name is not None
+        and comp_name.strip().lower().startswith("blosc")
+        and blosc_shuffle is None
+        and shuffle_opt is False
+    ):
+        return 0
+    return blosc_shuffle
+
+
+def _merge_filter_int_option(
+    var_name: str,
+    option_name: str,
+    explicit_val: int | None,
+    filter_val: int | None,
+) -> int | None:
+    if filter_val is None:
+        return explicit_val
+    if explicit_val is None:
+        return filter_val
+    if int(explicit_val) != int(filter_val):
+        raise ValueError(
+            f"variable {var_name!r} specifies conflicting {option_name}={explicit_val!r} "
+            f"and netcdf_rust_filters={filter_val!r}"
+        )
+    return explicit_val
+
+
+def _parse_u32_client_data(var_name: str, raw_cdata: Any) -> list[int]:
+    if raw_cdata is None:
+        return []
+    if isinstance(raw_cdata, (str, bytes, bytearray)) or not isinstance(raw_cdata, Sequence):
+        raise ValueError(
+            f"variable {var_name!r} netcdf_rust_filters client_data must be a sequence of uint32"
+        )
+    out: list[int] = []
+    for item in raw_cdata:
+        if isinstance(item, bool) or not isinstance(item, numbers.Integral):
+            raise ValueError(
+                f"variable {var_name!r} netcdf_rust_filters client_data entries must be integers, got {item!r}"
+            )
+        val = int(item)
+        if not (0 <= val <= 0xFFFF_FFFF):
+            raise ValueError(
+                f"variable {var_name!r} netcdf_rust_filters client_data entry out of uint32 range: {val}"
+            )
+        out.append(val)
+    return out
+
+
+def _parse_precision_digits(var_name: str, key: str, raw_val: Any) -> int:
+    if isinstance(raw_val, bool) or not isinstance(raw_val, numbers.Integral):
+        raise ValueError(f"variable {var_name!r} {key!r} must be an integer in 0..=255, got {raw_val!r}")
+    val = int(raw_val)
+    if not (0 <= val <= 255):
+        raise ValueError(f"variable {var_name!r} {key!r} must be in 0..=255, got {val}")
+    return val
+
+
+def _parse_netcdf_rust_filters(var_name: str, raw_filters: Any) -> dict[str, Any]:
+    if isinstance(raw_filters, (str, bytes, bytearray)) or not isinstance(raw_filters, Sequence):
+        raise ValueError(f"variable {var_name!r} netcdf_rust_filters must be a sequence of filter dicts")
+    comp: str | None = None
+    complevel: int | None = None
+    blosc_shuffle: int | None = None
+    blocksize: int | None = None
+    has_shuffle = False
+    has_fletcher32 = False
+
+    for entry in raw_filters:
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"variable {var_name!r} netcdf_rust_filters entries must be mappings with 'id'")
+        raw_id = entry.get("id")
+        if isinstance(raw_id, bool) or not isinstance(raw_id, numbers.Integral):
+            raise ValueError(f"variable {var_name!r} netcdf_rust_filters entry 'id' must be an integer")
+        fid = int(raw_id)
+        cdata = _parse_u32_client_data(var_name, entry.get("client_data"))
+        if fid == 2:
+            has_shuffle = True
+            continue
+        if fid == 3:
+            has_fletcher32 = True
+            continue
+        if fid not in _WRITABLE_NUMERIC_FILTER_IDS:
+            raise ValueError(f"variable {var_name!r} unsupported HDF5 filter id {fid} in netcdf_rust_filters")
+
+        flt_comp = _NUMERIC_COMPRESSION_ID_MAP[fid]
+        flt_level: int | None = None
+        flt_bshuf: int | None = None
+        flt_block: int | None = None
+        if fid == 1:
+            lvl_raw = entry.get("level")
+            if lvl_raw is not None:
+                if isinstance(lvl_raw, bool) or not isinstance(lvl_raw, numbers.Integral):
+                    raise ValueError(
+                        f"variable {var_name!r} deflate level in netcdf_rust_filters must be an integer"
+                    )
+                flt_level = int(lvl_raw)
+            else:
+                flt_level = cdata[0] if cdata else 4
+            if not (0 <= flt_level <= 9):
+                raise ValueError(
+                    f"variable {var_name!r} deflate level in netcdf_rust_filters must be in 0..=9, got {flt_level}"
+                )
+        elif fid == 4:
+            if len(cdata) >= 2:
+                if cdata[1] <= 0:
+                    raise ValueError(
+                        f"variable {var_name!r} szip pixels_per_block must be > 0, got {cdata[1]}"
+                    )
+                flt_block = cdata[1]
+        elif fid == 307:
+            if cdata:
+                if not (1 <= cdata[0] <= 9):
+                    raise ValueError(
+                        f"variable {var_name!r} bzip2 level in netcdf_rust_filters must be in 1..=9, got {cdata[0]}"
+                    )
+                flt_level = cdata[0]
+        elif fid in {32001, 32026}:
+            cname_code = cdata[6] if len(cdata) >= 7 else 0
+            suffix = _CODE_TO_BLOSC_CNAME.get(cname_code)
+            if suffix is None:
+                raise ValueError(
+                    f"variable {var_name!r} unsupported Blosc cname code {cname_code} in netcdf_rust_filters"
+                )
+            flt_comp = f"{flt_comp}{suffix}"
+            if len(cdata) >= 5:
+                if not (0 <= cdata[4] <= 9):
+                    raise ValueError(
+                        f"variable {var_name!r} blosc clevel in netcdf_rust_filters must be in 0..=9, got {cdata[4]}"
+                    )
+                flt_level = cdata[4]
+            if len(cdata) >= 6:
+                flt_bshuf = cdata[5]
+        elif fid == 32004:
+            if cdata and cdata[0] > 0:
+                flt_block = cdata[0]
+        elif fid == 32008:
+            mode_code = cdata[4] if len(cdata) >= 5 else 0
+            mapped_mode = _CODE_TO_BITSHUFFLE_MODE.get(mode_code)
+            if mapped_mode is None:
+                raise ValueError(
+                    f"variable {var_name!r} unsupported Bitshuffle mode {mode_code} in netcdf_rust_filters"
+                )
+            flt_comp = mapped_mode
+            if len(cdata) >= 4 and cdata[3] > 0:
+                flt_block = cdata[3]
+            if len(cdata) >= 6 and mode_code == 3 and cdata[5] > 0:
+                flt_level = cdata[5]
+        elif fid == 32015:
+            if cdata:
+                if cdata[0] < 1:
+                    raise ValueError(
+                        f"variable {var_name!r} zstd level in netcdf_rust_filters must be >= 1, got {cdata[0]}"
+                    )
+                flt_level = cdata[0]
+
+        if comp is not None:
+            raise ValueError(
+                f"variable {var_name!r} specifies multiple compression filters in netcdf_rust_filters"
+            )
+        comp = flt_comp
+        complevel = flt_level
+        blosc_shuffle = flt_bshuf
+        blocksize = flt_block
+
+    return {
+        "compression": comp,
+        "complevel": complevel,
+        "blosc_shuffle": blosc_shuffle,
+        "blocksize": blocksize,
+        "shuffle": has_shuffle,
+        "fletcher32": has_fletcher32,
+    }
+
+
 def _normalize_compression_encoding(var_name: str, raw: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize h5netcdf-style and ``compression=`` encoding keys with conflict checking."""
     active_flags = [k for k in _H5_BOOL_COMPRESSION_KEYS if bool(raw.get(k, False))]
@@ -227,11 +444,13 @@ def _normalize_compression_encoding(var_name: str, raw: Mapping[str, Any]) -> di
     compression_raw = _resolve_compression_value(var_name, raw.get("compression"))
     comp_norm = str(compression_raw).strip().lower() if compression_raw is not None else None
     eff_comp: Any = None
+    explicit_none = False
     if comp_norm in {"", "none"}:
         if active_flags:
             raise ValueError(
                 f"variable {var_name!r} specifies conflicting {active_flags[0]}=True and compression={compression_raw!r}"
             )
+        explicit_none = True
     elif comp_norm is not None:
         if active_flags:
             flag = active_flags[0]
@@ -248,6 +467,26 @@ def _normalize_compression_encoding(var_name: str, raw: Mapping[str, Any]) -> di
     elif active_flags:
         eff_comp = active_flags[0]
 
+    raw_filters = raw.get("netcdf_rust_filters")
+    flt_spec = (
+        _parse_netcdf_rust_filters(var_name, raw_filters)
+        if raw_filters is not None and (not isinstance(raw_filters, Sequence) or len(raw_filters) > 0)
+        else None
+    )
+    if flt_spec is not None and flt_spec["compression"] is not None:
+        if explicit_none:
+            raise ValueError(
+                f"variable {var_name!r} specifies conflicting compression={compression_raw!r} and netcdf_rust_filters"
+            )
+        if eff_comp is not None:
+            if _canonical_comp_family(str(eff_comp)) != _canonical_comp_family(flt_spec["compression"]):
+                raise ValueError(
+                    f"variable {var_name!r} specifies conflicting compression={eff_comp!r} and "
+                    f"netcdf_rust_filters={flt_spec['compression']!r}"
+                )
+        else:
+            eff_comp = flt_spec["compression"]
+
     eff_comp_norm = str(eff_comp).strip().lower() if eff_comp is not None else None
     complevel_raw = raw.get("complevel")
     blosc_clevel = raw.get("blosc_clevel")
@@ -255,12 +494,32 @@ def _normalize_compression_encoding(var_name: str, raw: Mapping[str, Any]) -> di
         eff_complevel_raw = blosc_clevel if blosc_clevel is not None else complevel_raw
     else:
         eff_complevel_raw = complevel_raw if complevel_raw is not None else blosc_clevel
+    if flt_spec is not None and flt_spec["compression"] is not None:
+        # Preserve filter client_data level over xarray_plugin's complevel=0 default sentinel.
+        if eff_complevel_raw == 0 and not active_flags and compression_raw is None:
+            eff_complevel_raw = None
+        eff_complevel_raw = _merge_filter_int_option(
+            var_name, "complevel", eff_complevel_raw, flt_spec["complevel"]
+        )
 
-    blosc_shuffle = int(raw["blosc_shuffle"]) if raw.get("blosc_shuffle") is not None else None
+    shuffle_opt = bool(raw["shuffle"]) if raw.get("shuffle") is not None else None
+    blosc_shuffle = _merge_filter_int_option(
+        var_name,
+        "blosc_shuffle",
+        int(raw["blosc_shuffle"]) if raw.get("blosc_shuffle") is not None else None,
+        flt_spec["blosc_shuffle"] if flt_spec is not None else None,
+    )
+    blosc_shuffle = _default_blosc_shuffle(eff_comp_norm, blosc_shuffle, shuffle_opt)
+
     blocksize_raw = raw.get("blocksize")
     if blocksize_raw is None and eff_comp_norm == "szip":
         blocksize_raw = raw.get("szip_pixels_per_block")
-    blocksize = int(blocksize_raw) if blocksize_raw is not None else None
+    blocksize = _merge_filter_int_option(
+        var_name,
+        "blocksize",
+        int(blocksize_raw) if blocksize_raw is not None else None,
+        flt_spec["blocksize"] if flt_spec is not None else None,
+    )
 
     eff_comp = _normalize_lossy_compression_spec(var_name, eff_comp, raw)
     eff_comp_norm = str(eff_comp).strip().lower() if eff_comp is not None else None
@@ -280,9 +539,18 @@ def _normalize_compression_encoding(var_name: str, raw: Mapping[str, Any]) -> di
         extra_complevel = int(eff_complevel_raw) if eff_complevel_raw is not None else None
 
     fletcher32_opt = bool(raw["fletcher32"]) if raw.get("fletcher32") is not None else None
-    fletcher32 = bool(fletcher32_opt) if fletcher32_opt is not None else False
-    shuffle_opt = bool(raw["shuffle"]) if raw.get("shuffle") is not None else None
-    shuffle = bool(shuffle_opt) if shuffle_opt is not None else False
+    if flt_spec is not None and flt_spec["fletcher32"]:
+        if fletcher32_opt is False:
+            raise ValueError(
+                f"variable {var_name!r} specifies conflicting fletcher32=False and netcdf_rust_filters"
+            )
+        fletcher32 = True
+    else:
+        fletcher32 = bool(fletcher32_opt) if fletcher32_opt is not None else False
+    if flt_spec is not None and flt_spec["shuffle"] and shuffle_opt is None:
+        shuffle = True
+    else:
+        shuffle = bool(shuffle_opt) if shuffle_opt is not None else False
     deflate_profile = _normalize_deflate_profile_value(var_name, raw.get("deflate_profile"))
     uses_h5_shuffle = (
         deflate_level is not None
@@ -332,20 +600,22 @@ def _extract_encoding_from_raw(
     blocksize = comp["blocksize"]
 
     qmode_raw = raw.get("quantize_mode")
-    sig_raw = raw.get("significant_digits")
-    qdigits_raw = raw.get("quantize_digits")
-    if sig_raw is not None and qdigits_raw is not None and int(sig_raw) != int(qdigits_raw):
-        raise ValueError(
-            f"variable {var_name!r} specifies conflicting 'significant_digits' and 'quantize_digits'"
-        )
-    precision_raw = sig_raw if sig_raw is not None else qdigits_raw
+    digit_aliases = [
+        (key, _parse_precision_digits(var_name, key, val))
+        for key in ("significant_digits", "quantize_digits", "least_significant_digit")
+        if (val := raw.get(key)) is not None
+    ]
+    if len(digit_aliases) > 1 and len({val for _, val in digit_aliases}) > 1:
+        keys_str = ", ".join(repr(k) for k, _ in digit_aliases)
+        raise ValueError(f"variable {var_name!r} specifies conflicting precision aliases: {keys_str}")
+    precision_val = digit_aliases[0][1] if digit_aliases else None
     quantize: dict[str, Any] | None = None
-    if qmode_raw is not None and precision_raw is None:
+    if qmode_raw is not None and precision_val is None:
         raise ValueError(f"variable {var_name!r} specifies quantize_mode without significant_digits")
-    if precision_raw is not None:
+    if precision_val is not None:
         quantize = {
             "mode": str(qmode_raw) if qmode_raw is not None else "bitgroom",
-            "precision": int(precision_raw),
+            "precision": precision_val,
             "write_cf_metadata": bool(raw.get("quantize_cf_metadata", False)),
         }
 
