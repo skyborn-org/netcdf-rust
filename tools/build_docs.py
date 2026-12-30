@@ -493,9 +493,12 @@ Welcome to the searchable reference documentation for **netcdf-rust** (`v{versio
 
 
 def _stage_a11y_assets(docs_root: Path) -> None:
-    for rel_path in (Path("stylesheets/a11y.css"), Path("javascripts/a11y.js")):
-        src = DOCS_DIR / rel_path
-        dst = docs_root / rel_path
+    assets = (
+        (DOCS_DIR / "reference-a11y.css", docs_root / "stylesheets/reference-a11y.css"),
+        (DOCS_DIR / "stylesheets/a11y.css", docs_root / "stylesheets/a11y.css"),
+        (DOCS_DIR / "javascripts/a11y.js", docs_root / "javascripts/a11y.js"),
+    )
+    for src, dst in assets:
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
 
@@ -573,6 +576,7 @@ markdown_extensions:
   - pymdownx.superfences
 
 extra_css:
+  - stylesheets/reference-a11y.css
   - stylesheets/a11y.css
 
 extra_javascript:

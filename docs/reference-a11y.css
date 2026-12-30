@@ -1,0 +1,133 @@
+/* WCAG 2.2 Level A & AA contrast, link distinction, and focus-ring overrides
+ * for MkDocs Material /reference/ documentation subsites.
+ *
+ * Calibrated against Material default (light) and slate (dark) surfaces:
+ * - Header / tabs surface: #006d62 (#ffffff -> 6.24:1, #e0f2f1 -> 5.39:1)
+ * - Light surfaces: #ffffff, #f5f5f5
+ * - Dark surfaces: #1e2129, #272a35
+ * - Footer meta surface: #171717 (#a6a6a6 -> 7.36:1)
+ */
+
+:root,
+[data-md-color-scheme="default"],
+[data-md-color-primary="teal"] {
+  --md-primary-fg-color: #006d62;
+  --md-primary-bg-color: #ffffff;
+}
+
+:root,
+[data-md-color-scheme="default"],
+[data-md-color-scheme="default"][data-md-color-primary="teal"] {
+  --md-typeset-a-color: #006d62;
+}
+
+:root,
+[data-md-color-scheme="default"],
+[data-md-color-scheme="default"][data-md-color-accent="deep-orange"] {
+  --md-accent-fg-color: #bf360c;
+}
+
+[data-md-color-scheme="slate"],
+[data-md-color-scheme="slate"][data-md-color-primary="teal"] {
+  --md-primary-fg-color: #006d62;
+  --md-primary-bg-color: #ffffff;
+  --md-typeset-a-color: #4dd0c4;
+}
+
+[data-md-color-scheme="slate"],
+[data-md-color-scheme="slate"][data-md-color-accent="deep-orange"] {
+  --md-accent-fg-color: #ff9e64;
+}
+
+/* Header navigation tabs: eliminate sub-threshold opacity dimming (WCAG 1.4.3 / G18). */
+.md-tabs__link {
+  opacity: 1;
+  color: #e0f2f1;
+  border-bottom: 2px solid transparent;
+}
+
+.md-tabs__link:hover,
+.md-tabs__link:focus,
+.md-tabs__link--active {
+  opacity: 1;
+  color: #ffffff;
+}
+
+.md-tabs__link--active {
+  border-bottom-color: #ffffff;
+}
+
+.md-source__facts,
+.md-source__repository--active .md-source__facts,
+.md-source__repository--active .md-source__fact {
+  opacity: 1;
+  color: #e0f2f1;
+  animation: none;
+}
+
+/* Inline prose and table links: non-color underline cue (WCAG 1.4.1 / G183). */
+.md-typeset a:not(.md-button):not(.headerlink):not(.md-icon) {
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
+/* Visible 2px keyboard focus rings using outline for Forced Colors compatibility (WCAG 1.4.11 / G195, C15). */
+:focus-visible {
+  outline: 2px solid var(--md-accent-fg-color);
+  outline-offset: 2px;
+}
+
+.md-header :focus-visible,
+.md-tabs :focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
+}
+
+/* Footer copyright contrast on #171717 (7.36:1). */
+.md-copyright,
+.md-copyright__highlight {
+  color: #a6a6a6;
+}
+
+.md-copyright a {
+  color: #a6a6a6;
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
+/* Pygments syntax highlighting calibration (WCAG 1.4.3 >= 4.5:1). */
+[data-md-color-scheme="default"] .highlight .c,
+[data-md-color-scheme="default"] .highlight .c1,
+[data-md-color-scheme="default"] .highlight .cm,
+[data-md-color-scheme="default"] .highlight .ch,
+[data-md-color-scheme="default"] .highlight .cs,
+[data-md-color-scheme="default"] .highlight .nv,
+[data-md-color-scheme="default"] .highlight .vc,
+[data-md-color-scheme="default"] .highlight .vg,
+[data-md-color-scheme="default"] .highlight .vi,
+[data-md-color-scheme="default"] .highlight .vm {
+  color: #595959;
+}
+
+[data-md-color-scheme="slate"] .highlight .nb,
+[data-md-color-scheme="slate"] .highlight .bp {
+  color: #a79af0;
+}
+
+[data-md-color-scheme="slate"] .highlight .m,
+[data-md-color-scheme="slate"] .highlight .mb,
+[data-md-color-scheme="slate"] .highlight .mf,
+[data-md-color-scheme="slate"] .highlight .mh,
+[data-md-color-scheme="slate"] .highlight .mi,
+[data-md-color-scheme="slate"] .highlight .il,
+[data-md-color-scheme="slate"] .highlight .mo {
+  color: #f48477;
+}
+
+[data-md-color-scheme="slate"] .highlight .c,
+[data-md-color-scheme="slate"] .highlight .c1,
+[data-md-color-scheme="slate"] .highlight .cm,
+[data-md-color-scheme="slate"] .highlight .ch,
+[data-md-color-scheme="slate"] .highlight .cs {
+  color: #9da5b4;
+}

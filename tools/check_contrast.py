@@ -29,6 +29,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 NORMAL_TEXT_MIN_RATIO = 4.5
 HIGH_CONTRAST_MIN_RATIO = 7.0
+FOCUS_RING_MIN_RATIO = 3.0
 
 RGBA = tuple[float, float, float, float]
 RGB = tuple[float, float, float]
@@ -36,6 +37,7 @@ RGB = tuple[float, float, float]
 HEX_RE = re.compile(r"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 RGBA_RE = re.compile(r"^rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)(?:\s*,\s*([0-9.]+))?\s*\)$")
 TOKEN_RE = re.compile(r"(--[a-zA-Z0-9_-]+)\s*:\s*([^;]+);")
+PROP_RE = re.compile(r"([a-zA-Z0-9_-]+)\s*:\s*([^;]+);")
 COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 CSS_RULE_RE = re.compile(r"([^{}]+)\{([^{}]*)\}")
 RULER_ANCHOR_SEL_RE = re.compile(r"\.ruler-anchor(?![a-zA-Z0-9_-])")
@@ -44,6 +46,17 @@ COLOR_TOKEN_RE = re.compile(r"(?:^|[\s;])color\s*:\s*var\(\s*(--[a-zA-Z0-9_-]+)\
 CONTRAST_STORAGE_KEY_RE = re.compile(
     r"localStorage\.(?:getItem|setItem)\(\s*['\"]([^'\"]*contrast[^'\"]*)['\"]"
 )
+
+MKDOCS_LIGHT_SURFACES: tuple[tuple[str, RGB], ...] = (
+    ("#ffffff", (255.0, 255.0, 255.0)),
+    ("#f5f5f5", (245.0, 245.0, 245.0)),
+)
+MKDOCS_DARK_SURFACES: tuple[tuple[str, RGB], ...] = (
+    ("#1e2129", (30.0, 33.0, 41.0)),
+    ("#272a35", (39.0, 42.0, 53.0)),
+)
+MKDOCS_FOOTER_BG: RGB = (23.0, 23.0, 23.0)
+WHITE_RGB: RGB = (255.0, 255.0, 255.0)
 
 NAMED_COLORS: dict[str, RGBA] = {
     "black": (0.0, 0.0, 0.0, 1.0),
@@ -865,10 +878,280 @@ def _check_docs_integration(repo_root: pathlib.Path) -> tuple[int, list[Contrast
     return checked, failures
 
 
+def _parse_reference_rules(css_text: str) -> list[tuple[list[str], dict[str, str]]]:
+    """Return list of (selectors, {property: value}) from flat CSS rules."""
+    clean = COMMENT_RE.sub("", css_text)
+    rules: list[tuple[list[str], dict[str, str]]] = []
+    for match in CSS_RULE_RE.finditer(clean):
+        selector_group = " ".join(match.group(1).split())
+        if selector_group.startswith("@"):
+            continue
+        selectors = [" ".join(sel.split()) for sel in selector_group.split(",") if sel.strip()]
+        decls = {m.group(1).strip().lower(): m.group(2).strip() for m in PROP_RE.finditer(match.group(2))}
+        if selectors and decls:
+            rules.append((selectors, decls))
+    return rules
+
+
+def _resolve_reference_color(value: str | None, tokens: dict[str, str]) -> RGBA | None:
+    """Resolve a CSS color value or var(--token) reference into RGBA."""
+    if not value:
+        return None
+    cleaned = value.strip()
+    var_match = re.match(r"^var\(\s*(--[a-zA-Z0-9_-]+)\s*\)$", cleaned)
+    if var_match:
+        cleaned = tokens.get(var_match.group(1), "").strip()
+    return parse_color(cleaned)
+
+
+def _extract_outline_color(outline_value: str | None, tokens: dict[str, str]) -> RGBA | None:
+    """Extract the color component from a CSS outline shorthand declaration."""
+    if not outline_value:
+        return None
+    for part in outline_value.split():
+        color = _resolve_reference_color(part, tokens)
+        if color is not None:
+            return color
+    return None
+
+
+def _check_color_pair(
+    failures: list[ContrastFailure],
+    source: str,
+    label: str,
+    fg: RGBA | None,
+    bg: RGB,
+    minimum: float,
+    detail: str,
+) -> None:
+    if fg is None:
+        failures.append(
+            ContrastFailure(
+                source=source,
+                label=label,
+                ratio=0.0,
+                minimum=minimum,
+                detail=f"Missing or unparseable color ({detail})",
+            )
+        )
+        return
+    ratio = contrast_ratio(composite(fg, bg), bg)
+    if ratio < minimum:
+        failures.append(
+            ContrastFailure(
+                source=source,
+                label=label,
+                ratio=ratio,
+                minimum=minimum,
+                detail=detail,
+            )
+        )
+
+
+def check_reference_a11y_css(source: str, css_text: str) -> list[ContrastFailure]:
+    """Verify WCAG 2.2 AA text/syntax (>= 4.5:1) and focus-ring (>= 3.0:1) tokens in reference-a11y.css."""
+    rules = _parse_reference_rules(css_text)
+    light_tokens: dict[str, str] = {}
+    dark_tokens: dict[str, str] = {}
+    selector_props: dict[str, dict[str, str]] = {}
+
+    light_token_selectors = {
+        ":root",
+        '[data-md-color-scheme="default"]',
+        '[data-md-color-primary="teal"]',
+        '[data-md-color-accent="deep-orange"]',
+        '[data-md-color-scheme="default"][data-md-color-primary="teal"]',
+        '[data-md-color-scheme="default"][data-md-color-accent="deep-orange"]',
+    }
+    dark_token_selectors = {
+        '[data-md-color-scheme="slate"]',
+        '[data-md-color-scheme="slate"][data-md-color-primary="teal"]',
+        '[data-md-color-scheme="slate"][data-md-color-accent="deep-orange"]',
+    }
+
+    for selectors, decls in rules:
+        custom_decls = {k: v for k, v in decls.items() if k.startswith("--")}
+        if custom_decls:
+            if any(sel in light_token_selectors for sel in selectors):
+                light_tokens.update(custom_decls)
+            if any(sel in dark_token_selectors for sel in selectors):
+                dark_tokens.update(custom_decls)
+        for sel in selectors:
+            selector_props.setdefault(sel, {}).update(decls)
+
+    failures: list[ContrastFailure] = []
+
+    # Primary header / tabs surface
+    primary_raw = light_tokens.get("--md-primary-fg-color") or dark_tokens.get("--md-primary-fg-color")
+    primary_rgba = parse_color(primary_raw) if primary_raw else None
+    if primary_rgba is None:
+        failures.append(
+            ContrastFailure(
+                source=source,
+                label="--md-primary-fg-color",
+                ratio=0.0,
+                minimum=NORMAL_TEXT_MIN_RATIO,
+                detail="Missing --md-primary-fg-color override",
+            )
+        )
+        return failures
+    primary_bg: RGB = (primary_rgba[0], primary_rgba[1], primary_rgba[2])
+
+    # Header white text on primary surface (>= 4.5:1)
+    _check_color_pair(
+        failures,
+        source,
+        "[reference/header] #ffffff on --md-primary-fg-color",
+        (255.0, 255.0, 255.0, 1.0),
+        primary_bg,
+        NORMAL_TEXT_MIN_RATIO,
+        f"#ffffff on {primary_raw}",
+    )
+
+    # Inactive tabs link color & opacity == 1 (>= 4.5:1)
+    tabs_props = selector_props.get(".md-tabs__link", {})
+    tabs_opacity = tabs_props.get("opacity", "").strip()
+    if tabs_opacity != "1":
+        failures.append(
+            ContrastFailure(
+                source=source,
+                label="[reference/tabs] .md-tabs__link opacity",
+                ratio=0.0,
+                minimum=NORMAL_TEXT_MIN_RATIO,
+                detail=f"Expected opacity: 1, got {tabs_opacity!r}",
+            )
+        )
+    tabs_color = _resolve_reference_color(tabs_props.get("color"), light_tokens)
+    _check_color_pair(
+        failures,
+        source,
+        "[reference/tabs] .md-tabs__link on --md-primary-fg-color",
+        tabs_color,
+        primary_bg,
+        NORMAL_TEXT_MIN_RATIO,
+        f"{tabs_props.get('color')} on {primary_raw}",
+    )
+
+    # Light & dark inline link colors (>= 4.5:1)
+    light_link_raw = light_tokens.get("--md-typeset-a-color")
+    light_link = _resolve_reference_color(light_link_raw, light_tokens)
+    for bg_name, bg_rgb in MKDOCS_LIGHT_SURFACES:
+        _check_color_pair(
+            failures,
+            source,
+            f"[reference/light] --md-typeset-a-color on {bg_name}",
+            light_link,
+            bg_rgb,
+            NORMAL_TEXT_MIN_RATIO,
+            f"{light_link_raw} on {bg_name}",
+        )
+
+    dark_link_raw = dark_tokens.get("--md-typeset-a-color")
+    dark_link = _resolve_reference_color(dark_link_raw, dark_tokens)
+    for bg_name, bg_rgb in MKDOCS_DARK_SURFACES:
+        _check_color_pair(
+            failures,
+            source,
+            f"[reference/dark] --md-typeset-a-color on {bg_name}",
+            dark_link,
+            bg_rgb,
+            NORMAL_TEXT_MIN_RATIO,
+            f"{dark_link_raw} on {bg_name}",
+        )
+
+    # Footer copyright text on #171717 (>= 4.5:1)
+    copyright_raw = selector_props.get(".md-copyright", {}).get("color")
+    _check_color_pair(
+        failures,
+        source,
+        "[reference/footer] .md-copyright on #171717",
+        _resolve_reference_color(copyright_raw, light_tokens),
+        MKDOCS_FOOTER_BG,
+        NORMAL_TEXT_MIN_RATIO,
+        f"{copyright_raw} on #171717",
+    )
+
+    # Pygments syntax highlight tokens (>= 4.5:1)
+    syntax_checks: tuple[tuple[str, str, RGB, str], ...] = (
+        (
+            '[data-md-color-scheme="default"] .highlight .c1',
+            "light .c1",
+            MKDOCS_LIGHT_SURFACES[1][1],
+            "#f5f5f5",
+        ),
+        ('[data-md-color-scheme="slate"] .highlight .nb', "dark .nb", MKDOCS_DARK_SURFACES[1][1], "#272a35"),
+        ('[data-md-color-scheme="slate"] .highlight .mf', "dark .mf", MKDOCS_DARK_SURFACES[1][1], "#272a35"),
+        ('[data-md-color-scheme="slate"] .highlight .c1', "dark .c1", MKDOCS_DARK_SURFACES[1][1], "#272a35"),
+    )
+    for selector, short_name, bg_rgb, bg_name in syntax_checks:
+        color_raw = selector_props.get(selector, {}).get("color")
+        _check_color_pair(
+            failures,
+            source,
+            f"[reference/syntax] {short_name} on {bg_name}",
+            _resolve_reference_color(color_raw, dark_tokens if "slate" in selector else light_tokens),
+            bg_rgb,
+            NORMAL_TEXT_MIN_RATIO,
+            f"{color_raw} on {bg_name}",
+        )
+
+    # Focus rings on light & dark page surfaces (>= 3.0:1)
+    page_focus_outline = selector_props.get(":focus-visible", {}).get("outline")
+    light_focus_color = _extract_outline_color(page_focus_outline, light_tokens)
+    for bg_name, bg_rgb in MKDOCS_LIGHT_SURFACES:
+        _check_color_pair(
+            failures,
+            source,
+            f"[reference/focus/light] :focus-visible on {bg_name}",
+            light_focus_color,
+            bg_rgb,
+            FOCUS_RING_MIN_RATIO,
+            f"outline {page_focus_outline!r} ({light_tokens.get('--md-accent-fg-color')}) on {bg_name}",
+        )
+
+    dark_focus_color = _extract_outline_color(page_focus_outline, dark_tokens)
+    for bg_name, bg_rgb in MKDOCS_DARK_SURFACES:
+        _check_color_pair(
+            failures,
+            source,
+            f"[reference/focus/dark] :focus-visible on {bg_name}",
+            dark_focus_color,
+            bg_rgb,
+            FOCUS_RING_MIN_RATIO,
+            f"outline {page_focus_outline!r} ({dark_tokens.get('--md-accent-fg-color')}) on {bg_name}",
+        )
+
+    # Focus rings inside header & tabs on primary surface (>= 3.0:1)
+    for header_sel in (".md-header :focus-visible", ".md-tabs :focus-visible"):
+        header_outline = selector_props.get(header_sel, {}).get("outline")
+        header_focus_color = _extract_outline_color(header_outline, light_tokens)
+        _check_color_pair(
+            failures,
+            source,
+            f"[reference/focus/header] {header_sel} on --md-primary-fg-color",
+            header_focus_color,
+            primary_bg,
+            FOCUS_RING_MIN_RATIO,
+            f"outline {header_outline!r} on {primary_raw}",
+        )
+
+    return failures
+
+
 def run_repo_checks(repo_root: pathlib.Path) -> tuple[int, list[ContrastFailure]]:
     """Run all applicable documentation CSS contrast checks for a repository."""
     checked = 0
     failures: list[ContrastFailure] = []
+
+    reference_a11y_css = repo_root / "docs" / "reference-a11y.css"
+    if reference_a11y_css.is_file():
+        checked += 1
+        failures.extend(
+            check_reference_a11y_css(
+                str(reference_a11y_css.relative_to(repo_root)),
+                reference_a11y_css.read_text(encoding="utf-8"),
+            )
+        )
 
     tokens_css = repo_root / "docs" / "tokens.css"
     if tokens_css.is_file():
@@ -1060,6 +1343,63 @@ def run_self_test() -> int:
     )
     if check_css_text("synthetic-good.css", good_css):
         print("SELF-TEST FAIL: expected compliant AA + HC CSS tokens to pass", file=sys.stderr)
+        return 1
+
+    bad_ref_css = """
+    :root, [data-md-color-scheme="default"] {
+      --md-primary-fg-color: #009485;
+      --md-typeset-a-color: #009485;
+      --md-accent-fg-color: #ffe0b2;
+    }
+    [data-md-color-scheme="slate"] {
+      --md-typeset-a-color: #009485;
+      --md-accent-fg-color: #3a3f4b;
+    }
+    .md-tabs__link { opacity: 0.7; color: #ffffff; }
+    :focus-visible { outline: 2px solid var(--md-accent-fg-color); }
+    .md-header :focus-visible, .md-tabs :focus-visible { outline: 2px solid #00a896; }
+    .md-copyright { color: #555555; }
+    [data-md-color-scheme="default"] .highlight .c1 { color: #999999; }
+    [data-md-color-scheme="slate"] .highlight .nb { color: #9383e2; }
+    [data-md-color-scheme="slate"] .highlight .mf { color: #e6695b; }
+    [data-md-color-scheme="slate"] .highlight .c1 { color: #666666; }
+    """
+    ref_bad_failures = check_reference_a11y_css("synthetic-ref-bad.css", bad_ref_css)
+    if not any("[reference/header]" in f.label for f in ref_bad_failures):
+        print("SELF-TEST FAIL: expected low-contrast reference header to fail", file=sys.stderr)
+        return 1
+    if not any("[reference/syntax] dark .nb" in f.label for f in ref_bad_failures):
+        print("SELF-TEST FAIL: expected low-contrast dark .nb syntax token to fail", file=sys.stderr)
+        return 1
+    if not any("[reference/focus/light]" in f.label for f in ref_bad_failures):
+        print("SELF-TEST FAIL: expected low-contrast light focus ring to fail", file=sys.stderr)
+        return 1
+    if not any("[reference/focus/header]" in f.label for f in ref_bad_failures):
+        print("SELF-TEST FAIL: expected low-contrast header focus ring to fail", file=sys.stderr)
+        return 1
+
+    good_ref_css = """
+    :root, [data-md-color-scheme="default"] {
+      --md-primary-fg-color: #006d62;
+      --md-typeset-a-color: #006d62;
+      --md-accent-fg-color: #bf360c;
+    }
+    [data-md-color-scheme="slate"] {
+      --md-primary-fg-color: #006d62;
+      --md-typeset-a-color: #4dd0c4;
+      --md-accent-fg-color: #ff9e64;
+    }
+    .md-tabs__link { opacity: 1; color: #e0f2f1; }
+    :focus-visible { outline: 2px solid var(--md-accent-fg-color); }
+    .md-header :focus-visible, .md-tabs :focus-visible { outline: 2px solid #ffffff; }
+    .md-copyright { color: #a6a6a6; }
+    [data-md-color-scheme="default"] .highlight .c1 { color: #595959; }
+    [data-md-color-scheme="slate"] .highlight .nb { color: #a79af0; }
+    [data-md-color-scheme="slate"] .highlight .mf { color: #f48477; }
+    [data-md-color-scheme="slate"] .highlight .c1 { color: #9da5b4; }
+    """
+    if check_reference_a11y_css("synthetic-ref-good.css", good_ref_css):
+        print("SELF-TEST FAIL: expected compliant reference-a11y.css to pass", file=sys.stderr)
         return 1
 
     print("CONTRAST_SELF_TEST_OK")
