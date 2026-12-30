@@ -1511,65 +1511,7 @@ pub(crate) mod tests {
         );
     }
 
-    pub(crate) struct CountingLatencyStorage {
-        inner: crate::storage::BytesStorage,
-        rtt: std::time::Duration,
-        pub(crate) read_range_calls: std::sync::Mutex<usize>,
-        pub(crate) read_range_into_calls: std::sync::Mutex<usize>,
-        pub(crate) read_ranges_into_sizes: std::sync::Mutex<Vec<usize>>,
-    }
-
-    impl CountingLatencyStorage {
-        pub(crate) fn new(data: Vec<u8>, rtt: std::time::Duration) -> Self {
-            Self {
-                inner: crate::storage::BytesStorage::new(data),
-                rtt,
-                read_range_calls: std::sync::Mutex::new(0),
-                read_range_into_calls: std::sync::Mutex::new(0),
-                read_ranges_into_sizes: std::sync::Mutex::new(Vec::new()),
-            }
-        }
-
-        pub(crate) fn total_round_trips(&self) -> usize {
-            *self.read_range_calls.lock().unwrap()
-                + *self.read_range_into_calls.lock().unwrap()
-                + self.read_ranges_into_sizes.lock().unwrap().len()
-        }
-    }
-
-    impl Storage for CountingLatencyStorage {
-        fn len(&self) -> u64 {
-            self.inner.len()
-        }
-
-        fn supports_speculative_peek(&self) -> bool {
-            true
-        }
-
-        fn read_range(&self, offset: u64, len: usize) -> Result<crate::storage::StorageBuffer> {
-            if !self.rtt.is_zero() {
-                std::thread::sleep(self.rtt);
-            }
-            *self.read_range_calls.lock().unwrap() += 1;
-            self.inner.read_range(offset, len)
-        }
-
-        fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
-            if !self.rtt.is_zero() {
-                std::thread::sleep(self.rtt);
-            }
-            *self.read_range_into_calls.lock().unwrap() += 1;
-            self.inner.read_range_into(offset, dst)
-        }
-
-        fn read_ranges_into(&self, ops: &mut [(u64, &mut [u8])]) -> Result<()> {
-            if !self.rtt.is_zero() {
-                std::thread::sleep(self.rtt);
-            }
-            self.read_ranges_into_sizes.lock().unwrap().push(ops.len());
-            self.inner.read_ranges_into(ops)
-        }
-    }
+    use crate::io::tests::SpyStorage;
 
     /// Build a 3-level raw-data B-tree v1 (root -> `fanout` internals -> `fanout^2` leaves),
     /// with 2 chunks per leaf and stride 4 along a single dimension.
@@ -1660,7 +1602,7 @@ pub(crate) mod tests {
         let expected = collect_btree_v1_leaves(&image, 0, 8, 8, Some(1), &[4], None).unwrap();
         assert_eq!(expected.len(), 18);
 
-        let spy = CountingLatencyStorage::new(image, std::time::Duration::ZERO);
+        let spy = SpyStorage::new(image);
         let actual = collect_btree_v1_leaves_storage(&spy, 0, 8, 8, Some(1), &[4], None).unwrap();
 
         assert_eq!(rawdata_summary(&actual), rawdata_summary(&expected));
@@ -1724,7 +1666,7 @@ pub(crate) mod tests {
         assert_eq!(expected.len(), 8);
 
         // With K=1 (2*K = 2 entries < 4 entries_used), both leaves require a grouped tail read.
-        let spy_small_k = CountingLatencyStorage::new(image.clone(), std::time::Duration::ZERO);
+        let spy_small_k = SpyStorage::new(image.clone());
         let actual_small_k = collect_btree_v1_leaves_storage_with_k(
             &spy_small_k,
             0,
@@ -1744,7 +1686,7 @@ pub(crate) mod tests {
         );
 
         // With default K=32, speculative read exceeds remaining file length and must clamp cleanly.
-        let spy_default_k = CountingLatencyStorage::new(image, std::time::Duration::ZERO);
+        let spy_default_k = SpyStorage::new(image);
         let actual_default_k =
             collect_btree_v1_leaves_storage(&spy_default_k, 0, 8, 8, Some(1), &[4], None).unwrap();
         assert_eq!(
@@ -1769,7 +1711,7 @@ pub(crate) mod tests {
             .filter(|(off, _)| matches!(off / 4, 0 | 13 | 17))
             .collect();
 
-        let spy = CountingLatencyStorage::new(image, std::time::Duration::ZERO);
+        let spy = SpyStorage::new(image);
         let actual =
             collect_btree_v1_chunk_leaves_in_set_storage(&spy, 0, 8, 8, 1, &[4], &set, Some(32))
                 .unwrap();
@@ -1786,7 +1728,7 @@ pub(crate) mod tests {
     fn latency_injected_v1_chunk_discovery_reduces_round_trips_to_tree_depth() {
         let image = build_three_level_rawdata_tree(4); // 1 root + 4 internals + 16 leaves = 21 nodes
         let rtt = std::time::Duration::from_millis(2);
-        let spy = CountingLatencyStorage::new(image, rtt);
+        let spy = SpyStorage::with_rtt(image, rtt);
 
         let started = std::time::Instant::now();
         let entries = collect_btree_v1_leaves_storage(&spy, 0, 8, 8, Some(1), &[4], None).unwrap();

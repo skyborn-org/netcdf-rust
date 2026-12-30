@@ -25,7 +25,7 @@ use crate::chunk_index::{
     advance_chunk_indices, span, verify_checksum, verify_trailing_checksum, ChunkEntry, ChunkSet,
 };
 use crate::error::{Error, Result};
-use crate::io::Cursor;
+use crate::io::{for_each_metadata_batch_window, Cursor, MAX_METADATA_BATCH_BYTES};
 use crate::storage::Storage;
 
 const FAHD_SIGNATURE: [u8; 4] = *b"FAHD";
@@ -480,29 +480,14 @@ fn page_is_initialized(bitmap: &[u8], page_idx: usize) -> bool {
         .is_some_and(|byte| byte & (0x80 >> (page_idx % 8)) != 0)
 }
 
-/// Reads `len` bytes at an absolute file address.
-type RangeReader<'a> = &'a dyn Fn(u64, usize) -> Result<Vec<u8>>;
-
-/// Look up the entries at `targets` (linear entry index, chunk offsets),
-/// reading only the pages that hold them. Every block read is verified
-/// against its trailing checksum before an entry is taken from it.
-fn collect_fixed_array_chunk_entries_at(
-    read: RangeReader<'_>,
-    header: &FaHeader,
-    offset_size: u8,
-    targets: Vec<(usize, Vec<u64>)>,
-) -> Result<Vec<ChunkEntry>> {
-    let block_header_len = add(6, usize::from(offset_size), "data block header")?;
-    let prefix = read(header.data_block_address, block_header_len)?;
-    let mut cursor = Cursor::new(&prefix);
-
+fn check_fadb_prefix(bytes: &[u8]) -> Result<()> {
+    let mut cursor = Cursor::new(bytes);
     let sig = cursor.read_bytes(4)?;
     if sig != FADB_SIGNATURE {
         return Err(Error::InvalidFixedArraySignature {
             context: "data block signature mismatch",
         });
     }
-
     let version = cursor.read_u8()?;
     if version != 0 {
         return Err(Error::Other(format!(
@@ -510,79 +495,74 @@ fn collect_fixed_array_chunk_entries_at(
             version
         )));
     }
+    Ok(())
+}
 
-    let geometry = FaGeometry::new(header, offset_size)?;
+fn decode_fixed_array_raw_entry(
+    run: &[u8],
+    within: usize,
+    is_filtered: bool,
+    offset_size: u8,
+    entry_size: u8,
+) -> Result<FaRawEntry> {
+    let tail = run
+        .get(within..)
+        .ok_or_else(|| Error::InvalidData("fixed array entry lies outside its block".into()))?;
+    let mut cursor = Cursor::new(tail);
+    read_entries(&mut cursor, 1, is_filtered, offset_size, entry_size)?
+        .pop()
+        .ok_or_else(|| Error::InvalidData("missing fixed array entry".into()))
+}
+
+fn push_fixed_array_entry(
+    entries: &mut Vec<ChunkEntry>,
+    run: &[u8],
+    within: usize,
+    offsets: Vec<u64>,
+    is_filtered: bool,
+    offset_size: u8,
+    entry_size: u8,
+) -> Result<()> {
+    let raw = decode_fixed_array_raw_entry(run, within, is_filtered, offset_size, entry_size)?;
+    if !Cursor::is_undefined_offset(raw.address, offset_size) {
+        entries.push(ChunkEntry {
+            address: raw.address,
+            size: raw.chunk_size,
+            filter_mask: raw.filter_mask,
+            offsets,
+        });
+    }
+    Ok(())
+}
+
+fn extract_unpaged_targets(
+    block: &[u8],
+    block_header_len: usize,
+    geometry: &FaGeometry,
+    header: &FaHeader,
+    offset_size: u8,
+    targets: Vec<(usize, Vec<u64>)>,
+) -> Result<Vec<ChunkEntry>> {
+    check_fadb_prefix(block)?;
+    verify_trailing_checksum(block, "fixed array block")?;
     let is_filtered = header.client_id == 1;
     let mut entries = Vec::new();
-
-    let mut push_entry = |run: &[u8], within: usize, offsets: Vec<u64>| -> Result<()> {
-        let tail = run
-            .get(within..)
-            .ok_or_else(|| Error::InvalidData("fixed array entry lies outside its block".into()))?;
-        let mut cursor = Cursor::new(tail);
-        let raw = read_entries(&mut cursor, 1, is_filtered, offset_size, header.entry_size)?
-            .pop()
-            .ok_or_else(|| Error::InvalidData("missing fixed array entry".into()))?;
-        if !Cursor::is_undefined_offset(raw.address, offset_size) {
-            entries.push(ChunkEntry {
-                address: raw.address,
-                size: raw.chunk_size,
-                filter_mask: raw.filter_mask,
-                offsets,
-            });
-        }
-        Ok(())
-    };
-
-    let Some(per_page) = geometry.entries_per_page else {
-        let block = read(
-            header.data_block_address,
-            geometry.block_len(block_header_len)?,
-        )?;
-        verify_trailing_checksum(&block, "fixed array block")?;
-        for (linear_idx, offsets) in targets {
-            geometry.check_index(linear_idx)?;
-            let within = add(
-                block_header_len,
-                geometry.entry_offset(linear_idx)?,
-                "entry offset",
-            )?;
-            push_entry(&block, within, offsets)?;
-        }
-        return Ok(entries);
-    };
-
-    let head_len = add(block_header_len, geometry.bitmap_bytes(), "page bitmap")?;
-    let head = read(header.data_block_address, add(head_len, 4, "page bitmap")?)?;
-    verify_trailing_checksum(&head, "fixed array block")?;
-    let page_bitmap = head
-        .get(block_header_len..head_len)
-        .ok_or_else(|| Error::InvalidData("fixed array page bitmap is truncated".into()))?;
-    let pages_start = add_u64(
-        header.data_block_address,
-        add(head_len, 4, "page bitmap")?,
-        "page bitmap",
-    )?;
-    let page_offsets = page_offsets(&geometry, page_bitmap, pages_start)?;
-
-    let mut pages: std::collections::BTreeMap<usize, Vec<u8>> = std::collections::BTreeMap::new();
     for (linear_idx, offsets) in targets {
         geometry.check_index(linear_idx)?;
-        let page_idx = linear_idx.checked_div(per_page).unwrap_or(0);
-        let Some(page_start) = page_offsets.get(page_idx).copied().flatten() else {
-            continue;
-        };
-        let page = match pages.entry(page_idx) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                let page_len = geometry.run_bytes(geometry.entries_in_page(page_idx))?;
-                let page = read(page_start, page_len)?;
-                verify_trailing_checksum(&page, "fixed array block")?;
-                entry.insert(page)
-            }
-        };
-        let within = geometry.entry_offset(linear_idx.checked_rem(per_page).unwrap_or(0))?;
-        push_entry(page, within, offsets)?;
+        let within = add(
+            block_header_len,
+            geometry.entry_offset(linear_idx)?,
+            "entry offset",
+        )?;
+        push_fixed_array_entry(
+            &mut entries,
+            block,
+            within,
+            offsets,
+            is_filtered,
+            offset_size,
+            header.entry_size,
+        )?;
     }
     Ok(entries)
 }
@@ -596,37 +576,190 @@ fn collect_fixed_array_chunk_entries_bounded(
     chunk_bounds: (&[u64], &[u64]),
 ) -> Result<Vec<ChunkEntry>> {
     let targets = linear_target_offsets(dataset_shape, chunk_dims, Some(chunk_bounds))?;
-    collect_fixed_array_chunk_entries_at(
-        &|address, len| {
-            let end = add_u64(address, len, "data block range")?;
-            span(data, address, end).map(<[u8]>::to_vec)
-        },
-        header,
-        offset_size,
-        targets,
-    )
+    let block_header_len = add(6, usize::from(offset_size), "data block header")?;
+    let geometry = FaGeometry::new(header, offset_size)?;
+    let is_filtered = header.client_id == 1;
+
+    let Some(per_page) = geometry.entries_per_page else {
+        let block_len = geometry.block_len(block_header_len)?;
+        let block_end = add_u64(header.data_block_address, block_len, "data block range")?;
+        let block = span(data, header.data_block_address, block_end)?;
+        return extract_unpaged_targets(
+            block,
+            block_header_len,
+            &geometry,
+            header,
+            offset_size,
+            targets,
+        );
+    };
+
+    let head_len = add(block_header_len, geometry.bitmap_bytes(), "page bitmap")?;
+    let head_total = add(head_len, 4, "page bitmap")?;
+    let head_end = add_u64(header.data_block_address, head_total, "page bitmap")?;
+    let head = span(data, header.data_block_address, head_end)?;
+    check_fadb_prefix(head)?;
+    verify_trailing_checksum(head, "fixed array block")?;
+    let page_bitmap = head
+        .get(block_header_len..head_len)
+        .ok_or_else(|| Error::InvalidData("fixed array page bitmap is truncated".into()))?;
+    let page_offsets = page_offsets(&geometry, page_bitmap, head_end)?;
+
+    let mut pages: std::collections::BTreeMap<usize, &[u8]> = std::collections::BTreeMap::new();
+    let mut entries = Vec::new();
+    for (linear_idx, offsets) in targets {
+        geometry.check_index(linear_idx)?;
+        let page_idx = linear_idx.checked_div(per_page).unwrap_or(0);
+        let Some(page_start) = page_offsets.get(page_idx).copied().flatten() else {
+            continue;
+        };
+        let page = match pages.entry(page_idx) {
+            std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let page_len = geometry.run_bytes(geometry.entries_in_page(page_idx))?;
+                let page_end = add_u64(page_start, page_len, "data block page range")?;
+                let page = span(data, page_start, page_end)?;
+                verify_trailing_checksum(page, "fixed array block")?;
+                *entry.insert(page)
+            }
+        };
+        let within = geometry.entry_offset(linear_idx.checked_rem(per_page).unwrap_or(0))?;
+        push_fixed_array_entry(
+            &mut entries,
+            page,
+            within,
+            offsets,
+            is_filtered,
+            offset_size,
+            header.entry_size,
+        )?;
+    }
+    Ok(entries)
 }
 
+/// Look up the entries at `targets` (linear entry index, chunk offsets) from
+/// random-access storage, batching all distinct required initialized pages via
+/// `Storage::read_ranges_into` under a bounded byte budget.
 fn collect_fixed_array_chunk_entries_at_storage(
     storage: &dyn Storage,
     header: &FaHeader,
     offset_size: u8,
     targets: Vec<(usize, Vec<u64>)>,
 ) -> Result<Vec<ChunkEntry>> {
-    collect_fixed_array_chunk_entries_at(
-        &|address, len| {
-            crate::io::check_metadata_read_len(
-                len,
-                crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
-                None,
-                "fixed array data block",
-            )?;
-            Ok(storage.read_range(address, len)?.as_ref().to_vec())
+    let block_header_len = add(6, usize::from(offset_size), "data block header")?;
+    let geometry = FaGeometry::new(header, offset_size)?;
+    let is_filtered = header.client_id == 1;
+
+    let Some(per_page) = geometry.entries_per_page else {
+        let block_len = geometry.block_len(block_header_len)?;
+        crate::io::check_metadata_read_len(
+            block_len,
+            crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
+            None,
+            "fixed array data block",
+        )?;
+        let block = storage.read_range(header.data_block_address, block_len)?;
+        return extract_unpaged_targets(
+            block.as_ref(),
+            block_header_len,
+            &geometry,
+            header,
+            offset_size,
+            targets,
+        );
+    };
+
+    let head_len = add(block_header_len, geometry.bitmap_bytes(), "page bitmap")?;
+    let head_total = add(head_len, 4, "page bitmap")?;
+    crate::io::check_metadata_read_len(
+        head_total,
+        crate::DEFAULT_MAX_OBJECT_HEADER_BYTES,
+        None,
+        "fixed array data block",
+    )?;
+    let head = storage.read_range(header.data_block_address, head_total)?;
+    check_fadb_prefix(head.as_ref())?;
+    verify_trailing_checksum(head.as_ref(), "fixed array block")?;
+    let page_bitmap = head
+        .as_ref()
+        .get(block_header_len..head_len)
+        .ok_or_else(|| Error::InvalidData("fixed array page bitmap is truncated".into()))?;
+    let pages_start = add_u64(header.data_block_address, head_total, "page bitmap")?;
+    let page_offsets = page_offsets(&geometry, page_bitmap, pages_start)?;
+
+    let mut needed_pages: std::collections::BTreeMap<usize, (u64, usize)> =
+        std::collections::BTreeMap::new();
+    let mut page_targets: std::collections::BTreeMap<usize, Vec<(usize, usize)>> =
+        std::collections::BTreeMap::new();
+    for (target_slot, &(linear_idx, _)) in targets.iter().enumerate() {
+        geometry.check_index(linear_idx)?;
+        let page_idx = linear_idx.checked_div(per_page).unwrap_or(0);
+        let Some(page_start) = page_offsets.get(page_idx).copied().flatten() else {
+            continue;
+        };
+        if let std::collections::btree_map::Entry::Vacant(entry) = needed_pages.entry(page_idx) {
+            let page_len = geometry.run_bytes(geometry.entries_in_page(page_idx))?;
+            entry.insert((page_start, page_len));
+        }
+        let within = geometry.entry_offset(linear_idx.checked_rem(per_page).unwrap_or(0))?;
+        page_targets
+            .entry(page_idx)
+            .or_default()
+            .push((target_slot, within));
+    }
+
+    let page_keys: Vec<usize> = needed_pages.keys().copied().collect();
+    let page_ranges: Vec<(u64, usize)> = needed_pages.into_values().collect();
+    let mut resolved_raw: Vec<Option<(u64, u64, u32)>> = vec![None; targets.len()];
+    for_each_metadata_batch_window(
+        storage,
+        &page_ranges,
+        MAX_METADATA_BATCH_BYTES,
+        "fixed array data block",
+        |start, end, batch| {
+            let window_len = end.saturating_sub(start);
+            for local_idx in 0..window_len {
+                let bytes = batch.slice(local_idx).ok_or_else(|| {
+                    Error::InvalidData("fixed array page slice out of bounds".into())
+                })?;
+                verify_trailing_checksum(bytes, "fixed array block")?;
+                let key_idx = add(start, local_idx, "page index")?;
+                let page_idx = *page_keys.get(key_idx).ok_or_else(|| {
+                    Error::InvalidData("fixed array page key out of bounds".into())
+                })?;
+                if let Some(slot_targets) = page_targets.get(&page_idx) {
+                    for &(target_slot, within) in slot_targets {
+                        let raw = decode_fixed_array_raw_entry(
+                            bytes,
+                            within,
+                            is_filtered,
+                            offset_size,
+                            header.entry_size,
+                        )?;
+                        if !Cursor::is_undefined_offset(raw.address, offset_size) {
+                            if let Some(slot) = resolved_raw.get_mut(target_slot) {
+                                *slot = Some((raw.address, raw.chunk_size, raw.filter_mask));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
         },
-        header,
-        offset_size,
-        targets,
-    )
+    )?;
+
+    let mut entries = Vec::new();
+    for (raw_opt, (_linear_idx, offsets)) in resolved_raw.into_iter().zip(targets) {
+        if let Some((address, size, filter_mask)) = raw_opt {
+            entries.push(ChunkEntry {
+                address,
+                size,
+                filter_mask,
+                offsets,
+            });
+        }
+    }
+    Ok(entries)
 }
 
 /// Convert defined raw entries to chunk entries, in linear index order.
@@ -1171,5 +1304,143 @@ mod tests {
                 .unwrap_err();
         assert!(matches!(err, Error::ResourceLimit(_)), "{err:?}");
         assert!(!called.load(Ordering::SeqCst));
+    }
+
+    use crate::io::tests::SpyStorage;
+
+    fn chunk_summary(entries: &[ChunkEntry]) -> Vec<(u64, u64, u32, Vec<u64>)> {
+        entries
+            .iter()
+            .map(|e| (e.address, e.size, e.filter_mask, e.offsets.clone()))
+            .collect()
+    }
+
+    /// Build a paged Fixed Array with 32 entries (8 pages of 4 entries),
+    /// initializing pages 0, 2, 4, 5, and 7 (bitmap 0b1010_1101).
+    fn multi_page_file(filtered: bool) -> Vec<u8> {
+        let count = 32u64;
+        let entry_size = if filtered { 15u8 } else { 8u8 };
+        let client_id = u8::from(filtered);
+        let mut hdr = b"FAHD".to_vec();
+        hdr.extend_from_slice(&[0, client_id, entry_size, 2]);
+        hdr.extend_from_slice(&count.to_le_bytes());
+        hdr.extend_from_slice(&DBLK_ADDR.to_le_bytes());
+        let mut data = seal(hdr);
+        data.resize(usize::try_from(DBLK_ADDR).unwrap(), 0);
+
+        let mut block = b"FADB".to_vec();
+        block.extend_from_slice(&[0, client_id]);
+        block.extend_from_slice(&0u64.to_le_bytes());
+        let bitmap = 0b1010_1101u8;
+        block.push(bitmap);
+        data.extend(seal(block));
+
+        for page in 0..8usize {
+            let first = (page as u64) * 4;
+            let init = bitmap & (0x80 >> page) != 0;
+            let mut page_buf = Vec::new();
+            for i in 0..4u64 {
+                if init {
+                    let idx = first + i;
+                    page_buf.extend_from_slice(&(0x1000 + idx).to_le_bytes());
+                    if filtered {
+                        let size = 64u64 + idx * 5;
+                        page_buf.extend_from_slice(&size.to_le_bytes()[..3]);
+                        let mask = (idx as u32) & 0x3;
+                        page_buf.extend_from_slice(&mask.to_le_bytes());
+                    }
+                } else {
+                    page_buf.extend(std::iter::repeat_n(0xffu8, usize::from(entry_size)));
+                }
+            }
+            data.extend(seal(page_buf));
+        }
+        data
+    }
+
+    #[test]
+    fn paged_fixed_array_queries_use_read_ranges_into_for_multi_page_reads() {
+        let data = multi_page_file(false);
+        let expected_bounded =
+            collect_fixed_array_chunk_entries(&data, 0, 8, 8, &[32], &[1], Some((&[0], &[31])))
+                .unwrap();
+        assert_eq!(expected_bounded.len(), 20);
+
+        // Bounded query spanning all 5 initialized pages: 2 read_range (FAHD + FADB head)
+        // + 1 read_ranges_into of size 5 = 3 round-trips.
+        let spy_bounded = SpyStorage::new(data.clone());
+        let actual_bounded = collect_fixed_array_chunk_entries_storage(
+            &spy_bounded,
+            0,
+            8,
+            8,
+            &[32],
+            &[1],
+            Some((&[0], &[31])),
+        )
+        .unwrap();
+        assert_eq!(
+            chunk_summary(&actual_bounded),
+            chunk_summary(&expected_bounded)
+        );
+        assert_eq!(*spy_bounded.read_range_calls.lock().unwrap(), 2);
+        assert_eq!(*spy_bounded.read_range_into_calls.lock().unwrap(), 0);
+        assert_eq!(*spy_bounded.read_ranges_into_sizes.lock().unwrap(), vec![5]);
+        assert_eq!(spy_bounded.total_round_trips(), 3);
+
+        // ChunkSet query spanning 4 distinct initialized pages (0, 2, 4, 7) and 1 uninitialized (1).
+        let set = ChunkSet::new(vec![vec![1, 5, 9, 17, 29]]);
+        let spy_set = SpyStorage::new(data.clone());
+        let actual_set =
+            collect_fixed_array_chunk_entries_in_set_storage(&spy_set, 0, 8, 8, &[32], &[1], &set)
+                .unwrap();
+        assert_eq!(addresses(&actual_set), vec![0x1001, 0x1009, 0x1011, 0x101d]);
+        assert_eq!(*spy_set.read_range_calls.lock().unwrap(), 2);
+        assert_eq!(*spy_set.read_range_into_calls.lock().unwrap(), 0);
+        assert_eq!(*spy_set.read_ranges_into_sizes.lock().unwrap(), vec![4]);
+        assert_eq!(spy_set.total_round_trips(), 3);
+
+        // Single-page query uses read_range (0 read_ranges_into calls).
+        let spy_single = SpyStorage::new(data);
+        let actual_single = collect_fixed_array_chunk_entries_storage(
+            &spy_single,
+            0,
+            8,
+            8,
+            &[32],
+            &[1],
+            Some((&[0], &[3])),
+        )
+        .unwrap();
+        assert_eq!(
+            addresses(&actual_single),
+            vec![0x1000, 0x1001, 0x1002, 0x1003]
+        );
+        assert_eq!(*spy_single.read_range_calls.lock().unwrap(), 3);
+        assert!(spy_single.read_ranges_into_sizes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn filtered_paged_fixed_array_queries_use_read_ranges_into_and_match_slice_scan() {
+        let data = multi_page_file(true);
+        let expected =
+            collect_fixed_array_chunk_entries(&data, 0, 8, 8, &[32], &[1], Some((&[0], &[31])))
+                .unwrap();
+        assert_eq!(expected.len(), 20);
+
+        let spy = SpyStorage::new(data);
+        let actual = collect_fixed_array_chunk_entries_storage(
+            &spy,
+            0,
+            8,
+            8,
+            &[32],
+            &[1],
+            Some((&[0], &[31])),
+        )
+        .unwrap();
+        assert_eq!(chunk_summary(&actual), chunk_summary(&expected));
+        assert_eq!(*spy.read_range_calls.lock().unwrap(), 2);
+        assert_eq!(*spy.read_ranges_into_sizes.lock().unwrap(), vec![5]);
     }
 }
