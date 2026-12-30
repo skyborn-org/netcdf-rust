@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import types
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +71,157 @@ def _read_version() -> str:
     cargo = (REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
     match = re.search(r'^version\s*=\s*"([^"]+)"', cargo, flags=re.MULTILINE)
     return match.group(1) if match else "0.0.0"
+
+
+_VISIBLE_WORD_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff]+")
+_I18N_ENTRY_RE = re.compile(r"""(['"])([^'"]+)\1\s*:\s*(['"])((?:\\.|(?!\3).)*)\3""")
+
+
+def _extract_js_brace_block(source: str, open_brace_idx: int) -> str:
+    depth = 0
+    quote: str | None = None
+    escaped = False
+    for idx in range(open_brace_idx, len(source)):
+        ch = source[idx]
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return source[open_brace_idx + 1 : idx]
+    raise ValueError("Unclosed JavaScript object literal while parsing I18N dictionary.")
+
+
+def _extract_i18n_dicts(source: str) -> dict[str, dict[str, str]]:
+    match = re.search(r"\bI18N\s*=\s*\{", source)
+    if match is None:
+        return {}
+    outer = _extract_js_brace_block(source, match.end() - 1)
+    result: dict[str, dict[str, str]] = {}
+    for locale in ("en", "zh"):
+        loc_match = re.search(
+            rf"(?:^|[\s,{{])(?:'{locale}'|\"{locale}\"|\b{locale})\s*:\s*\{{",
+            outer,
+        )
+        if loc_match is None:
+            result[locale] = {}
+            continue
+        block = _extract_js_brace_block(outer, loc_match.end() - 1)
+        result[locale] = {m.group(2): m.group(4) for m in _I18N_ENTRY_RE.finditer(block)}
+    return result
+
+
+class _ToolButtonA11yParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.buttons: list[dict[str, Any]] = []
+        self._stack: list[dict[str, Any]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        for active in self._stack:
+            active["depth"] += 1
+            if tag.lower() == "svg":
+                active["svg_depth"] += 1
+                active["svgs"].append(attr_map)
+        classes = attr_map.get("class", "").split()
+        if "tool-btn" in classes:
+            self._stack.append(
+                {
+                    "attrs": attr_map,
+                    "depth": 1,
+                    "svg_depth": 0,
+                    "text_parts": [],
+                    "svgs": [],
+                }
+            )
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if tag.lower() == "svg":
+            for active in self._stack:
+                active["svgs"].append(attr_map)
+
+    def handle_data(self, data: str) -> None:
+        for active in self._stack:
+            if active["svg_depth"] == 0:
+                active["text_parts"].append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        remaining: list[dict[str, Any]] = []
+        for active in self._stack:
+            if tag.lower() == "svg" and active["svg_depth"] > 0:
+                active["svg_depth"] -= 1
+            active["depth"] -= 1
+            if active["depth"] <= 0:
+                self.buttons.append(active)
+            else:
+                remaining.append(active)
+        self._stack = remaining
+
+
+def _validate_static_docs_a11y(docs_dir: Path = DOCS_DIR) -> None:
+    """Verify .tool-btn controls have bilingual ARIA labels and no Label-in-Name mismatches."""
+    errors: list[str] = []
+    targets = (
+        (docs_dir / "index.html", docs_dir / "app.js"),
+        (docs_dir / "atlas.html", docs_dir / "atlas.html"),
+    )
+    for html_path, i18n_path in targets:
+        if not html_path.exists():
+            continue
+        i18n = _extract_i18n_dicts(i18n_path.read_text(encoding="utf-8"))
+        parser = _ToolButtonA11yParser()
+        parser.feed(html_path.read_text(encoding="utf-8"))
+        for btn in parser.buttons:
+            attrs: dict[str, str] = btn["attrs"]
+            if "aria-label" not in attrs:
+                continue
+            btn_id = attrs.get("id") or "<unnamed>"
+            aria_key = attrs.get("data-i18n-aria", "").strip()
+            if not aria_key:
+                errors.append(
+                    f"{html_path.name} #{btn_id}: .tool-btn with aria-label must define data-i18n-aria"
+                )
+            else:
+                for locale in ("en", "zh"):
+                    if not i18n.get(locale, {}).get(aria_key, "").strip():
+                        errors.append(
+                            f"{html_path.name} #{btn_id}: missing I18N.{locale}['{aria_key}'] in {i18n_path.name}"
+                        )
+            title_key = attrs.get("data-i18n-title", "").strip()
+            if title_key:
+                for locale in ("en", "zh"):
+                    if not i18n.get(locale, {}).get(title_key, "").strip():
+                        errors.append(
+                            f"{html_path.name} #{btn_id}: missing I18N.{locale}['{title_key}'] in {i18n_path.name}"
+                        )
+            raw_text = " ".join("".join(btn["text_parts"]).split())
+            visible_words = " ".join(_VISIBLE_WORD_RE.findall(raw_text))
+            aria_label = " ".join(attrs.get("aria-label", "").split())
+            if visible_words and visible_words.lower() not in aria_label.lower():
+                errors.append(
+                    f"{html_path.name} #{btn_id}: visible text {visible_words!r} is not contained in "
+                    f"aria-label {aria_label!r} (WCAG 2.5.3 Label in Name)"
+                )
+            for svg_attrs in btn["svgs"]:
+                if svg_attrs.get("aria-hidden") != "true" or svg_attrs.get("focusable") != "false":
+                    errors.append(
+                        f"{html_path.name} #{btn_id}: decorative <svg> inside .tool-btn must set "
+                        f"aria-hidden='true' and focusable='false'"
+                    )
+    if errors:
+        raise ValueError("Static docs accessibility check failed:\n- " + "\n- ".join(errors))
 
 
 def _copy_static_root(output_dir: Path) -> None:
@@ -427,6 +579,7 @@ nav:
 
 
 def build_docs(output_dir: Path) -> None:
+    _validate_static_docs_a11y(DOCS_DIR)
     version = _read_version()
     _copy_static_root(output_dir)
 
