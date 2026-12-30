@@ -906,10 +906,7 @@ def test_fsspec_dict_cat_ranges_inline_fallback_and_obstore_ends_signature(
             self, paths: list[str], starts: list[int], ends: list[int]
         ) -> dict[tuple[str, int, int], bytes]:
             self.multi_calls += 1
-            return {
-                (p, s, e): self._data[s:e]
-                for p, s, e in zip(paths, starts, ends, strict=True)
-            }
+            return {(p, s, e): self._data[s:e] for p, s, e in zip(paths, starts, ends, strict=True)}
 
     fs_dict = _FsspecDictCatRanges(payload)
     h_dict = open_remote(fs_dict, path="chunked.nc", config=base_cfg)
