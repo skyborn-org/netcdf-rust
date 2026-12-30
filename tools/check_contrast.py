@@ -11,6 +11,7 @@ Checks:
   interactive button/badge fill pairs (``--app``, ``--teal``, ``--st-candidate``).
 - Scoped CSS guardrails in ``docs/styles.css`` and ``docs/atlas.html`` (no
   duplicated theme blocks, no hardcoded white button text over adaptive fills,
+  no ``opacity < 1`` on ``.ruler-anchor`` or contrast-checked text token rules,
   ``#contrast-toggle`` active/hover specificity, ``.wing-tab.is-active
   .wing-tab__code``, ``.pill-btn .pill-cnt``) and cross-page ``localStorage``
   contrast key consistency.
@@ -37,6 +38,9 @@ RGBA_RE = re.compile(r"^rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)(?:\s
 TOKEN_RE = re.compile(r"(--[a-zA-Z0-9_-]+)\s*:\s*([^;]+);")
 COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 CSS_RULE_RE = re.compile(r"([^{}]+)\{([^{}]*)\}")
+RULER_ANCHOR_SEL_RE = re.compile(r"\.ruler-anchor(?![a-zA-Z0-9_-])")
+OPACITY_DECL_RE = re.compile(r"(?:^|[\s;])opacity\s*:\s*([^;]+)", re.IGNORECASE)
+COLOR_TOKEN_RE = re.compile(r"(?:^|[\s;])color\s*:\s*var\(\s*(--[a-zA-Z0-9_-]+)\b")
 CONTRAST_STORAGE_KEY_RE = re.compile(
     r"localStorage\.(?:getItem|setItem)\(\s*['\"]([^'\"]*contrast[^'\"]*)['\"]"
 )
@@ -533,6 +537,67 @@ def _check_hardcoded_white_on_adaptive_fills(source: str, text: str) -> list[Con
     return failures
 
 
+def _parse_opacity_value(raw_value: str) -> float | None:
+    """Parse a CSS opacity declaration value into a float in [0, 1+], or None."""
+    cleaned = re.sub(r"\s*!important\s*$", "", raw_value.strip(), flags=re.IGNORECASE).strip()
+    if not cleaned:
+        return None
+    try:
+        if cleaned.endswith("%"):
+            return float(cleaned[:-1].strip()) / 100.0
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def _check_text_opacity_guardrails(source: str, text: str) -> list[ContrastFailure]:
+    """Reject opacity < 1 on .ruler-anchor and contrast-checked text token rules."""
+    failures: list[ContrastFailure] = []
+    clean = COMMENT_RE.sub("", text)
+    surface_tokens = frozenset(SURFACE_TEXT_TOKENS)
+
+    for match in CSS_RULE_RE.finditer(clean):
+        selector = " ".join(match.group(1).split())
+        body = match.group(2)
+        opacity_val: float | None = None
+        for op_match in OPACITY_DECL_RE.finditer(body):
+            parsed = _parse_opacity_value(op_match.group(1))
+            if parsed is not None:
+                opacity_val = parsed
+        if opacity_val is None or opacity_val >= 1.0:
+            continue
+
+        if RULER_ANCHOR_SEL_RE.search(selector):
+            failures.append(
+                ContrastFailure(
+                    source=source,
+                    label=selector[:60],
+                    ratio=0.0,
+                    minimum=NORMAL_TEXT_MIN_RATIO,
+                    detail=f"Opacity {opacity_val:g} < 1 on .ruler-anchor reduces text contrast; remove opacity reduction",
+                )
+            )
+            continue
+
+        if opacity_val <= 0.0:
+            continue
+
+        color_match = COLOR_TOKEN_RE.search(body)
+        if color_match is not None and color_match.group(1) in surface_tokens:
+            token = color_match.group(1)
+            failures.append(
+                ContrastFailure(
+                    source=source,
+                    label=selector[:60],
+                    ratio=0.0,
+                    minimum=NORMAL_TEXT_MIN_RATIO,
+                    detail=f"Opacity {opacity_val:g} < 1 paired with color: var({token}) reduces effective contrast",
+                )
+            )
+
+    return failures
+
+
 def check_css_text(
     source: str,
     text: str,
@@ -709,6 +774,7 @@ def _check_docs_integration(repo_root: pathlib.Path) -> tuple[int, list[Contrast
                 )
             )
         failures.extend(_check_hardcoded_white_on_adaptive_fills(rel_str, css_text))
+        failures.extend(_check_text_opacity_guardrails(rel_str, css_text))
         if rel == "atlas.html":
             failures.extend(_check_atlas_selectors(rel_str, css_text))
 
@@ -966,6 +1032,22 @@ def run_self_test() -> int:
     if len(atlas_failures) != 3:
         print(
             f"SELF-TEST FAIL: expected 3 atlas selector/button failures, got {len(atlas_failures)}",
+            file=sys.stderr,
+        )
+        return 1
+
+    bad_opacity_css = """
+    .ruler-anchor { color: var(--muted); opacity: 0.78; }
+    html[data-ruler-scrub="on"] .ruler-anchor { opacity: 0.85; }
+    .hint-text { color: var(--faint); opacity: 0.8; }
+    html.js-reveal [data-reveal] { opacity: 0; }
+    .edge-path { opacity: 0.28; }
+    .ruler-anchor:hover { color: var(--ink-strong); opacity: 1; }
+    """
+    opacity_failures = _check_text_opacity_guardrails("synthetic-styles.css", bad_opacity_css)
+    if len(opacity_failures) != 3 or not any(f.label == ".ruler-anchor" for f in opacity_failures):
+        print(
+            f"SELF-TEST FAIL: expected 3 opacity guardrail failures including .ruler-anchor, got {len(opacity_failures)}",
             file=sys.stderr,
         )
         return 1
