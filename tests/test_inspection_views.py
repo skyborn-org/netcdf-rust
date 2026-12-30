@@ -187,3 +187,33 @@ def test_repr_helpers_accept_default_none_attrs() -> None:
     assert "ncr-card" in _repr.render_variable_html("Var", "v", shape=(2,), dtype="float32")
     assert "Grp" in _repr.render_h5_group_text("Grp", "/")
     assert "ncr-card" in _repr.render_h5_group_html("Grp", "/")
+
+
+def test_repr_html_contrast_tokens_and_scroll_wrapper() -> None:
+    from netcdfrust import _repr
+
+    html_out = _repr.render_schema_html(
+        "netcdfrust.NetcdfDataset",
+        variables=[("temp", ("time", "lat"), (2, 4), "float32")],
+    )
+    closed_html = _repr.render_closed_html("netcdfrust.NetcdfDataset", "sample.nc")
+
+    for doc in (html_out, closed_html):
+        assert "color-scheme: light dark;" in doc
+        assert "rgba(128, 128, 128, 0.9)" not in doc
+        assert "rgba(128, 128, 128, 0.85)" not in doc
+        assert "--jp-error-color1" not in doc
+        assert "rgba(200, 60, 60, 0.18)" not in doc
+        assert "light-dark(#525252, #b8b8b8)" in doc
+        assert "light-dark(#fde8e8, #5c1212)" in doc
+        assert "light-dark(#9b1c1c, #fecaca)" in doc
+        assert "@media (prefers-color-scheme: dark)" in doc
+
+    assert ".ncr-table-wrap:focus-visible" in html_out
+    assert (
+        "<div class='ncr-table-wrap' tabindex='0' role='region' aria-label='Variables (1)'>"
+        "<table class='ncr-table'><thead><tr>"
+        "<th scope='col'>name</th><th scope='col'>dims</th>"
+        "<th scope='col'>shape</th><th scope='col'>dtype</th>"
+        "</tr></thead>"
+    ) in html_out
