@@ -387,8 +387,10 @@ fn hdf4_external_special_element_and_ddh_cycle_limits() {
     cyclic.extend_from_slice(&[0x0E, 0x03, 0x13, 0x01]);
     cyclic.extend_from_slice(&0u16.to_be_bytes());
     cyclic.extend_from_slice(&4u32.to_be_bytes());
-    let mut limits = SecurityLimits::default();
-    limits.max_visited_objects = 16;
+    let limits = SecurityLimits {
+        max_visited_objects: 16,
+        ..SecurityLimits::default()
+    };
     let opts = NcOpenOptions::default().with_security_limits(limits);
     let cyc_err = NcFile::from_bytes_with_options(&cyclic, opts)
         .err()
@@ -607,8 +609,10 @@ fn hdf4_partial_axis_slices_contiguous_and_linked() {
 #[test]
 fn hdf4_security_limits_enforced_for_chunks_and_ddhs() {
     // 1. Tight max_chunk_bytes rejects oversized SPECIAL_CHUNKED chunks with ResourceLimit
-    let mut limits = SecurityLimits::default();
-    limits.max_chunk_bytes = 16; // chunk_sparse_f4 chunks are 2x4x4 = 32 bytes
+    let limits = SecurityLimits {
+        max_chunk_bytes: 16, // chunk_sparse_f4 chunks are 2x4x4 = 32 bytes
+        ..SecurityLimits::default()
+    };
     let opts = NcOpenOptions::default().with_security_limits(limits);
     let chunked = NcFile::from_bytes_with_options(&gunzip(CHUNKED_GZ), opts).unwrap();
     let err = chunked
@@ -629,8 +633,10 @@ fn hdf4_security_limits_enforced_for_chunks_and_ddhs() {
         chain.extend_from_slice(&0u16.to_be_bytes());
         chain.extend_from_slice(&next.to_be_bytes());
     }
-    let mut ddh_limits = SecurityLimits::default();
-    ddh_limits.max_visited_objects = 3;
+    let ddh_limits = SecurityLimits {
+        max_visited_objects: 3,
+        ..SecurityLimits::default()
+    };
     let ddh_opts = NcOpenOptions::default().with_security_limits(ddh_limits);
     let ddh_err = NcFile::from_bytes_with_options(&chain, ddh_opts)
         .err()
@@ -645,7 +651,7 @@ fn hdf4_security_limits_enforced_for_chunks_and_ddhs() {
 fn hdf4_unwritten_chunk_dd_preserves_fill_value() {
     // 1-D i32[4] chunked with chunk_length=2; chunk [0] is written [10, 20],
     // chunk [1] points to an unwritten placeholder DD (offset=u32::MAX, len=0) -> fill -777.
-    let mut dds: Vec<(u16, u16, u32, u32, Option<Vec<u8>>)> = Vec::new();
+    let mut dds: Vec<(u16, u16, u32, u32, Option<Vec<u8>>)> = Vec::with_capacity(8);
     dds.push((106, 1, 0, 0, Some(nt_be(24)))); // DFNT_INT32 BE
     dds.push((701, 1, 0, 0, Some(make_sdd(&[4], 1))));
     // Written chunk [0] (tag=61, ref=10)

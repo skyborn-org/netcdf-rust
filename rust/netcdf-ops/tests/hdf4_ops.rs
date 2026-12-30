@@ -8,7 +8,7 @@ use netcdf_reader::NcFile;
 use tempfile::TempDir;
 
 fn make_minimal_hdf4_ndg(var_name: &str, rows: u32, cols: u32) -> Vec<u8> {
-    let mut payloads: Vec<(u16, u16, Vec<u8>)> = Vec::new();
+    let mut payloads: Vec<(u16, u16, Vec<u8>)> = Vec::with_capacity(5);
     payloads.push((106, 1, vec![0, 5, 32, 1])); // DFNT_FLOAT32 BE
     let mut sdd = Vec::new();
     sdd.extend_from_slice(&2u16.to_be_bytes());

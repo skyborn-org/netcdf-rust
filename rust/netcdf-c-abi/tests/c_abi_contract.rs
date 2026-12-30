@@ -2801,7 +2801,7 @@ fn nc_inq_var_chunking_reports_nc_chunked_for_implicitly_chunked_nc4_vars() {
 #[test]
 fn hdf4_readonly_open_and_extended_format_code() {
     // Minimal standalone DFTAG_NDG HDF4-SD with 1D f32[3] = [1.5, -2.5, 4.25]
-    let mut payloads: Vec<(u16, u16, Vec<u8>)> = Vec::new();
+    let mut payloads: Vec<(u16, u16, Vec<u8>)> = Vec::with_capacity(5);
     payloads.push((106, 1, vec![0, 5, 32, 1])); // DFNT_FLOAT32 BE
     let mut sdd = Vec::new();
     sdd.extend_from_slice(&1u16.to_be_bytes());

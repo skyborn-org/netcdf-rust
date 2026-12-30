@@ -185,6 +185,8 @@ fn append_fv_and_cal_attrs(
     }
 }
 
+type ParsedVarVgroup = (NcVariable, Hdf4VarMeta, Vec<(u16, NcDimension)>);
+
 fn parse_var_vgroup(
     storage: &dyn Storage,
     dd_index: &DdIndex,
@@ -193,7 +195,7 @@ fn parse_var_vgroup(
     vg_cache: &HashMap<u16, VgroupInfo>,
     limits: &SecurityLimits,
     synth_dim_counter: &mut usize,
-) -> Result<(NcVariable, Hdf4VarMeta, Vec<(u16, NcDimension)>)> {
+) -> Result<ParsedVarVgroup> {
     let mut sdd_ref = None;
     let mut nt_ref = None;
     let mut sd_ref = None;
@@ -218,11 +220,9 @@ fn parse_var_vgroup(
             DFTAG_NDG => ndg_ref = Some(ref_id),
             DFTAG_CAL => cal_ref = Some(ref_id),
             DFTAG_FV => fv_ref = Some(ref_id),
-            DFTAG_VH => {
-                if attributes.len() < limits.max_attrs_per_object {
-                    if let Some(attr) = read_attr_vdata(storage, dd_index, ref_id, limits)? {
-                        attributes.push(attr);
-                    }
+            DFTAG_VH if attributes.len() < limits.max_attrs_per_object => {
+                if let Some(attr) = read_attr_vdata(storage, dd_index, ref_id, limits)? {
+                    attributes.push(attr);
                 }
             }
             _ => {}
@@ -399,11 +399,9 @@ fn build_vgroup_tree(
 
     for &(tag, ref_id) in &vg.members {
         match tag {
-            DFTAG_VH => {
-                if attributes.len() < limits.max_attrs_per_object {
-                    if let Some(attr) = read_attr_vdata(storage, dd_index, ref_id, limits)? {
-                        attributes.push(attr);
-                    }
+            DFTAG_VH if attributes.len() < limits.max_attrs_per_object => {
+                if let Some(attr) = read_attr_vdata(storage, dd_index, ref_id, limits)? {
+                    attributes.push(attr);
                 }
             }
             DFTAG_NDG | DFTAG_SDG if !is_cdf_root => {

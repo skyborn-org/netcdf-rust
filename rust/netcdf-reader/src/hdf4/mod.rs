@@ -3,7 +3,7 @@
 //! All DDH/DD parsing, Vgroup/Vdata/SDD/NDG schema building, special-element
 //! traversal, codec decompression, and chunked hyperslab extraction are strictly
 //! non-generic over `&mut [u8]` + `(NcType, NcByteOrder)` over `DynStorage`.
-//! Only the thin leaf conversion [`convert_bytes_to_typed`] is generic over `T`.
+//! Only the thin leaf conversion `convert_bytes_to_typed` is generic over `T`.
 
 pub mod codecs;
 pub mod dd;
