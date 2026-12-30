@@ -107,8 +107,6 @@ pub(crate) fn coalesce_chunk_reads(
 use lru::LruCache;
 use ndarray::{ArrayD, IxDyn};
 use parking_lot::Mutex;
-#[cfg(feature = "rayon")]
-use rayon::prelude::*;
 use smallvec::SmallVec;
 
 use crate::attribute_api::{
@@ -140,7 +138,7 @@ use crate::FileContext;
 use hdf5_core::FilterDescription;
 
 #[cfg(feature = "rayon")]
-type GatherPool<'a> = Option<&'a rayon::ThreadPool>;
+type GatherPool<'a> = Option<&'a crate::parallel::ThreadPool>;
 #[cfg(not(feature = "rayon"))]
 type GatherPool<'a> = Option<&'a ()>;
 
@@ -2461,7 +2459,10 @@ impl Dataset {
     ///
     /// Non-chunked datasets fall back to `read_array`.
     #[cfg(feature = "rayon")]
-    pub fn read_array_in_pool<T: H5Type>(&self, pool: &rayon::ThreadPool) -> Result<ArrayD<T>> {
+    pub fn read_array_in_pool<T: H5Type>(
+        &self,
+        pool: &crate::parallel::ThreadPool,
+    ) -> Result<ArrayD<T>> {
         self.check_full_read_budget()?;
         match &self.layout {
             DataLayout::Chunked {
@@ -2471,7 +2472,7 @@ impl Dataset {
                 chunk_indexing,
             } => {
                 let mut out: Option<Result<ArrayD<T>>> = None;
-                run_in_pool_erased(pool, &mut || {
+                crate::parallel::run_in_pool_erased(pool, &mut || {
                     out = Some(self.read_chunked_parallel::<T>(
                         *address,
                         dims,
@@ -3791,7 +3792,7 @@ impl Dataset {
         &self,
         rows: (u64, u64, u64),
         columns: &[u64],
-        pool: &rayon::ThreadPool,
+        pool: &crate::parallel::ThreadPool,
     ) -> Result<Option<ArrayD<T>>> {
         self.read_rows_columns_impl(rows, columns, true, Some(pool))
     }
@@ -3982,17 +3983,9 @@ impl Dataset {
                 });
             #[cfg(feature = "rayon")]
             if use_parallel {
-                let decode = || {
-                    entries
-                        .par_iter()
-                        .map(|entry| gather_chunk(entry, None))
-                        .collect::<Result<Vec<_>>>()
-                };
-                let pieces = if let Some(pool) = pool {
-                    pool.install(decode)
-                } else {
-                    decode()
-                }?;
+                let pieces = crate::parallel::par_try_map_in_pool(pool, entries.len(), &|idx| {
+                    gather_chunk(&entries[idx], None)
+                })?;
                 for piece in pieces {
                     scatter(piece);
                 }
@@ -4138,8 +4131,9 @@ impl Dataset {
                 self.context.storage.prefetch_range(span.start, span_len);
             }
         }
-        if spans.len() >= rayon::current_num_threads() || entries.len() == spans.len() {
-            return spans.par_iter().try_for_each(|span| {
+        if spans.len() >= crate::parallel::current_num_threads() || entries.len() == spans.len() {
+            return crate::parallel::par_try_for_each_index(spans.len(), &|idx| {
+                let span = &spans[idx];
                 let res = self.visit_coalesced_span(
                     entries,
                     span,
@@ -4157,7 +4151,8 @@ impl Dataset {
             });
         }
         if spans.len() >= 2 {
-            return spans.par_iter().try_for_each(|span| {
+            return crate::parallel::par_try_for_each_index(spans.len(), &|idx| {
+                let span = &spans[idx];
                 let res = self.visit_coalesced_span_parallel(
                     entries,
                     span,
@@ -4239,7 +4234,8 @@ impl Dataset {
             miss_runs.push(&span.entries[start..]);
         }
 
-        hits.par_iter().try_for_each(|(idx, cached)| {
+        crate::parallel::par_try_for_each_index(hits.len(), &|pos| {
+            let (idx, cached) = &hits[pos];
             let entry = &entries[*idx];
             let data = self.finalize_cached_chunk(entry, chunk_shape, elem_size, cached)?;
             on_chunk(entry, &data)
@@ -4278,8 +4274,8 @@ impl Dataset {
         if run.len() > 1 {
             if let Some((run_start_addr, span_buf)) = self.try_read_contiguous_run(entries, run)? {
                 let slice = span_buf.as_ref();
-                return run.par_iter().try_for_each(|&idx| {
-                    let entry = &entries[idx];
+                return crate::parallel::par_try_for_each_index(run.len(), &|pos| {
+                    let entry = &entries[run[pos]];
                     let raw = slice_chunk_from_span(entry, run_start_addr, slice)?;
                     self.with_exact_chunk_bytes(
                         entry,
@@ -4294,9 +4290,9 @@ impl Dataset {
                 });
             }
         }
-        run.par_iter().try_for_each(|&idx| {
+        crate::parallel::par_try_for_each_index(run.len(), &|pos| {
             self.with_exact_chunk_bytes(
-                &entries[idx],
+                &entries[run[pos]],
                 None,
                 dataset_addr,
                 chunk_shape,
@@ -5736,31 +5732,30 @@ impl Dataset {
         if use_parallel {
             let base_ptr = result_buf.as_mut_ptr() as usize;
             let total_len = result_buf.len();
-            blocks
-                .par_iter()
-                .try_for_each(|&(file_offset, dst_start)| {
-                    let dst_end = checked_add_usize(
-                        dst_start,
+            crate::parallel::par_try_for_each_index(blocks.len(), &|pos| {
+                let (file_offset, dst_start) = blocks[pos];
+                let dst_end = checked_add_usize(
+                    dst_start,
+                    block_bytes,
+                    "contiguous slice destination byte end",
+                )?;
+                if dst_end > total_len {
+                    return Err(Error::InvalidData(
+                        "contiguous slice destination out of bounds".into(),
+                    ));
+                }
+                // SAFETY: each block writes a disjoint `dst_start..dst_end` span
+                // inside `result_buf`, which outlives the parallel iteration.
+                let slot = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (base_ptr as *mut MaybeUninit<u8>).add(dst_start),
                         block_bytes,
-                        "contiguous slice destination byte end",
-                    )?;
-                    if dst_end > total_len {
-                        return Err(Error::InvalidData(
-                            "contiguous slice destination out of bounds".into(),
-                        ));
-                    }
-                    // SAFETY: each block writes a disjoint `dst_start..dst_end` span
-                    // inside `result_buf`, which outlives the parallel iteration.
-                    let slot = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            (base_ptr as *mut MaybeUninit<u8>).add(dst_start),
-                            block_bytes,
-                        )
-                    };
-                    self.context
-                        .storage
-                        .read_range_into_uninit(file_offset, slot)
-                })?;
+                    )
+                };
+                self.context
+                    .storage
+                    .read_range_into_uninit(file_offset, slot)
+            })?;
             return Ok(());
         }
 
@@ -5978,12 +5973,6 @@ impl Dataset {
 
 pub(crate) fn dataset_shape(dataset: &Dataset) -> &[u64] {
     &dataset.dataspace.dims
-}
-
-#[cfg(feature = "rayon")]
-#[inline(never)]
-pub(crate) fn run_in_pool_erased(pool: &rayon::ThreadPool, f: &mut (dyn FnMut() + Send)) {
-    pool.install(f);
 }
 
 #[cfg(feature = "rayon")]

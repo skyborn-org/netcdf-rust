@@ -662,8 +662,7 @@ where
     #[cfg(feature = "rayon")]
     {
         if items.len() >= min_items && netcdf_planner::should_parallelize(items.len(), min_items) {
-            use rayon::prelude::*;
-            return items.into_par_iter().map(f).collect();
+            return crate::parallel::par_try_map_vec(items, &f);
         }
     }
     #[cfg(not(feature = "rayon"))]
@@ -928,11 +927,8 @@ fn decode_full_logical_shard_bytes(
     if n_inner >= MIN_PARALLEL_INNER_DECODES
         && netcdf_planner::should_parallelize(n_inner, MIN_PARALLEL_INNER_DECODES)
     {
-        use rayon::prelude::*;
-        let decoded_inners: Vec<Option<(Vec<u64>, Vec<u8>)>> = (0..n_inner)
-            .into_par_iter()
-            .map(decode_inner)
-            .collect::<Result<_>>()?;
+        let decoded_inners: Vec<Option<(Vec<u64>, Vec<u8>)>> =
+            crate::parallel::par_try_map_indexed(n_inner, &decode_inner)?;
         for (coords_u64, inner_buf) in decoded_inners.into_iter().flatten() {
             scatter_inner(&coords_u64, &inner_buf, &mut physical_buf)?;
         }

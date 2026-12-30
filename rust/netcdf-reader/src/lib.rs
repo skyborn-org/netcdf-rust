@@ -34,6 +34,7 @@ pub mod error;
 mod json;
 pub mod manifest;
 pub mod masked;
+mod parallel;
 pub mod scatter;
 mod text;
 pub mod types;
@@ -122,10 +123,10 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 
+#[cfg(feature = "rayon")]
+use crate::parallel::ThreadPool;
 use memmap2::Mmap;
 use ndarray::ArrayD;
-#[cfg(feature = "rayon")]
-use rayon::ThreadPool;
 
 /// Trait alias for types readable from both classic and NetCDF-4 files.
 ///
@@ -1589,7 +1590,7 @@ impl NcFile {
         match &self.inner {
             NcFileInner::Classic(c) => {
                 let mut out: Option<Result<ArrayD<T>>> = None;
-                run_in_pool_erased(pool, &mut || {
+                crate::parallel::run_in_pool_erased(pool, &mut || {
                     out = Some(c.read_variable_parallel::<T>(name));
                 });
                 match out {
@@ -2097,7 +2098,7 @@ impl NcFile {
         match &self.inner {
             NcFileInner::Classic(c) => {
                 let mut out: Option<Result<ArrayD<T>>> = None;
-                run_in_pool_erased(pool, &mut || {
+                crate::parallel::run_in_pool_erased(pool, &mut || {
                     out = Some(c.read_variable_slice_parallel::<T>(name, selection));
                 });
                 match out {
@@ -2129,7 +2130,7 @@ impl NcFile {
         match &self.inner {
             NcFileInner::Classic(c) => {
                 let mut out: Option<Result<()>> = None;
-                run_in_pool_erased(pool, &mut || {
+                crate::parallel::run_in_pool_erased(pool, &mut || {
                     out = Some(c.read_variable_slice_into_parallel::<T>(name, selection, dst));
                 });
                 match out {
@@ -2867,29 +2868,7 @@ fn copy_decoded_into_slice<T: Copy>(arr: &ArrayD<T>, dst: &mut [T]) -> Result<()
 /// Return the active Rayon thread-pool width (`1` when compiled without `rayon`).
 #[inline]
 pub fn active_rayon_threads() -> usize {
-    #[cfg(feature = "rayon")]
-    {
-        rayon::current_num_threads()
-    }
-    #[cfg(not(feature = "rayon"))]
-    {
-        1
-    }
-}
-
-#[cfg(feature = "rayon")]
-#[inline(never)]
-fn run_in_pool_erased(pool: &ThreadPool, f: &mut (dyn FnMut() + Send)) {
-    pool.install(f);
-}
-
-#[cfg(feature = "rayon")]
-#[inline(never)]
-fn try_for_each_indexed_par_erased(count: usize, step: &(dyn Fn(usize) -> bool + Sync)) {
-    use rayon::prelude::*;
-    let _ = (0..count)
-        .into_par_iter()
-        .try_for_each(|idx| if step(idx) { Ok(()) } else { Err(()) });
+    crate::parallel::active_rayon_threads()
 }
 
 /// Run `f(idx)` for `0..count`, stealing across the active Rayon pool when
@@ -2903,7 +2882,7 @@ where
     if parallel && count > 1 {
         let first_err: std::sync::Mutex<Option<E>> = std::sync::Mutex::new(None);
         let failed = std::sync::atomic::AtomicBool::new(false);
-        try_for_each_indexed_par_erased(count, &|idx| {
+        crate::parallel::par_try_for_each_bool(count, &|idx| {
             if failed.load(std::sync::atomic::Ordering::Relaxed) {
                 return false;
             }

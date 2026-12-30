@@ -271,3 +271,144 @@ def test_workflow_hardening_guardrails() -> None:
         "    timeout-minutes: 45\n"
     )
     assert guardrails.check_workflow_pinning_source(valid_block, ".github/workflows/build-wheels.yml") == []
+
+
+def test_rayon_dispatch_guardrail() -> None:
+    assert guardrails.scan_rust_rayon_dispatch(REPO_ROOT) == []
+
+    # Business module using Rayon directly must be flagged with exact line numbers.
+    bad = "fn compute(xs: &[i32]) -> i32 {\n    use rayon::prelude::*;\n    xs.par_iter().sum()\n}\n"
+    errs = guardrails.check_rust_rayon_dispatch_source(bad, "rust/hdf5-reader/src/dataset.rs")
+    assert len(errs) == 2
+    assert "dataset.rs:2:" in errs[0]
+    assert "dataset.rs:3:" in errs[1]
+
+    # Allowlisted dispatchers are exempt.
+    assert guardrails.check_rust_rayon_dispatch_source(bad, "rust/hdf5-reader/src/parallel.rs") == []
+    assert guardrails.check_rust_rayon_dispatch_source(bad, "rust/netcdf-planner/src/thread_pool.rs") == []
+
+    # #[cfg(test)] items, comments, and string literals are exempt, while #[cfg(not(test))] is checked.
+    with_tests_and_literals = (
+        "fn prod_ok() -> &'static str {\n"
+        "    // rayon::join should not trigger inside comments\n"
+        '    let _s = "xs.par_iter() inside string";\n'
+        '    let _raw = r#"#[cfg(test)] fn fake() { xs.into_par_iter(); }"#;\n'
+        "    _raw\n"
+        "}\n"
+        "\n"
+        "#[cfg(test)]\n"
+        "mod tests {\n"
+        "    use rayon::prelude::*;\n"
+        "    #[test]\n"
+        "    fn ok() {\n"
+        '        let s = "{ unbalanced }";\n'
+        "        let _ = (0..4).into_par_iter().sum::<i32>();\n"
+        "        let _ = s;\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "#[cfg(not(test))]\n"
+        "fn sneaky(xs: &mut [u8]) {\n"
+        "    xs.par_chunks_mut(4).for_each(|_| {});\n"
+        "}\n"
+    )
+    errs_mixed = guardrails.check_rust_rayon_dispatch_source(
+        with_tests_and_literals, "rust/netcdf-reader/src/batch.rs"
+    )
+    assert len(errs_mixed) == 1
+    assert "batch.rs:21:" in errs_mixed[0]
+
+
+def test_elf_profile_parsers_and_budget_gates(tmp_path: pathlib.Path) -> None:
+    size_out = (
+        "lib_netcdfrust_rs.so  :\n"
+        "section                 size       addr\n"
+        ".text                8000000     374656\n"
+        ".rodata               500000    8374656\n"
+        ".eh_frame             900000    8874656\n"
+        ".gcc_except_table     300000    9774656\n"
+        "Total                9700000\n"
+    )
+    sections = guardrails.parse_size_a_sections(size_out)
+    assert sections[".text"] == 8_000_000
+    assert sections[".eh_frame"] == 900_000
+
+    nm_out = (
+        "00000000001000 0000000000002048 t rayon::iter::plumbing::bridge\n"
+        "00000000002000 0000000000001024 t rayon_core::registry::Registry::new\n"
+        "00000000003000 0000000000004096 t hdf5_reader::dataset::Dataset::read_array\n"
+        "00000000004000 0000000000000512 t <rayon::range::Iter<usize> as rayon::iter::ParallelIterator>::drive_unindexed\n"
+    )
+    prof = guardrails.parse_nm_symbol_profile(nm_out, top_n=10)
+    assert not prof.symbols_stripped
+    assert prof.total_symbols == 4
+    assert prof.rayon_symbols == 3
+    assert prof.top_prefixes[0][0] == "hdf5_reader::dataset"
+    assert prof.top_prefixes[0][1] == 4096
+
+    # Also support 3-column GNU `nm --size-sort -t d` (without `-S`) and Rust v0 mangled fallback.
+    nm_3col = (
+        "0000000000002048 t _RNvCsabc123_10rayon_core4join\n"
+        "0000000000004096 t _RNvCsdef456_11hdf5_reader7dataset4read\n"
+    )
+    prof3 = guardrails.parse_nm_symbol_profile(nm_3col, top_n=10)
+    assert not prof3.symbols_stripped
+    assert prof3.total_symbols == 2
+    assert prof3.rayon_symbols == 1
+    assert prof3.top_prefixes[0] == ("hdf5_reader", 4096, 1)
+
+    assert (
+        guardrails.evaluate_elf_profile_gate(
+            profile=prof,
+            wheel_bytes=5_000_000,
+            max_rayon_syms=5,
+            max_wheel_bytes=6_000_000,
+        )
+        == []
+    )
+    gate_errs = guardrails.evaluate_elf_profile_gate(
+        profile=prof,
+        wheel_bytes=6_500_000,
+        max_rayon_syms=2,
+        max_wheel_bytes=6_000_000,
+    )
+    assert any("Rayon symbol count 3 exceeds budget 2" in e for e in gate_errs)
+    assert any("Wheel size 6500000 bytes exceeds budget 6000000 bytes" in e for e in gate_errs)
+
+    stripped_prof = guardrails.parse_nm_symbol_profile("")
+    assert stripped_prof.symbols_stripped
+    assert (
+        guardrails.evaluate_elf_profile_gate(
+            profile=stripped_prof,
+            wheel_bytes=5_000_000,
+            max_rayon_syms=2,
+            max_wheel_bytes=6_000_000,
+        )
+        == []
+    )
+
+    md = guardrails.format_elf_profile_markdown(
+        artifact_name="lib_netcdfrust_rs.so",
+        sections=sections,
+        profile=prof,
+        wheel_bytes=5_000_000,
+        max_rayon_syms=5,
+        max_wheel_bytes=6_000_000,
+    )
+    assert "### ELF Symbol & Size Profile" in md
+    assert "`.text`" in md
+    assert "| Rayon symbols | 3 | 5 |" in md
+
+    dummy_so = tmp_path / "dummy.so"
+    dummy_so.write_bytes(b"\x7fELF")
+    dummy_whl = tmp_path / "dummy.whl"
+    dummy_whl.write_bytes(b"PK\x05\x06" + b"\x00" * 100)
+    summary_md = tmp_path / "summary.md"
+    whl_errs = guardrails.run_elf_profile(
+        dummy_so,
+        wheel_path=dummy_whl,
+        summary_path=str(summary_md),
+        max_wheel_bytes=50,
+    )
+    assert any("exceeds budget 50 bytes" in e for e in whl_errs)
+    assert "ELF Symbol & Size Profile" in summary_md.read_text(encoding="utf-8")

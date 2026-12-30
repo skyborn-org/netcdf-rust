@@ -3,8 +3,6 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-#[cfg(feature = "rayon")]
-use std::sync::Arc;
 
 use parking_lot::{Condvar, Mutex};
 
@@ -243,19 +241,7 @@ where
             scope.spawn(run_producer);
         }
         #[cfg(feature = "rayon")]
-        {
-            let active_threads = rayon::current_num_threads();
-            if consumers > 1 && active_threads > 1 {
-                let active_consumers = Arc::new(AtomicUsize::new(0));
-                rayon::broadcast(|_| {
-                    if active_consumers.fetch_add(1, Ordering::AcqRel) < consumers {
-                        run_consumer();
-                    }
-                });
-            } else {
-                run_consumer();
-            }
-        }
+        crate::parallel::broadcast_bounded_consumers(consumers, &run_consumer);
         #[cfg(not(feature = "rayon"))]
         {
             if consumers > 1 {

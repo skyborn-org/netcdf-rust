@@ -161,10 +161,7 @@ impl CompressionBatchConfig {
         let mut limit = match self.max_batch_chunks {
             Some(explicit) => explicit,
             None => {
-                #[cfg(feature = "rayon")]
-                let threads = rayon::current_num_threads().max(1);
-                #[cfg(not(feature = "rayon"))]
-                let threads = 1usize;
+                let threads = crate::parallel::current_num_threads();
                 threads.saturating_mul(self.chunks_per_thread).max(1)
             }
         };
@@ -705,14 +702,12 @@ where
     let total_work = count_u64.saturating_mul(chunk_bytes_u64);
     #[cfg(feature = "rayon")]
     if count > 1 && total_work >= parallel_threshold_bytes {
-        use rayon::prelude::*;
-        return (start..end)
-            .into_par_iter()
-            .map_init(
-                || FilterScratch::with_deflate_profile(deflate_profile),
-                |scratch, idx| producer(scratch, idx),
-            )
-            .collect::<Result<Vec<_>>>();
+        return crate::parallel::par_map_indexed_with_scratch(
+            start,
+            end,
+            || FilterScratch::with_deflate_profile(deflate_profile),
+            producer,
+        );
     }
 
     let _ = (total_work, parallel_threshold_bytes);
