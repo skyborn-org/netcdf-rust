@@ -457,3 +457,231 @@ def test_to_bytes_honors_dataset_encoding_unlimited_dims() -> None:
     with ncr.Dataset("inmem.nc", "r", memory=raw) as nc:
         assert nc.dimensions["t"].isunlimited() is True
         assert nc.dimensions["x"].isunlimited() is False
+
+
+@pytest.mark.parametrize("fmt", ["NETCDF4", "NETCDF4_CLASSIC"])
+def test_libnetcdf4_hidden_unlimited_dim_append_parity(tmp_path: Path, fmt: str) -> None:
+    xr = pytest.importorskip("xarray")
+    da = pytest.importorskip("dask.array")
+    netCDF4 = pytest.importorskip("netCDF4")
+    from netcdfrust import compat_h5netcdf
+    from netcdfrust._netcdfrust_rs import Nc4Editor
+
+    path = tmp_path / f"libnc4_hidden_unlim_{fmt.lower()}.nc"
+    with netCDF4.Dataset(path, "w", format=fmt) as ds:
+        ds.createDimension("t", None)
+        ds.createDimension("x", 3)
+        v1 = ds.createVariable("a", "f4", ("t",))
+        v2 = ds.createVariable("b", "f4", ("t", "x"))
+        v1[:] = [1.0, 2.0]
+        v2[:] = [[10.0, 11.0, 12.0], [20.0, 21.0, 22.0]]
+
+    editor = Nc4Editor.open(str(path))
+    try:
+        assert editor.dimension_size("t") == 2
+        assert editor.dimension_size("x") == 3
+    finally:
+        editor.close()
+
+    # Step 1: eager append_dim via to_netcdf.
+    step1 = xr.Dataset(
+        {
+            "a": ("t", np.array([3.0], dtype=np.float32)),
+            "b": (("t", "x"), np.array([[30.0, 31.0, 32.0]], dtype=np.float32)),
+        }
+    )
+    rep1 = ncr.to_netcdf(step1, path, mode="a", append_dim="t")
+    assert rep1["appended_count"] == 1
+
+    expected_a_3 = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    expected_b_3 = np.array(
+        [[10.0, 11.0, 12.0], [20.0, 21.0, 22.0], [30.0, 31.0, 32.0]],
+        dtype=np.float32,
+    )
+    with netCDF4.Dataset(path, "r") as chk:
+        assert chk.data_model == fmt
+        assert len(chk.dimensions["t"]) == 3
+        np.testing.assert_array_equal(np.asarray(chk["a"][:]), expected_a_3)
+        np.testing.assert_array_equal(np.asarray(chk["b"][:]), expected_b_3)
+
+    with _open_xr_dataset(path) as xr_ds:
+        assert xr_ds.sizes["t"] == 3
+        np.testing.assert_array_equal(xr_ds["a"].values, expected_a_3)
+        np.testing.assert_array_equal(xr_ds["b"].values, expected_b_3)
+
+    with ncr.Dataset(path, "r") as cds:
+        assert len(cds.dimensions["t"]) == 3
+        np.testing.assert_array_equal(np.asarray(cds["a"][:]), expected_a_3)
+
+    with compat_h5netcdf.File(path, "r") as hds:
+        assert len(hds.dimensions["t"]) == 3
+        np.testing.assert_array_equal(np.asarray(hds["a"][:]), expected_a_3)
+
+    # Step 2: alternating netCDF4 append at index 3.
+    with netCDF4.Dataset(path, "a") as nc_a:
+        assert len(nc_a.dimensions["t"]) == 3
+        nc_a["a"][3] = 4.0
+        nc_a["b"][3, :] = [40.0, 41.0, 42.0]
+
+    # Step 3: Dask streaming append_dim (2 records, including NaN parity).
+    step3 = xr.Dataset(
+        {
+            "a": ("t", da.from_array(np.array([5.0, np.nan], dtype=np.float32), chunks=(1,))),
+            "b": (
+                ("t", "x"),
+                da.from_array(
+                    np.array([[50.0, 51.0, 52.0], [60.0, np.nan, 62.0]], dtype=np.float32),
+                    chunks=(1, 3),
+                ),
+            ),
+        }
+    )
+    rep3 = ncr.to_netcdf(step3, path, mode="a", append_dim="t")
+    assert rep3["appended_count"] == 2
+
+    # Step 4: second eager append_dim via to_netcdf.
+    step4 = xr.Dataset(
+        {
+            "a": ("t", np.array([7.0], dtype=np.float32)),
+            "b": (("t", "x"), np.array([[70.0, 71.0, 72.0]], dtype=np.float32)),
+        }
+    )
+    ncr.to_netcdf(step4, path, mode="a", append_dim="t")
+
+    # Step 5: compat.Dataset("r+") append + new variable creation along reconciled dim.
+    with ncr.Dataset(path, "r+") as cds:
+        assert len(cds.dimensions["t"]) == 7
+        cds["a"][7] = 8.0
+        cds["b"][7, :] = [80.0, 81.0, 82.0]
+        extra = cds.createVariable("extra", "f4", ("t",))
+        assert extra.shape == (8,)
+        extra[:] = np.arange(8, dtype=np.float32) * 100.0
+
+    # Step 6: compat_h5netcdf.File("a") append at index 8.
+    with compat_h5netcdf.File(path, "a") as hds:
+        assert len(hds.dimensions["t"]) == 8
+        hds["a"][8] = 9.0
+        hds["b"][8, :] = [90.0, 91.0, 92.0]
+        hds["extra"][8] = 800.0
+
+    expected_a = np.array([1.0, 2.0, 3.0, 4.0, 5.0, np.nan, 7.0, 8.0, 9.0], dtype=np.float32)
+    expected_b = np.array(
+        [
+            [10.0, 11.0, 12.0],
+            [20.0, 21.0, 22.0],
+            [30.0, 31.0, 32.0],
+            [40.0, 41.0, 42.0],
+            [50.0, 51.0, 52.0],
+            [60.0, np.nan, 62.0],
+            [70.0, 71.0, 72.0],
+            [80.0, 81.0, 82.0],
+            [90.0, 91.0, 92.0],
+        ],
+        dtype=np.float32,
+    )
+    expected_extra = np.arange(9, dtype=np.float32) * 100.0
+
+    with netCDF4.Dataset(path, "r") as chk:
+        assert chk.data_model == fmt
+        assert len(chk.dimensions["t"]) == 9
+        np.testing.assert_allclose(np.asarray(chk["a"][:]), expected_a, equal_nan=True)
+        np.testing.assert_allclose(np.asarray(chk["b"][:]), expected_b, equal_nan=True)
+        np.testing.assert_array_equal(np.asarray(chk["extra"][:]), expected_extra)
+
+    with _open_xr_dataset(path) as xr_ds:
+        assert xr_ds.sizes["t"] == 9
+        np.testing.assert_allclose(xr_ds["a"].values, expected_a, equal_nan=True)
+        np.testing.assert_allclose(xr_ds["b"].values, expected_b, equal_nan=True)
+        np.testing.assert_array_equal(xr_ds["extra"].values, expected_extra)
+
+
+def test_libnetcdf4_subgroup_and_string_hidden_unlimited_append_parity(tmp_path: Path) -> None:
+    xr = pytest.importorskip("xarray")
+    da = pytest.importorskip("dask.array")
+    netCDF4 = pytest.importorskip("netCDF4")
+
+    path = tmp_path / "libnc4_subgroup_unlim.nc"
+    with netCDF4.Dataset(path, "w", format="NETCDF4") as ds:
+        ds.createDimension("t", None)
+        rs = ds.createVariable("lbl", str, ("t",))
+        rs[0] = "r0"
+        rs[1] = "r1"
+        rv = ds.createVariable("val", "f4", ("t",))
+        rv[:] = [1.0, 2.0]
+
+        grp = ds.createGroup("grp")
+        grp.createDimension("u", None)
+        gv = grp.createVariable("y", "f4", ("u",))
+        gv[:] = [10.0, 20.0]
+        gs = grp.createVariable("tag", str, ("u",))
+        gs[0] = "g0"
+        gs[1] = "g1"
+
+    # Root eager append with NC_STRING + numeric (exercises _append_via_nc4_editor).
+    ncr.to_netcdf(
+        xr.Dataset(
+            {
+                "lbl": ("t", np.array(["r2"], dtype=object)),
+                "val": ("t", np.array([3.0], dtype=np.float32)),
+            }
+        ),
+        path,
+        mode="a",
+        append_dim="t",
+    )
+
+    # Subgroup eager append -> alternating netCDF4 append -> Dask streaming append.
+    ncr.to_netcdf(
+        xr.Dataset(
+            {
+                "y": ("u", np.array([30.0], dtype=np.float32)),
+                "tag": ("u", np.array(["g2"], dtype=object)),
+            }
+        ),
+        path,
+        mode="a",
+        group="/grp",
+        append_dim="u",
+    )
+    with netCDF4.Dataset(path, "a") as ds:
+        assert len(ds.groups["grp"].dimensions["u"]) == 3
+        ds.groups["grp"]["y"][3] = 40.0
+        ds.groups["grp"]["tag"][3] = "g3"
+
+    ncr.to_netcdf(
+        xr.Dataset(
+            {
+                "y": ("u", da.from_array(np.array([50.0, 60.0], dtype=np.float32), chunks=(1,))),
+                "tag": ("u", da.from_array(np.array(["g4", "g5"], dtype=object), chunks=(1,))),
+            }
+        ),
+        path,
+        mode="a",
+        group="/grp",
+        append_dim="u",
+    )
+
+    with netCDF4.Dataset(path, "r") as chk:
+        assert len(chk.dimensions["t"]) == 3
+        assert list(chk["lbl"][:]) == ["r0", "r1", "r2"]
+        np.testing.assert_array_equal(np.asarray(chk["val"][:]), np.array([1.0, 2.0, 3.0], dtype=np.float32))
+        gchk = chk.groups["grp"]
+        assert len(gchk.dimensions["u"]) == 6
+        np.testing.assert_array_equal(
+            np.asarray(gchk["y"][:]),
+            np.array([10.0, 20.0, 30.0, 40.0, 50.0, 60.0], dtype=np.float32),
+        )
+        assert list(gchk["tag"][:]) == ["g0", "g1", "g2", "g3", "g4", "g5"]
+
+    with _open_xr_dataset(path) as xr_root:
+        assert xr_root.sizes["t"] == 3
+        assert list(xr_root["lbl"].values) == ["r0", "r1", "r2"]
+        np.testing.assert_array_equal(xr_root["val"].values, np.array([1.0, 2.0, 3.0], dtype=np.float32))
+
+    with _open_xr_dataset(path, group="/grp") as xr_grp:
+        assert xr_grp.sizes["u"] == 6
+        np.testing.assert_array_equal(
+            xr_grp["y"].values,
+            np.array([10.0, 20.0, 30.0, 40.0, 50.0, 60.0], dtype=np.float32),
+        )
+        assert list(xr_grp["tag"].values) == ["g0", "g1", "g2", "g3", "g4", "g5"]

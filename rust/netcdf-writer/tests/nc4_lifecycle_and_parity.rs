@@ -929,3 +929,227 @@ fn nc4_appender_preserves_userblock_in_snapshot_and_persist() {
         &[7, 8, 9]
     );
 }
+
+#[test]
+fn nc4_appender_reconciles_hidden_unlimited_scale_extent_and_appends() {
+    use hdf5_writer::{FillTime, UNLIMITED};
+    use netcdf_writer::{AppendVarSlice, NC_FILL_FLOAT};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hidden_unlimited_extent.nc");
+
+    let f32_be = Datatype::FloatingPoint {
+        size: 4,
+        byte_order: H5ByteOrder::BigEndian,
+    };
+    let hidden_name = "This is a netCDF dimension but not a netCDF variable.         0";
+
+    // Mirror libnetcdf4 layout: hidden unlimited scales keep dataspace shape=[0]
+    // with unallocated chunked(1) storage while referencing variables hold the
+    // real extent; also include a zero-shaped hidden fixed scale and a lagging
+    // unlimited coordinate scale to exercise every reconciliation branch.
+    let t_scale = H5DatasetBuilder::new("t", f32_be.clone(), vec![0])
+        .max_shape(vec![UNLIMITED])
+        .chunked(vec![1])
+        .fill_time(FillTime::IfSet)
+        .raw_data(Vec::new())
+        .attribute(H5AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
+        .attribute(H5AttributeBuilder::fixed_string("NAME", hidden_name))
+        .attribute(H5AttributeBuilder::scalar("_Netcdf4Dimid", 0_i32).unwrap())
+        .attribute(H5AttributeBuilder::object_reference_list(
+            "REFERENCE_LIST",
+            vec![("x".into(), 0), ("grid".into(), 0), ("lag".into(), 0)],
+        ));
+    let k_scale = H5DatasetBuilder::new("k", f32_be.clone(), vec![3])
+        .fill_time(FillTime::Never)
+        .attribute(H5AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
+        .attribute(H5AttributeBuilder::fixed_string(
+            "NAME",
+            "This is a netCDF dimension but not a netCDF variable.         3",
+        ))
+        .attribute(H5AttributeBuilder::scalar("_Netcdf4Dimid", 1_i32).unwrap())
+        .attribute(H5AttributeBuilder::object_reference_list(
+            "REFERENCE_LIST",
+            vec![("grid".into(), 1)],
+        ));
+    let k0_scale = H5DatasetBuilder::new("k0", f32_be.clone(), vec![0])
+        .fill_time(FillTime::Never)
+        .attribute(H5AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
+        .attribute(H5AttributeBuilder::fixed_string("NAME", hidden_name))
+        .attribute(H5AttributeBuilder::scalar("_Netcdf4Dimid", 4_i32).unwrap())
+        .attribute(H5AttributeBuilder::object_reference_list(
+            "REFERENCE_LIST",
+            vec![("vk0".into(), 0)],
+        ));
+    let c_coord = H5DatasetBuilder::typed_data("c", vec![2], &[0.0_f64, 1.0])
+        .unwrap()
+        .max_shape(vec![UNLIMITED])
+        .chunked(vec![4])
+        .attribute(H5AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
+        .attribute(H5AttributeBuilder::fixed_string("NAME", "c"))
+        .attribute(H5AttributeBuilder::scalar("_Netcdf4Dimid", 2_i32).unwrap())
+        .attribute(H5AttributeBuilder::object_reference_list(
+            "REFERENCE_LIST",
+            vec![("vc".into(), 0)],
+        ));
+    let u_scale = H5DatasetBuilder::new("grp/u", f32_be, vec![0])
+        .max_shape(vec![UNLIMITED])
+        .chunked(vec![1])
+        .fill_time(FillTime::IfSet)
+        .raw_data(Vec::new())
+        .attribute(H5AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
+        .attribute(H5AttributeBuilder::fixed_string("NAME", hidden_name))
+        .attribute(H5AttributeBuilder::scalar("_Netcdf4Dimid", 3_i32).unwrap())
+        .attribute(H5AttributeBuilder::object_reference_list(
+            "REFERENCE_LIST",
+            vec![("grp/y".into(), 0)],
+        ));
+
+    let x_var = H5DatasetBuilder::typed_data("x", vec![2], &[1.0_f32, 2.0])
+        .unwrap()
+        .max_shape(vec![UNLIMITED])
+        .chunked(vec![4])
+        .fill_value(NC_FILL_FLOAT.to_le_bytes().to_vec())
+        .attribute(H5AttributeBuilder::vlen_object_references(
+            "DIMENSION_LIST",
+            vec![vec!["t".into()]],
+        ));
+    let grid_var = H5DatasetBuilder::typed_data(
+        "grid",
+        vec![2, 3],
+        &[10.0_f32, 11.0, 12.0, 20.0, 21.0, 22.0],
+    )
+    .unwrap()
+    .max_shape(vec![UNLIMITED, 3])
+    .chunked(vec![4, 3])
+    .fill_value(NC_FILL_FLOAT.to_le_bytes().to_vec())
+    .attribute(H5AttributeBuilder::vlen_object_references(
+        "DIMENSION_LIST",
+        vec![vec!["t".into()], vec!["k".into()]],
+    ));
+    let lag_var = H5DatasetBuilder::typed_data("lag", vec![1], &[100.0_f32])
+        .unwrap()
+        .max_shape(vec![UNLIMITED])
+        .chunked(vec![4])
+        .fill_value(NC_FILL_FLOAT.to_le_bytes().to_vec())
+        .attribute(H5AttributeBuilder::vlen_object_references(
+            "DIMENSION_LIST",
+            vec![vec!["t".into()]],
+        ));
+    let vc_var = H5DatasetBuilder::typed_data("vc", vec![3], &[5.0_f32, 6.0, 7.0])
+        .unwrap()
+        .max_shape(vec![UNLIMITED])
+        .chunked(vec![4])
+        .attribute(H5AttributeBuilder::vlen_object_references(
+            "DIMENSION_LIST",
+            vec![vec!["c".into()]],
+        ));
+    let vk0_var = H5DatasetBuilder::typed_data("vk0", vec![3], &[1_i32, 2, 3])
+        .unwrap()
+        .attribute(H5AttributeBuilder::vlen_object_references(
+            "DIMENSION_LIST",
+            vec![vec!["k0".into()]],
+        ));
+    let grp_y = H5DatasetBuilder::typed_data("grp/y", vec![2], &[10.0_f32, 20.0])
+        .unwrap()
+        .max_shape(vec![UNLIMITED])
+        .chunked(vec![4])
+        .attribute(H5AttributeBuilder::vlen_object_references(
+            "DIMENSION_LIST",
+            vec![vec!["grp/u".into()]],
+        ));
+
+    let h5b = Hdf5Builder::new()
+        .attribute(H5AttributeBuilder::fixed_string(
+            "_NCProperties",
+            "version=2,netcdf=4.9.0,hdf5=1.14.0",
+        ))
+        .dataset(t_scale)
+        .dataset(k_scale)
+        .dataset(k0_scale)
+        .dataset(c_coord)
+        .dataset(u_scale)
+        .dataset(x_var)
+        .dataset(grid_var)
+        .dataset(lag_var)
+        .dataset(vc_var)
+        .dataset(vk0_var)
+        .dataset(grp_y);
+    let init_bytes = Hdf5Writer::new(Cursor::new(Vec::new()), WriteOptions::default())
+        .finish(h5b.into_plan().unwrap())
+        .unwrap()
+        .into_inner();
+    std::fs::write(&path, &init_bytes).unwrap();
+
+    let mut app = Nc4Appender::open_path(&path).unwrap();
+    assert_eq!(app.dimension_size("t").unwrap(), 2);
+    assert_eq!(app.dimension_size("k").unwrap(), 3);
+    assert_eq!(app.dimension_size("k0").unwrap(), 3);
+    assert_eq!(app.dimension_size("c").unwrap(), 3);
+    assert_eq!(app.dimension_size("grp/u").unwrap(), 2);
+
+    let x_step1 = 3.0_f32.to_le_bytes();
+    let grid_step1: Vec<u8> = [30.0_f32, 31.0, 32.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    app.append_along_dim(
+        "t",
+        1,
+        &[
+            AppendVarSlice::from_le_bytes("x", NcType::Float, &x_step1),
+            AppendVarSlice::from_le_bytes("grid", NcType::Float, &grid_step1),
+        ],
+    )
+    .unwrap();
+    assert_eq!(app.dimension_size("t").unwrap(), 3);
+
+    let x_step2 = 4.0_f32.to_le_bytes();
+    let grid_step2: Vec<u8> = [40.0_f32, 41.0, 42.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    app.append_along_dim(
+        "t",
+        1,
+        &[
+            AppendVarSlice::from_le_bytes("x", NcType::Float, &x_step2),
+            AppendVarSlice::from_le_bytes("grid", NcType::Float, &grid_step2),
+        ],
+    )
+    .unwrap();
+    assert_eq!(app.dimension_size("t").unwrap(), 4);
+
+    app.append_variable("grp/u", "grp/y", 1, &[30.0_f32])
+        .unwrap();
+    assert_eq!(app.dimension_size("grp/u").unwrap(), 3);
+    app.finish().unwrap();
+
+    let nc = NcFile::open(&path).unwrap();
+    assert_eq!(nc.dimension("t").unwrap().size, 4);
+    assert_eq!(
+        nc.read_variable::<f32>("x").unwrap().as_slice().unwrap(),
+        &[1.0, 2.0, 3.0, 4.0]
+    );
+    assert_eq!(
+        nc.read_variable::<f32>("grid").unwrap().as_slice().unwrap(),
+        &[10.0, 11.0, 12.0, 20.0, 21.0, 22.0, 30.0, 31.0, 32.0, 40.0, 41.0, 42.0]
+    );
+    assert_eq!(
+        nc.read_variable::<f32>("lag").unwrap().as_slice().unwrap(),
+        &[100.0, NC_FILL_FLOAT, NC_FILL_FLOAT, NC_FILL_FLOAT]
+    );
+    assert_eq!(nc.group("grp").unwrap().dimension("u").unwrap().size, 3);
+    assert_eq!(
+        nc.read_variable::<f32>("/grp/y")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[10.0, 20.0, 30.0]
+    );
+    drop(nc);
+
+    let h5 = Hdf5File::open(&path).unwrap();
+    assert_eq!(h5.dataset("/t").unwrap().shape(), &[4]);
+    assert_eq!(h5.dataset("/grp/u").unwrap().shape(), &[3]);
+}
