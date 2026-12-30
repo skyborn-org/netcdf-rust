@@ -85,6 +85,7 @@ pub fn format_kind_name(format: NcFormat) -> &'static str {
         NcFormat::Cdf5 => "cdf5",
         NcFormat::Nc4 => "netCDF-4",
         NcFormat::Nc4Classic => "netCDF-4 classic model",
+        NcFormat::Hdf4 => "HDF4",
     }
 }
 

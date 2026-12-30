@@ -48,7 +48,7 @@ fn invalidate_out_str(path: &str) {
     crate::batch_manifest::invalidate_shared_cache_path(std::path::Path::new(path));
 }
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyIOError, PyPermissionError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
@@ -1901,12 +1901,17 @@ fn write_netcdf_dataset<'py>(
         if let Ok(mut fh) = std::fs::File::open(&out_path) {
             use std::io::Read as _;
             let mut hdr = [0u8; 4];
-            if fh.read_exact(&mut hdr).is_ok()
-                && matches!(&hdr, b"CDF\x01" | b"CDF\x02" | b"CDF\x05")
-            {
-                return Err(PyValueError::new_err(
-                    "incremental mode='a' / append_dim in write_netcdf_dataset requires NetCDF-4 format, got NetCDF-3 Classic/CDF-5",
-                ));
+            if fh.read_exact(&mut hdr).is_ok() {
+                if hdr == [0x0E, 0x03, 0x13, 0x01] {
+                    return Err(PyPermissionError::new_err(
+                        "HDF4-SD datasets are read-only (NC_EPERM)",
+                    ));
+                }
+                if matches!(&hdr, b"CDF\x01" | b"CDF\x02" | b"CDF\x05") {
+                    return Err(PyValueError::new_err(
+                        "incremental mode='a' / append_dim in write_netcdf_dataset requires NetCDF-4 format, got NetCDF-3 Classic/CDF-5",
+                    ));
+                }
             }
         }
     }

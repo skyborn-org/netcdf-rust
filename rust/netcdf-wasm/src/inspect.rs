@@ -426,6 +426,7 @@ pub(crate) fn format_label(fmt: NcFormat) -> &'static str {
         NcFormat::Cdf5 => "cdf5",
         NcFormat::Nc4 => "netcdf4",
         NcFormat::Nc4Classic => "netcdf4_classic",
+        NcFormat::Hdf4 => "hdf4",
     }
 }
 

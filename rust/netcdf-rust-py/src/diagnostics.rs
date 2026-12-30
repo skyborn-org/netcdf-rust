@@ -28,7 +28,14 @@ fn backend_info<'py>(py: Python<'py>) -> PyResult<Py<PyDict>> {
 
     let formats = PyList::new(
         py,
-        ["CLASSIC", "OFFSET64", "CDF5", "NETCDF4", "NETCDF4_CLASSIC"],
+        [
+            "CLASSIC",
+            "OFFSET64",
+            "CDF5",
+            "NETCDF4",
+            "NETCDF4_CLASSIC",
+            "HDF4",
+        ],
     )?;
     d.set_item("supported_formats", formats)?;
 
@@ -58,6 +65,7 @@ fn capabilities<'py>(py: Python<'py>) -> PyResult<Py<PyDict>> {
     d.set_item("read_classic", true)?;
     d.set_item("read_cdf5", true)?;
     d.set_item("read_netcdf4", true)?;
+    d.set_item("read_hdf4", true)?;
     d.set_item("write_classic", true)?;
     d.set_item("write_cdf5", true)?;
     d.set_item("write_netcdf4", true)?;

@@ -16,7 +16,7 @@ use crate::constants::{
     error_message_ptr, map_reader_error, map_writer_error, nc_format_code, nc_format_extended,
     nc_type_code, write_format_to_nc_format, LIBVERS_CSTR, NC_CHUNKED, NC_COMPACT, NC_CONTIGUOUS,
     NC_EBADDIM, NC_EBADID, NC_EBADTYPE, NC_ECHAR, NC_EINVAL, NC_EMAXNAME, NC_ENDIAN_BIG,
-    NC_ENDIAN_LITTLE, NC_ENDIAN_NATIVE, NC_ENOGRP, NC_ENOTATT, NC_ENOTVAR, NC_FLETCHER32,
+    NC_ENDIAN_LITTLE, NC_ENDIAN_NATIVE, NC_ENOGRP, NC_ENOTATT, NC_ENOTVAR, NC_EPERM, NC_FLETCHER32,
     NC_MAX_NAME, NC_NOCHECKSUM, NC_NOERR, NC_NOQUANTIZE, NC_QUANTIZE_BITGROOM,
     NC_QUANTIZE_BITROUND, NC_QUANTIZE_GRANULARBR, NC_WRITE,
 };
@@ -210,6 +210,7 @@ pub unsafe extern "C" fn nc_open(path: *const c_char, mode: c_int, ncidp: *mut c
                         return Err(NC_ENOTNC4);
                     }
                 }
+                NcFormat::Hdf4 => return Err(NC_EPERM),
             }
         };
         // SAFETY: `ncidp` was verified non-NULL above.

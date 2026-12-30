@@ -14,7 +14,7 @@ use crate::error::{Error, Result};
 /// Header prefix read on the first pass for range-backed classic opens.
 const INITIAL_HEADER_READ: usize = 64 * 1024;
 /// Bounded window size when streaming `Range` storage into uninitialized buffers.
-#[cfg(feature = "netcdf4")]
+#[cfg(any(feature = "netcdf4", feature = "hdf4"))]
 const UNINIT_RANGE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -25,7 +25,7 @@ enum ClassicStorageBacking {
         guards: Option<Arc<MmapGuards>>,
     },
     File(Arc<PositionalReader>),
-    #[cfg(feature = "netcdf4")]
+    #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
     Range(hdf5_reader::storage::DynStorage),
 }
 
@@ -84,7 +84,7 @@ pub(crate) enum ClassicBuffer {
         len: usize,
     },
     Owned(Vec<u8>),
-    #[cfg(feature = "netcdf4")]
+    #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
     Range(hdf5_reader::StorageBuffer),
 }
 
@@ -139,7 +139,7 @@ impl ClassicStorage {
                 .as_ref()
                 .map_or(FilesystemKind::Unknown, |g| g.filesystem_kind),
             ClassicStorageBacking::File(reader) => reader.filesystem_kind(),
-            #[cfg(feature = "netcdf4")]
+            #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
             ClassicStorageBacking::Range(storage) => storage.filesystem_kind(),
         }
     }
@@ -151,7 +151,7 @@ impl ClassicStorage {
                 .as_ref()
                 .map_or(StorageMedium::Unknown, |g| g.storage_medium),
             ClassicStorageBacking::File(reader) => reader.storage_medium(),
-            #[cfg(feature = "netcdf4")]
+            #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
             ClassicStorageBacking::Range(storage) => storage.storage_medium(),
         }
     }
@@ -165,7 +165,7 @@ impl ClassicStorage {
             ClassicStorageBacking::Bytes(_) => "bytes",
             ClassicStorageBacking::Mmap { .. } => "mmap",
             ClassicStorageBacking::File(_) => "file",
-            #[cfg(feature = "netcdf4")]
+            #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
             ClassicStorageBacking::Range(storage) => storage.storage_kind(),
         }
     }
@@ -177,12 +177,12 @@ impl ClassicStorage {
                 .as_ref()
                 .map_or(FileLockingMode::None, |g| g.locking_mode),
             ClassicStorageBacking::File(reader) => reader.file_locking_mode(),
-            #[cfg(feature = "netcdf4")]
+            #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
             ClassicStorageBacking::Range(storage) => storage.file_locking_mode(),
         }
     }
 
-    #[cfg(feature = "netcdf4")]
+    #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
     pub(crate) fn from_range(storage: hdf5_reader::storage::DynStorage) -> Self {
         let len = storage.len();
         Self {
@@ -202,7 +202,7 @@ impl ClassicStorage {
             ClassicStorageBacking::Bytes(data) => Some(data.as_slice()),
             ClassicStorageBacking::Mmap { mmap, .. } => Some(mmap.as_ref()),
             ClassicStorageBacking::File(_) => None,
-            #[cfg(feature = "netcdf4")]
+            #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
             ClassicStorageBacking::Range(_) => None,
         }
     }
@@ -213,7 +213,7 @@ impl ClassicStorage {
             ClassicStorageBacking::Bytes(_) => ClassicStorageKind::Bytes,
             ClassicStorageBacking::Mmap { .. } => ClassicStorageKind::Mmap,
             ClassicStorageBacking::File(_) => ClassicStorageKind::Range,
-            #[cfg(feature = "netcdf4")]
+            #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
             ClassicStorageBacking::Range(_) => ClassicStorageKind::Range,
         }
     }
@@ -287,7 +287,7 @@ impl ClassicStorage {
                 }
                 Ok(ClassicBuffer::Owned(buf))
             }
-            #[cfg(feature = "netcdf4")]
+            #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
             ClassicStorageBacking::Range(storage) => {
                 Ok(ClassicBuffer::Range(storage.read_range(offset, len)?))
             }
@@ -338,7 +338,7 @@ impl ClassicStorage {
                 reader.read_exact_at(offset, dst)?;
                 Ok(())
             }
-            #[cfg(feature = "netcdf4")]
+            #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
             ClassicStorageBacking::Range(storage) => {
                 storage.read_range_into(offset, dst)?;
                 Ok(())
@@ -357,7 +357,7 @@ impl ClassicStorage {
                 reader.read_ranges_into(ops)?;
                 Ok(())
             }
-            #[cfg(feature = "netcdf4")]
+            #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
             ClassicStorageBacking::Range(storage) => {
                 storage.read_ranges_into(ops)?;
                 Ok(())
@@ -413,7 +413,7 @@ impl ClassicStorage {
                 reader.read_exact_at_uninit(offset, dst)?;
                 Ok(())
             }
-            #[cfg(feature = "netcdf4")]
+            #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
             ClassicStorageBacking::Range(storage) => {
                 let mut pos = offset;
                 let mut rem = dst;
@@ -456,7 +456,7 @@ impl ClassicBuffer {
         match self {
             ClassicBuffer::Bytes { len, .. } | ClassicBuffer::Mmap { len, .. } => *len,
             ClassicBuffer::Owned(buffer) => buffer.len(),
-            #[cfg(feature = "netcdf4")]
+            #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
             ClassicBuffer::Range(buffer) => buffer.len(),
         }
     }
@@ -476,7 +476,7 @@ impl Deref for ClassicBuffer {
             ClassicBuffer::Bytes { data, start, len } => &data[*start..*start + *len],
             ClassicBuffer::Mmap { mmap, start, len } => &mmap[*start..*start + *len],
             ClassicBuffer::Owned(buffer) => buffer.as_slice(),
-            #[cfg(feature = "netcdf4")]
+            #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
             ClassicBuffer::Range(buffer) => buffer.as_ref(),
         }
     }

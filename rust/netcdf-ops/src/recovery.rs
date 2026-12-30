@@ -458,6 +458,12 @@ pub fn scan_storage(storage: DynStorage, opts: &ScanOptions) -> HealthReport {
         return report;
     }
 
+    if mb.len() >= 4 && mb[..4] == netcdf_reader::HDF4_MAGIC {
+        report.format = Some(NcFormat::Hdf4);
+        scan_hdf4(storage, opts, &mut report);
+        return report;
+    }
+
     if let Ok(sb_off) = find_magic_in_storage(storage.as_ref()) {
         report.format = Some(NcFormat::Nc4);
         scan_hdf5(storage.as_ref(), sb_off, opts, &mut report);
@@ -495,6 +501,116 @@ fn push_event(report: &mut HealthReport, opts: &ScanOptions, ev: DamageEvent) {
     }
     if report.exit_code == 0 {
         report.exit_code = 1;
+    }
+}
+
+fn scan_hdf4(storage: Arc<dyn Storage>, opts: &ScanOptions, report: &mut HealthReport) {
+    let phys = storage.len();
+    match netcdf_reader::hdf4::audit_hdf4_dd_chain(storage.as_ref(), &opts.security_limits) {
+        Ok(audit) => {
+            for (tag, ref_id, off, len) in audit.out_of_bounds_dds {
+                push_event(
+                    report,
+                    opts,
+                    DamageEvent {
+                        variable: None,
+                        kind: DamageKind::ChunkTruncated,
+                        offset: off,
+                        length: len,
+                        expected_checksum: None,
+                        actual_checksum: None,
+                        chunk_coords: None,
+                        record_index: None,
+                        message: format!(
+                            "HDF4 descriptor (tag={tag}, ref={ref_id}) ends at {}, past physical size {phys}",
+                            off.saturating_add(len)
+                        ),
+                    },
+                );
+            }
+        }
+        Err(err) => {
+            push_event(
+                report,
+                opts,
+                DamageEvent {
+                    variable: None,
+                    kind: DamageKind::HeaderTruncated,
+                    offset: 0,
+                    length: phys,
+                    expected_checksum: None,
+                    actual_checksum: None,
+                    chunk_coords: None,
+                    record_index: None,
+                    message: format!("failed to parse HDF4 DDH/DD chain: {err}"),
+                },
+            );
+            report.exit_code = 2;
+            report.recoverable = false;
+            return;
+        }
+    }
+
+    let nc_opts =
+        netcdf_reader::NcOpenOptions::default().with_security_limits(opts.security_limits);
+    match netcdf_reader::hdf4::Hdf4File::from_storage_with_options(storage, nc_opts) {
+        Ok(h4) => {
+            for var in h4.variables() {
+                let mut vh = VariableHealth {
+                    name: var.name.clone(),
+                    ..VariableHealth::default()
+                };
+                if let Ok(manifest) = h4.variable_manifest(&var.name) {
+                    vh.total_units = u64::try_from(manifest.chunks.len()).unwrap_or(u64::MAX);
+                    for ch in &manifest.chunks {
+                        if ch.offset.saturating_add(ch.length) > phys {
+                            vh.truncated = vh.truncated.saturating_add(1);
+                            push_event(
+                                report,
+                                opts,
+                                DamageEvent {
+                                    variable: Some(var.name.clone()),
+                                    kind: DamageKind::ChunkTruncated,
+                                    offset: ch.offset,
+                                    length: ch.length,
+                                    expected_checksum: None,
+                                    actual_checksum: None,
+                                    chunk_coords: Some(ch.chunk_coords.clone()),
+                                    record_index: None,
+                                    message: format!(
+                                        "HDF4 payload at {}..{} exceeds physical size {phys}",
+                                        ch.offset,
+                                        ch.offset.saturating_add(ch.length)
+                                    ),
+                                },
+                            );
+                        } else {
+                            vh.intact = vh.intact.saturating_add(1);
+                        }
+                    }
+                }
+                report.variables.push(vh);
+            }
+        }
+        Err(err) => {
+            push_event(
+                report,
+                opts,
+                DamageEvent {
+                    variable: None,
+                    kind: DamageKind::UnreadableStructure,
+                    offset: 0,
+                    length: phys,
+                    expected_checksum: None,
+                    actual_checksum: None,
+                    chunk_coords: None,
+                    record_index: None,
+                    message: format!("failed to parse HDF4-SD metadata: {err}"),
+                },
+            );
+            report.exit_code = 2;
+            report.recoverable = false;
+        }
     }
 }
 
@@ -2288,6 +2404,12 @@ pub fn recover_file(
     let report = match health.format {
         Some(fmt) if is_classic_format(fmt) => {
             recover_classic(in_path, out_path, fmt, health, opts)?
+        }
+        Some(NcFormat::Hdf4) => {
+            return Err(OpsError::Unsupported(
+                "HDF4-SD recovery is not supported; use convert/repack on intact HDF4-SD datasets"
+                    .into(),
+            ));
         }
         Some(_) => recover_hdf5(in_path, out_path, health, opts)?,
         None => return Err(OpsError::UnrecoverableHeader("unknown format".into())),

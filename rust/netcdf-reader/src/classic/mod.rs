@@ -122,7 +122,7 @@ impl ClassicFile {
     }
 
     /// Open a classic NetCDF file from a random-access storage backend.
-    #[cfg(feature = "netcdf4")]
+    #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
     pub fn from_storage(
         storage: hdf5_reader::storage::DynStorage,
         format: NcFormat,

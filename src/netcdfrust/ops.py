@@ -108,8 +108,10 @@ def repack_netcdf(
     else:
         target_format = format
         if target_format is None:
+            from .dataset import data_model_from_format
+
             handle = NcFileHandle.open(in_str, security=security)
-            target_format = str(handle.format).lower()
+            target_format = data_model_from_format(str(handle.format)).lower()
             del handle
         raw = convert_netcdf_kind(
             in_str,

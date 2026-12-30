@@ -2797,3 +2797,76 @@ fn nc_inq_var_chunking_reports_nc_chunked_for_implicitly_chunked_nc4_vars() {
         assert_eq!(nc_close(cncid), NC_NOERR);
     }
 }
+
+#[test]
+fn hdf4_readonly_open_and_extended_format_code() {
+    // Minimal standalone DFTAG_NDG HDF4-SD with 1D f32[3] = [1.5, -2.5, 4.25]
+    let mut payloads: Vec<(u16, u16, Vec<u8>)> = Vec::new();
+    payloads.push((106, 1, vec![0, 5, 32, 1])); // DFNT_FLOAT32 BE
+    let mut sdd = Vec::new();
+    sdd.extend_from_slice(&1u16.to_be_bytes());
+    sdd.extend_from_slice(&3u32.to_be_bytes());
+    sdd.extend_from_slice(&106u16.to_be_bytes());
+    sdd.extend_from_slice(&1u16.to_be_bytes());
+    sdd.extend_from_slice(&106u16.to_be_bytes());
+    sdd.extend_from_slice(&0u16.to_be_bytes());
+    payloads.push((701, 1, sdd));
+    let mut raw = Vec::new();
+    for v in [1.5_f32, -2.5_f32, 4.25_f32] {
+        raw.extend_from_slice(&v.to_be_bytes());
+    }
+    payloads.push((702, 1, raw));
+    payloads.push((704, 1, b"temp\0x\0".to_vec()));
+    let mut ndg = Vec::new();
+    for (t, r) in [(701u16, 1u16), (106, 1), (702, 1), (704, 1)] {
+        ndg.extend_from_slice(&t.to_be_bytes());
+        ndg.extend_from_slice(&r.to_be_bytes());
+    }
+    payloads.push((720, 1, ndg));
+
+    let mut file_bytes = Vec::new();
+    file_bytes.extend_from_slice(&[0x0E, 0x03, 0x13, 0x01]);
+    file_bytes.extend_from_slice(&(payloads.len() as u16).to_be_bytes());
+    file_bytes.extend_from_slice(&0u32.to_be_bytes());
+    let dd_start = file_bytes.len();
+    file_bytes.resize(dd_start + payloads.len() * 12, 0);
+    for (i, (t, r, data)) in payloads.into_iter().enumerate() {
+        let off = file_bytes.len() as u32;
+        let len = data.len() as u32;
+        file_bytes.extend_from_slice(&data);
+        let slot = dd_start + i * 12;
+        file_bytes[slot..slot + 2].copy_from_slice(&t.to_be_bytes());
+        file_bytes[slot + 2..slot + 4].copy_from_slice(&r.to_be_bytes());
+        file_bytes[slot + 4..slot + 8].copy_from_slice(&off.to_be_bytes());
+        file_bytes[slot + 8..slot + 12].copy_from_slice(&len.to_be_bytes());
+    }
+
+    let fixture = TempFixture::write("hdf4_readonly", &file_bytes);
+    let cpath = fixture.c_path();
+    let mut ncid = -1;
+    // SAFETY: valid C string and stack output pointers.
+    unsafe {
+        assert_eq!(nc_open(cpath.as_ptr(), NC_WRITE, &mut ncid), NC_EPERM);
+        assert_eq!(nc_open(cpath.as_ptr(), NC_NOWRITE, &mut ncid), NC_NOERR);
+
+        let mut fmt = -1;
+        assert_eq!(nc_inq_format(ncid, &mut fmt), NC_NOERR);
+        assert_eq!(fmt, NC_FORMAT_NETCDF4);
+
+        let mut fmt_ext = -1;
+        let mut mode = -1;
+        assert_eq!(
+            nc_inq_format_extended(ncid, &mut fmt_ext, &mut mode),
+            NC_NOERR
+        );
+        assert_eq!(fmt_ext, NC_FORMATX_NC_HDF4);
+        assert_eq!(mode, NC_NOWRITE);
+
+        let mut varid = -1;
+        assert_eq!(nc_inq_varid(ncid, c"temp".as_ptr(), &mut varid), NC_NOERR);
+        let mut out = [0.0_f32; 3];
+        assert_eq!(nc_get_var_float(ncid, varid, out.as_mut_ptr()), NC_NOERR);
+        assert_eq!(out, [1.5, -2.5, 4.25]);
+        assert_eq!(nc_close(ncid), NC_NOERR);
+    }
+}
