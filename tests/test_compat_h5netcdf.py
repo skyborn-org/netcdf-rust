@@ -624,3 +624,271 @@ def test_h5netcdf_bool_complex_fillvalue_compound_order_and_bool_attrs(tmp_path:
             r["c128_fv"][:], np.full(3, np.complex128(1.5 - 2.5j), dtype=np.complex128)
         )
         assert "_FillValue" not in r["c64_none"].attrs
+
+
+def test_h5netcdf_variable_parent_property(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "var_parent.nc"
+    with compat_h5netcdf.File(path, "w") as f:
+        f.dimensions = {"x": 3}
+        root_var = f.create_variable("root_v", ("x",), data=np.arange(3, dtype=np.float32))
+        assert root_var.parent is f
+
+        sub = f.create_group("nested/sub")
+        sub_var = sub.create_variable("sub_v", ("x",), data=np.arange(3, dtype=np.int32))
+        assert sub_var.parent is sub
+        assert sub_var.parent.name == "/nested/sub"
+
+    with compat_h5netcdf.File(path, "r") as r:
+        rv = r["root_v"]
+        assert isinstance(rv, compat_h5netcdf.Variable)
+        assert rv.parent is r
+
+        sv = r["/nested/sub/sub_v"]
+        assert isinstance(sv, compat_h5netcdf.Variable)
+        assert isinstance(sv.parent, compat_h5netcdf.Group)
+        assert sv.parent.name == "/nested/sub"
+        assert sv.parent.parent is not None
+        assert sv.parent.parent.name == "/nested"
+        assert sv.parent.parent.parent is r
+
+    legacy = compat_h5netcdf.legacyapi
+    with legacy.Dataset(path, "r") as ds:
+        lrv = ds.variables["root_v"]
+        assert isinstance(lrv, legacy.Variable)
+        assert lrv.parent is ds
+
+        lsv = ds["/nested/sub/sub_v"]
+        assert isinstance(lsv, legacy.Variable)
+        assert isinstance(lsv.parent, legacy.Group)
+        assert lsv.parent.name == "/nested/sub"
+
+
+def test_h5netcdf_file_hdf5_kwargs_translation_and_validation(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "hdf5_kwargs.nc"
+    with compat_h5netcdf.File(
+        path,
+        "w",
+        locking=False,
+        track_order=True,
+        driver="sec2",
+        rdcc_nbytes=1048576,
+        rdcc_nslots=1009,
+        rdcc_w0=0.75,
+        swmr=False,
+        libver="latest",
+        userblock_size=0,
+        auto_complex=True,
+    ) as f:
+        assert f._ds._chunk_cache_bytes == 1048576
+        assert f._ds._chunk_cache_slots == 1009
+        assert f.auto_complex is True
+        f.dimensions = {"x": 4}
+        f.create_variable("vals", ("x",), data=np.arange(4, dtype=np.float64))
+
+    with compat_h5netcdf.File(
+        path,
+        "r",
+        locking="best-effort",
+        track_order=False,
+        driver="sec2",
+        rdcc_nbytes=2 * 1024 * 1024,
+        rdcc_nslots=2003,
+        rdcc_w0=0.5,
+        swmr=False,
+        libver=("earliest", "latest"),
+    ) as r:
+        assert r._ds._chunk_cache_bytes == 2 * 1024 * 1024
+        assert r._ds._chunk_cache_slots == 2003
+        np.testing.assert_array_equal(r["vals"][:], np.arange(4, dtype=np.float64))
+
+    # driver="core" maps to diskless=True; backing_store maps to persist
+    mem_only = tmp_path / "core_memory_only.nc"
+    with compat_h5netcdf.File(mem_only, "w", driver="core", backing_store=False) as f:
+        assert f._ds._diskless is True
+        assert f._ds._persist is False
+        f.dimensions = {"x": 2}
+        f.create_variable("v", ("x",), data=np.array([1.0, 2.0]))
+    assert not mem_only.exists()
+
+    core_persisted = tmp_path / "core_persisted.nc"
+    with compat_h5netcdf.File(core_persisted, "w", driver="core", backing_store=True) as f:
+        assert f._ds._diskless is True
+        assert f._ds._persist is True
+        f.dimensions = {"x": 2}
+        f.create_variable("v", ("x",), data=np.array([3.0, 4.0]))
+    assert core_persisted.exists()
+    with compat_h5netcdf.File(core_persisted, "r", driver="core") as r:
+        np.testing.assert_array_equal(r["v"][:], np.array([3.0, 4.0]))
+
+    # Unknown kwargs must still raise TypeError
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        compat_h5netcdf.File(path, "r", unknown_hdf5_kwarg=123)
+
+    # Unsupported driver raises ValueError
+    with pytest.raises(ValueError, match="Unsupported HDF5 driver"):
+        compat_h5netcdf.File(path, "r", driver="mpio")
+
+    # Invalid kwarg types/values raise TypeError/ValueError
+    with pytest.raises(TypeError, match="rdcc_nbytes"):
+        compat_h5netcdf.File(path, "r", rdcc_nbytes=True)
+    with pytest.raises(ValueError, match="rdcc_nbytes"):
+        compat_h5netcdf.File(path, "r", rdcc_nbytes=-1)
+    with pytest.raises(TypeError, match="rdcc_nslots"):
+        compat_h5netcdf.File(path, "r", rdcc_nslots="100")
+    with pytest.raises(TypeError, match="rdcc_w0"):
+        compat_h5netcdf.File(path, "r", rdcc_w0=True)
+    with pytest.raises(ValueError, match="rdcc_w0"):
+        compat_h5netcdf.File(path, "r", rdcc_w0=1.5)
+    with pytest.raises(TypeError, match="locking"):
+        compat_h5netcdf.File(path, "r", locking=123)
+    with pytest.raises(TypeError, match="track_order"):
+        compat_h5netcdf.File(path, "r", track_order="yes")
+    with pytest.raises(TypeError, match="swmr"):
+        compat_h5netcdf.File(path, "r", swmr="no")
+    with pytest.raises(TypeError, match="libver"):
+        compat_h5netcdf.File(path, "r", libver=42)
+    with pytest.raises(TypeError, match="auto_complex"):
+        compat_h5netcdf.File(path, "r", auto_complex="no")
+    with pytest.raises(TypeError, match="backing_store"):
+        compat_h5netcdf.File(path, "r", driver="core", backing_store="yes")
+
+
+def test_h5netcdf_file_auto_complex_option(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / "auto_complex_file.nc"
+    c64 = np.array([1.0 + 2.0j, -3.5 + 0.5j, 0.0 - 4.0j], dtype=np.complex64)
+    with compat_h5netcdf.File(path, "w", invalid_netcdf=True) as f:
+        f.dimensions = {"x": 3}
+        f.create_variable("c64", ("x",), data=c64)
+
+    with compat_h5netcdf.File(path, "r", auto_complex=True) as f_auto:
+        assert f_auto["c64"].dtype == np.dtype(np.complex64)
+        np.testing.assert_array_equal(f_auto["c64"][:], c64)
+
+    with compat_h5netcdf.File(path, "r", auto_complex=False) as f_raw:
+        assert not np.issubdtype(f_raw["c64"].dtype, np.complexfloating)
+        assert f_raw["c64"].dtype == np.dtype([("r", "<f4"), ("i", "<f4")])
+        raw_vals = f_raw["c64"][:]
+        assert not np.issubdtype(np.asarray(raw_vals).dtype, np.complexfloating)
+        assert raw_vals[0]["r"] == pytest.approx(1.0)
+        assert raw_vals[0]["i"] == pytest.approx(2.0)
+        assert raw_vals[1]["r"] == pytest.approx(-3.5)
+        assert raw_vals[1]["i"] == pytest.approx(0.5)
+
+
+def test_h5netcdf_legacyapi_subclass_hierarchy_and_mixed_workflows(tmp_path: pathlib.Path) -> None:
+    legacy = compat_h5netcdf.legacyapi
+    assert issubclass(legacy.Dataset, compat_h5netcdf.File)
+    assert issubclass(legacy.Dataset, legacy.Group)
+    assert issubclass(legacy.Group, compat_h5netcdf.Group)
+    assert issubclass(legacy.Variable, compat_h5netcdf.Variable)
+    assert issubclass(legacy.Dimension, compat_h5netcdf.Dimension)
+
+    path = tmp_path / "legacy_mixed.nc"
+    with legacy.Dataset(
+        path,
+        "w",
+        invalid_netcdf=True,
+        decode_vlen_strings=True,
+        backend="netcdf-rust",
+        locking=False,
+        rdcc_nbytes=524288,
+        rdcc_nslots=521,
+    ) as ds:
+        assert isinstance(ds, compat_h5netcdf.File)
+        assert isinstance(ds, legacy.Group)
+        assert ds.filepath() == str(path)
+
+        # Mix modern dimensions setter and legacy createDimension (including unlimited 0 / None)
+        ds.dimensions = {"x": 4}
+        t_dim = ds.createDimension("t", 0)
+        assert isinstance(t_dim, legacy.Dimension)
+        assert t_dim.isunlimited() is True
+        assert ds.dimensions["t"].isunlimited() is True
+
+        # Attributes via HasAttributesMixin (dot access + netCDF4 methods + modern attrs)
+        ds.title = "Mixed Legacy Dataset"
+        ds.setncattr("version", np.int32(2))
+        assert ds.title == "Mixed Legacy Dataset"
+        assert ds.getncattr("version") == np.int32(2)
+        assert ds.attrs["title"] == "Mixed Legacy Dataset"
+        assert set(ds.ncattrs()) >= {"title", "version"}
+        ds.temp_attr = "remove"
+        ds.delncattr("temp_attr")
+        assert "temp_attr" not in ds.ncattrs()
+        with pytest.raises(AttributeError):
+            _ = ds.nonexistent_attr
+        with pytest.raises(AttributeError):
+            _ = ds._nonexistent_internal
+
+        # Legacy createVariable + modern create_variable + resize_dimension + flush
+        v_leg = ds.createVariable(
+            "temp",
+            "f4",
+            ("t", "x"),
+            zlib=True,
+            complevel=4,
+            shuffle=True,
+            fletcher32=True,
+            chunksizes=(1, 4),
+            fill_value=np.float32(-999.0),
+        )
+        assert isinstance(v_leg, legacy.Variable)
+        assert v_leg.parent is ds
+        v_leg.units = "K"
+        assert v_leg.getncattr("units") == "K"
+        assert v_leg._FillValue == np.float32(-999.0)
+
+        ds.resize_dimension("t", 2)
+        v_leg[0, :] = [1.0, 2.0, 3.0, 4.0]
+        v_leg[1, :] = [5.0, 6.0, 7.0, 8.0]
+
+        v_mod = ds.create_variable("flag", ("x",), data=np.array([True, False, True, False], dtype=bool))
+        assert isinstance(v_mod, legacy.Variable)
+        assert v_mod.parent is ds
+
+        # Subgroups and UDT creators
+        g = ds.createGroup("child")
+        assert isinstance(g, legacy.Group)
+        g.note = "subgroup-note"
+        enum_t = g.createEnumType(np.int8, "status_enum", {"OFF": 0, "ON": 1})
+        cmp_t = g.createCompoundType(np.dtype([("a", "<i4"), ("b", "<f4")]), "pair_t")
+        vl_t = g.createVLType(np.int32, "vlen_i4")
+        assert enum_t is g.enumtypes["status_enum"]
+        assert cmp_t is g.cmptypes["pair_t"]
+        assert vl_t is g.vltypes["vlen_i4"]
+
+        gv = g.createVariable("gval", "i4", ("x",))
+        assert isinstance(gv, legacy.Variable)
+        assert gv.parent is g
+        gv[:] = np.arange(4, dtype=np.int32)
+        gv.long_name = "child value"
+
+        ds.flush()
+        ds.sync()
+
+    # clobber=False with mode="w" translates to exclusive creation ("w-")
+    with pytest.raises(FileExistsError):
+        legacy.Dataset(path, "w", clobber=False)
+    with pytest.raises(FileExistsError):
+        legacy.Dataset(path, "w-")
+    with pytest.raises(TypeError, match="clobber"):
+        legacy.Dataset(path, "w", clobber="no")  # type: ignore[arg-type]
+
+    # Reopen and verify all returned objects are legacyapi subclasses
+    with legacy.Dataset(path, "r") as ds:
+        assert isinstance(ds, compat_h5netcdf.File)
+        assert ds.title == "Mixed Legacy Dataset"
+        assert isinstance(ds.dimensions["x"], legacy.Dimension)
+        assert isinstance(ds.groups["child"], legacy.Group)
+        assert isinstance(ds.variables["temp"], legacy.Variable)
+        assert isinstance(ds["child"], legacy.Group)
+        assert isinstance(ds["child/gval"], legacy.Variable)
+        assert isinstance(ds["child/gval"].parent, legacy.Group)
+        assert ds["child"].note == "subgroup-note"
+        assert ds["child/gval"].long_name == "child value"
+        assert ds["temp"].units == "K"
+        assert ds["temp"].compression == "gzip"
+        assert ds["temp"].chunks == (1, 4)
+        np.testing.assert_array_equal(ds["temp"][:], np.array([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=np.float32))
+        np.testing.assert_array_equal(ds["flag"][:], np.array([True, False, True, False], dtype=bool))
+        np.testing.assert_array_equal(ds["child/gval"][:], np.arange(4, dtype=np.int32))
