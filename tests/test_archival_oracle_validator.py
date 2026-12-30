@@ -183,3 +183,47 @@ def test_validator_handles_null_hdf5_reference_without_crashing() -> None:
         mod.importlib.import_module = orig  # type: ignore[method-assign]
     assert ok is False
     assert any("null HDF5 object reference" in e for e in errs)
+
+
+def test_inspect_hdf5_structure_records_h5py_open_error_without_crashing(tmp_path: Path) -> None:
+    mod = _load_validator_module()
+    cfg = mod.OracleValidatorConfig(enabled_tools=())
+
+    ds = {
+        "dims": {"x": 4},
+        "attrs": {"Conventions": "CF-1.12", "title": "Oracle open error test"},
+        "vars": {"x": (("x",), np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64), {"units": "m"})},
+    }
+    clean_nc4 = tmp_path / "clean_nc4_classic.nc"
+    ncr.to_netcdf(ds, str(clean_nc4), format="NETCDF4_CLASSIC")
+    trunc_nc4 = tmp_path / "trunc_nc4.nc"
+    trunc_nc4.write_bytes(clean_nc4.read_bytes()[:-8])
+
+    class _BrokenH5py:
+        @staticmethod
+        def File(_path: object, _mode: str = "r") -> object:
+            raise OSError("Unable to synchronously open file /home/runner/work/bad.nc")
+
+    orig_find_spec = mod.importlib.util.find_spec
+    orig_import_module = mod.importlib.import_module
+    try:
+        mod.importlib.util.find_spec = (  # type: ignore[method-assign]
+            lambda name, *args, **kwargs: (
+                object() if name == "h5py" else orig_find_spec(name, *args, **kwargs)
+            )
+        )
+        mod.importlib.import_module = (  # type: ignore[method-assign]
+            lambda name, *args, **kwargs: (
+                _BrokenH5py if name == "h5py" else orig_import_module(name, *args, **kwargs)
+            )
+        )
+        for target in (trunc_nc4, clean_nc4):
+            audit = mod.inspect_hdf5_structure(target, cfg)
+            assert audit.ok is False
+            assert audit.scales_checked is False
+            assert audit.scales_ok is None
+            assert any("h5py failed to open HDF5 file" in e for e in audit.errors)
+            assert all("/home/" not in e for e in audit.errors)
+    finally:
+        mod.importlib.util.find_spec = orig_find_spec  # type: ignore[method-assign]
+        mod.importlib.import_module = orig_import_module  # type: ignore[method-assign]
