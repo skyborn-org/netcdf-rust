@@ -1520,7 +1520,10 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                     // updating untouched boundary neighbor sibling links and defer-freeing.
                     if swmr_cow {
                         this.flush_or_sync()?;
-                        apply_sibling_patches(&mut this.file, &flush_plan.sibling_patches)?;
+                        if !flush_plan.sibling_patches.is_empty() {
+                            apply_sibling_patches(&mut this.file, &flush_plan.sibling_patches)?;
+                            this.flush_or_sync()?;
+                        }
                     }
                     (flush_plan.new_root_addr, flush_plan.old_nodes)
                 }
@@ -7800,5 +7803,65 @@ mod tests {
         let reader = Hdf5File::from_bytes(&final_bytes).unwrap();
         let actual = reader.dataset("/v").unwrap().read_array::<i32>().unwrap();
         assert_eq!(actual.as_slice().unwrap(), expected.as_slice());
+    }
+
+    #[test]
+    fn v3_btree_rejects_unsorted_on_disk_chunk_keys() {
+        let chunk_shape = [4u64];
+        let initial: Vec<i32> = (0..12).collect();
+        let plan = crate::Hdf5Builder::new()
+            .dataset(
+                crate::DatasetBuilder::typed_data("v", vec![12], &initial)
+                    .unwrap()
+                    .max_shape(vec![UNLIMITED])
+                    .chunked(chunk_shape.to_vec()),
+            )
+            .into_plan()
+            .unwrap();
+        let mut bytes =
+            crate::Hdf5Writer::new(Cursor::new(Vec::new()), crate::WriteOptions::default())
+                .finish(plan)
+                .unwrap()
+                .into_inner();
+
+        let btree_addr = {
+            let app = Hdf5Appender::open(Cursor::new(bytes.clone())).unwrap();
+            match app.datasets["v"].layout.kind {
+                LayoutKind::V3BTree { btree_address, .. } => btree_address,
+                ref other => panic!("expected V3BTree, got {other:?}"),
+            }
+        };
+
+        // Swap the first two chunk keys inside the level-0 v1 B-tree node so
+        // on-disk keys are unsorted (key[0] > key[1]).
+        let node_start = usize::try_from(btree_addr).unwrap();
+        let key_size = usize::try_from(crate::btree_v1_chunk_key_size(1).unwrap()).unwrap();
+        let entry_stride = key_size + 8;
+        let k0_start = node_start + 24;
+        let k1_start = k0_start + entry_stride;
+        let k0_bytes = bytes[k0_start..k0_start + key_size].to_vec();
+        let k1_bytes = bytes[k1_start..k1_start + key_size].to_vec();
+        bytes[k0_start..k0_start + key_size].copy_from_slice(&k1_bytes);
+        bytes[k1_start..k1_start + key_size].copy_from_slice(&k0_bytes);
+
+        let file_len = u64::try_from(bytes.len()).unwrap();
+        let mut mutator = BTreeV1Mutator::new(btree_addr, &chunk_shape).unwrap();
+        let mut cursor = Cursor::new(bytes.clone());
+        let lookup_err = mutator.lookup(&mut cursor, file_len, &[0]).unwrap_err();
+        assert!(
+            matches!(lookup_err, Error::InvalidDefinition(ref msg) if msg.contains("unsorted v1 B-tree chunk keys")),
+            "expected InvalidDefinition for unsorted keys in lookup, got {lookup_err:?}"
+        );
+
+        let mut app = Hdf5Appender::open(Cursor::new(bytes)).unwrap();
+        let raw_patch: Vec<u8> = [99i32, 100, 101, 102]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let write_err = app.write_slab("/v", &[0], &[4], &raw_patch).unwrap_err();
+        assert!(
+            matches!(write_err, Error::InvalidDefinition(ref msg) if msg.contains("unsorted v1 B-tree chunk keys")),
+            "expected InvalidDefinition for unsorted keys in write_slab, got {write_err:?}"
+        );
     }
 }

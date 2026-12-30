@@ -672,7 +672,7 @@ impl BTreeV1Mutator {
             NodeRef::Disk(right_raw)
         };
 
-        let mut keys = Vec::with_capacity(entries_used + 1);
+        let mut keys: Vec<BTreeV1KeyEntry> = Vec::with_capacity(entries_used + 1);
         let mut leaf_addrs = if level == 0 {
             Vec::with_capacity(entries_used)
         } else {
@@ -706,6 +706,14 @@ impl BTreeV1Mutator {
                 elem_offsets.push(off);
             }
             let trailing_offset = read_u64_le(&buf, pos + 8 + rank * 8)?;
+            if i > 0
+                && keys[i - 1].cmp_coords(&elem_offsets, trailing_offset)
+                    != std::cmp::Ordering::Less
+            {
+                return Err(Error::InvalidDefinition(format!(
+                    "unsorted v1 B-tree chunk keys at {addr:#x}"
+                )));
+            }
             keys.push(BTreeV1KeyEntry {
                 chunk_size,
                 filter_mask,
