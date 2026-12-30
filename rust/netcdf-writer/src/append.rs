@@ -805,6 +805,20 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
             .ok_or_else(|| Error::InvalidDefinition(format!("variable '{key}' not found")))
     }
 
+    /// Return the resolved qualified dimension names of an existing variable.
+    pub fn variable_dimensions(&self, name: &str) -> Result<Vec<String>> {
+        let key = name.trim_matches('/');
+        let h5_key = self.h5_path_for(key);
+        if self.h5.dataset_info(h5_key).is_none() {
+            return Err(Error::InvalidDefinition(format!(
+                "variable '{key}' not found"
+            )));
+        }
+        self.var_dims.get(key).cloned().ok_or_else(|| {
+            Error::InvalidDefinition(format!("variable '{key}' has unresolved dimension mapping"))
+        })
+    }
+
     /// Return the resolved NetCDF datatype of an existing variable.
     pub fn variable_nc_type(&self, name: &str) -> Result<NcType> {
         let key = name.trim_matches('/');
