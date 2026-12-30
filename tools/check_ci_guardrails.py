@@ -900,16 +900,226 @@ UNVERIFIED_PIPE_SH_RE = re.compile(
     r"\b(?:curl|wget)\b[^|\n]*\|\s*(?:env\s+)?(?:ba)?sh\b|https?://sh\.rustup\.rs\b"
 )
 GH_RELEASE_DOWNLOAD_RE = re.compile(r"\bgh\s+release\s+download\b(?P<args>.*)")
+UBUNTU_LATEST_RE = re.compile(r"\bubuntu-latest\b")
+DOCKER_PULL_RE = re.compile(r"\bdocker\s+pull\b")
+DOCKER_PULL_GUARDED_RE = re.compile(r"\b(?:if|until)\b.*\bdocker\s+pull\b|\bdocker\s+pull\b.*(?:&&|\|\|)")
+SHELL_LOOP_START_RE = re.compile(r"^\s*(?:for|while|until)\b")
+SHELL_LOOP_DONE_RE = re.compile(r"^\s*done\b")
+SHELL_SLEEP_RE = re.compile(r"\bsleep\b")
+PR_LABEL_GUARD_RE = re.compile(r"\bgithub\.event\.pull_request\.labels\b")
+YAML_KEY_RE = re.compile(r"^(?P<indent> *)(?P<key>[A-Za-z0-9_-]+):(?P<rest>.*)$")
+LABELED_WORD_RE = re.compile(r"\blabeled\b")
+
+
+def _is_retried_docker_pull(lines: list[str], pull_idx: int) -> bool:
+    """Return True if the docker pull at pull_idx is guarded inside a retry loop with sleep."""
+    raw_line = lines[pull_idx]
+    code_part = raw_line.split("#", 1)[0]
+    if not DOCKER_PULL_GUARDED_RE.search(code_part):
+        return False
+    pull_indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+    loop_start: int | None = None
+    loop_indent: int | None = None
+    if SHELL_LOOP_START_RE.match(code_part):
+        loop_start = pull_idx
+        loop_indent = pull_indent
+    else:
+        for idx in range(pull_idx - 1, max(-1, pull_idx - 25), -1):
+            candidate = lines[idx]
+            stripped = candidate.lstrip(" ")
+            if not stripped or stripped.startswith("#"):
+                continue
+            cand_code = candidate.split("#", 1)[0]
+            cand_indent = len(candidate) - len(stripped)
+            if cand_indent <= pull_indent and SHELL_LOOP_DONE_RE.match(cand_code):
+                break
+            if cand_indent < pull_indent and SHELL_LOOP_START_RE.match(cand_code):
+                loop_start = idx
+                loop_indent = cand_indent
+                break
+            if cand_indent < pull_indent and (stripped.startswith("- ") or stripped.startswith("run:")):
+                break
+
+    if loop_start is None or loop_indent is None:
+        return False
+
+    done_idx: int | None = None
+    for idx in range(pull_idx + 1, min(len(lines), pull_idx + 25)):
+        candidate = lines[idx]
+        stripped = candidate.lstrip(" ")
+        if not stripped or stripped.startswith("#"):
+            continue
+        cand_code = candidate.split("#", 1)[0]
+        cand_indent = len(candidate) - len(stripped)
+        if cand_indent == loop_indent and SHELL_LOOP_DONE_RE.match(cand_code):
+            done_idx = idx
+            break
+        if cand_indent < loop_indent:
+            break
+
+    if done_idx is None:
+        return False
+
+    return any(
+        SHELL_SLEEP_RE.search(lines[idx].split("#", 1)[0])
+        for idx in range(loop_start, done_idx + 1)
+        if not lines[idx].lstrip().startswith("#")
+    )
+
+
+def _check_workflow_job_timeouts(lines: list[str], label: str) -> list[str]:
+    """Return errors for any job under top-level 'jobs:' that omits job-level 'timeout-minutes'."""
+    errors: list[str] = []
+    in_jobs = False
+    job_indent: int | None = None
+    current_job: str | None = None
+    current_job_lineno = 0
+    prop_indent: int | None = None
+    has_timeout = False
+    is_reusable_call = False
+
+    def _finalize_job() -> None:
+        if current_job is not None and not has_timeout and not is_reusable_call:
+            errors.append(f"{label}:{current_job_lineno}: job {current_job!r} must declare 'timeout-minutes'")
+
+    for lineno, raw_line in enumerate(lines, 1):
+        stripped = raw_line.lstrip(" ")
+        if not stripped or stripped.startswith("#"):
+            continue
+        code_part = raw_line.split("#", 1)[0]
+        indent = len(raw_line) - len(stripped)
+
+        if not in_jobs:
+            if indent == 0 and re.match(r"^jobs:\s*$", code_part):
+                in_jobs = True
+            continue
+
+        if indent == 0:
+            _finalize_job()
+            in_jobs = False
+            current_job = None
+            break
+
+        if job_indent is None:
+            job_indent = indent
+
+        if indent == job_indent:
+            _finalize_job()
+            m = YAML_KEY_RE.match(code_part)
+            if m:
+                current_job = m.group("key")
+                current_job_lineno = lineno
+                prop_indent = None
+                has_timeout = False
+                is_reusable_call = False
+            else:
+                current_job = None
+            continue
+
+        if current_job is not None and indent > job_indent:
+            if prop_indent is None:
+                prop_indent = indent
+            if indent == prop_indent:
+                m = YAML_KEY_RE.match(code_part)
+                if m:
+                    key = m.group("key")
+                    rest = m.group("rest").strip()
+                    if key == "timeout-minutes" and rest:
+                        has_timeout = True
+                    elif key == "uses" and rest:
+                        is_reusable_call = True
+
+    if in_jobs:
+        _finalize_job()
+    return errors
+
+
+def _check_workflow_pr_labeled_trigger(lines: list[str], label: str) -> list[str]:
+    """Require 'labeled' in on.pull_request.types when a workflow checks PR labels."""
+    first_guard_lineno: int | None = None
+    for lineno, raw_line in enumerate(lines, 1):
+        if raw_line.lstrip().startswith("#"):
+            continue
+        if PR_LABEL_GUARD_RE.search(raw_line.split("#", 1)[0]):
+            first_guard_lineno = lineno
+            break
+    if first_guard_lineno is None:
+        return []
+
+    in_on = False
+    on_child_indent: int | None = None
+    pr_lineno: int | None = None
+    pr_indent: int | None = None
+    in_pr = False
+    in_types = False
+    types_indent: int | None = None
+    has_labeled = False
+
+    for lineno, raw_line in enumerate(lines, 1):
+        stripped = raw_line.lstrip(" ")
+        if not stripped or stripped.startswith("#"):
+            continue
+        code_part = raw_line.split("#", 1)[0]
+        indent = len(raw_line) - len(stripped)
+
+        if not in_on:
+            if indent == 0 and re.match(r"^['\"]?on['\"]?:\s*$", code_part):
+                in_on = True
+            continue
+
+        if indent == 0:
+            break
+
+        if on_child_indent is None:
+            on_child_indent = indent
+
+        if in_types and types_indent is not None:
+            if indent > types_indent:
+                if re.match(r"^-\s*['\"]?labeled['\"]?\s*$", stripped.split("#", 1)[0]):
+                    has_labeled = True
+                continue
+            in_types = False
+
+        if in_pr and pr_indent is not None:
+            if indent <= pr_indent:
+                in_pr = False
+            else:
+                m = YAML_KEY_RE.match(code_part)
+                if m and m.group("key") == "types":
+                    rest = m.group("rest").strip()
+                    if rest:
+                        if LABELED_WORD_RE.search(rest):
+                            has_labeled = True
+                    else:
+                        in_types = True
+                        types_indent = indent
+                continue
+
+        if indent == on_child_indent:
+            m = YAML_KEY_RE.match(code_part)
+            if m and m.group("key") == "pull_request":
+                pr_lineno = lineno
+                pr_indent = indent
+                in_pr = True
+
+    if has_labeled:
+        return []
+
+    report_lineno = pr_lineno if pr_lineno is not None else first_guard_lineno
+    return [
+        f"{label}:{report_lineno}: workflow checks github.event.pull_request.labels "
+        "but 'on.pull_request.types' omits 'labeled'"
+    ]
 
 
 def check_workflow_pinning_source(source: str, label: str) -> list[str]:
-    """Reject unpinned GitHub Actions, :latest container tags, and unverified downloads."""
+    """Reject unpinned GitHub Actions, :latest container tags, unverified downloads, and workflow drift."""
     errors: list[str] = []
-    non_comment_lines = [
-        line.split("#", 1)[0] for line in source.splitlines() if not line.lstrip().startswith("#")
-    ]
+    lines = source.splitlines()
+    non_comment_lines = [line.split("#", 1)[0] for line in lines if not line.lstrip().startswith("#")]
     has_sha256_check = any("sha256sum" in line for line in non_comment_lines)
-    for lineno, raw_line in enumerate(source.splitlines(), 1):
+    for lineno, raw_line in enumerate(lines, 1):
         if raw_line.lstrip().startswith("#"):
             continue
         code_part = raw_line.split("#", 1)[0]
@@ -946,6 +1156,17 @@ def check_workflow_pinning_source(source: str, label: str) -> list[str]:
                 errors.append(
                     f"{label}:{lineno}: 'gh release download' must verify downloaded artifacts with sha256sum"
                 )
+        if UBUNTU_LATEST_RE.search(code_part):
+            errors.append(
+                f"{label}:{lineno}: floating 'ubuntu-latest' runner is forbidden — "
+                "pin an explicit version such as 'ubuntu-24.04'"
+            )
+        if DOCKER_PULL_RE.search(code_part) and not _is_retried_docker_pull(lines, lineno - 1):
+            errors.append(
+                f"{label}:{lineno}: bare 'docker pull' must be wrapped in a retry loop with backoff"
+            )
+    errors.extend(_check_workflow_job_timeouts(lines, label))
+    errors.extend(_check_workflow_pr_labeled_trigger(lines, label))
     return errors
 
 

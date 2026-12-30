@@ -97,7 +97,7 @@ jobs:
       # and checksums from https://static.rust-lang.org/rustup/archive/<VER>/<TARGET>/rustup-init.sha256
       matrix:
         include:
-          - runs-on: ubuntu-latest
+          - runs-on: ubuntu-24.04
             arch: x86_64
             image: quay.io/pypa/manylinux2014_x86_64:2026.12.26-1@sha256:f81113e126974508e12937930bb5a5bcee46584068c63bad39b0c2f55b9ed302
             rustup_target: x86_64-unknown-linux-gnu
@@ -140,7 +140,15 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/manylinux-cache/cargo" "$RUNNER_TEMP/manylinux-cache/rustup" "$RUNNER_TEMP/manylinux-cache/target"
-          docker pull "$IMAGE"
+          for attempt in 1 2 3; do
+            if docker pull "$IMAGE"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
           docker run --rm \
             -e FULL_MATRIX="${{ env.FULL_MATRIX }}" \
             -e CARGO_HOME="/cache/cargo" \
@@ -451,6 +459,7 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [preflight, build_linux, build_macos, build_windows]
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     environment: pypi
     permissions:
       contents: write
