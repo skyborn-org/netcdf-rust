@@ -1052,6 +1052,12 @@ a.cli-chip:focus-visible {
 }
 
 .footer-ecosystem__links a {
+  display: inline-flex;
+  align-items: center;
+  gap: 1ch;
+  min-height: 28px;
+  min-width: 24px;
+  padding-block: 6px;
   text-transform: none;
   letter-spacing: 0.02em;
 }
@@ -1086,8 +1092,17 @@ a.cli-chip:focus-visible {
 .footer-links {
   display: flex;
   align-items: center;
-  gap: 20px;
+  gap: 8px 20px;
+  flex-wrap: wrap;
   color: var(--muted);
+}
+
+.footer-links a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  min-width: 24px;
+  padding-block: 6px;
 }
 
 .footer-links a:hover {

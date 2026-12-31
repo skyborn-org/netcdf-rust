@@ -281,6 +281,7 @@
       'get.atlasBtn': 'ARCHITECTURE ATLAS ↗',
       'get.docsBtn': 'DOCUMENTATION →',
       'get.repoBtn': 'GITHUB REPO ↗',
+      'foot.ecosystem': 'SKYBORN ECOSYSTEM',
       'foot.copy': 'NETCDF-RUST · APACHE-2.0 · SKYBORN-ORG',
       'foot.atlas': 'ATLAS',
       'foot.docs': 'DOCS',
@@ -296,6 +297,7 @@
       'aria.benchMode': 'Benchmark view mode',
       'aria.benchTable': 'Benchmark comparison table',
       'aria.installExtras': 'Optional installation commands',
+      'aria.ecosystemNav': 'Skyborn ecosystem',
       'skip.main': 'Skip to main content'
     },
     zh: {
@@ -392,6 +394,7 @@
       'get.atlasBtn': '交互架构图谱 ↗',
       'get.docsBtn': '在线文档 →',
       'get.repoBtn': 'GITHUB 仓库 ↗',
+      'foot.ecosystem': 'SKYBORN 生态',
       'foot.copy': 'NETCDF-RUST · APACHE-2.0 · SKYBORN-ORG',
       'foot.atlas': '架构图谱',
       'foot.docs': '在线文档',
@@ -407,6 +410,7 @@
       'aria.benchMode': '基准视图模式',
       'aria.benchTable': '性能基准对比表',
       'aria.installExtras': '可选扩展安装命令',
+      'aria.ecosystemNav': 'Skyborn 生态',
       'skip.main': '跳至主要内容'
     }
   };
