@@ -1077,6 +1077,65 @@ impl FileContext {
         Ok(collection)
     }
 
+    /// Best-effort batch prefetch of global heap collections at `addresses`,
+    /// bounded by `self.max_read_bytes`.
+    pub(crate) fn prefetch_global_heaps(&self, addresses: &[u64]) {
+        self.prefetch_global_heaps_with_limit(addresses, self.max_read_bytes);
+    }
+
+    /// Best-effort batch prefetch of global heap collections at `addresses`,
+    /// bounded by `max_bytes`.
+    pub(crate) fn prefetch_global_heaps_with_limit(&self, addresses: &[u64], max_bytes: usize) {
+        if self.storage.is_zero_copy() || addresses.len() < 2 {
+            return;
+        }
+        let offset_size = self.superblock.offset_size;
+        let mut unique = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let max_cache_bytes = {
+            let cache = self.global_heaps.lock();
+            for &address in addresses {
+                if address == 0
+                    || io::Cursor::is_undefined_offset(address, offset_size)
+                    || !seen.insert(address)
+                    || cache.contains(address)
+                {
+                    continue;
+                }
+                unique.push(address);
+            }
+            cache.max_bytes()
+        };
+        if unique.len() < 2 || max_cache_bytes == 0 {
+            return;
+        }
+        let max_entries = (max_cache_bytes / global_heap::SPECULATIVE_GCOL_WINDOW_BYTES).max(1);
+        if unique.len() > max_entries {
+            unique.truncate(max_entries);
+        }
+        unique.sort_unstable();
+
+        let config = global_heap::GlobalHeapPrefetchConfig {
+            offset_size,
+            length_size: self.superblock.length_size,
+            max_read_bytes: max_bytes,
+            max_cache_bytes,
+            security_limits: Some(&self.security_limits),
+            security_state: Some(self.security_state.as_ref()),
+        };
+        let fetched = GlobalHeapCollection::prefetch_from_storage_with_security(
+            self.storage.as_ref(),
+            &unique,
+            &config,
+        );
+        if !fetched.is_empty() {
+            let mut cache = self.global_heaps.lock();
+            for (address, collection) in fetched {
+                cache.insert(address, collection);
+            }
+        }
+    }
+
     pub(crate) fn get_or_parse_header(&self, addr: u64) -> Result<Arc<ObjectHeader>> {
         if let Some(hdr) = self.header_cache.get(addr) {
             return Ok(hdr);

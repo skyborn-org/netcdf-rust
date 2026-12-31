@@ -1476,6 +1476,7 @@ fn read_vlen_dataset_string_payloads(
             raw.len()
         )));
     }
+    dataset.prefetch_vlen_global_heaps(&raw[..expected]);
     let mut payloads = Vec::with_capacity(count);
     for entry in raw[..expected].chunks_exact(ref_size) {
         payloads.push(dataset.resolve_vlen_reference_bytes(entry, 1)?);
@@ -1544,6 +1545,7 @@ fn resolve_vlen_string_elements(
     dataset: &hdf5_reader::Dataset,
     elements: ArrayD<crate::user_defined::RawElement>,
 ) -> Result<Vec<Vec<u8>>> {
+    dataset.prefetch_vlen_global_heaps_for_elements(elements.iter().map(|elem| elem.0.as_slice()));
     let ref_size = dataset.vlen_reference_size();
     let mut payloads = Vec::with_capacity(elements.len());
     for elem in elements {
