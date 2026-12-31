@@ -84,7 +84,7 @@ pub trait ZarrStore: Send + Sync {
             if keys.len() >= MIN_PARALLEL_STORE_KEYS
                 && netcdf_planner::should_parallelize(keys.len(), MIN_PARALLEL_STORE_KEYS)
             {
-                return crate::parallel::par_try_map_indexed(keys.len(), &|idx| {
+                return netcdf_parallel::par_try_map_indexed_safe(keys.len(), &|idx| {
                     self.get(keys[idx])
                 });
             }
@@ -99,7 +99,7 @@ pub trait ZarrStore: Send + Sync {
             if requests.len() >= MIN_PARALLEL_STORE_RANGES
                 && netcdf_planner::should_parallelize(requests.len(), MIN_PARALLEL_STORE_RANGES)
             {
-                return crate::parallel::par_try_map_indexed(requests.len(), &|idx| {
+                return netcdf_parallel::par_try_map_indexed_safe(requests.len(), &|idx| {
                     let (k, r) = requests[idx];
                     self.get_range(k, r)
                 });
@@ -187,7 +187,7 @@ impl<A: ObjectStoreAdapter> ZarrStore for ObjectStore<A> {
             if requests.len() >= MIN_PARALLEL_STORE_RANGES
                 && netcdf_planner::should_parallelize(requests.len(), MIN_PARALLEL_STORE_RANGES)
             {
-                return crate::parallel::par_try_map_indexed(requests.len(), &|idx| {
+                return netcdf_parallel::par_try_map_indexed_safe(requests.len(), &|idx| {
                     let valid = &valid_keys[idx];
                     let (_, range) = requests[idx];
                     self.adapter.get_range(valid, range)

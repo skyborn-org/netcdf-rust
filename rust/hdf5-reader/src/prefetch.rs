@@ -241,7 +241,7 @@ where
             scope.spawn(run_producer);
         }
         #[cfg(feature = "rayon")]
-        crate::parallel::broadcast_bounded_consumers(consumers, &run_consumer);
+        netcdf_parallel::broadcast_bounded_consumers(consumers, &run_consumer);
         #[cfg(not(feature = "rayon"))]
         {
             if consumers > 1 {

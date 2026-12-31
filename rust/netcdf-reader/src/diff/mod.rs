@@ -333,7 +333,9 @@ pub fn compare_files(left: &NcFile, right: &NcFile, opts: &DiffOptions) -> Resul
     if opts.compare_data {
         #[cfg(feature = "rayon")]
         let pool = match opts.num_threads {
-            Some(n) if n > 1 => Some(crate::parallel::build_pool(n)?),
+            Some(n) if n > 1 => Some(netcdf_parallel::build_pool(n).map_err(|e| {
+                crate::error::Error::InvalidData(format!("failed to build rayon pool: {e}"))
+            })?),
             _ => None,
         };
         let global_limit = opts.effective_max_total_diffs();

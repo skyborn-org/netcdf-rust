@@ -19,12 +19,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-#[cfg(feature = "rayon")]
-use crate::parallel::ThreadPool;
 use hdf5_reader::datatype_api::H5Type;
 use hdf5_reader::storage::DynStorage;
 use hdf5_reader::Hdf5File;
 use ndarray::ArrayD;
+#[cfg(feature = "rayon")]
+use netcdf_parallel::ThreadPool;
 
 use crate::classic::variable::{
     decode_char_bytes_by_shape, decode_char_variable_strings, split_char_bytes_by_shape,

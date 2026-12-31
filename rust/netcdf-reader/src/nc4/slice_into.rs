@@ -3,11 +3,11 @@
 
 use std::mem::MaybeUninit;
 
-#[cfg(feature = "rayon")]
-use crate::parallel::ThreadPool;
 use hdf5_reader::datatype_api::H5Type;
 use hdf5_reader::{ByteOrder, ChunkSlicePlan, Dataset, Datatype};
 use ndarray::ArrayD;
+#[cfg(feature = "rayon")]
+use netcdf_parallel::ThreadPool;
 
 use crate::error::Result;
 use crate::types::NcSliceInfo;

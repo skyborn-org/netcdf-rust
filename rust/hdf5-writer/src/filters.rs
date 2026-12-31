@@ -161,7 +161,10 @@ impl CompressionBatchConfig {
         let mut limit = match self.max_batch_chunks {
             Some(explicit) => explicit,
             None => {
-                let threads = crate::parallel::current_num_threads();
+                #[cfg(feature = "rayon")]
+                let threads = netcdf_parallel::current_num_threads();
+                #[cfg(not(feature = "rayon"))]
+                let threads = 1usize;
                 threads.saturating_mul(self.chunks_per_thread).max(1)
             }
         };
@@ -700,7 +703,7 @@ fn encode_chunk_window(
     let total_work = count_u64.saturating_mul(chunk_bytes_u64);
     #[cfg(feature = "rayon")]
     if count > 1 && total_work >= parallel_threshold_bytes {
-        return crate::parallel::par_map_indexed_with_scratch(
+        return netcdf_parallel::par_map_indexed_with_scratch(
             start,
             end,
             &|| FilterScratch::with_deflate_profile(deflate_profile),

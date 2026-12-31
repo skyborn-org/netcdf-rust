@@ -16,6 +16,7 @@ workspace = true
 
 [dependencies]
 hdf5-core = { path = "../hdf5-core" }
+netcdf-parallel = { path = "../netcdf-parallel", default-features = false, optional = true }
 netcdf-planner = { workspace = true, optional = true }
 io-guard = { path = "../io-guard" }
 ndarray = { workspace = true }
@@ -28,19 +29,16 @@ parking_lot = "0.13"
 smallvec = "1"
 
 [dev-dependencies]
+rayon = "1"
 tempfile = "3"
 proptest = { version = "1", default-features = false, features = ["std"] }
 
 [features]
 default = ["rayon", "lz4"]
 lz4 = ["dep:lz4_flex"]
-rayon = ["dep:rayon"]
+rayon = ["dep:netcdf-parallel", "netcdf-parallel/rayon", "netcdf-parallel/unsafe-slots"]
 planner = ["dep:netcdf-planner"]
 
 [dependencies.lz4_flex]
 workspace = true
-optional = true
-
-[dependencies.rayon]
-version = "1"
 optional = true

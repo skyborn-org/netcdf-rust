@@ -284,7 +284,7 @@ def test_rayon_dispatch_guardrail() -> None:
     assert "dataset.rs:3:" in errs[1]
 
     # Allowlisted dispatchers are exempt.
-    assert guardrails.check_rust_rayon_dispatch_source(bad, "rust/hdf5-reader/src/parallel.rs") == []
+    assert guardrails.check_rust_rayon_dispatch_source(bad, "rust/netcdf-parallel/src/lib.rs") == []
     assert guardrails.check_rust_rayon_dispatch_source(bad, "rust/netcdf-planner/src/thread_pool.rs") == []
 
     # #[cfg(test)] items, comments, and string literals are exempt, while #[cfg(not(test))] is checked.

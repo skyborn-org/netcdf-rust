@@ -1,0 +1,22 @@
+[package]
+name = "netcdf-parallel"
+description = "Internal type-erased Rayon dispatch primitives shared across netcdf-rust crates"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["rayon", "parallel", "concurrency"]
+categories = ["concurrency"]
+
+[lints]
+workspace = true
+
+[features]
+default = []
+rayon = ["dep:rayon"]
+unsafe-slots = []
+
+[dependencies]
+rayon = { version = "1", optional = true }

@@ -662,7 +662,9 @@ where
     #[cfg(feature = "rayon")]
     {
         if items.len() >= min_items && netcdf_planner::should_parallelize(items.len(), min_items) {
-            return crate::parallel::par_try_map_vec(items, &f);
+            return netcdf_parallel::par_try_map_vec(items, &f, &|| {
+                Error::InvalidShape("parallel work slot already consumed".into())
+            });
         }
     }
     #[cfg(not(feature = "rayon"))]
@@ -928,7 +930,7 @@ fn decode_full_logical_shard_bytes(
         && netcdf_planner::should_parallelize(n_inner, MIN_PARALLEL_INNER_DECODES)
     {
         let decoded_inners: Vec<Option<(Vec<u64>, Vec<u8>)>> =
-            crate::parallel::par_try_map_indexed(n_inner, &decode_inner)?;
+            netcdf_parallel::par_try_map_indexed_safe(n_inner, &decode_inner)?;
         for (coords_u64, inner_buf) in decoded_inners.into_iter().flatten() {
             scatter_inner(&coords_u64, &inner_buf, &mut physical_buf)?;
         }
