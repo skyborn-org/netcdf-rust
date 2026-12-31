@@ -986,6 +986,11 @@ a.cli-chip:focus-visible {
   border-color: var(--invert-bg);
 }
 
+.cli-chip--alias {
+  border-style: dashed;
+  color: var(--muted);
+}
+
 .install-box {
   display: flex;
   align-items: center;
