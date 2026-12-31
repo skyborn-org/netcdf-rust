@@ -607,24 +607,77 @@ impl Hdf4File {
                 .collect();
         }
         let payloads = if include_bytes {
-            let mut total = 0usize;
-            let mut out = Vec::with_capacity(manifest.chunks.len());
-            for ch in &manifest.chunks {
-                let len = usize::try_from(ch.length).map_err(|_| {
-                    Error::InvalidData("HDF4 raw chunk length exceeds usize".into())
-                })?;
-                total = total.checked_add(len).ok_or_else(|| {
-                    Error::InvalidData("HDF4 raw chunk batch size overflow".into())
-                })?;
-                if total > self.max_read_bytes {
-                    return Err(Error::InvalidData(format!(
-                        "HDF4 raw chunk read ({total} bytes) exceeds max_read_bytes ({})",
-                        self.max_read_bytes
-                    )));
+            if manifest.chunks.is_empty() {
+                Some(Vec::new())
+            } else {
+                let avail = self.storage.len();
+                let mut total = 0usize;
+                let mut lengths = Vec::with_capacity(manifest.chunks.len());
+                for ch in &manifest.chunks {
+                    let len = usize::try_from(ch.length).map_err(|_| {
+                        Error::InvalidData("HDF4 raw chunk length exceeds usize".into())
+                    })?;
+                    if ch.offset.saturating_add(ch.length) > avail {
+                        return Err(Error::UnexpectedEof {
+                            offset: ch.offset,
+                            needed: ch.length,
+                            available: avail.saturating_sub(ch.offset),
+                        });
+                    }
+                    total = total.checked_add(len).ok_or_else(|| {
+                        Error::InvalidData("HDF4 raw chunk batch size overflow".into())
+                    })?;
+                    if total > self.max_read_bytes {
+                        return Err(Error::InvalidData(format!(
+                            "HDF4 raw chunk read ({total} bytes) exceeds max_read_bytes ({})",
+                            self.max_read_bytes
+                        )));
+                    }
+                    lengths.push(len);
                 }
-                out.push(self.storage.read_range(ch.offset, len)?.to_vec());
+
+                if manifest.chunks.len() == 1 {
+                    let ch = &manifest.chunks[0];
+                    Some(vec![self
+                        .storage
+                        .read_range(ch.offset, lengths[0])?
+                        .to_vec()])
+                } else {
+                    let mut buffers: Vec<Vec<u8>> = lengths
+                        .iter()
+                        .map(|&len| {
+                            let mut v = Vec::new();
+                            v.try_reserve_exact(len).map_err(|_| {
+                                Error::InvalidData(format!(
+                                    "cannot allocate {len} bytes for HDF4 raw chunk"
+                                ))
+                            })?;
+                            v.resize(len, 0);
+                            Ok(v)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+
+                    let mut read_order: Vec<usize> = (0..manifest.chunks.len()).collect();
+                    read_order.sort_by_key(|&i| manifest.chunks[i].offset);
+                    let mut sorted_bufs: Vec<(u64, Vec<u8>)> =
+                        Vec::with_capacity(manifest.chunks.len());
+                    for &idx in &read_order {
+                        let buf = std::mem::take(&mut buffers[idx]);
+                        sorted_bufs.push((manifest.chunks[idx].offset, buf));
+                    }
+                    {
+                        let mut ops: Vec<(u64, &mut [u8])> = sorted_bufs
+                            .iter_mut()
+                            .map(|(off, buf)| (*off, buf.as_mut_slice()))
+                            .collect();
+                        self.storage.read_ranges_into(&mut ops)?;
+                    }
+                    for (&idx, (_, buf)) in read_order.iter().zip(sorted_bufs.into_iter()) {
+                        buffers[idx] = buf;
+                    }
+                    Some(buffers)
+                }
             }
-            Some(out)
         } else {
             None
         };

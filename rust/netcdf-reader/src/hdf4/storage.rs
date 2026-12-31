@@ -34,6 +34,9 @@ pub(crate) const SPECIAL_VLINKED: u16 = 4;
 pub(crate) const SPECIAL_CHUNKED: u16 = 5;
 
 const MAX_SPECIAL_DEPTH: usize = 8;
+const MAX_SPECIAL_HEADER_BYTES: usize = 1024 * 1024;
+const MAX_SPECIAL_HEADER_WINDOW_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CHUNK_IO_WINDOW_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) struct LinkedSpan {
@@ -285,6 +288,111 @@ fn parse_vlinked_spans(
     )
 }
 
+fn parse_special_comp_header(hdr: &[u8]) -> Result<(u64, u16, CompSpec)> {
+    if hdr.len() < 14 {
+        return Err(Error::InvalidData(
+            "HDF4 SPECIAL_COMP header shorter than 14 bytes".to_string(),
+        ));
+    }
+    let uncomp_len = u64::from(read_u32_be(hdr, 4)?);
+    let data_ref = read_u16_be(hdr, 8)?;
+    let comp_type = read_u16_be(hdr, 12)?;
+    let comp = parse_comp_params(comp_type, &hdr[14..])?;
+    Ok((uncomp_len, data_ref, comp))
+}
+
+fn validate_dd_extent(
+    storage_len: u64,
+    dd: &DataDescriptor,
+    max_bytes: usize,
+    length_context: &str,
+) -> Result<(u64, usize)> {
+    let offset = u64::from(dd.offset);
+    let length_u64 = u64::from(dd.length);
+    if offset.saturating_add(length_u64) > storage_len {
+        return Err(Error::UnexpectedEof {
+            offset,
+            needed: length_u64,
+            available: storage_len.saturating_sub(offset),
+        });
+    }
+    let len = checked_usize_from_u64(length_u64, length_context)?;
+    if len > max_bytes {
+        return Err(Error::InvalidData(format!(
+            "HDF4 contiguous read ({len} bytes) exceeds limit ({max_bytes})"
+        )));
+    }
+    Ok((offset, len))
+}
+
+/// Partition `ranges` (expected sorted by offset) into memory-bounded windows of
+/// at most `max_window_bytes` (each window contains at least one range) and
+/// invoke `on_item(index, bytes)` for each fetched range.
+fn for_each_range_window<F>(
+    storage: &dyn Storage,
+    ranges: &[(u64, usize)],
+    max_window_bytes: usize,
+    context: &str,
+    mut on_item: F,
+) -> Result<()>
+where
+    F: FnMut(usize, &[u8]) -> Result<()>,
+{
+    let mut start = 0usize;
+    while start < ranges.len() {
+        let mut end = start;
+        let mut window_bytes = 0usize;
+        while let Some(&(_, len)) = ranges.get(end) {
+            if end > start && window_bytes.saturating_add(len) > max_window_bytes {
+                break;
+            }
+            window_bytes = window_bytes.checked_add(len).ok_or_else(|| {
+                Error::InvalidData(format!("{context} window byte size overflow"))
+            })?;
+            end += 1;
+        }
+        let window = ranges
+            .get(start..end)
+            .ok_or_else(|| Error::InvalidData(format!("{context} range window out of bounds")))?;
+        if let &[(offset, len)] = window {
+            let buf = storage.read_range(offset, len)?;
+            on_item(start, buf.as_ref())?;
+        } else {
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(window_bytes).map_err(|_| {
+                Error::InvalidData(format!(
+                    "cannot allocate {window_bytes} bytes for {context}"
+                ))
+            })?;
+            buf.resize(window_bytes, 0);
+            let mut spans = Vec::with_capacity(window.len());
+            {
+                let mut ops = Vec::with_capacity(window.len());
+                let mut rest = buf.as_mut_slice();
+                let mut pos = 0usize;
+                for &(offset, len) in window {
+                    let (head, tail) = rest.split_at_mut_checked(len).ok_or_else(|| {
+                        Error::InvalidData(format!("{context} buffer split out of bounds"))
+                    })?;
+                    ops.push((offset, head));
+                    spans.push((pos, pos + len));
+                    pos += len;
+                    rest = tail;
+                }
+                storage.read_ranges_into(&mut ops)?;
+            }
+            for (rel_idx, &(s, e)) in spans.iter().enumerate() {
+                let slice = buf
+                    .get(s..e)
+                    .ok_or_else(|| Error::InvalidData(format!("{context} span out of bounds")))?;
+                on_item(start + rel_idx, slice)?;
+            }
+        }
+        start = end;
+    }
+    Ok(())
+}
+
 /// Parse an HDF4 DD into its physical [`Hdf4VarLayout`].
 pub(crate) fn parse_dd_layout(
     storage: &dyn Storage,
@@ -311,7 +419,7 @@ pub(crate) fn parse_dd_layout(
         return Ok(Hdf4VarLayout::Contiguous { offset, length });
     }
 
-    let hdr = dd_index.read_dd_payload(storage, dd, 1024 * 1024)?;
+    let hdr = dd_index.read_dd_payload(storage, dd, MAX_SPECIAL_HEADER_BYTES)?;
     let sp_type = read_u16_be(&hdr, 0)?;
     match sp_type {
         SPECIAL_LINKED => {
@@ -340,15 +448,7 @@ pub(crate) fn parse_dd_layout(
             "HDF4 external data elements (SPECIAL_EXT) are not supported".to_string(),
         )),
         SPECIAL_COMP => {
-            if hdr.len() < 14 {
-                return Err(Error::InvalidData(
-                    "HDF4 SPECIAL_COMP header shorter than 14 bytes".to_string(),
-                ));
-            }
-            let uncomp_len = u64::from(read_u32_be(&hdr, 4)?);
-            let data_ref = read_u16_be(&hdr, 8)?;
-            let comp_type = read_u16_be(&hdr, 12)?;
-            let comp = parse_comp_params(comp_type, &hdr[14..])?;
+            let (uncomp_len, data_ref, comp) = parse_special_comp_header(&hdr)?;
             Ok(Hdf4VarLayout::Compressed {
                 uncomp_len,
                 data_ref,
@@ -540,6 +640,7 @@ fn read_linked_range(
     let req_end = stream_offset
         .checked_add(dst.len() as u64)
         .ok_or_else(|| Error::InvalidData("HDF4 linked stream range overflow".into()))?;
+    let mut overlaps: Vec<(u64, usize, usize)> = Vec::new();
     for span in spans {
         if span.stream_end <= stream_offset {
             continue;
@@ -554,9 +655,41 @@ fn read_linked_range(
         let dst_off = usize::try_from(overlap_start - stream_offset)
             .map_err(|_| Error::InvalidData("HDF4 linked dst offset exceeds usize".into()))?;
         let file_off = span.file_offset + (overlap_start - span.stream_start);
-        storage.read_range_into(file_off, &mut dst[dst_off..dst_off + count])?;
+        overlaps.push((file_off, dst_off, count));
     }
-    Ok(())
+
+    match overlaps.as_slice() {
+        [] => Ok(()),
+        &[(file_off, dst_off, count)] => {
+            let slice = dst
+                .get_mut(dst_off..dst_off + count)
+                .ok_or_else(|| Error::InvalidData("HDF4 linked dst range out of bounds".into()))?;
+            storage.read_range_into(file_off, slice)?;
+            Ok(())
+        }
+        _ => {
+            let mut ops: Vec<(u64, &mut [u8])> = Vec::with_capacity(overlaps.len());
+            let mut cursor = 0usize;
+            let mut rest = dst;
+            for (file_off, dst_off, count) in overlaps {
+                let skip = dst_off.checked_sub(cursor).ok_or_else(|| {
+                    Error::InvalidData("HDF4 linked spans out of stream order".into())
+                })?;
+                let (_, after_skip) = rest.split_at_mut_checked(skip).ok_or_else(|| {
+                    Error::InvalidData("HDF4 linked dst skip out of bounds".into())
+                })?;
+                let (span_dst, tail) = after_skip.split_at_mut_checked(count).ok_or_else(|| {
+                    Error::InvalidData("HDF4 linked dst slice out of bounds".into())
+                })?;
+                ops.push((file_off, span_dst));
+                cursor = dst_off + count;
+                rest = tail;
+            }
+            ops.sort_by_key(|(off, _)| *off);
+            storage.read_ranges_into(&mut ops)?;
+            Ok(())
+        }
+    }
 }
 
 /// Default NetCDF fill pattern in the variable's `NcByteOrder`.
@@ -1133,6 +1266,77 @@ fn scatter_strided_from_slice(
     Ok(())
 }
 
+struct IntersectingChunk {
+    chk_tag: u16,
+    chk_ref: u16,
+    dd: DataDescriptor,
+    axis_hits: Vec<Vec<(usize, usize)>>,
+}
+
+struct CompressedChunkTask {
+    chunk_idx: usize,
+    comp_offset: u64,
+    comp_len: usize,
+    expected: usize,
+    comp: CompSpec,
+}
+
+struct ChunkScatterContext<'a> {
+    chunk_bytes: usize,
+    chunk_strides: &'a [usize],
+    axis_out_stride: &'a [usize],
+    elem_size: usize,
+}
+
+impl ChunkScatterContext<'_> {
+    fn scatter(
+        &self,
+        chunk_payload: &[u8],
+        chk_tag: u16,
+        chk_ref: u16,
+        axis_hits: &[Vec<(usize, usize)>],
+        out: &mut [u8],
+    ) -> Result<()> {
+        if chunk_payload.len() < self.chunk_bytes {
+            return Err(Error::InvalidData(format!(
+                "HDF4 chunk (tag={chk_tag}, ref={chk_ref}) decoded {} bytes, expected {}",
+                chunk_payload.len(),
+                self.chunk_bytes
+            )));
+        }
+
+        let ndim = axis_hits.len();
+        let mut hit_idx = vec![0usize; ndim];
+        loop {
+            let mut src_elem = 0usize;
+            let mut dst_elem = 0usize;
+            for d in 0..ndim {
+                let (lc, oc) = axis_hits[d][hit_idx[d]];
+                src_elem += lc * self.chunk_strides[d];
+                dst_elem += oc * self.axis_out_stride[d];
+            }
+            let src_off = src_elem * self.elem_size;
+            let dst_off = dst_elem * self.elem_size;
+            out[dst_off..dst_off + self.elem_size]
+                .copy_from_slice(&chunk_payload[src_off..src_off + self.elem_size]);
+
+            let mut carry = false;
+            for d in (0..ndim).rev() {
+                hit_idx[d] += 1;
+                if hit_idx[d] < axis_hits[d].len() {
+                    carry = true;
+                    break;
+                }
+                hit_idx[d] = 0;
+            }
+            if !carry {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "hyperslab scatter over sparse/compressed HDF4 chunks"
@@ -1146,6 +1350,38 @@ fn read_chunked_hyperslab(
     axes: &[ResolvedAxis],
     elem_size: usize,
     limits: &SecurityLimits,
+    out: &mut [u8],
+) -> Result<()> {
+    read_chunked_hyperslab_with_budget(
+        storage,
+        dd_index,
+        spec,
+        entries,
+        shape,
+        axes,
+        elem_size,
+        limits,
+        MAX_CHUNK_IO_WINDOW_BYTES,
+        MAX_SPECIAL_HEADER_WINDOW_BYTES,
+        out,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hyperslab scatter parameterized by window budgets for testing"
+)]
+fn read_chunked_hyperslab_with_budget(
+    storage: &dyn Storage,
+    dd_index: &DdIndex,
+    spec: &ChunkedSpec,
+    entries: &[ChunkTableEntry],
+    shape: &[u64],
+    axes: &[ResolvedAxis],
+    elem_size: usize,
+    limits: &SecurityLimits,
+    chunk_window_bytes: usize,
+    header_window_bytes: usize,
     out: &mut [u8],
 ) -> Result<()> {
     let ndim = spec.dims.len();
@@ -1193,6 +1429,15 @@ fn read_chunked_hyperslab(
         }
     }
 
+    let scatter_ctx = ChunkScatterContext {
+        chunk_bytes,
+        chunk_strides: &chunk_strides,
+        axis_out_stride: &axis_out_stride,
+        elem_size,
+    };
+
+    // Collect all intersecting written chunk descriptors before issuing I/O.
+    let mut intersecting = Vec::new();
     for entry in entries {
         if entry.origin.len() != ndim {
             continue;
@@ -1240,58 +1485,212 @@ fn read_chunked_hyperslab(
             continue;
         }
 
-        if let Some(dd) = dd_index.get(entry.chk_tag, entry.chk_ref) {
-            if dd.is_unwritten() {
-                continue;
-            }
+        let dd = dd_index.get(entry.chk_tag, entry.chk_ref).ok_or_else(|| {
+            Error::InvalidData(format!(
+                "missing HDF4 element (tag={}, ref={})",
+                entry.chk_tag, entry.chk_ref
+            ))
+        })?;
+        if dd.is_unwritten() {
+            continue;
         }
 
+        intersecting.push(IntersectingChunk {
+            chk_tag: entry.chk_tag,
+            chk_ref: entry.chk_ref,
+            dd: *dd,
+            axis_hits,
+        });
+    }
+
+    if intersecting.is_empty() {
+        return Ok(());
+    }
+
+    // Single-chunk fast path avoids sorting and range-window allocation overhead.
+    if intersecting.len() == 1 {
+        let hit = &intersecting[0];
         let chunk_payload = read_tag_ref_bytes(
             storage,
             dd_index,
-            entry.chk_tag,
-            entry.chk_ref,
+            hit.chk_tag,
+            hit.chk_ref,
             limits,
             chunk_limit,
         )?;
-        if chunk_payload.len() < chunk_bytes {
-            return Err(Error::InvalidData(format!(
-                "HDF4 chunk (tag={}, ref={}) decoded {} bytes, expected {chunk_bytes}",
-                entry.chk_tag,
-                entry.chk_ref,
-                chunk_payload.len()
-            )));
-        }
+        return scatter_ctx.scatter(
+            &chunk_payload,
+            hit.chk_tag,
+            hit.chk_ref,
+            &hit.axis_hits,
+            out,
+        );
+    }
 
-        // Scatter intersecting elements from chunk_payload to out.
-        let mut hit_idx = vec![0usize; ndim];
-        loop {
-            let mut src_elem = 0usize;
-            let mut dst_elem = 0usize;
-            for d in 0..ndim {
-                let (lc, oc) = axis_hits[d][hit_idx[d]];
-                src_elem += lc * chunk_strides[d];
-                dst_elem += oc * axis_out_stride[d];
-            }
-            let src_off = src_elem * elem_size;
-            let dst_off = dst_elem * elem_size;
-            out[dst_off..dst_off + elem_size]
-                .copy_from_slice(&chunk_payload[src_off..src_off + elem_size]);
-
-            let mut carry = false;
-            for d in (0..ndim).rev() {
-                hit_idx[d] += 1;
-                if hit_idx[d] < axis_hits[d].len() {
-                    carry = true;
-                    break;
-                }
-                hit_idx[d] = 0;
-            }
-            if !carry {
-                break;
-            }
+    let mut plain_chunks = Vec::new();
+    let mut special_chunks = Vec::new();
+    for hit in intersecting {
+        if hit.dd.is_special {
+            special_chunks.push(hit);
+        } else {
+            plain_chunks.push(hit);
         }
     }
+
+    let storage_len = storage.len();
+
+    // Plain contiguous chunks: validate bounds up front, sort by offset, and
+    // read in memory-bounded windows via Storage::read_ranges_into.
+    if !plain_chunks.is_empty() {
+        plain_chunks.sort_by_key(|c| u64::from(c.dd.offset));
+        let mut ranges = Vec::with_capacity(plain_chunks.len());
+        for hit in &plain_chunks {
+            let (offset, len) = validate_dd_extent(
+                storage_len,
+                &hit.dd,
+                chunk_limit,
+                "HDF4 contiguous element length",
+            )?;
+            if len < chunk_bytes {
+                return Err(Error::InvalidData(format!(
+                    "HDF4 chunk (tag={}, ref={}) decoded {len} bytes, expected {chunk_bytes}",
+                    hit.chk_tag, hit.chk_ref
+                )));
+            }
+            ranges.push((offset, len));
+        }
+        for_each_range_window(
+            storage,
+            &ranges,
+            chunk_window_bytes,
+            "HDF4 plain chunk read",
+            |idx, payload| {
+                let hit = &plain_chunks[idx];
+                scatter_ctx.scatter(payload, hit.chk_tag, hit.chk_ref, &hit.axis_hits, out)
+            },
+        )?;
+    }
+
+    // Special chunks: two-pass batched fetch for SPECIAL_COMP, with fallback to
+    // read_tag_ref_bytes for SPECIAL_LINKED / SPECIAL_VLINKED / nested special.
+    if !special_chunks.is_empty() {
+        special_chunks.sort_by_key(|c| u64::from(c.dd.offset));
+        let mut header_ranges = Vec::with_capacity(special_chunks.len());
+        for hit in &special_chunks {
+            let hdr_len = usize::try_from(hit.dd.length).map_err(|_| {
+                Error::InvalidData("HDF4 element length exceeds platform usize".into())
+            })?;
+            if hdr_len > MAX_SPECIAL_HEADER_BYTES {
+                return Err(Error::InvalidData(format!(
+                    "HDF4 element (tag={}, ref={}) length {hdr_len} exceeds limit {MAX_SPECIAL_HEADER_BYTES}",
+                    hit.dd.base_tag, hit.dd.ref_id
+                )));
+            }
+            let hdr_offset = u64::from(hit.dd.offset);
+            if hdr_offset.saturating_add(hdr_len as u64) > storage_len {
+                return Err(Error::UnexpectedEof {
+                    offset: hdr_offset,
+                    needed: hdr_len as u64,
+                    available: storage_len.saturating_sub(hdr_offset),
+                });
+            }
+            header_ranges.push((hdr_offset, hdr_len));
+        }
+
+        let mut compressed_tasks = Vec::new();
+        let mut fallback_indices = Vec::new();
+
+        // Pass 1: fetch special element headers in bounded offset-sorted windows.
+        for_each_range_window(
+            storage,
+            &header_ranges,
+            header_window_bytes,
+            "HDF4 special chunk header read",
+            |idx, hdr| {
+                let sp_type = read_u16_be(hdr, 0)?;
+                if sp_type != SPECIAL_COMP {
+                    fallback_indices.push(idx);
+                    return Ok(());
+                }
+                let (uncomp_len, data_ref, comp) = parse_special_comp_header(hdr)?;
+                let expected = checked_usize_from_u64(uncomp_len, "HDF4 compressed output size")?;
+                if expected > chunk_limit {
+                    return Err(Error::InvalidData(format!(
+                        "HDF4 decompressed size ({expected} bytes) exceeds limit ({chunk_limit})"
+                    )));
+                }
+                let comp_cap = expected.saturating_mul(2).saturating_add(1024 * 1024);
+                let comp_dd = dd_index.get(DFTAG_COMPRESSED, data_ref).ok_or_else(|| {
+                    Error::InvalidData(format!(
+                        "missing HDF4 element (tag={DFTAG_COMPRESSED}, ref={data_ref})"
+                    ))
+                })?;
+                if comp_dd.is_special || comp_dd.is_unwritten() {
+                    fallback_indices.push(idx);
+                    return Ok(());
+                }
+                let (comp_offset, comp_len) = validate_dd_extent(
+                    storage_len,
+                    comp_dd,
+                    comp_cap,
+                    "HDF4 contiguous element length",
+                )?;
+                compressed_tasks.push(CompressedChunkTask {
+                    chunk_idx: idx,
+                    comp_offset,
+                    comp_len,
+                    expected,
+                    comp,
+                });
+                Ok(())
+            },
+        )?;
+
+        // Pass 2: fetch plain contiguous DFTAG_COMPRESSED payloads in bounded
+        // offset-sorted windows, decompress, and scatter into `out`.
+        if !compressed_tasks.is_empty() {
+            compressed_tasks.sort_by_key(|t| t.comp_offset);
+            let comp_ranges: Vec<(u64, usize)> = compressed_tasks
+                .iter()
+                .map(|t| (t.comp_offset, t.comp_len))
+                .collect();
+            for_each_range_window(
+                storage,
+                &comp_ranges,
+                chunk_window_bytes,
+                "HDF4 compressed chunk payload read",
+                |task_idx, raw_comp| {
+                    let task = &compressed_tasks[task_idx];
+                    let decoded =
+                        decompress_stream(raw_comp, &task.comp, task.expected, chunk_limit)?;
+                    let hit = &special_chunks[task.chunk_idx];
+                    scatter_ctx.scatter(&decoded, hit.chk_tag, hit.chk_ref, &hit.axis_hits, out)
+                },
+            )?;
+        }
+
+        // Fallback path for SPECIAL_LINKED, SPECIAL_VLINKED, unwritten or nested
+        // special DFTAG_COMPRESSED descriptors.
+        for idx in fallback_indices {
+            let hit = &special_chunks[idx];
+            let chunk_payload = read_tag_ref_bytes(
+                storage,
+                dd_index,
+                hit.chk_tag,
+                hit.chk_ref,
+                limits,
+                chunk_limit,
+            )?;
+            scatter_ctx.scatter(
+                &chunk_payload,
+                hit.chk_tag,
+                hit.chk_ref,
+                &hit.axis_hits,
+                out,
+            )?;
+        }
+    }
+
     Ok(())
 }
 
@@ -1415,5 +1814,192 @@ impl_promote_bytes!(
 pub(crate) fn normalize_to_be_if_needed(raw: &mut [u8], elem_size: usize, order: NcByteOrder) {
     if order == NcByteOrder::Little && elem_size > 1 {
         swap_endian_in_place(raw, elem_size);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use hdf5_reader::storage::{BytesStorage, StorageBuffer};
+
+    use super::*;
+
+    struct CountingStorage {
+        inner: BytesStorage,
+        read_range_calls: AtomicUsize,
+        read_range_into_calls: AtomicUsize,
+        read_ranges_into_calls: AtomicUsize,
+        ranges_sorted: AtomicBool,
+    }
+
+    impl CountingStorage {
+        fn new(bytes: Vec<u8>) -> Self {
+            Self {
+                inner: BytesStorage::new(bytes),
+                read_range_calls: AtomicUsize::new(0),
+                read_range_into_calls: AtomicUsize::new(0),
+                read_ranges_into_calls: AtomicUsize::new(0),
+                ranges_sorted: AtomicBool::new(true),
+            }
+        }
+    }
+
+    impl Storage for CountingStorage {
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+
+        fn read_range(&self, offset: u64, len: usize) -> hdf5_reader::error::Result<StorageBuffer> {
+            self.read_range_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_range(offset, len)
+        }
+
+        fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> hdf5_reader::error::Result<()> {
+            self.read_range_into_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_range_into(offset, dst)
+        }
+
+        fn read_ranges_into(&self, ops: &mut [(u64, &mut [u8])]) -> hdf5_reader::error::Result<()> {
+            self.read_ranges_into_calls.fetch_add(1, Ordering::Relaxed);
+            let sorted = ops.windows(2).all(|w| w[0].0 <= w[1].0);
+            if !sorted {
+                self.ranges_sorted.store(false, Ordering::Relaxed);
+            }
+            for (offset, dst) in ops.iter_mut() {
+                self.inner.read_range_into(*offset, dst)?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn linked_range_uses_read_ranges_into_for_multiple_spans_and_direct_for_single() {
+        // Backing file has 3 spans laid out in reverse order of stream offset.
+        let mut backing = vec![0u8; 64];
+        backing[40..48].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        backing[20..28].copy_from_slice(&[9, 10, 11, 12, 13, 14, 15, 16]);
+        backing[0..8].copy_from_slice(&[17, 18, 19, 20, 21, 22, 23, 24]);
+
+        let spans = vec![
+            LinkedSpan {
+                stream_start: 0,
+                stream_end: 8,
+                file_offset: 40,
+            },
+            LinkedSpan {
+                stream_start: 8,
+                stream_end: 16,
+                file_offset: 20,
+            },
+            LinkedSpan {
+                stream_start: 16,
+                stream_end: 24,
+                file_offset: 0,
+            },
+        ];
+
+        // Multi-span read across all 3 spans -> 1 sorted read_ranges_into call.
+        let storage = CountingStorage::new(backing.clone());
+        let mut out = vec![0u8; 20];
+        read_linked_range(&storage, &spans, 2, &mut out).expect("multi-span linked read");
+        assert_eq!(out, (3u8..=22u8).collect::<Vec<u8>>());
+        assert_eq!(storage.read_ranges_into_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(storage.read_range_into_calls.load(Ordering::Relaxed), 0);
+        assert!(storage.ranges_sorted.load(Ordering::Relaxed));
+
+        // Single-span read -> direct read_range_into, 0 read_ranges_into calls.
+        let storage_single = CountingStorage::new(backing);
+        let mut out_single = vec![0u8; 4];
+        read_linked_range(&storage_single, &spans, 10, &mut out_single)
+            .expect("single-span linked read");
+        assert_eq!(out_single, vec![11, 12, 13, 14]);
+        assert_eq!(
+            storage_single
+                .read_ranges_into_calls
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            storage_single.read_range_into_calls.load(Ordering::Relaxed),
+            1
+        );
+    }
+
+    #[test]
+    fn chunked_hyperslab_splits_windows_under_tight_memory_budget() {
+        // Build minimal HDF4 file containing 4 plain 8-byte chunks (i32[2] each).
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&[0x0E, 0x03, 0x13, 0x01]);
+        raw.extend_from_slice(&4u16.to_be_bytes());
+        raw.extend_from_slice(&0u32.to_be_bytes());
+        let dd_start = raw.len();
+        raw.resize(dd_start + 4 * 12, 0);
+
+        for idx in 0..4usize {
+            let ref_id = (10 + idx) as u16;
+            let off = raw.len() as u32;
+            let a = (idx as i32) * 10 + 1;
+            let b = (idx as i32) * 10 + 2;
+            raw.extend_from_slice(&a.to_be_bytes());
+            raw.extend_from_slice(&b.to_be_bytes());
+            let slot = dd_start + idx * 12;
+            raw[slot..slot + 2].copy_from_slice(&61u16.to_be_bytes());
+            raw[slot + 2..slot + 4].copy_from_slice(&ref_id.to_be_bytes());
+            raw[slot + 4..slot + 8].copy_from_slice(&off.to_be_bytes());
+            raw[slot + 8..slot + 12].copy_from_slice(&8u32.to_be_bytes());
+        }
+
+        let limits = SecurityLimits::default();
+        let storage = CountingStorage::new(raw);
+        let dd_index = DdIndex::parse(&storage, &limits).expect("parse dd index");
+        storage.read_range_calls.store(0, Ordering::Relaxed);
+
+        let spec = ChunkedSpec {
+            dims: vec![ChunkDimDef { chunk_length: 2 }],
+            fill_value: Vec::new(),
+            chunk_table_ref: 0,
+            comp: None,
+        };
+        let entries: Vec<ChunkTableEntry> = (0..4u64)
+            .rev()
+            .map(|o| ChunkTableEntry {
+                origin: vec![o],
+                chk_tag: 61,
+                chk_ref: (10 + o) as u16,
+            })
+            .collect();
+        let axes = vec![ResolvedAxis {
+            start: 0,
+            step: 1,
+            count: 8,
+            indexed: false,
+        }];
+        let mut out = vec![0u8; 32];
+        // Window budget = 16 bytes => 2 chunks per window => 2 read_ranges_into calls.
+        read_chunked_hyperslab_with_budget(
+            &storage,
+            &dd_index,
+            &spec,
+            &entries,
+            &[8],
+            &axes,
+            4,
+            &limits,
+            16,
+            4096,
+            &mut out,
+        )
+        .expect("windowed chunk read");
+
+        assert_eq!(storage.read_ranges_into_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(storage.read_range_calls.load(Ordering::Relaxed), 0);
+        assert!(storage.ranges_sorted.load(Ordering::Relaxed));
+
+        let decoded: Vec<i32> = out
+            .chunks_exact(4)
+            .map(|c| i32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(decoded, vec![1, 2, 11, 12, 21, 22, 31, 32]);
     }
 }
