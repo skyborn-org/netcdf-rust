@@ -30,6 +30,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 NORMAL_TEXT_MIN_RATIO = 4.5
 HIGH_CONTRAST_MIN_RATIO = 7.0
 FOCUS_RING_MIN_RATIO = 3.0
+NON_TEXT_MIN_RATIO = 3.0
 
 RGBA = tuple[float, float, float, float]
 RGB = tuple[float, float, float]
@@ -43,6 +44,10 @@ CSS_RULE_RE = re.compile(r"([^{}]+)\{([^{}]*)\}")
 RULER_ANCHOR_SEL_RE = re.compile(r"\.ruler-anchor(?![a-zA-Z0-9_-])")
 OPACITY_DECL_RE = re.compile(r"(?:^|[\s;])opacity\s*:\s*([^;]+)", re.IGNORECASE)
 COLOR_TOKEN_RE = re.compile(r"(?:^|[\s;])color\s*:\s*var\(\s*(--[a-zA-Z0-9_-]+)\b")
+CONTROL_BORDER_TOKEN_RE = re.compile(
+    r"(?:^|[\s;])border(?:-(?:top|right|bottom|left))?(?:-color)?\s*:[^;]*var\(\s*(--line(?:-strong)?)(?![a-zA-Z0-9_-])",
+    re.IGNORECASE,
+)
 CONTRAST_STORAGE_KEY_RE = re.compile(
     r"localStorage\.(?:getItem|setItem)\(\s*['\"]([^'\"]*contrast[^'\"]*)['\"]"
 )
@@ -94,6 +99,23 @@ BUTTON_FILL_PAIRS = (
     ("--on-app", "--app"),
     ("--on-accent", "--teal"),
     ("--on-accent", "--st-candidate"),
+)
+
+CONTROL_BORDER_TOKENS = ("--line-control",)
+
+AUDITED_CONTROL_SELECTORS = frozenset(
+    {
+        ".pill-btn",
+        ".origin-select",
+        ".search-input",
+        ".wing-tab",
+        ".zoom-btn",
+        ".drawer-close",
+        ".code-copy",
+        ".rel-chip",
+        ".btn-block",
+        ".invert-block",
+    }
 )
 
 
@@ -278,6 +300,7 @@ def _check_palette(
     tokens: dict[str, str],
     min_ratio: float,
     *,
+    non_text_min_ratio: float = NON_TEXT_MIN_RATIO,
     require_button_tokens: bool = True,
 ) -> list[ContrastFailure]:
     failures: list[ContrastFailure] = []
@@ -473,6 +496,46 @@ def _check_palette(
                 )
             )
 
+    for tok in CONTROL_BORDER_TOKENS:
+        raw_ctrl = tokens.get(tok)
+        if raw_ctrl is None:
+            if "--line" in tokens:
+                failures.append(
+                    ContrastFailure(
+                        source=source,
+                        label=f"[{mode_label}] {tok}",
+                        ratio=0.0,
+                        minimum=non_text_min_ratio,
+                        detail=f"Missing required interactive control border token {tok}",
+                    )
+                )
+            continue
+        ctrl_rgba = parse_color(raw_ctrl)
+        if ctrl_rgba is None:
+            failures.append(
+                ContrastFailure(
+                    source=source,
+                    label=f"[{mode_label}] {tok}",
+                    ratio=0.0,
+                    minimum=non_text_min_ratio,
+                    detail=f"Unparseable control border color {raw_ctrl!r}",
+                )
+            )
+            continue
+        for surf_name, surf_rgb in surfaces:
+            eff_ctrl = composite(ctrl_rgba, surf_rgb)
+            ratio = contrast_ratio(eff_ctrl, surf_rgb)
+            if ratio < non_text_min_ratio:
+                failures.append(
+                    ContrastFailure(
+                        source=source,
+                        label=f"[{mode_label}] {tok} on {surf_name}",
+                        ratio=ratio,
+                        minimum=non_text_min_ratio,
+                        detail=f"{raw_ctrl} on {tokens[surf_name]}",
+                    )
+                )
+
     return failures
 
 
@@ -611,6 +674,33 @@ def _check_text_opacity_guardrails(source: str, text: str) -> list[ContrastFailu
     return failures
 
 
+def _check_control_border_guardrails(source: str, text: str) -> list[ContrastFailure]:
+    """Reject resting --line / --line-strong borders on audited interactive controls."""
+    failures: list[ContrastFailure] = []
+    clean = COMMENT_RE.sub("", text)
+
+    for match in CSS_RULE_RE.finditer(clean):
+        selectors = [" ".join(part.split()) for part in match.group(1).split(",")]
+        matched = [sel for sel in selectors if sel in AUDITED_CONTROL_SELECTORS]
+        if not matched:
+            continue
+        body = match.group(2)
+        border_match = CONTROL_BORDER_TOKEN_RE.search(body)
+        if border_match is not None:
+            token = border_match.group(1)
+            failures.append(
+                ContrastFailure(
+                    source=source,
+                    label=", ".join(matched)[:60],
+                    ratio=0.0,
+                    minimum=NON_TEXT_MIN_RATIO,
+                    detail=f"Resting interactive control border uses var({token}); use var(--line-control)",
+                )
+            )
+
+    return failures
+
+
 def check_css_text(
     source: str,
     text: str,
@@ -666,6 +756,7 @@ def check_css_text(
                 f"{theme}/AA",
                 aa_tokens,
                 NORMAL_TEXT_MIN_RATIO,
+                non_text_min_ratio=NON_TEXT_MIN_RATIO,
                 require_button_tokens=require_button_tokens,
             )
         )
@@ -678,6 +769,7 @@ def check_css_text(
                     f"{theme}/HC-attr",
                     hc_attr,
                     HIGH_CONTRAST_MIN_RATIO,
+                    non_text_min_ratio=HIGH_CONTRAST_MIN_RATIO,
                     require_button_tokens=require_button_tokens,
                 )
             )
@@ -687,6 +779,7 @@ def check_css_text(
                     f"{theme}/HC-media",
                     hc_media,
                     HIGH_CONTRAST_MIN_RATIO,
+                    non_text_min_ratio=HIGH_CONTRAST_MIN_RATIO,
                     require_button_tokens=require_button_tokens,
                 )
             )
@@ -788,6 +881,7 @@ def _check_docs_integration(repo_root: pathlib.Path) -> tuple[int, list[Contrast
             )
         failures.extend(_check_hardcoded_white_on_adaptive_fills(rel_str, css_text))
         failures.extend(_check_text_opacity_guardrails(rel_str, css_text))
+        failures.extend(_check_control_border_guardrails(rel_str, css_text))
         if rel == "atlas.html":
             failures.extend(_check_atlas_selectors(rel_str, css_text))
 
@@ -1400,6 +1494,80 @@ def run_self_test() -> int:
     """
     if check_reference_a11y_css("synthetic-ref-good.css", good_ref_css):
         print("SELF-TEST FAIL: expected compliant reference-a11y.css to pass", file=sys.stderr)
+        return 1
+
+    bad_ctrl_tokens = """
+    :root, [data-theme="light"] {
+      --bg: #f2f1ee;
+      --bg-raised: #faf9f7;
+      --bg-sunken: #e7e6e1;
+      --ink: #0f172a;
+      --line: rgba(15, 23, 42, 0.16);
+      --line-control: rgba(15, 23, 42, 0.35);
+    }
+    [data-theme="dark"] {
+      --bg: #0f172a;
+      --bg-raised: #131d35;
+      --bg-sunken: #080d1a;
+      --ink: #f1f5f9;
+      --line: rgba(148, 163, 184, 0.18);
+      --line-control: rgba(203, 213, 225, 0.46);
+    }
+    :root[data-contrast="high"], [data-theme="light"][data-contrast="high"] {
+      --bg: #ffffff;
+      --bg-raised: #ffffff;
+      --bg-sunken: #f0f0f0;
+      --ink: #000000;
+      --line: #000000;
+      --line-control: #777777;
+    }
+    [data-theme="dark"][data-contrast="high"] {
+      --bg: #000000;
+      --bg-raised: #000000;
+      --bg-sunken: #0a0a0a;
+      --ink: #ffffff;
+      --line: #ffffff;
+      --line-control: #ffffff;
+    }
+    @media (prefers-contrast: more) {
+      :root:not([data-contrast="standard"]), [data-theme="light"]:not([data-contrast="standard"]) {
+        --bg: #ffffff;
+        --bg-raised: #ffffff;
+        --bg-sunken: #f0f0f0;
+        --ink: #000000;
+        --line: #000000;
+        --line-control: #777777;
+      }
+      [data-theme="dark"]:not([data-contrast="standard"]) {
+        --bg: #000000;
+        --bg-raised: #000000;
+        --bg-sunken: #0a0a0a;
+        --ink: #ffffff;
+        --line: #ffffff;
+        --line-control: #ffffff;
+      }
+    }
+    """
+    ctrl_tok_failures = check_css_text("synthetic-ctrl-bad.css", bad_ctrl_tokens)
+    if not any("[light/AA] --line-control on --bg-sunken" in f.label for f in ctrl_tok_failures):
+        print("SELF-TEST FAIL: expected sub-3.0:1 AA --line-control to fail", file=sys.stderr)
+        return 1
+    if not any("[light/HC-attr] --line-control on --bg" in f.label for f in ctrl_tok_failures):
+        print("SELF-TEST FAIL: expected sub-7.0:1 HC --line-control to fail", file=sys.stderr)
+        return 1
+
+    bad_ctrl_css = """
+    .pill-btn { border: 1px solid var(--line); }
+    .invert-block { border: 1px solid var(--line-strong); }
+    .zoom-btn { border: 1px solid var(--line-control); }
+    .kv-list { border: 1px solid var(--line); }
+    """
+    ctrl_css_failures = _check_control_border_guardrails("synthetic-controls.css", bad_ctrl_css)
+    if len(ctrl_css_failures) != 2:
+        print(
+            f"SELF-TEST FAIL: expected 2 control border guardrail failures, got {len(ctrl_css_failures)}",
+            file=sys.stderr,
+        )
         return 1
 
     print("CONTRAST_SELF_TEST_OK")

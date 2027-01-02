@@ -482,7 +482,7 @@ pre {
   gap: 8px;
   height: 44px;
   padding: 0 22px;
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--line-control);
   background: var(--bg-raised);
   color: var(--ink-strong);
   transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
