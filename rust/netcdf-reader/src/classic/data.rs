@@ -186,9 +186,6 @@ pub(super) trait NcSlot<T: NcReadType>: Sized {
     fn as_direct_bytes_mut(_dst: &mut [Self]) -> Option<&mut [u8]> {
         None
     }
-
-    /// Byte-swap big-endian elements in place after a direct zero-copy read.
-    fn finish_direct_bytes(_dst: &mut [Self]) {}
 }
 
 impl<T: NcReadType> NcSlot<T> for T {
@@ -213,14 +210,6 @@ impl<T: NcReadType> NcSlot<T> for T {
         // primitive (no padding, no Drop, every bit pattern valid), and `dst`
         // holds initialized `T` values.
         Some(unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), byte_len) })
-    }
-
-    fn finish_direct_bytes(dst: &mut [Self]) {
-        if T::element_size() > 1 {
-            if let Some(raw) = Self::as_direct_bytes_mut(dst) {
-                netcdf_core::byteswap::be_to_native_in_place(raw, T::element_size());
-            }
-        }
     }
 }
 
@@ -602,8 +591,9 @@ impl ClassicMultiRangeReader {
         storage: &ClassicStorage,
         dst: &mut [S],
     ) -> Result<()> {
-        if self.ops.len() == 1 {
-            let op = &self.ops[0];
+        if let [op] = self.ops.as_slice() {
+            let offset = op.offset;
+            let byte_len = op.byte_len;
             return match op.kind {
                 QueuedRangeKind::Direct {
                     dst_start,
@@ -612,7 +602,7 @@ impl ClassicMultiRangeReader {
                     let dst_end = dst_start.checked_add(dst_elements).ok_or_else(|| {
                         Error::InvalidData("classic destination range exceeds usize".into())
                     })?;
-                    S::read_range(storage, op.offset, subslice_mut(dst, dst_start, dst_end)?)
+                    S::read_range(storage, offset, subslice_mut(dst, dst_start, dst_end)?)
                 }
                 QueuedRangeKind::Window {
                     slice_start,
@@ -620,13 +610,13 @@ impl ClassicMultiRangeReader {
                 } => {
                     let raw = read_window_into_scratch(
                         storage,
-                        op.offset,
-                        op.byte_len,
+                        offset,
+                        byte_len,
                         &mut self.single_scratch,
                     )?;
                     decode_window_slices::<T, S>(
                         raw,
-                        &self.window_slices[slice_start..slice_end],
+                        subslice(&self.window_slices, slice_start, slice_end)?,
                         dst,
                     )
                 }
@@ -671,7 +661,7 @@ impl ClassicMultiRangeReader {
                     let raw = subslice(&self.staging_slab, slab_offset, slab_end)?;
                     decode_window_slices::<T, S>(
                         raw,
-                        &self.window_slices[slice_start..slice_end],
+                        subslice(&self.window_slices, slice_start, slice_end)?,
                         dst,
                     )?;
                     slab_offset = slab_end;
