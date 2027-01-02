@@ -3457,7 +3457,7 @@ class Dataset(Group):
             if resolved_path is not None:
                 self.__dict__["_filename"] = resolved_path
             elif isinstance(src, (bytes, bytearray, memoryview)):
-                self.__dict__["_memory_bytes"] = src if isinstance(src, bytes) else bytes(src)
+                self.__dict__["_memory_bytes"] = src
             self.__dict__["_handle"] = handle
             self.__dict__["_format"] = data_model_from_format(handle.format)
             self.__dict__["_disk_format"] = disk_format_from_format(handle.format)

@@ -1289,11 +1289,22 @@ def test_compat_fromcdl_write_exclusive_modes_and_readonly_memory_tocdl(tmp_path
     # Closing read-only in-memory dataset clears retained buffer
     assert ds_mem._memory_bytes is None
 
-    # Direct bytes source also supports tocdl
-    with netcdfrust.Dataset(bytearray(raw_bytes), mode="r") as ds_ba:
+    # Direct bytearray and memoryview sources support tocdl without eager copying
+    ba = bytearray(raw_bytes)
+    with netcdfrust.Dataset(ba, mode="r") as ds_ba:
+        assert ds_ba._memory_bytes is ba
         cdl_ba = ds_ba.tocdl(data=True)
         assert isinstance(cdl_ba, str)
         assert "temp = 280.f, 285.f, 290.f" in cdl_ba
+    assert ds_ba._memory_bytes is None
+
+    mv = memoryview(raw_bytes)
+    with netcdfrust.Dataset(mv, mode="r") as ds_mv:
+        assert ds_mv._memory_bytes is mv
+        cdl_mv = ds_mv.tocdl(data=True)
+        assert isinstance(cdl_mv, str)
+        assert "temp = 280.f, 285.f, 290.f" in cdl_mv
+    assert ds_mv._memory_bytes is None
 
     # Memory dataset must dump its own bytes even if a file with the same label exists
     other_nc = tmp_path / "shadow.nc"
