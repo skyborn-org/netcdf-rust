@@ -467,10 +467,134 @@ jobs:
           path: dist/*.whl
           if-no-files-found: error
 
+  build_sdist:
+    needs: [preflight]
+    name: Build and verify source distribution (sdist)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "sdist-linux-x86_64"
+
+      - name: Build source distribution
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          python -B -m pip install --no-cache-dir --upgrade pip "maturin>=1.0,<2.0"
+          maturin sdist --out dist
+
+      - name: Verify sdist archive contents
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          python -B - <<'PY'
+          import os, pathlib, tarfile, tomllib
+
+          version = os.environ["VERSION"]
+          sdists = sorted(pathlib.Path("dist").glob("*.tar.gz"))
+          expected_name = f"netcdf_rust-{version}.tar.gz"
+          assert len(sdists) == 1 and sdists[0].name == expected_name, (
+              f"Expected exactly 1 sdist ({expected_name}), found {[p.name for p in sdists]}"
+          )
+          cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          workspace_members = cargo["workspace"]["members"]
+          prefix = f"netcdf_rust-{version}/"
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              members = [m.name for m in tf.getmembers()]
+          assert members, "sdist archive is empty"
+          rel_paths: set[str] = set()
+          for name in members:
+              assert name.startswith(prefix), f"Unexpected sdist entry outside {prefix}: {name}"
+              rel = name[len(prefix):]
+              if not rel:
+                  continue
+              parts = rel.split("/")
+              assert not rel.endswith(".pyc") and "__pycache__" not in parts, (
+                  f"Disallowed bytecode entry in sdist: {rel}"
+              )
+              assert "target" not in parts, f"Disallowed target/ entry in sdist: {rel}"
+              rel_paths.add(rel)
+          required = {
+              "PKG-INFO",
+              "pyproject.toml",
+              "README.md",
+              "LICENSE",
+              "NOTICE",
+              "Cargo.toml",
+              "Cargo.lock",
+              "src/netcdfrust/__init__.py",
+              "src/netcdfrust/py.typed",
+              "src/netcdfx/__init__.py",
+              "src/netcdfx/py.typed",
+              *(f"{member}/Cargo.toml" for member in workspace_members),
+          }
+          missing = sorted(required - rel_paths)
+          assert not missing, f"Missing required sdist entries: {missing}"
+          print(f"Verified sdist archive contents: {sdists[0].name} ({len(rel_paths)} entries)")
+          PY
+
+      - name: Rebuild and smoke test from unpacked sdist
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          SDIST=$(realpath "$(find dist -maxdepth 1 -name '*.tar.gz' | head -n 1)")
+          WORKDIR="$RUNNER_TEMP/sdist-verify"
+          rm -rf "$WORKDIR"
+          mkdir -p "$WORKDIR/src" "$WORKDIR/target"
+          tar -xzf "$SDIST" -C "$WORKDIR/src"
+          UNPACKED_DIR=$(find "$WORKDIR/src" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          cd "$WORKDIR"
+          python -B -m venv "$WORKDIR/venv"
+          "$WORKDIR/venv/bin/python" -B -m pip install --no-cache-dir --upgrade pip "maturin>=1.0,<2.0" numpy xarray
+          CARGO_TARGET_DIR="$WORKDIR/target" "$WORKDIR/venv/bin/python" -B -m pip install --no-cache-dir --no-build-isolation --no-deps "$UNPACKED_DIR"
+          "$WORKDIR/venv/bin/python" -B - <<'PY'
+          import os, pathlib, tempfile
+          import numpy as np, xarray as xr, netcdfrust, netcdfx
+
+          assert netcdfrust.__version__ == os.environ["VERSION"], (
+              f"Version mismatch: {netcdfrust.__version__!r} != {os.environ['VERSION']!r}"
+          )
+          assert netcdfx.__version__ == netcdfrust.__version__
+          with tempfile.TemporaryDirectory() as tmp:
+              out_nc = pathlib.Path(tmp) / "smoke.nc"
+              src_ds = xr.Dataset({"temp": ("x", np.array([273.15, 280.0, 290.0], dtype=np.float32))})
+              netcdfrust.to_netcdf(src_ds, str(out_nc))
+              with xr.open_dataset(out_nc, engine="netcdf-rust") as ds:
+                  np.testing.assert_allclose(ds["temp"].values, [273.15, 280.0, 290.0])
+          print("SDIST_REBUILD_OK", netcdfrust.__version__)
+          PY
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
   publish:
     name: Publish release & PyPI
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [preflight, build_linux, build_macos, build_windows]
+    needs: [preflight, build_linux, build_macos, build_windows, build_sdist]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: pypi
@@ -489,12 +613,14 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Verify full 35-wheel cross-platform matrix parity
+      - name: Verify full 35-wheel cross-platform matrix parity and sdist
         shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           set -euo pipefail
           python3 -B - <<'PY'
-          import fnmatch, pathlib
+          import fnmatch, os, pathlib
           whls = sorted(pathlib.Path("artifacts").glob("*.whl"))
           expected_tags = {
               "cp310-cp310",
@@ -519,7 +645,12 @@ jobs:
                   f"Publish matrix mismatch for {plat}: expected {sorted(expected_tags)}, got {sorted(tags)} ({len(matched)} files)"
               )
           assert len(whls) == 35, f"Expected 35 wheels, found {len(whls)}"
-          print("Publish matrix parity verified (35 wheels across 5 platforms x cp310-cp315 + cp314t)")
+          sdists = sorted(pathlib.Path("artifacts").glob("*.tar.gz"))
+          expected_sdist = f"netcdf_rust-{os.environ['VERSION']}.tar.gz"
+          assert len(sdists) == 1 and sdists[0].name == expected_sdist, (
+              f"Expected 1 sdist ({expected_sdist}), found {[p.name for p in sdists]}"
+          )
+          print(f"Publish matrix parity verified (35 wheels across 5 platforms x cp310-cp315 + cp314t + {sdists[0].name})")
           PY
 
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
@@ -536,6 +667,7 @@ jobs:
         with:
           subject-path: |
             artifacts/*.whl
+            artifacts/*.tar.gz
             SHA256SUMS.txt
 
       - name: Prepare release notes from CHANGELOG.md

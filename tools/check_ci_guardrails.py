@@ -15,6 +15,7 @@ from bisect import bisect_right
 from collections import Counter
 import concurrent.futures
 from dataclasses import dataclass
+import fnmatch
 import json
 import os
 import pathlib
@@ -1538,6 +1539,162 @@ def scan_external_oracle_workflow(root: pathlib.Path) -> list[str]:
     return errors
 
 
+def _parse_pyproject_readme_and_excludes(source: str) -> tuple[str | None, list[str]]:
+    """Extract [project].readme path and [tool.maturin].exclude patterns."""
+    data = tomllib.loads(source)
+    raw_readme = data.get("project", {}).get("readme")
+    readme: str | None = None
+    if isinstance(raw_readme, str):
+        readme = raw_readme.strip()
+    elif isinstance(raw_readme, dict) and isinstance(raw_readme.get("file"), str):
+        readme = raw_readme["file"].strip()
+    raw_excludes = data.get("tool", {}).get("maturin", {}).get("exclude", [])
+    excludes: list[str] = []
+    if isinstance(raw_excludes, list):
+        for item in raw_excludes:
+            if isinstance(item, str) and item.strip():
+                excludes.append(item.strip())
+            elif isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"].strip():
+                excludes.append(item["path"].strip())
+    return readme, excludes
+
+
+def _maturin_exclude_matches_path(pattern: str, rel_path: str) -> bool:
+    """Return True if a [tool.maturin].exclude glob pattern matches a normalized relative path."""
+    pat = pattern.strip().lstrip("./")
+    if not pat:
+        return False
+    if pat == rel_path or fnmatch.fnmatchcase(rel_path, pat):
+        return True
+    if pat.startswith("**/") and fnmatch.fnmatchcase(rel_path, pat[3:]):
+        return True
+    return False
+
+
+def check_pyproject_sdist_source(source: str, label: str = "pyproject.toml") -> list[str]:
+    """Reject [tool.maturin].exclude patterns that exclude [project].readme from sdists."""
+    readme, excludes = _parse_pyproject_readme_and_excludes(source)
+    if not readme:
+        return []
+    readme_norm = readme.lstrip("./")
+    errors: list[str] = []
+    for pat in excludes:
+        if _maturin_exclude_matches_path(pat, readme_norm):
+            errors.append(
+                f"{label}: [tool.maturin].exclude pattern {pat!r} excludes [project].readme "
+                f"({readme_norm!r}) — remove it or exclude specific non-package files instead"
+            )
+    return errors
+
+
+def scan_pyproject_sdist(root: pathlib.Path) -> list[str]:
+    """Fail if pyproject.toml excludes [project].readme via [tool.maturin].exclude."""
+    pyproject = root / "pyproject.toml"
+    if not pyproject.is_file():
+        return []
+    return check_pyproject_sdist_source(
+        pyproject.read_text(encoding="utf-8", errors="ignore"), "pyproject.toml"
+    )
+
+
+def _extract_workflow_job_blocks(source: str) -> dict[str, list[str]]:
+    """Extract top-level job blocks under `jobs:` keyed by job ID."""
+    blocks: dict[str, list[str]] = {}
+    in_jobs = False
+    current_job: str | None = None
+    for raw_line in source.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if indent == 0:
+            in_jobs = stripped == "jobs:"
+            current_job = None
+            continue
+        if not in_jobs:
+            continue
+        if indent == 2 and stripped.endswith(":"):
+            current_job = stripped[:-1].strip()
+            blocks[current_job] = []
+            continue
+        if current_job is not None:
+            blocks[current_job].append(raw_line)
+    return blocks
+
+
+def _job_needs_includes(job_lines: list[str], target: str) -> bool:
+    """Return True if a workflow job's `needs:` clause references `target`."""
+    for idx, line in enumerate(job_lines):
+        stripped = line.split("#", 1)[0].strip()
+        if not stripped.startswith("needs:"):
+            continue
+        rest = stripped.split(":", 1)[1].strip()
+        if rest:
+            if rest.startswith("[") and rest.endswith("]"):
+                items = [item.strip().strip("\"'") for item in rest[1:-1].split(",")]
+                return target in items
+            return rest.strip("\"'") == target
+        base_indent = len(line) - len(line.lstrip(" "))
+        for follow in job_lines[idx + 1 :]:
+            f_stripped = follow.split("#", 1)[0].strip()
+            if not f_stripped:
+                continue
+            f_indent = len(follow) - len(follow.lstrip(" "))
+            if f_indent <= base_indent:
+                break
+            if f_stripped.startswith("-"):
+                item = f_stripped[1:].strip().strip("\"'")
+                if item == target:
+                    return True
+    return False
+
+
+def check_sdist_workflow_source(
+    source: str,
+    label: str = ".github/workflows/build-wheels.yml",
+) -> list[str]:
+    """Verify build-wheels.yml builds/uploads sdist and wires publish + provenance attestation."""
+    errors: list[str] = []
+    jobs = _extract_workflow_job_blocks(source)
+    sdist_lines = jobs.get("build_sdist")
+    if sdist_lines is None:
+        errors.append(f"{label}: missing required 'build_sdist' job")
+    else:
+        sdist_text = "\n".join(sdist_lines)
+        if "maturin sdist" not in sdist_text:
+            errors.append(f"{label}: job 'build_sdist' must run 'maturin sdist'")
+        if not re.search(r"(?m)^\s*name:\s*sdist\s*$", sdist_text):
+            errors.append(f"{label}: job 'build_sdist' must upload artifact named 'sdist'")
+        if "dist/*.tar.gz" not in sdist_text:
+            errors.append(f"{label}: job 'build_sdist' must upload 'dist/*.tar.gz'")
+
+    publish_lines = jobs.get("publish")
+    if publish_lines is None:
+        errors.append(f"{label}: missing required 'publish' job")
+    else:
+        if not _job_needs_includes(publish_lines, "build_sdist"):
+            errors.append(f"{label}: job 'publish' must include 'build_sdist' in 'needs'")
+        publish_text = "\n".join(publish_lines)
+        if "actions/attest-build-provenance" not in publish_text:
+            errors.append(f"{label}: job 'publish' must attest build provenance")
+        elif "artifacts/*.tar.gz" not in publish_text:
+            errors.append(
+                f"{label}: job 'publish' actions/attest-build-provenance must include 'artifacts/*.tar.gz'"
+            )
+    return errors
+
+
+def scan_sdist_workflow(root: pathlib.Path) -> list[str]:
+    """Fail if .github/workflows/build-wheels.yml omits sdist build, publish, or attestation wiring."""
+    wf = root / ".github" / "workflows" / "build-wheels.yml"
+    if not wf.is_file():
+        return []
+    return check_sdist_workflow_source(
+        wf.read_text(encoding="utf-8", errors="ignore"),
+        ".github/workflows/build-wheels.yml",
+    )
+
+
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     """Run all non-CPD guardrail checks and return diagnostic messages."""
     errors: list[str] = []
@@ -1548,6 +1705,8 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_test_naming(root))
     errors.extend(scan_fuzz_coverage(root))
     errors.extend(scan_workflow_pinning(root))
+    errors.extend(scan_pyproject_sdist(root))
+    errors.extend(scan_sdist_workflow(root))
     errors.extend(scan_standalone_manifest_coverage(root))
     errors.extend(scan_external_oracle_workflow(root))
     if base_ref:

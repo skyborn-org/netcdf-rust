@@ -98,11 +98,11 @@ exclude = [
     "rust/target/**",
     ".github/**",
     "requirements-oracle.txt",
+    "AGENTS.md",
     "ARCHITECTURE.md",
+    "CHANGELOG.md",
     "CONTRIBUTING.md",
     "SECURITY.md",
-    "README.md",
-    "*.md",
 ]
 
 [tool.pytest.ini_options]
