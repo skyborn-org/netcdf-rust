@@ -22,7 +22,7 @@ use netcdf_ops::writer::{
 };
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList};
+use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyMemoryView};
 
 use crate::exceptions::{guard_err_to_py, io_err_to_py};
 use crate::filters::parse_deflate_profile_opt;
@@ -652,7 +652,11 @@ fn add_variable_from_dict(
                 .add_user_defined_variable_path(&name, &dim_ids, dtype.clone())
                 .map_err(writer_err_to_py)?;
             if let Some(obj) = data_obj {
-                if let Ok(raw) = extract_byte_payload(obj.py(), &obj) {
+                if obj.is_instance_of::<PyBytes>()
+                    || obj.is_instance_of::<PyByteArray>()
+                    || obj.is_instance_of::<PyMemoryView>()
+                {
+                    let raw = extract_byte_payload(obj.py(), &obj)?;
                     builder
                         .write_user_defined_variable_bytes(vid, raw.as_slice())
                         .map_err(writer_err_to_py)?;
