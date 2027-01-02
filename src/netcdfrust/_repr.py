@@ -216,7 +216,7 @@ def _strip_url_display_label(raw_url: str) -> str:
     return "/" if sep else clean
 
 
-_CHAIN_TARGET_RE = re.compile(r"(?:[A-Za-z][A-Za-z0-9+_-]*(?://|::)|[/\\]|[A-Za-z]:[/\\])")
+_CHAIN_TARGET_RE = re.compile(r"(?:[A-Za-z][A-Za-z0-9+._-]*(?::(?://|:))|[/\\]|[A-Za-z]:[/\\])")
 
 
 def _split_chained_uri(raw: str) -> list[str]:
