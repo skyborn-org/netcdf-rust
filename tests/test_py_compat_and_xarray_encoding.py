@@ -968,3 +968,287 @@ def test_mfdataset_master_file_and_check_validation(tmp_path: pathlib.Path) -> N
     with netcdfrust.MFDataset([f0, f_missing_var], check=True, exclude=("static",)) as mf_excl:
         assert "temp" in mf_excl
         assert "static" not in mf_excl
+
+
+def test_compat_variable_len_and_array_protocol(tmp_path: pathlib.Path) -> None:
+    nc_path = tmp_path / "var_protocol.nc"
+    with netcdfrust.Dataset(nc_path, "w", format="NETCDF4") as ds:
+        ds.createDimension("time", None)
+        ds.createDimension("x", 4)
+        ds.createDimension("y", 3)
+
+        v2d = ds.createVariable("grid", "f4", ("x", "y"))
+        v2d[:] = np.arange(12, dtype=np.float32).reshape(4, 3)
+
+        vunlim = ds.createVariable("series", "i4", ("time", "y"))
+        assert len(vunlim) == 0
+        vunlim[0:2, :] = np.arange(6, dtype=np.int32).reshape(2, 3)
+        assert len(vunlim) == 2
+
+        vscalar = ds.createVariable("scalar", "f8", ())
+        vscalar[...] = 42.5
+
+        vscaled = ds.createVariable("scaled", "i2", ("x",), fill_value=np.int16(-999))
+        vscaled.scale_factor = 0.5
+        vscaled.add_offset = 10.0
+        vscaled.set_auto_maskandscale(False)
+        vscaled[:] = np.array([2, 4, 6, 8], dtype=np.int16)
+        vscaled.set_auto_maskandscale(True)
+
+        assert len(v2d) == 4
+        with pytest.raises(TypeError, match="unsized"):
+            len(vscalar)
+
+        arr2d = np.asarray(v2d)
+        assert isinstance(arr2d, np.ndarray)
+        assert arr2d.dtype == np.float32
+        np.testing.assert_array_equal(arr2d, np.arange(12, dtype=np.float32).reshape(4, 3))
+
+        arr_f64 = np.asarray(v2d, dtype=np.float64)
+        assert arr_f64.dtype == np.float64
+        np.testing.assert_array_equal(arr_f64, np.arange(12, dtype=np.float64).reshape(4, 3))
+
+        arr_copy = np.array(v2d, copy=True)
+        arr_nocopy = np.array(v2d, copy=False)
+        np.testing.assert_array_equal(arr_copy, arr2d)
+        np.testing.assert_array_equal(arr_nocopy, arr2d)
+
+        arr_scalar = np.asarray(vscalar)
+        assert isinstance(arr_scalar, np.ndarray)
+        assert arr_scalar.ndim == 0
+        assert float(arr_scalar) == pytest.approx(42.5)
+
+        arr_scaled = np.asarray(vscaled)
+        np.testing.assert_allclose(arr_scaled, np.array([11.0, 12.0, 13.0, 14.0]))
+
+    with netcdfrust.Dataset(nc_path, "r") as ds:
+        assert len(ds["grid"]) == 4
+        assert len(ds["series"]) == 2
+        with pytest.raises(TypeError, match="unsized"):
+            len(ds["scalar"])
+        np.testing.assert_array_equal(np.asarray(ds["grid"]), np.arange(12, dtype=np.float32).reshape(4, 3))
+        assert np.asarray(ds["grid"], dtype=np.float64).dtype == np.float64
+        assert np.asarray(ds["scalar"]).ndim == 0
+        assert float(np.asarray(ds["scalar"])) == pytest.approx(42.5)
+
+    # Multi-file _MFVariable __len__ and __array__
+    mf0 = tmp_path / "mf_proto_0.nc"
+    mf1 = tmp_path / "mf_proto_1.nc"
+    for fp, vals in [(mf0, [1.0, 2.0]), (mf1, [3.0, 4.0, 5.0])]:
+        with netcdfrust.Dataset(fp, "w", format="NETCDF4_CLASSIC") as ds:
+            ds.createDimension("time", None)
+            ds.createDimension("x", 2)
+            vt = ds.createVariable("temp", "f4", ("time", "x"))
+            vt[:] = np.broadcast_to(np.array(vals, dtype=np.float32)[:, None], (len(vals), 2))
+            vs = ds.createVariable("static", "f4", ("x",))
+            vs[:] = np.array([10.0, 20.0], dtype=np.float32)
+            v0 = ds.createVariable("flag", "i4", ())
+            v0[...] = 7
+
+    with netcdfrust.MFDataset([mf0, mf1]) as mf:
+        assert len(mf["temp"]) == 5
+        assert len(mf["static"]) == 2
+        with pytest.raises(TypeError, match="unsized"):
+            len(mf["flag"])
+        got_temp = np.asarray(mf["temp"])
+        assert got_temp.shape == (5, 2)
+        np.testing.assert_array_equal(got_temp[:, 0], np.array([1.0, 2.0, 3.0, 4.0, 5.0], dtype=np.float32))
+        assert np.asarray(mf["temp"], dtype=np.float64).dtype == np.float64
+        np.testing.assert_array_equal(
+            np.array(mf["static"], copy=True), np.array([10.0, 20.0], dtype=np.float32)
+        )
+        assert np.asarray(mf["flag"]).ndim == 0
+        assert int(np.asarray(mf["flag"])) == 7
+
+
+def test_compat_variable_get_dims_fill_value_and_quantization(tmp_path: pathlib.Path) -> None:
+    rs_path = tmp_path / "var_meta_rs.nc"
+    nc_path = tmp_path / "var_meta_nc.nc"
+
+    with netcdfrust.Dataset(rs_path, "w", format="NETCDF4") as ds:
+        dx = ds.createDimension("x", 4)
+        dy = ds.createDimension("y", 3)
+        sub = ds.createGroup("sub")
+        dz = sub.createDimension("z", 2)
+
+        v_bg = ds.createVariable("bg", "f4", ("x", "y"), significant_digits=3, quantize_mode="BitGroom")
+        v_bg[:] = np.linspace(1.0, 2.0, 12, dtype=np.float32).reshape(4, 3)
+
+        v_gbr = ds.createVariable(
+            "gbr", "f8", ("x",), significant_digits=5, quantize_mode="granular_bitround"
+        )
+        v_gbr[:] = np.linspace(1.0, 2.0, 4, dtype=np.float64)
+
+        v_br = ds.createVariable("br", "f4", ("x",), significant_digits=7, quantize_mode="BitRound")
+        v_br[:] = np.linspace(1.0, 2.0, 4, dtype=np.float32)
+
+        v_defq = ds.createVariable("defq", "f4", ("x",), significant_digits=4)
+        v_defq[:] = np.linspace(1.0, 2.0, 4, dtype=np.float32)
+
+        v_fill = ds.createVariable("explicit_fill", "i4", ("x",), fill_value=-99)
+        v_fill[:] = np.array([1, 2, 3, 4], dtype=np.int32)
+
+        v_str = ds.createVariable("labels", str, ("x",))
+        v_str[:] = ["a", "b", "c", "d"]
+
+        v_scalar = ds.createVariable("scalar", "f8", ())
+        v_scalar[...] = 3.14
+
+        v_sub = sub.createVariable("nested", "f4", ("x", "z"))
+        v_sub[:] = np.ones((4, 2), dtype=np.float32)
+
+        assert v_bg.get_dims() == (dx, dy)
+        assert v_scalar.get_dims() == ()
+        assert v_sub.get_dims() == (dx, dz)
+
+        assert int(v_fill.get_fill_value()) == -99
+        assert v_bg.get_fill_value() == netcdfrust.default_fillvals["f4"]
+        assert v_str.get_fill_value() == ""
+
+        assert v_bg.quantization() == (3, "BitGroom")
+        assert v_gbr.quantization() == (5, "GranularBitRound")
+        assert v_br.quantization() == (7, "BitRound")
+        assert v_defq.quantization() == (4, "BitGroom")
+        assert v_fill.quantization() is None
+
+    # Compare reopened metadata with netCDF4-python
+    with netCDF4.Dataset(nc_path, "w", format="NETCDF4") as nc:
+        nc.createDimension("x", 4)
+        nc.createDimension("y", 3)
+        nc.createVariable("bg", "f4", ("x", "y"), significant_digits=3, quantize_mode="BitGroom")[:] = (
+            np.linspace(1.0, 2.0, 12, dtype=np.float32).reshape(4, 3)
+        )
+        nc.createVariable("gbr", "f8", ("x",), significant_digits=5, quantize_mode="GranularBitRound")[:] = (
+            np.linspace(1.0, 2.0, 4, dtype=np.float64)
+        )
+        nc.createVariable("br", "f4", ("x",), significant_digits=7, quantize_mode="BitRound")[:] = (
+            np.linspace(1.0, 2.0, 4, dtype=np.float32)
+        )
+        nc.createVariable("explicit_fill", "i4", ("x",), fill_value=-99)[:] = np.array(
+            [1, 2, 3, 4], dtype=np.int32
+        )
+
+    with netcdfrust.Dataset(rs_path, "r") as ds_rs, netCDF4.Dataset(nc_path, "r") as ds_nc:
+        assert tuple(d.name for d in ds_rs["bg"].get_dims()) == ("x", "y")
+        assert tuple(d.size for d in ds_rs["bg"].get_dims()) == (4, 3)
+        assert ds_rs["scalar"].get_dims() == ()
+        assert tuple(d.name for d in ds_rs.groups["sub"]["nested"].get_dims()) == ("x", "z")
+
+        assert (
+            int(ds_rs["explicit_fill"].get_fill_value())
+            == int(ds_nc["explicit_fill"].get_fill_value())
+            == -99
+        )
+        assert ds_rs["bg"].get_fill_value() == ds_nc["bg"].get_fill_value()
+        assert ds_rs["labels"].get_fill_value() == ""
+
+        assert ds_rs["bg"].quantization() == ds_nc["bg"].quantization() == (3, "BitGroom")
+        assert ds_rs["gbr"].quantization() == ds_nc["gbr"].quantization() == (5, "GranularBitRound")
+        assert ds_rs["br"].quantization() == ds_nc["br"].quantization() == (7, "BitRound")
+        assert ds_rs["defq"].quantization() == (4, "BitGroom")
+        assert ds_rs["explicit_fill"].quantization() is None
+
+        closed_var = ds_rs["bg"]
+    with pytest.raises(RuntimeError, match="closed"):
+        closed_var.get_dims()
+    with pytest.raises(RuntimeError, match="closed"):
+        closed_var.quantization()
+
+
+def test_compat_dataset_disk_format_tocdl_and_fromcdl(tmp_path: pathlib.Path) -> None:
+    format_expectations = [
+        ("NETCDF4", "HDF5"),
+        ("NETCDF4_CLASSIC", "HDF5"),
+        ("NETCDF3_CLASSIC", "NETCDF3"),
+        ("NETCDF3_64BIT_OFFSET", "NETCDF3"),
+        ("NETCDF3_64BIT_DATA", "NETCDF3"),
+    ]
+    for fmt, expected_disk in format_expectations:
+        fp = tmp_path / f"fmt_{fmt.lower()}.nc"
+        with netcdfrust.Dataset(fp, "w", format=fmt) as ds:
+            assert ds.disk_format == expected_disk
+            ds.createDimension("x", 3)
+            vx = ds.createVariable("x", "f4", ("x",))
+            vx[:] = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+            v = ds.createVariable("temp", "f4", ("x",))
+            v.units = "K"
+            v[:] = np.array([280.0, 285.0, 290.0], dtype=np.float32)
+
+            # Dirty writable dataset flushes before tocdl
+            cdl_dirty = ds.tocdl(data=True)
+            assert isinstance(cdl_dirty, str)
+            assert "temp =" in cdl_dirty
+            assert "285" in cdl_dirty
+
+        with netcdfrust.Dataset(fp, "r") as ds_rs, netCDF4.Dataset(fp, "r") as ds_nc:
+            assert ds_rs.disk_format == ds_nc.disk_format == expected_disk
+
+    # tocdl modes: header-only, coordvars, full data, and outfile
+    src_nc = tmp_path / "cdl_source.nc"
+    with netcdfrust.Dataset(src_nc, "w", format="NETCDF4") as ds:
+        ds.title = "cdl roundtrip"
+        ds.createDimension("x", 3)
+        vx = ds.createVariable("x", "f4", ("x",))
+        vx[:] = np.array([10.0, 20.0, 30.0], dtype=np.float32)
+        vt = ds.createVariable("temp", "f4", ("x",))
+        vt.units = "K"
+        vt[:] = np.array([273.5, 274.5, 275.5], dtype=np.float32)
+
+    with netcdfrust.Dataset(src_nc, "r") as ds:
+        cdl_hdr = ds.tocdl()
+        assert isinstance(cdl_hdr, str)
+        assert "float temp(x)" in cdl_hdr
+        assert "data:" not in cdl_hdr
+
+        cdl_coords = ds.tocdl(coordvars=True)
+        assert isinstance(cdl_coords, str)
+        assert "data:" in cdl_coords
+        assert "x = 10.f, 20.f, 30.f" in cdl_coords
+        assert "temp =" not in cdl_coords
+
+        cdl_full = ds.tocdl(data=True)
+        assert isinstance(cdl_full, str)
+        assert "temp = 273.5f, 274.5f, 275.5f" in cdl_full
+
+        cdl_file = tmp_path / "dumped.cdl"
+        out_res = ds.tocdl(data=True, outfile=cdl_file)
+        assert out_res is None
+        assert cdl_file.exists()
+        assert cdl_file.read_text(encoding="utf-8") == cdl_full
+
+    with pytest.raises(RuntimeError, match="closed"):
+        ds.tocdl()
+
+    # Diskless non-persistent dataset tocdl
+    with netcdfrust.Dataset("inmem.nc", "w", format="NETCDF4", diskless=True, persist=False) as dmem:
+        dmem.createDimension("x", 2)
+        vm = dmem.createVariable("v", "i4", ("x",))
+        vm[:] = np.array([11, 22], dtype=np.int32)
+        cdl_mem = dmem.tocdl(data=True)
+        assert isinstance(cdl_mem, str)
+        assert "v = 11, 22" in cdl_mem
+
+    # Dataset.fromcdl with default ncfilename (None)
+    cdl_default = tmp_path / "auto_target.cdl"
+    cdl_default.write_text(cdl_full, encoding="utf-8")
+    with netcdfrust.Dataset.fromcdl(cdl_default, mode="r", format="NETCDF4") as ds_auto:
+        assert pathlib.Path(ds_auto.filepath()) == tmp_path / "auto_target.nc"
+        assert ds_auto.data_model == "NETCDF4"
+        assert ds_auto.disk_format == "HDF5"
+        np.testing.assert_allclose(
+            np.asarray(ds_auto["temp"]), np.array([273.5, 274.5, 275.5], dtype=np.float32)
+        )
+
+    # Dataset.fromcdl across all netCDF4-python format names
+    for fmt, expected_disk in format_expectations:
+        out_nc = tmp_path / f"fromcdl_{fmt.lower()}.nc"
+        with netcdfrust.Dataset.fromcdl(cdl_default, out_nc, mode="r", format=fmt) as ds_fmt:
+            assert ds_fmt.data_model == fmt
+            assert ds_fmt.disk_format == expected_disk
+            assert ds_fmt.title == "cdl roundtrip"
+            np.testing.assert_allclose(
+                np.asarray(ds_fmt["temp"]), np.array([273.5, 274.5, 275.5], dtype=np.float32)
+            )
+
+    with pytest.raises(ValueError, match="unsupported NetCDF format"):
+        netcdfrust.Dataset.fromcdl(cdl_default, tmp_path / "bad.nc", format="INVALID_FMT")

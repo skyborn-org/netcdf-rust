@@ -228,7 +228,7 @@
       'hl.c6Title': 'Arrow, DuckDB, DLPack &amp; 25-CLI',
       'hl.c6Desc': 'Zero-copy Arrow C Stream, streaming Parquet/GeoParquet, Polars, DuckDB SQL views, DLPack v1.0 &amp; CUDA chunk-DMA staging, STAC/GeoParquet/Iceberg NetcdfCatalog, resource_budget(), and 25 pure-Rust netcdf-rust / netcdfx CLI commands.',
       'eye.arch': '03 / ARCHITECTURE',
-      'eye.archMeta': '15 RUST CRATES · 8 DEEP-DIVE GUIDES',
+      'eye.archMeta': '15 RUST CRATES · 9 DEEP-DIVE GUIDES',
       'arch.title': 'Zero-C <span class="accent">architecture.</span>',
       'arch.lead': '15 pure-Rust crates separating storage guards, resource planning, format codecs, file operations, browser WASM inspection, and GIL-releasing PyO3 bindings.',
       'guide.arch': '15-crate workspace layering, storage modes, lazy imports, and io-guard.',
@@ -238,6 +238,7 @@
       'guide.lossy': 'Pure-Rust FILTER_LZF (32000), FILTER_FCIDECOMP (32011), FILTER_ZFP (32013) &amp; FILTER_SZ3 (32024) modes and cd_values.',
       'guide.tls': 'Pluggable rustls TLS, keep-alive range pooling, and S3/GCS/Azure signing.',
       'guide.oracle': '175/175 C-oracle validation against libnetcdf/libhdf5 and cross-mode parity.',
+      'guide.writerMatrix': 'Format-by-format CDF-1/2/5 and NetCDF-4 writer support, filters, and parity matrix.',
       'guide.crates': 'Full crate map across 13 workspace crates plus optional netcdf-c-abi &amp; netcdf-wasm.',
       'arch.atlasEyebrow': 'INTERACTIVE ARCHITECTURE &amp; FEATURE ATLAS',
       'arch.atlasTitle': 'Explore all 15 Rust crates, 16 built-in codecs, VFDs &amp; Python bridges',
@@ -273,8 +274,8 @@
       'ref.title': 'Codecs, CLI &amp; <span class="accent">installation.</span>',
       'ref.lead': 'Self-contained ~5.84 MiB wheels for macOS, Linux, and Windows across Python 3.10–3.15 &amp; 3.14t.',
       'ref.fmtHead': 'FORMATS &amp; 16 BUILT-IN PURE-RUST CODECS',
-      'ref.cliHead': '25 PURE-RUST CLI SUBCOMMANDS (NETCDF-RUST / NETCDFX)',
-      'ref.cliDesc': 'Zero-subprocess binary entrypoints installed alongside the Python wheel for inspection, validation, transcoding, recovery, and Parquet export:',
+      'ref.cliHead': '25 CANONICAL CLI SUBCOMMANDS + 2 ALIASES (NETCDF-RUST / NETCDFX)',
+      'ref.cliDesc': 'Zero-subprocess binary entrypoints installed alongside the Python wheel for inspection, validation, transcoding, recovery, and Parquet export (plus convenience aliases compare → diff and anomaly → ensemble-diff):',
       'get.pkgHead': 'PYTHON PACKAGE &amp; EXTRAS',
       'get.resHead': 'RESOURCES &amp; LINKS',
       'get.resDesc': 'Explore the interactive Architecture Atlas, deep-dive guides, release wheels, security policy, and source crates across GitHub and Read the Docs.',
@@ -296,6 +297,8 @@
       'aria.benchMode': 'Benchmark view mode',
       'aria.benchTable': 'Benchmark comparison table',
       'aria.installExtras': 'Optional installation commands',
+      'aria.sectionShortcuts': 'Section shortcuts',
+      'aria.scrollRuler': 'Page scroll ruler',
       'skip.main': 'Skip to main content'
     },
     zh: {
@@ -339,7 +342,7 @@
       'hl.c6Title': 'Arrow、DuckDB、DLPack 与 25 条 CLI',
       'hl.c6Desc': '支持零拷贝 Arrow C Stream、流式 Parquet/GeoParquet、Polars、DuckDB SQL 视图、DLPack v1.0 与 CUDA 块 DMA 直传规划、STAC/GeoParquet/Iceberg 目录导出、resource_budget() 与 25 条 netcdf-rust / netcdfx CLI 命令。',
       'eye.arch': '03 / 架构体系',
-      'eye.archMeta': '15 个 RUST CRATE · 8 篇深度指南',
+      'eye.archMeta': '15 个 RUST CRATE · 9 篇深度指南',
       'arch.title': '零 C 依赖<span class="accent">分层架构。</span>',
       'arch.lead': '15 个纯 Rust Crate 清晰解耦存储防护、资源规划、格式编解码、文件运维、浏览器 WASM 检视与释放 GIL 的 PyO3 绑定。',
       'guide.arch': '15 个 Rust Crate 分层、存储模式、惰性导入与 io-guard 防护设计。',
@@ -349,6 +352,7 @@
       'guide.lossy': '纯 Rust FILTER_ZFP (32013) 与 FILTER_SZ3 (32024) 模式及 cd_values 布局。',
       'guide.tls': '可插拔 rustls TLS、长连接池与 S3/GCS/Azure 签名安全不变量。',
       'guide.oracle': '针对 libnetcdf/libhdf5 的 175/175 跨引擎与跨模式比特级验证。',
+      'guide.writerMatrix': '按格式汇总 CDF-1/2/5 与 NetCDF-4 写入能力、滤镜支持与对拍成熟度矩阵。',
       'guide.crates': '13 个工作区 Crate 与可选 netcdf-c-abi / netcdf-wasm 的完整模块地图。',
       'arch.atlasEyebrow': '交互式架构全景图谱',
       'arch.atlasTitle': '在交互式蓝图中探索 15 个 Rust Crate、16 种编解码器、VFD 与生态桥接',
@@ -384,8 +388,8 @@
       'ref.title': '编解码器、CLI 与<span class="accent">快速安装。</span>',
       'ref.lead': '为 macOS、Linux 与 Windows 提供自包含 ~5.84 MiB 预编译包，覆盖 Python 3.10–3.15 与 3.14t。',
       'ref.fmtHead': '格式矩阵与 16 种内置纯 RUST 编解码器',
-      'ref.cliHead': '25 条纯 RUST CLI 子命令（NETCDF-RUST / NETCDFX）',
-      'ref.cliDesc': '随 Python Wheel 一并安装的零子进程原生命令行工具，覆盖检视、校验、转码、损坏恢复与 Parquet 导出：',
+      'ref.cliHead': '25 条标准 CLI 子命令 + 2 个别名（NETCDF-RUST / NETCDFX）',
+      'ref.cliDesc': '随 Python Wheel 一并安装的零子进程原生命令行工具，覆盖检视、校验、转码、损坏恢复与 Parquet 导出（另含 compare → diff 与 anomaly → ensemble-diff 快捷别名）：',
       'get.pkgHead': 'PYTHON 安装与可选生态扩展',
       'get.resHead': '文档与源码资源',
       'get.resDesc': '前往交互架构图谱、Read the Docs 与 GitHub 浏览完整指南、预编译 Wheel、安全策略与 Rust 源码。',
@@ -407,6 +411,8 @@
       'aria.benchMode': '基准视图模式',
       'aria.benchTable': '性能基准对比表',
       'aria.installExtras': '可选扩展安装命令',
+      'aria.sectionShortcuts': '章节快捷导航',
+      'aria.scrollRuler': '页面滚动标尺',
       'skip.main': '跳至主要内容'
     }
   };
@@ -485,6 +491,7 @@
     document.documentElement.setAttribute('data-theme', state.theme);
     try {
       localStorage.setItem('netcdf-rust-theme', state.theme);
+      localStorage.setItem('netcdf-rust-atlas-theme', state.theme);
     } catch (e) {}
 
     var archPlate = document.getElementById('arch-plate');
@@ -1413,6 +1420,49 @@
       updateSectionMarks();
       scheduleUpdate();
     }, { passive: true });
+
+    if (typeof window.fetch === 'function') {
+      window.fetch('docs-manifest.json').then(function (res) {
+        return res.ok ? res.json() : null;
+      }).then(function (manifest) {
+        if (!manifest) return;
+        var guideGrid = document.getElementById('guide-grid');
+        if (guideGrid && Array.isArray(manifest.guides)) {
+          manifest.guides.forEach(function (g, idx) {
+            if (guideGrid.querySelector('a[href="' + g.url + '"]')) return;
+            var a = document.createElement('a');
+            a.className = 'guide-card';
+            a.href = g.url;
+            a.innerHTML =
+              '<div class="guide-card__top hud-label"><span>GUIDE ' + String(idx + 1).padStart(2, '0') + '</span><span>→</span></div>' +
+              '<div><div class="guide-card__title">' + escapeHtml(g.title) + '</div></div>';
+            guideGrid.appendChild(a);
+          });
+        }
+        var cliChips = document.getElementById('cli-chips');
+        if (cliChips && Array.isArray(manifest.cli_commands)) {
+          manifest.cli_commands.forEach(function (c) {
+            if (cliChips.querySelector('a[href="' + c.url + '"]')) return;
+            var a = document.createElement('a');
+            a.className = 'cli-chip';
+            a.href = c.url;
+            a.textContent = c.name;
+            cliChips.appendChild(a);
+          });
+        }
+        if (cliChips && Array.isArray(manifest.cli_aliases)) {
+          manifest.cli_aliases.forEach(function (al) {
+            if (cliChips.querySelector('a[href="' + al.url + '"]')) return;
+            var a = document.createElement('a');
+            a.className = 'cli-chip cli-chip--alias';
+            a.href = al.url;
+            a.title = 'Alias for ' + al.target;
+            a.textContent = al.name + ' → ' + al.target;
+            cliChips.appendChild(a);
+          });
+        }
+      }).catch(function () {});
+    }
   }
 
   if (document.readyState === 'loading') {

@@ -17,7 +17,7 @@
   <script>
     (function () {
       try {
-        var saved = localStorage.getItem('netcdf-rust-theme');
+        var saved = localStorage.getItem('netcdf-rust-theme') || localStorage.getItem('netcdf-rust-atlas-theme');
         var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
         document.documentElement.setAttribute('data-theme', saved || (prefersDark ? 'dark' : 'light'));
         var savedContrast = localStorage.getItem('netcdf-rust-contrast');
@@ -203,7 +203,7 @@
         </div>
         <div class="eyebrow-bar">
           <span class="eyebrow-bar__left hud-label" data-i18n="eye.arch">03 / ARCHITECTURE</span>
-          <span class="eyebrow-bar__right hud-label" data-i18n="eye.archMeta">15 RUST CRATES · 8 DEEP-DIVE GUIDES</span>
+          <span class="eyebrow-bar__right hud-label" data-i18n="eye.archMeta">15 RUST CRATES · 9 DEEP-DIVE GUIDES</span>
         </div>
 
         <div class="section-body">
@@ -216,7 +216,7 @@
             <img id="arch-plate" src="assets/architecture.svg" alt="netcdf-rust Zero-C Architecture across pure-Rust crates and Python/typing files" width="880" height="420" loading="lazy" />
           </figure>
 
-          <div class="guide-grid" aria-label="Deep-dive guides" data-reveal>
+          <div id="guide-grid" class="guide-grid" aria-label="Deep-dive guides" data-reveal>
             <a class="guide-card" href="reference/guides/architecture/">
               <div class="guide-card__top hud-label"><span>GUIDE 01</span><span>→</span></div>
               <div>
@@ -264,6 +264,13 @@
               <div>
                 <div class="guide-card__title">external-validation.md</div>
                 <p class="guide-card__desc" data-i18n="guide.oracle">175/175 C-oracle validation against libnetcdf/libhdf5 and cross-mode parity.</p>
+              </div>
+            </a>
+            <a class="guide-card" href="reference/guides/writer-maturity-matrix/">
+              <div class="guide-card__top hud-label"><span>GUIDE 08</span><span>→</span></div>
+              <div>
+                <div class="guide-card__title">writer_maturity_matrix.md</div>
+                <p class="guide-card__desc" data-i18n="guide.writerMatrix">Format-by-format CDF-1/2/5 and NetCDF-4 writer support, filters, and parity matrix.</p>
               </div>
             </a>
             <a class="guide-card" href="reference/guides/crates-architecture/">
@@ -472,11 +479,11 @@
             </div>
 
             <div class="split-panel" data-reveal>
-              <h3 class="split-panel__head hud-label" data-i18n="ref.cliHead">25 PURE-RUST CLI SUBCOMMANDS (NETCDF-RUST / NETCDFX)</h3>
+              <h3 class="split-panel__head hud-label" data-i18n="ref.cliHead">25 CANONICAL CLI SUBCOMMANDS + 2 ALIASES (NETCDF-RUST / NETCDFX)</h3>
               <p class="cell-desc" data-i18n="ref.cliDesc">
-                Zero-subprocess binary entrypoints installed alongside the Python wheel for inspection, validation, transcoding, recovery, and Parquet export:
+                Zero-subprocess binary entrypoints installed alongside the Python wheel for inspection, validation, transcoding, recovery, and Parquet export (plus convenience aliases compare → diff and anomaly → ensemble-diff):
               </p>
-              <div class="cli-chips">
+              <div id="cli-chips" class="cli-chips">
                 <a class="cli-chip" href="reference/cli/info/">info</a>
                 <a class="cli-chip" href="reference/cli/stats/">stats</a>
                 <a class="cli-chip" href="reference/cli/dump/">dump</a>
@@ -502,6 +509,8 @@
                 <a class="cli-chip" href="reference/cli/catalog/">catalog</a>
                 <a class="cli-chip" href="reference/cli/capabilities/">capabilities</a>
                 <a class="cli-chip" href="reference/cli/doctor/">doctor</a>
+                <a class="cli-chip cli-chip--alias" href="reference/cli/compare/" title="Alias for diff">compare → diff</a>
+                <a class="cli-chip cli-chip--alias" href="reference/cli/anomaly/" title="Alias for ensemble-diff">anomaly → ensemble-diff</a>
               </div>
             </div>
           </div>
@@ -570,12 +579,14 @@ pip install "netcdf-rust[virtualizarr]" # VirtualiZarr v2 + Zarr v3 ManifestStor
 
   <!-- Interactive Right-Hand Vertical Scroll Ruler (Desktop >= 1024px) -->
   <div class="ruler-frost" aria-hidden="true"></div>
-  <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts"></div>
+  <div id="ruler-labels" class="ruler-labels" aria-label="Section shortcuts" data-i18n-aria="aria.sectionShortcuts"></div>
   <div
     id="scroll-ruler"
     class="scroll-ruler"
     role="scrollbar"
     aria-label="Page scroll ruler"
+    data-i18n-aria="aria.scrollRuler"
+    aria-controls="main-content"
     aria-orientation="vertical"
     aria-valuemin="0"
     aria-valuemax="100"

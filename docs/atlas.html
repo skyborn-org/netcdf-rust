@@ -1810,6 +1810,10 @@
         <span data-i18n="nav.home">← DOCS</span>
       </a>
 
+      <a class="github-cta github-cta--muted hud-label" href="reference/">
+        <span data-i18n="nav.reference">REFERENCE</span>
+      </a>
+
       <a class="github-cta hud-label" href="https://github.com/skyborn-org/netcdf-rust" target="_blank" rel="noopener noreferrer">
         <span>GITHUB</span>
         <span aria-hidden="true">↗</span>
@@ -1922,6 +1926,7 @@
         'btn.wishlist': '待建 Issue 清单',
         'btn.fit': '全局 Fit',
         'nav.home': '← 返回主页',
+        'nav.reference': '参考文档',
         'map.hint': '滚轮缩放 · 拖拽平移 · 点击模块查看原理与上下游通路 · 双击画布自适应全局',
         'minimap.title': '全局缩略图',
         'wish.eyebrow': 'SKYBORN-ORG/NETCDF-RUST · ISSUE 清单生成器',
@@ -1944,6 +1949,7 @@
         'insp.copied': '已复制',
         'insp.addWish': '＋ 加入待建 Issue 清单',
         'insp.removeWish': '✓ 已在清单中（点击移出）',
+        'insp.viewRef': '查阅 API / CLI 参考 →',
         'insp.viewRepo': '查看仓库源码 ↗',
         'insp.locateMap': '在地图上定位',
         'wish.empty': '尚未选择任何待探索模块。浏览迷宫地图或架构矩阵时，点击紫色「可探索」模块上的「＋」按钮即可加入清单，随后一键生成提示词提交 GitHub Issue。',
@@ -2001,6 +2007,7 @@
         'btn.wishlist': 'Issue Wishlist',
         'btn.fit': 'Fit All',
         'nav.home': '← DOCS',
+        'nav.reference': 'REFERENCE',
         'map.hint': 'Wheel to zoom · Drag to pan · Click any chamber to trace conduits & inspect · Double-click to fit',
         'minimap.title': 'OVERVIEW MAP',
         'wish.eyebrow': 'SKYBORN-ORG/NETCDF-RUST · ISSUE BUILDER',
@@ -2023,6 +2030,7 @@
         'insp.copied': 'COPIED',
         'insp.addWish': '+ Add to Issue Wishlist',
         'insp.removeWish': '✓ In Wishlist (Click to Remove)',
+        'insp.viewRef': 'API / CLI Reference →',
         'insp.viewRepo': 'Browse Repository ↗',
         'insp.locateMap': 'Locate on Map',
         'wish.empty': 'No explorable modules selected yet. Click the "+" button on any purple Explorable chamber to collect modules, then copy a ready-to-send prompt to file GitHub Issues.',
@@ -2105,7 +2113,7 @@
     var MODULES = [
       // ===================== Z0: Storage Guards, Planner & Security =====================
       {
-        id: 'crate_io_guard', zone: 'z0', r: 0, c: 0, span: 1,
+        id: 'crate_io_guard', refUrl: 'reference/guides/architecture/', zone: 'z0', r: 0, c: 0, span: 1,
         status: 'implemented', origin: 'rust_core',
         titleZh: 'io-guard 跨平台存储防护 Crate',
         titleEn: 'io-guard Storage Guard Crate',
@@ -2121,7 +2129,7 @@
         keywords: 'io-guard crate lock snapshot drift retry CacheAdvice pread SIGBUS'
       },
       {
-        id: 'feat_storage_medium', zone: 'z0', r: 1, c: 0, span: 1,
+        id: 'feat_storage_medium', refUrl: 'reference/api/diagnostics/', zone: 'z0', r: 1, c: 0, span: 1,
         status: 'implemented', origin: 'rust_core',
         titleZh: 'StorageMedium 动态介质探测',
         titleEn: 'Dynamic StorageMedium Probing',
@@ -2137,7 +2145,7 @@
         keywords: 'StorageMedium sysfs slaves IOKit SF_DATALESS SeekPenalty SolidState Rotational TapeOrOffline HSM'
       },
       {
-        id: 'crate_planner', zone: 'z0', r: 2, c: 0, span: 1,
+        id: 'crate_planner', refUrl: 'reference/api/budget/', zone: 'z0', r: 2, c: 0, span: 1,
         status: 'implemented', origin: 'rust_core',
         titleZh: 'netcdf-planner 资源与波前规划 Crate',
         titleEn: 'netcdf-planner Resource & Wavefront Crate',
@@ -2153,7 +2161,7 @@
         keywords: 'netcdf-planner crate CPU NUMA cgroup RAM resource_budget contextvars rechunk wavefront'
       },
       {
-        id: 'feat_security_limits', zone: 'z0', r: 3, c: 0, span: 1,
+        id: 'feat_security_limits', refUrl: 'reference/guides/fuzzing/', zone: 'z0', r: 3, c: 0, span: 1,
         status: 'implemented', origin: 'rust_core',
         titleZh: 'SecurityLimits.untrusted() 与 7 路 Fuzz',
         titleEn: 'SecurityLimits.untrusted() & 7 Fuzz Targets',
@@ -2169,7 +2177,7 @@
         keywords: 'SecurityLimits untrusted ResourceLimitError zip-bomb fuzzing cargo-fuzz diff-oracle'
       },
       {
-        id: 'feat_catalog', zone: 'z0', r: 4, c: 0, span: 1,
+        id: 'feat_catalog', refUrl: 'reference/api/catalog/', zone: 'z0', r: 4, c: 0, span: 1,
         status: 'implemented', origin: 'lakehouse_io',
         titleZh: 'NetcdfCatalog SQLite WAL 元数据目录',
         titleEn: 'NetcdfCatalog SQLite WAL Metadata Index',
@@ -2187,7 +2195,7 @@
 
       // ===================== Z7: C-Oracle Parity & Optional C ABI =====================
       {
-        id: 'feat_oracle_parity', zone: 'z7', r: 0, c: 0, span: 1,
+        id: 'feat_oracle_parity', refUrl: 'reference/guides/external-validation/', zone: 'z7', r: 0, c: 0, span: 1,
         status: 'implemented', origin: 'cli_oracle',
         titleZh: '175/175 C-Oracle 比特级对拍验真',
         titleEn: '175/175 Bit-Exact C-Oracle Parity',
@@ -2203,7 +2211,7 @@
         keywords: '175/175 oracle libnetcdf libhdf5 parity bit-exact max_abs sha256'
       },
       {
-        id: 'crate_c_abi', zone: 'z7', r: 1, c: 0, span: 1,
+        id: 'crate_c_abi', refUrl: 'reference/guides/crates-architecture/', zone: 'z7', r: 1, c: 0, span: 1,
         status: 'companion', origin: 'cli_oracle',
         titleZh: 'netcdf-c-abi 可选 C ABI 兼容 Crate',
         titleEn: 'netcdf-c-abi Optional C ABI Crate',
@@ -2221,7 +2229,7 @@
 
       // ===================== Z1: Core Models & 16 Built-In Codecs =====================
       {
-        id: 'crate_netcdf_core', zone: 'z1', r: 0, c: 0, span: 1,
+        id: 'crate_netcdf_core', refUrl: 'reference/guides/crates-architecture/', zone: 'z1', r: 0, c: 0, span: 1,
         status: 'implemented', origin: 'formats_codecs',
         titleZh: 'netcdf-core NetCDF 数据模型 Crate',
         titleEn: 'netcdf-core Data Model Crate',
@@ -2237,7 +2245,7 @@
         keywords: 'netcdf-core crate model dims vars attrs StorageMode'
       },
       {
-        id: 'crate_hdf5_core', zone: 'z1', r: 0, c: 1, span: 1,
+        id: 'crate_hdf5_core', refUrl: 'reference/guides/crates-architecture/', zone: 'z1', r: 0, c: 1, span: 1,
         status: 'implemented', origin: 'formats_codecs',
         titleZh: 'hdf5-core 格式底座与 >4 GiB 64-bit 块',
         titleEn: 'hdf5-core Format & >4 GiB 64-bit Chunks',
@@ -2253,7 +2261,7 @@
         keywords: 'hdf5-core crate superblock v0 v1 v2 v3 64-bit chunks >4 GiB VDS checksums'
       },
       {
-        id: 'codec_core', zone: 'z1', r: 1, c: 0, span: 1,
+        id: 'codec_core', refUrl: 'reference/guides/architecture/', zone: 'z1', r: 1, c: 0, span: 1,
         status: 'implemented', origin: 'formats_codecs',
         titleZh: '核心滤镜: Deflate (1) · Shuffle (2) · Fletcher32 (3)',
         titleEn: 'Core Filters: Deflate (1), Shuffle (2), Fletcher32 (3)',
@@ -2269,7 +2277,7 @@
         keywords: 'Deflate zlib-rs Shuffle SIMD Fletcher32 filter 1 2 3'
       },
       {
-        id: 'codec_modern', zone: 'z1', r: 1, c: 1, span: 1,
+        id: 'codec_modern', refUrl: 'reference/guides/architecture/', zone: 'z1', r: 1, c: 1, span: 1,
         status: 'implemented', origin: 'formats_codecs',
         titleZh: '现代高速无损: Zstd (32015) · LZ4 (32004) · BZip2 (307)',
         titleEn: 'Modern Lossless: Zstd (32015), LZ4 (32004), BZip2 (307)',
@@ -2285,7 +2293,7 @@
         keywords: 'Zstd 32015 RFC 8878 LZ4 32004 BZip2 307 lossless'
       },
       {
-        id: 'codec_blosc', zone: 'z1', r: 2, c: 0, span: 1,
+        id: 'codec_blosc', refUrl: 'reference/guides/architecture/', zone: 'z1', r: 2, c: 0, span: 1,
         status: 'implemented', origin: 'formats_codecs',
         titleZh: 'Blosc1 (32001) · Blosc2 (32026) · Bitshuffle (32008)',
         titleEn: 'Blosc1 (32001), Blosc2 (32026) & Bitshuffle (32008)',
@@ -2301,7 +2309,7 @@
         keywords: 'Blosc1 Blosc2 Bitshuffle 32001 32026 32008 SWAR blosclz'
       },
       {
-        id: 'codec_legacy', zone: 'z1', r: 2, c: 1, span: 1,
+        id: 'codec_legacy', refUrl: 'reference/guides/architecture/', zone: 'z1', r: 2, c: 1, span: 1,
         status: 'implemented', origin: 'formats_codecs',
         titleZh: '标准滤镜: SZIP/CCSDS (4) · N-Bit (5) · ScaleOffset (6)',
         titleEn: 'HDF5 Built-ins: SZIP/CCSDS (4), N-Bit (5), ScaleOffset (6)',
@@ -2317,7 +2325,7 @@
         keywords: 'SZIP CCSDS libaec N-Bit ScaleOffset 4 5 6 FLOAT_DSCALE'
       },
       {
-        id: 'codec_lossy', zone: 'z1', r: 3, c: 0, span: 1,
+        id: 'codec_lossy', refUrl: 'reference/guides/lossy-codecs/', zone: 'z1', r: 3, c: 0, span: 1,
         status: 'implemented', origin: 'formats_codecs',
         titleZh: '科学有损: FILTER_ZFP (32013) & FILTER_SZ3 (32024)',
         titleEn: 'Scientific Lossy: FILTER_ZFP (32013) & FILTER_SZ3 (32024)',
@@ -2333,7 +2341,7 @@
         keywords: 'FILTER_ZFP 32013 FILTER_SZ3 32024 lossy accuracy precision rate reversible Lorenzo'
       },
       {
-        id: 'codec_fp16_quant', zone: 'z1', r: 3, c: 1, span: 1,
+        id: 'codec_fp16_quant', refUrl: 'reference/guides/lossy-codecs/', zone: 'z1', r: 3, c: 1, span: 1,
         status: 'implemented', origin: 'formats_codecs',
         titleZh: 'float16 / bfloat16 与 CF-1.12 量化预设',
         titleEn: 'float16 / bfloat16 & CF-1.12 Quantization',
@@ -2351,7 +2359,7 @@
 
       // ===================== Z2: NetCDF-3/4 & HDF5 Read/Write Engines =====================
       {
-        id: 'crate_hdf5_reader', zone: 'z2', r: 0, c: 0, span: 1,
+        id: 'crate_hdf5_reader', refUrl: 'reference/guides/crates-architecture/', zone: 'z2', r: 0, c: 0, span: 1,
         status: 'implemented', origin: 'formats_codecs',
         titleZh: 'hdf5-reader 并行随机读取 Crate',
         titleEn: 'hdf5-reader Parallel Decoder Crate',
@@ -2367,7 +2375,7 @@
         keywords: 'hdf5-reader crate Rayon parallel decode B-tree fractal heap VDS'
       },
       {
-        id: 'crate_hdf5_writer', zone: 'z2', r: 0, c: 1, span: 1,
+        id: 'crate_hdf5_writer', refUrl: 'reference/guides/writer-maturity-matrix/', zone: 'z2', r: 0, c: 1, span: 1,
         status: 'implemented', origin: 'formats_codecs',
         titleZh: 'hdf5-writer 流式与分页写入 Crate',
         titleEn: 'hdf5-writer Streaming & Paged Crate',
@@ -2383,7 +2391,7 @@
         keywords: 'hdf5-writer crate streaming append paged H5F_FSPACE_STRATEGY_PAGE cloud_optimized'
       },
       {
-        id: 'crate_netcdf_reader', zone: 'z2', r: 1, c: 0, span: 1,
+        id: 'crate_netcdf_reader', refUrl: 'reference/guides/crates-architecture/', zone: 'z2', r: 1, c: 0, span: 1,
         status: 'implemented', origin: 'formats_codecs',
         titleZh: 'netcdf-reader 统一读取与比对 Crate',
         titleEn: 'netcdf-reader Unified Reader Crate',
@@ -2399,7 +2407,7 @@
         keywords: 'netcdf-reader crate CF conventions diff remote archive NcOpenOptions'
       },
       {
-        id: 'crate_netcdf_writer', zone: 'z2', r: 1, c: 1, span: 1,
+        id: 'crate_netcdf_writer', refUrl: 'reference/guides/writer-maturity-matrix/', zone: 'z2', r: 1, c: 1, span: 1,
         status: 'implemented', origin: 'formats_codecs',
         titleZh: 'netcdf-writer 统一写入与追加 Crate',
         titleEn: 'netcdf-writer Unified Writer Crate',
@@ -2415,7 +2423,7 @@
         keywords: 'netcdf-writer crate to_netcdf to_bytes Nc4Appender classic_lifecycle'
       },
       {
-        id: 'feat_nc3_formats', zone: 'z2', r: 2, c: 0, span: 1,
+        id: 'feat_nc3_formats', refUrl: 'reference/guides/writer-maturity-matrix/', zone: 'z2', r: 2, c: 0, span: 1,
         status: 'implemented', origin: 'formats_codecs',
         titleZh: 'NetCDF-3 全家桶: CDF-1 / CDF-2 / CDF-5',
         titleEn: 'NetCDF-3 Family: CDF-1 / CDF-2 / CDF-5',
@@ -2431,7 +2439,7 @@
         keywords: 'NetCDF-3 CDF-1 CDF-2 CDF-5 64-bit offset data classic'
       },
       {
-        id: 'feat_vfd_swmr', zone: 'z2', r: 2, c: 1, span: 1,
+        id: 'feat_vfd_swmr', refUrl: 'reference/guides/architecture/', zone: 'z2', r: 2, c: 1, span: 1,
         status: 'implemented', origin: 'formats_codecs',
         titleZh: 'SWMR · Onion VFD · Family/Multi/Split/Subfiling',
         titleEn: 'SWMR, Onion VFD & Multi-File VFDs',
@@ -2447,7 +2455,7 @@
         keywords: 'SWMR Onion VFD Family Multi Split Subfiling revisions HDF5 v3'
       },
       {
-        id: 'feat_udts', zone: 'z2', r: 3, c: 0, span: 1,
+        id: 'feat_udts', refUrl: 'reference/api/compat/', zone: 'z2', r: 3, c: 0, span: 1,
         status: 'implemented', origin: 'formats_codecs',
         titleZh: '用户自定义类型 (Enum / Compound / VLen)',
         titleEn: 'User-Defined Types (Enum / Compound / VLen)',
@@ -2463,7 +2471,7 @@
         keywords: 'UDT Enum Compound VLen Opaque Array NC_STRING NC_CHAR'
       },
       {
-        id: 'feat_storage_modes', zone: 'z2', r: 3, c: 1, span: 1,
+        id: 'feat_storage_modes', refUrl: 'reference/api/optimize/', zone: 'z2', r: 3, c: 1, span: 1,
         status: 'implemented', origin: 'formats_codecs',
         titleZh: '5 种零 SIGBUS I/O 存储模式',
         titleEn: '5 Safe Storage & Memory Modes',
@@ -2479,7 +2487,7 @@
         keywords: 'storage_mode pread mmap block_cache bytes SIGBUS parallel filesystem'
       },
       {
-        id: 'feat_gpu_rdma', zone: 'z2', r: 4, c: 0, span: 1,
+        id: 'feat_gpu_rdma', refUrl: 'reference/api/dlpack/', zone: 'z2', r: 4, c: 0, span: 1,
         status: 'implemented', origin: 'formats_codecs',
         titleZh: 'CUDA 设备直传与块 DMA 规划 (DLPack)',
         titleEn: 'CUDA Device Staging & Chunk DMA Planner',
@@ -2495,7 +2503,7 @@
         keywords: 'GPU CUDA GPUDirect DLPack plan_chunk_dma cuda_runtime_info CudaDeviceStagingConfig'
       },
       {
-        id: 'feat_async_io_uring', zone: 'z2', r: 4, c: 1, span: 1,
+        id: 'feat_async_io_uring', refUrl: 'reference/api/remote/', zone: 'z2', r: 4, c: 1, span: 1,
         status: 'implemented', origin: 'formats_codecs',
         titleZh: 'Linux io_uring 异步块预取',
         titleEn: 'Linux io_uring Async Chunk Prefetch',
@@ -2513,7 +2521,7 @@
 
       // ===================== Z3: Ops, CDL, NCZarr/DAP & Cloud Lakehouse =====================
       {
-        id: 'crate_netcdf_ops', zone: 'z3', r: 0, c: 0, span: 1,
+        id: 'crate_netcdf_ops', refUrl: 'reference/api/ops/', zone: 'z3', r: 0, c: 0, span: 1,
         status: 'implemented', origin: 'lakehouse_io',
         titleZh: 'netcdf-ops 文件运维与恢复 Crate',
         titleEn: 'netcdf-ops Transform & Recovery Crate',
@@ -2529,7 +2537,7 @@
         keywords: 'netcdf-ops crate concat subset convert rechunk transpose scan recover trace'
       },
       {
-        id: 'crate_netcdf_cdl', zone: 'z3', r: 0, c: 1, span: 1,
+        id: 'crate_netcdf_cdl', refUrl: 'reference/cli/dump/', zone: 'z3', r: 0, c: 1, span: 1,
         status: 'implemented', origin: 'lakehouse_io',
         titleZh: 'netcdf-cdl (ncdump / ncgen / NcML) Crate',
         titleEn: 'netcdf-cdl (ncdump / ncgen / NcML)',
@@ -2545,7 +2553,7 @@
         keywords: 'netcdf-cdl crate ncdump ncgen CDL NcML JSON compiler'
       },
       {
-        id: 'crate_netcdf_nczarr', zone: 'z3', r: 1, c: 0, span: 1,
+        id: 'crate_netcdf_nczarr', refUrl: 'reference/api/remote/', zone: 'z3', r: 1, c: 0, span: 1,
         status: 'implemented', origin: 'lakehouse_io',
         titleZh: 'netcdf-nczarr NCZarr 与 Zarr 桥接 Crate',
         titleEn: 'netcdf-nczarr NCZarr Store Crate',
@@ -2561,7 +2569,7 @@
         keywords: 'netcdf-nczarr crate NCZarr Zarr v2 v3 codecs'
       },
       {
-        id: 'crate_netcdf_dap', zone: 'z3', r: 1, c: 1, span: 1,
+        id: 'crate_netcdf_dap', refUrl: 'reference/api/remote/', zone: 'z3', r: 1, c: 1, span: 1,
         status: 'implemented', origin: 'lakehouse_io',
         titleZh: 'netcdf-dap 纯 Rust OPeNDAP Crate',
         titleEn: 'netcdf-dap OPeNDAP (DAP2 / DAP4) Crate',
@@ -2577,7 +2585,7 @@
         keywords: 'netcdf-dap crate OPeNDAP DAP2 DAP4 DMR DDS DAS'
       },
       {
-        id: 'feat_cloud_range', zone: 'z3', r: 2, c: 0, span: 1,
+        id: 'feat_cloud_range', refUrl: 'reference/guides/remote-tls/', zone: 'z3', r: 2, c: 0, span: 1,
         status: 'implemented', origin: 'lakehouse_io',
         titleZh: '云端 Range 并发读取与 rustls TLS',
         titleEn: 'Cloud Range Reads & Pluggable rustls TLS',
@@ -2593,7 +2601,7 @@
         keywords: 'cloud range S3 GS Azure HTTP HTTPS rustls TLS SigV4 obstore fsspec RemoteRangeConfig'
       },
       {
-        id: 'feat_archives', zone: 'z3', r: 2, c: 1, span: 1,
+        id: 'feat_archives', refUrl: 'reference/api/dataset/', zone: 'z3', r: 2, c: 1, span: 1,
         status: 'implemented', origin: 'lakehouse_io',
         titleZh: '透明压缩流与归档直读 (.gz/.zst/.zip/.tar)',
         titleEn: 'Transparent Archives (.gz/.zst/.zip/.tar)',
@@ -2609,7 +2617,7 @@
         keywords: 'archive gz zst zip tar Zstd Seekable ZIP64 PAX USTAR decompression'
       },
       {
-        id: 'feat_virtualizarr', zone: 'z3', r: 3, c: 0, span: 1,
+        id: 'feat_virtualizarr', refUrl: 'reference/api/virtualizarr-plugin/', zone: 'z3', r: 3, c: 0, span: 1,
         status: 'implemented', origin: 'lakehouse_io',
         titleZh: 'VirtualiZarr v2 解析器与 ManifestStore',
         titleEn: 'VirtualiZarr v2 Parser & ManifestStore',
@@ -2625,7 +2633,7 @@
         keywords: 'VirtualiZarr v2 ManifestStore Zarr v3 virtual dataset parser'
       },
       {
-        id: 'feat_kerchunk_icechunk', zone: 'z3', r: 3, c: 1, span: 1,
+        id: 'feat_kerchunk_icechunk', refUrl: 'reference/api/manifest/', zone: 'z3', r: 3, c: 1, span: 1,
         status: 'implemented', origin: 'lakehouse_io',
         titleZh: 'Kerchunk v1 引用与 Icechunk 提交',
         titleEn: 'Kerchunk v1 Refs & Icechunk Commits',
@@ -2641,7 +2649,7 @@
         keywords: 'Kerchunk Icechunk chunk_manifest scan_manifests_parallel manifest'
       },
       {
-        id: 'feat_cf_check', zone: 'z3', r: 4, c: 0, span: 1,
+        id: 'feat_cf_check', refUrl: 'reference/api/cflint/', zone: 'z3', r: 4, c: 0, span: 1,
         status: 'implemented', origin: 'cli_oracle',
         titleZh: 'CF-1.12 合规校验与 SARIF 输出',
         titleEn: 'CF-1.12 Compliance & SARIF Validation',
@@ -2657,7 +2665,7 @@
         keywords: 'CF-1.12 cf-check validate SARIF monotonicity validate_netcdf'
       },
       {
-        id: 'feat_recover_scan', zone: 'z3', r: 4, c: 1, span: 1,
+        id: 'feat_recover_scan', refUrl: 'reference/cli/recover/', zone: 'z3', r: 4, c: 1, span: 1,
         status: 'implemented', origin: 'cli_oracle',
         titleZh: '损坏文件扫描与抢救恢复 (scan / recover)',
         titleEn: 'Corruption Scan & Salvage Recovery',
@@ -2673,7 +2681,7 @@
         keywords: 'scan recover salvage corruption damage report resilient'
       },
       {
-        id: 'feat_trace_telemetry', zone: 'z3', r: 5, c: 0, span: 1,
+        id: 'feat_trace_telemetry', refUrl: 'reference/cli/trace/', zone: 'z3', r: 5, c: 0, span: 1,
         status: 'implemented', origin: 'cli_oracle',
         titleZh: 'Chrome-Trace I/O 遥测追踪 (trace_io)',
         titleEn: 'Chrome-Trace I/O Telemetry (trace_io)',
@@ -2689,7 +2697,7 @@
         keywords: 'trace_io telemetry chrome-trace Perfetto io.jsonl'
       },
       {
-        id: 'feat_iceberg_geoparquet', zone: 'z3', r: 5, c: 1, span: 1,
+        id: 'feat_iceberg_geoparquet', refUrl: 'reference/api/catalog/', zone: 'z3', r: 5, c: 1, span: 1,
         status: 'implemented', origin: 'lakehouse_io',
         titleZh: 'STAC / GeoParquet / Iceberg 时空目录联邦',
         titleEn: 'STAC v1.0 / GeoParquet / Iceberg Federation',
@@ -2707,7 +2715,7 @@
 
       // ===================== Z4: Zero-Copy Analytics & Tensor Bridges =====================
       {
-        id: 'bridge_arrow', zone: 'z4', r: 0, c: 0, span: 1,
+        id: 'bridge_arrow', refUrl: 'reference/api/dataframe/', zone: 'z4', r: 0, c: 0, span: 1,
         status: 'implemented', origin: 'python_ecosystem',
         titleZh: '零拷贝 Arrow C Data / Stream 桥接',
         titleEn: 'Zero-Copy Arrow C Data & Stream Bridge',
@@ -2723,7 +2731,7 @@
         keywords: 'Arrow C Stream C Data __arrow_c_stream__ to_arrow_stream to_arrow_table bbox'
       },
       {
-        id: 'bridge_parquet', zone: 'z4', r: 0, c: 1, span: 1,
+        id: 'bridge_parquet', refUrl: 'reference/api/dataframe/', zone: 'z4', r: 0, c: 1, span: 1,
         status: 'implemented', origin: 'python_ecosystem',
         titleZh: '流式原子 Parquet / GeoParquet 导出',
         titleEn: 'Streaming Atomic Parquet & GeoParquet',
@@ -2739,7 +2747,7 @@
         keywords: 'Parquet GeoParquet to_parquet export-parquet Zstd streaming'
       },
       {
-        id: 'bridge_polars_duckdb', zone: 'z4', r: 1, c: 0, span: 1,
+        id: 'bridge_polars_duckdb', refUrl: 'reference/api/dataframe/', zone: 'z4', r: 1, c: 0, span: 1,
         status: 'implemented', origin: 'python_ecosystem',
         titleZh: 'Polars DataFrame 与 DuckDB 零拷贝 SQL',
         titleEn: 'Polars DataFrame & DuckDB SQL Views',
@@ -2755,7 +2763,7 @@
         keywords: 'Polars DuckDB SQL to_polars register_duckdb DSG'
       },
       {
-        id: 'bridge_dlpack', zone: 'z4', r: 1, c: 1, span: 1,
+        id: 'bridge_dlpack', refUrl: 'reference/api/dlpack/', zone: 'z4', r: 1, c: 1, span: 1,
         status: 'implemented', origin: 'python_ecosystem',
         titleZh: 'DLPack v1.0 & PEP 3118 零拷贝 CPU 张量',
         titleEn: 'DLPack v1.0 & PEP 3118 CPU Tensors',
@@ -2773,7 +2781,7 @@
 
       // ===================== Z5: Python Bindings, xarray & Compat Layer =====================
       {
-        id: 'crate_py_bindings', zone: 'z5', r: 0, c: 0, span: 1,
+        id: 'crate_py_bindings', refUrl: 'reference/api/native-rust-core/', zone: 'z5', r: 0, c: 0, span: 1,
         status: 'implemented', origin: 'python_ecosystem',
         titleZh: 'netcdf-rust-py PyO3 & 3.14t 扩展 Crate',
         titleEn: 'netcdf-rust-py PyO3 (_netcdfrust_rs)',
@@ -2789,7 +2797,7 @@
         keywords: 'netcdf-rust-py crate PyO3 _netcdfrust_rs GIL-free 3.14t wheel 5.84 MiB'
       },
       {
-        id: 'py_lazy_netcdfx', zone: 'z5', r: 0, c: 1, span: 1,
+        id: 'py_lazy_netcdfx', refUrl: 'reference/api/netcdfx/', zone: 'z5', r: 0, c: 1, span: 1,
         status: 'implemented', origin: 'python_ecosystem',
         titleZh: 'import netcdfx 别名 · 惰性导入 & PEP 561',
         titleEn: 'import netcdfx Alias, Lazy PEP 562 & PEP 561',
@@ -2805,7 +2813,7 @@
         keywords: 'netcdfx alias PEP 562 lazy import 44.9 ms PEP 561 py.typed pyi'
       },
       {
-        id: 'py_xarray_backend', zone: 'z5', r: 1, c: 0, span: 1,
+        id: 'py_xarray_backend', refUrl: 'reference/api/xarray-plugin/', zone: 'z5', r: 1, c: 0, span: 1,
         status: 'implemented', origin: 'python_ecosystem',
         titleZh: 'xarray 原生后端 & 并行 open_mfdataset',
         titleEn: 'xarray Backend & Parallel open_mfdataset',
@@ -2821,7 +2829,7 @@
         keywords: 'xarray BackendEntrypoint engine netcdf-rust open_mfdataset Dask'
       },
       {
-        id: 'py_datatree', zone: 'z5', r: 1, c: 1, span: 1,
+        id: 'py_datatree', refUrl: 'reference/api/mfdatatree/', zone: 'z5', r: 1, c: 1, span: 1,
         status: 'implemented', origin: 'python_ecosystem',
         titleZh: '分层 DataTree & Dask HLG 图融合',
         titleEn: 'Hierarchical DataTree & Dask HLG Fusion',
@@ -2837,7 +2845,7 @@
         keywords: 'DataTree open_datatree open_mfdatatree Dask HLG fusion group_policy'
       },
       {
-        id: 'py_compat_nc4', zone: 'z5', r: 2, c: 0, span: 1,
+        id: 'py_compat_nc4', refUrl: 'reference/api/compat/', zone: 'z5', r: 2, c: 0, span: 1,
         status: 'implemented', origin: 'python_ecosystem',
         titleZh: 'netCDF4 兼容 API (Dataset / Group / MFDataset)',
         titleEn: 'netCDF4 Compat API (Dataset / MFDataset)',
@@ -2853,7 +2861,7 @@
         keywords: 'compat netCDF4 Dataset Group MFDataset num2date date2num chartostring'
       },
       {
-        id: 'py_write_api', zone: 'z5', r: 2, c: 1, span: 1,
+        id: 'py_write_api', refUrl: 'reference/api/write/', zone: 'z5', r: 2, c: 1, span: 1,
         status: 'implemented', origin: 'python_ecosystem',
         titleZh: '统一写出接口 (to_netcdf / to_bytes)',
         titleEn: 'Unified Write API (to_netcdf / to_bytes)',
@@ -2871,7 +2879,7 @@
 
       // ===================== Z6: 20-Command Pure-Rust CLI & Doctor =====================
       {
-        id: 'cli_inspect', zone: 'z6', r: 0, c: 0, span: 1,
+        id: 'cli_inspect', refUrl: 'reference/cli/info/', zone: 'z6', r: 0, c: 0, span: 1,
         status: 'implemented', origin: 'cli_oracle',
         titleZh: '检视与 CDL CLI (info/stats/dump/gen/diff)',
         titleEn: 'Inspect & CDL CLI (info / stats / dump / gen / diff)',
@@ -2887,7 +2895,7 @@
         keywords: 'CLI info stats dump gen diff ncdump ncgen'
       },
       {
-        id: 'cli_validate', zone: 'z6', r: 0, c: 1, span: 1,
+        id: 'cli_validate', refUrl: 'reference/cli/validate/', zone: 'z6', r: 0, c: 1, span: 1,
         status: 'implemented', origin: 'cli_oracle',
         titleZh: '校验与抢救 CLI (cf-check/validate/scan/recover)',
         titleEn: 'Audit & Recovery CLI (cf-check/validate/scan/recover)',
@@ -2903,7 +2911,7 @@
         keywords: 'CLI cf-check validate scan recover untrusted SARIF'
       },
       {
-        id: 'cli_transform', zone: 'z6', r: 1, c: 0, span: 1,
+        id: 'cli_transform', refUrl: 'reference/cli/rechunk/', zone: 'z6', r: 1, c: 0, span: 1,
         status: 'implemented', origin: 'cli_oracle',
         titleZh: '转码与重构 CLI (copy/repack/cat/subset/convert/rechunk)',
         titleEn: 'Transform CLI (copy/repack/cat/subset/convert/rechunk)',
@@ -2919,7 +2927,7 @@
         keywords: 'CLI copy repack cat subset convert rechunk nccopy'
       },
       {
-        id: 'cli_analytics', zone: 'z6', r: 1, c: 1, span: 1,
+        id: 'cli_analytics', refUrl: 'reference/cli/ensemble-mean/', zone: 'z6', r: 1, c: 1, span: 1,
         status: 'implemented', origin: 'cli_oracle',
         titleZh: '湖仓与遥测 CLI (export-parquet/catalog/trace)',
         titleEn: 'Lakehouse & Trace CLI (export-parquet/catalog/trace)',
@@ -2935,7 +2943,7 @@
         keywords: 'CLI export-parquet catalog trace chrome-trace'
       },
       {
-        id: 'cli_doctor', zone: 'z6', r: 2, c: 0, span: 1,
+        id: 'cli_doctor', refUrl: 'reference/cli/doctor/', zone: 'z6', r: 2, c: 0, span: 1,
         status: 'implemented', origin: 'cli_oracle',
         titleZh: '自检与能力 CLI (doctor / capabilities)',
         titleEn: 'Diagnostics CLI (doctor / capabilities)',
@@ -2951,7 +2959,7 @@
         keywords: 'CLI doctor capabilities ldd otool zero-C NUMA cgroup'
       },
       {
-        id: 'cli_dual_alias', zone: 'z6', r: 2, c: 1, span: 1,
+        id: 'cli_dual_alias', refUrl: 'reference/cli/', zone: 'z6', r: 2, c: 1, span: 1,
         status: 'implemented', origin: 'cli_oracle',
         titleZh: '双入口命令: netcdf-rust 与 netcdfx',
         titleEn: 'Dual CLI Entrypoints: netcdf-rust & netcdfx',
@@ -2967,7 +2975,7 @@
         keywords: 'netcdf-rust netcdfx CLI dual entrypoint 20 subcommands'
       },
       {
-        id: 'cli_tui_watch', zone: 'z6', r: 3, c: 0, span: 1,
+        id: 'cli_tui_watch', refUrl: 'reference/cli/watch/', zone: 'z6', r: 3, c: 0, span: 1,
         status: 'implemented', origin: 'cli_oracle',
         titleZh: 'SWMR 实时流监控终端 (netcdfx watch)',
         titleEn: 'Live SWMR & Chunk Inspector (netcdfx watch)',
@@ -2983,7 +2991,7 @@
         keywords: 'TUI watch SWMR live tail sparkline cli_watch WatchConfig'
       },
       {
-        id: 'cli_nco_arith', zone: 'z6', r: 3, c: 1, span: 1,
+        id: 'cli_nco_arith', refUrl: 'reference/cli/ensemble-diff/', zone: 'z6', r: 3, c: 1, span: 1,
         status: 'implemented', origin: 'cli_oracle',
         titleZh: '多文件集合算术 CLI (ensemble-mean / ensemble-diff)',
         titleEn: 'Streaming Ensemble Arithmetic (ncra / ncbo Parity)',
@@ -4115,6 +4123,9 @@
       if (m.status === 'candidate') {
         var added = isWishlisted(m.id);
         footHtml += '<button type="button" id="insp-wish-toggle" class="btn-block ' + (added ? 'btn-block--added' : 'btn-block--candidate') + '">' + escapeHtml(added ? t('insp.removeWish') : t('insp.addWish')) + '</button>';
+      } else if (m.refUrl) {
+        footHtml += '<a class="btn-block btn-block--primary" href="' + escapeHtml(m.refUrl) + '">' + escapeHtml(t('insp.viewRef')) + '</a>';
+        footHtml += '<a class="btn-block" href="' + REPO_URL + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(t('insp.viewRepo')) + '</a>';
       } else {
         footHtml += '<a class="btn-block btn-block--primary" href="' + REPO_URL + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(t('insp.viewRepo')) + '</a>';
       }
@@ -4336,7 +4347,10 @@
     function applyTheme(theme) {
       state.theme = theme === 'dark' ? 'dark' : 'light';
       document.documentElement.setAttribute('data-theme', state.theme);
-      try { localStorage.setItem('netcdf-rust-atlas-theme', state.theme); } catch (e) {}
+      try {
+        localStorage.setItem('netcdf-rust-atlas-theme', state.theme);
+        localStorage.setItem('netcdf-rust-theme', state.theme);
+      } catch (e) {}
       var icon = document.getElementById('theme-icon');
       if (icon) icon.textContent = state.theme === 'dark' ? '☀' : '◐';
       var themeBtn = document.getElementById('theme-toggle');

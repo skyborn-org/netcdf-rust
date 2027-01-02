@@ -1646,7 +1646,7 @@ fn execute_nc4_batch(
             #[cfg(feature = "rayon")]
             let decoded_results: Vec<Result<(usize, Arc<Vec<u8>>)>> =
                 if policy.use_parallel_decode && decode_jobs.len() > 1 {
-                    crate::parallel::par_map_indexed(decode_jobs.len(), &|pos| {
+                    netcdf_parallel::par_map_indexed(decode_jobs.len(), &|pos| {
                         decode_one(&decode_jobs[pos])
                     })
                 } else {

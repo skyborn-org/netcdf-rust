@@ -19,8 +19,8 @@ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 hdf5-core = { path = "../hdf5-core" }
 lz4_flex = { workspace = true }
 netcdf-core = { workspace = true }
+netcdf-parallel = { path = "../netcdf-parallel", default-features = false, optional = true }
 netcdf-planner = { workspace = true }
-rayon = { version = "1", optional = true }
 serde = { version = "1", default-features = false, features = ["std"] }
 serde_json = "1"
 thiserror = { workspace = true }
@@ -31,4 +31,4 @@ tempfile = "3"
 
 [features]
 default = ["rayon"]
-rayon = ["dep:rayon"]
+rayon = ["dep:netcdf-parallel", "netcdf-parallel/rayon"]

@@ -232,6 +232,43 @@ struct PartialChunkBuffer {
     has_overlap: bool,
 }
 
+struct ChunkedDatasetMeta {
+    chunk_shape: Vec<u64>,
+    chunk_bytes: usize,
+    element_size: usize,
+    filters: Vec<FilterDescription>,
+    deflate_profile: DeflateProfile,
+    max_shape: Option<Vec<u64>>,
+    base_shape: Vec<u64>,
+    name: String,
+}
+
+impl ChunkedDatasetMeta {
+    fn validate_chunks<'a>(
+        &self,
+        chunks: impl IntoIterator<Item = (&'a [u64], &'a [u8])>,
+    ) -> Result<()> {
+        for (coords, raw) in chunks {
+            validate_chunk_coords(
+                &self.name,
+                coords,
+                &self.chunk_shape,
+                &self.base_shape,
+                self.max_shape.as_deref(),
+            )?;
+            if raw.len() != self.chunk_bytes {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{}' chunk byte length mismatch: expected {}, got {}",
+                    self.name,
+                    self.chunk_bytes,
+                    raw.len()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 trait WriteSeek: Write + Seek {}
 impl<W: Write + Seek> WriteSeek for W {}
 
@@ -1230,52 +1267,10 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         if chunks.is_empty() {
             return Ok(());
         }
-        let (
-            chunk_shape,
-            chunk_bytes,
-            element_size,
-            filters,
-            deflate_profile,
-            max_shape,
-            base_shape,
-            name,
-        ) = {
-            let state = self.dataset(id)?;
-            let Some(chunk_shape) = state.chunk_shape.clone() else {
-                return Err(Error::InvalidDefinition(format!(
-                    "dataset '{}' is not chunked",
-                    state.def.name
-                )));
-            };
-            (
-                chunk_shape,
-                state.chunk_bytes,
-                state.element_size,
-                state.filters.clone(),
-                state.deflate_profile,
-                state.def.max_shape.clone(),
-                state.def.shape.clone(),
-                state.def.name.clone(),
-            )
-        };
+        let meta = self.chunked_dataset_meta(id)?;
+        meta.validate_chunks(chunks.iter().copied())?;
 
-        for &(coords, raw) in chunks {
-            validate_chunk_coords(
-                &name,
-                coords,
-                &chunk_shape,
-                &base_shape,
-                max_shape.as_deref(),
-            )?;
-            if raw.len() != chunk_bytes {
-                return Err(Error::InvalidDefinition(format!(
-                    "dataset '{name}' chunk byte length mismatch: expected {chunk_bytes}, got {}",
-                    raw.len()
-                )));
-            }
-        }
-
-        if filters.is_empty() {
+        if meta.filters.is_empty() {
             for &(coords, raw) in chunks {
                 self.write_encoded_chunk(id, coords, raw, 0, true)?;
             }
@@ -1283,25 +1278,10 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         }
 
         let batch_config = CompressionBatchConfig {
-            deflate_profile,
+            deflate_profile: meta.deflate_profile,
             ..self.batch_config
         };
-        let _ = encode_chunks_batched(
-            chunks.len(),
-            chunk_bytes,
-            &batch_config,
-            |scratch, idx| {
-                let mut out = Vec::new();
-                scratch.apply_filters_into(chunks[idx].1, &filters, element_size, &mut out)?;
-                Ok(out)
-            },
-            |start, encoded| {
-                for (rel, payload) in encoded.into_iter().enumerate() {
-                    self.write_encoded_chunk(id, chunks[start + rel].0, &payload, 0, true)?;
-                }
-                Ok(())
-            },
-        )?;
+        let _ = self.encode_and_write_chunk_refs(id, chunks, &meta, &batch_config)?;
         Ok(())
     }
 
@@ -1333,40 +1313,13 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         if chunks.is_empty() {
             return Ok(0);
         }
-        let (
-            chunk_shape,
-            chunk_bytes,
-            element_size,
-            filters,
-            deflate_profile,
-            max_shape,
-            base_shape,
-            name,
-        ) = {
-            let state = self.dataset(id)?;
-            let Some(chunk_shape) = state.chunk_shape.clone() else {
-                return Err(Error::InvalidDefinition(format!(
-                    "dataset '{}' is not chunked",
-                    state.def.name
-                )));
-            };
-            (
-                chunk_shape,
-                state.chunk_bytes,
-                state.element_size,
-                state.filters.clone(),
-                state.deflate_profile,
-                state.def.max_shape.clone(),
-                state.def.shape.clone(),
-                state.def.name.clone(),
-            )
-        };
-        let per_batch = if chunk_bytes == 0 || max_batch_bytes == 0 {
+        let meta = self.chunked_dataset_meta(id)?;
+        let per_batch = if meta.chunk_bytes == 0 || max_batch_bytes == 0 {
             1
         } else {
-            (max_batch_bytes / chunk_bytes).max(1)
+            (max_batch_bytes / meta.chunk_bytes).max(1)
         };
-        if filters.is_empty() {
+        if meta.filters.is_empty() {
             let mut batches = 0usize;
             for slice in chunks.chunks(per_batch) {
                 self.write_chunk_refs(id, slice)?;
@@ -1374,45 +1327,16 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             }
             return Ok(batches);
         }
-        for &(coords, raw) in chunks {
-            validate_chunk_coords(
-                &name,
-                coords,
-                &chunk_shape,
-                &base_shape,
-                max_shape.as_deref(),
-            )?;
-            if raw.len() != chunk_bytes {
-                return Err(Error::InvalidDefinition(format!(
-                    "dataset '{name}' chunk byte length mismatch: expected {chunk_bytes}, got {}",
-                    raw.len()
-                )));
-            }
-        }
+        meta.validate_chunks(chunks.iter().copied())?;
         let batch_config = CompressionBatchConfig {
             max_batch_chunks: Some(
                 per_batch.min(self.batch_config.max_batch_chunks.unwrap_or(usize::MAX)),
             ),
             max_batch_bytes: Some(max_batch_bytes.max(1)),
-            deflate_profile,
+            deflate_profile: meta.deflate_profile,
             ..self.batch_config
         };
-        encode_chunks_batched(
-            chunks.len(),
-            chunk_bytes,
-            &batch_config,
-            |scratch, idx| {
-                let mut out = Vec::new();
-                scratch.apply_filters_into(chunks[idx].1, &filters, element_size, &mut out)?;
-                Ok(out)
-            },
-            |start, encoded| {
-                for (rel, payload) in encoded.into_iter().enumerate() {
-                    self.write_encoded_chunk(id, chunks[start + rel].0, &payload, 0, true)?;
-                }
-                Ok(())
-            },
-        )
+        self.encode_and_write_chunk_refs(id, chunks, &meta, &batch_config)
     }
 
     /// Compress and stream owned chunks in closed-loop bounded batches governed
@@ -1448,51 +1372,14 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         if chunks.is_empty() {
             return Ok(0);
         }
-        let (
-            chunk_shape,
-            chunk_bytes,
-            element_size,
-            filters,
-            deflate_profile,
-            max_shape,
-            base_shape,
-            name,
-        ) = {
-            let state = self.dataset(id)?;
-            let Some(chunk_shape) = state.chunk_shape.clone() else {
-                return Err(Error::InvalidDefinition(format!(
-                    "dataset '{}' is not chunked",
-                    state.def.name
-                )));
-            };
-            (
-                chunk_shape,
-                state.chunk_bytes,
-                state.element_size,
-                state.filters.clone(),
-                state.deflate_profile,
-                state.def.max_shape.clone(),
-                state.def.shape.clone(),
-                state.def.name.clone(),
-            )
-        };
-        for (coords, raw) in chunks {
-            validate_chunk_coords(
-                &name,
-                coords,
-                &chunk_shape,
-                &base_shape,
-                max_shape.as_deref(),
-            )?;
-            if raw.len() != chunk_bytes {
-                return Err(Error::InvalidDefinition(format!(
-                    "dataset '{name}' chunk byte length mismatch: expected {chunk_bytes}, got {}",
-                    raw.len()
-                )));
-            }
-        }
-        let max_batch_chunks = session.bounded_write_batch_chunks(chunk_bytes).max(1);
-        let chunk_bytes_u128 = u128::try_from(chunk_bytes.max(1)).unwrap_or(u128::MAX);
+        let meta = self.chunked_dataset_meta(id)?;
+        meta.validate_chunks(
+            chunks
+                .iter()
+                .map(|(coords, raw)| (coords.as_slice(), raw.as_slice())),
+        )?;
+        let max_batch_chunks = session.bounded_write_batch_chunks(meta.chunk_bytes).max(1);
+        let chunk_bytes_u128 = u128::try_from(meta.chunk_bytes.max(1)).unwrap_or(u128::MAX);
         let governor = session
             .batch_governor(chunks.len(), chunk_bytes_u128, true)
             .map_err(|e| Error::InvalidDefinition(e.to_string()))?;
@@ -1511,20 +1398,20 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                 transform(coords, raw, &mut buf)?;
                 transformed_batch.push(buf);
             }
-            let encoded = if filters.is_empty() {
+            let encoded = if meta.filters.is_empty() {
                 None
             } else {
                 Some(session.execute(None, || {
                     crate::filters::encode_chunks_indexed_with_profile(
                         slice.len(),
-                        chunk_bytes,
-                        deflate_profile,
+                        meta.chunk_bytes,
+                        meta.deflate_profile,
                         |scratch, idx| {
                             let mut out = Vec::new();
                             scratch.apply_filters_into(
                                 &transformed_batch[idx],
-                                &filters,
-                                element_size,
+                                &meta.filters,
+                                meta.element_size,
                                 &mut out,
                             )?;
                             Ok(out)
@@ -2337,6 +2224,56 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
             }
         }
         Ok(())
+    }
+
+    fn chunked_dataset_meta(&self, id: StreamingDatasetId) -> Result<ChunkedDatasetMeta> {
+        let state = self.dataset(id)?;
+        let Some(chunk_shape) = state.chunk_shape.clone() else {
+            return Err(Error::InvalidDefinition(format!(
+                "dataset '{}' is not chunked",
+                state.def.name
+            )));
+        };
+        Ok(ChunkedDatasetMeta {
+            chunk_shape,
+            chunk_bytes: state.chunk_bytes,
+            element_size: state.element_size,
+            filters: state.filters.clone(),
+            deflate_profile: state.deflate_profile,
+            max_shape: state.def.max_shape.clone(),
+            base_shape: state.def.shape.clone(),
+            name: state.def.name.clone(),
+        })
+    }
+
+    fn encode_and_write_chunk_refs(
+        &mut self,
+        id: StreamingDatasetId,
+        chunks: &[(&[u64], &[u8])],
+        meta: &ChunkedDatasetMeta,
+        batch_config: &CompressionBatchConfig,
+    ) -> Result<usize> {
+        encode_chunks_batched(
+            chunks.len(),
+            meta.chunk_bytes,
+            batch_config,
+            |scratch, idx| {
+                let mut out = Vec::new();
+                scratch.apply_filters_into(
+                    chunks[idx].1,
+                    &meta.filters,
+                    meta.element_size,
+                    &mut out,
+                )?;
+                Ok(out)
+            },
+            |start, encoded| {
+                for (rel, payload) in encoded.into_iter().enumerate() {
+                    self.write_encoded_chunk(id, chunks[start + rel].0, &payload, 0, true)?;
+                }
+                Ok(())
+            },
+        )
     }
 
     fn dataset(&self, id: StreamingDatasetId) -> Result<&StreamingDatasetState> {

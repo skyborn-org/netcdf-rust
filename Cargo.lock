@@ -183,6 +183,7 @@ dependencies = [
  "lz4_flex",
  "memmap2",
  "ndarray",
+ "netcdf-parallel",
  "netcdf-planner",
  "parking_lot",
  "proptest",
@@ -201,9 +202,9 @@ dependencies = [
  "hdf5-reader",
  "io-guard",
  "lz4_flex",
+ "netcdf-parallel",
  "netcdf-planner",
  "proptest",
- "rayon",
  "serde_json",
  "tempfile",
  "thiserror",
@@ -370,9 +371,9 @@ dependencies = [
  "hdf5-core",
  "lz4_flex",
  "netcdf-core",
+ "netcdf-parallel",
  "netcdf-planner",
  "proptest",
- "rayon",
  "serde",
  "serde_json",
  "tempfile",
@@ -392,6 +393,13 @@ dependencies = [
  "netcdf-writer",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "netcdf-parallel"
+version = "0.4.0"
+dependencies = [
+ "rayon",
 ]
 
 [[package]]
@@ -418,6 +426,7 @@ dependencies = [
  "netcdf-core",
  "netcdf-dap",
  "netcdf-nczarr",
+ "netcdf-parallel",
  "netcdf-planner",
  "peak_alloc",
  "proptest",

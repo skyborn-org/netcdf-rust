@@ -995,3 +995,646 @@ fn hdf4_cdf_root_preserves_sds_referenced_by_user_vgroups_and_duplicate_names() 
     assert_eq!(manifest_map.get("region_b/total_sky/flux"), Some(&vec![3]));
     assert_eq!(manifest_map.get("direct_cat/toa_lw"), Some(&vec![2]));
 }
+
+struct SpyHdf4Storage {
+    inner: netcdf_reader::BytesStorage,
+    read_range_calls: std::sync::atomic::AtomicUsize,
+    read_range_into_calls: std::sync::atomic::AtomicUsize,
+    read_ranges_into_calls: std::sync::atomic::AtomicUsize,
+    read_ranges_into_items: std::sync::atomic::AtomicUsize,
+    all_ranges_sorted: std::sync::atomic::AtomicBool,
+    per_call_latency: std::time::Duration,
+}
+
+impl SpyHdf4Storage {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self::with_latency(bytes, std::time::Duration::ZERO)
+    }
+
+    fn with_latency(bytes: Vec<u8>, per_call_latency: std::time::Duration) -> Self {
+        Self {
+            inner: netcdf_reader::BytesStorage::new(bytes),
+            read_range_calls: std::sync::atomic::AtomicUsize::new(0),
+            read_range_into_calls: std::sync::atomic::AtomicUsize::new(0),
+            read_ranges_into_calls: std::sync::atomic::AtomicUsize::new(0),
+            read_ranges_into_items: std::sync::atomic::AtomicUsize::new(0),
+            all_ranges_sorted: std::sync::atomic::AtomicBool::new(true),
+            per_call_latency,
+        }
+    }
+
+    fn reset(&self) {
+        use std::sync::atomic::Ordering;
+        self.read_range_calls.store(0, Ordering::Relaxed);
+        self.read_range_into_calls.store(0, Ordering::Relaxed);
+        self.read_ranges_into_calls.store(0, Ordering::Relaxed);
+        self.read_ranges_into_items.store(0, Ordering::Relaxed);
+        self.all_ranges_sorted.store(true, Ordering::Relaxed);
+    }
+
+    fn maybe_sleep(&self) {
+        if !self.per_call_latency.is_zero() {
+            std::thread::sleep(self.per_call_latency);
+        }
+    }
+}
+
+impl netcdf_reader::Storage for SpyHdf4Storage {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn read_range(
+        &self,
+        offset: u64,
+        len: usize,
+    ) -> hdf5_reader::error::Result<netcdf_reader::StorageBuffer> {
+        use std::sync::atomic::Ordering;
+        self.maybe_sleep();
+        self.read_range_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.read_range(offset, len)
+    }
+
+    fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> hdf5_reader::error::Result<()> {
+        use std::sync::atomic::Ordering;
+        self.maybe_sleep();
+        self.read_range_into_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.read_range_into(offset, dst)
+    }
+
+    fn read_ranges_into(&self, ops: &mut [(u64, &mut [u8])]) -> hdf5_reader::error::Result<()> {
+        use std::sync::atomic::Ordering;
+        self.maybe_sleep();
+        self.read_ranges_into_calls.fetch_add(1, Ordering::Relaxed);
+        self.read_ranges_into_items
+            .fetch_add(ops.len(), Ordering::Relaxed);
+        if !ops.windows(2).all(|w| w[0].0 <= w[1].0) {
+            self.all_ranges_sorted.store(false, Ordering::Relaxed);
+        }
+        for (offset, dst) in ops.iter_mut() {
+            self.inner.read_range_into(*offset, dst)?;
+        }
+        Ok(())
+    }
+}
+
+/// Build a synthetic 1D chunked HDF4-SD file with `num_chunks` chunks of `chunk_len` `i32`s.
+/// Chunks are emitted into the file in reverse logical order so offset sorting is exercised.
+fn build_synthetic_chunked_i32_hdf4(
+    var_name: &str,
+    num_chunks: usize,
+    chunk_len: usize,
+    deflate_chunks: bool,
+) -> Vec<u8> {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let total_elems = (num_chunks * chunk_len) as u32;
+    let logical_bytes = total_elems * 4;
+    let mut b = Hdf4SyntheticBuilder::new();
+    b.add(106, 1, nt_be(24)); // DFNT_INT32 BE
+    b.add(701, 1, make_sdd(&[total_elems], 1));
+
+    // Emit chunks in reverse order so physical file offsets oppose logical chunk order.
+    for idx in (0..num_chunks).rev() {
+        let mut raw_chunk = Vec::with_capacity(chunk_len * 4);
+        for j in 0..chunk_len {
+            let val = (idx * chunk_len + j) as i32 * 7 - 100;
+            raw_chunk.extend_from_slice(&val.to_be_bytes());
+        }
+        let chk_ref = (100 + idx) as u16;
+        if deflate_chunks {
+            let data_ref = (300 + idx) as u16;
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&raw_chunk).expect("deflate chunk");
+            let comp_bytes = enc.finish().expect("finish deflate");
+            b.add(40, data_ref, comp_bytes); // DFTAG_COMPRESSED
+
+            let mut sp_comp = Vec::new();
+            sp_comp.extend_from_slice(&3u16.to_be_bytes()); // SPECIAL_COMP
+            sp_comp.extend_from_slice(&0u16.to_be_bytes()); // version
+            sp_comp.extend_from_slice(&(raw_chunk.len() as u32).to_be_bytes()); // uncomp_len
+            sp_comp.extend_from_slice(&data_ref.to_be_bytes()); // data_ref
+            sp_comp.extend_from_slice(&0u16.to_be_bytes()); // model STDIO
+            sp_comp.extend_from_slice(&4u16.to_be_bytes()); // COMP_CODE_DEFLATE
+            sp_comp.extend_from_slice(&6u32.to_be_bytes()); // deflate level
+            b.add(0x4000 | 61, chk_ref, sp_comp);
+        } else {
+            b.add(61, chk_ref, raw_chunk);
+        }
+    }
+
+    // Chunk table Vdata (_HDF_CHK_TBL_)
+    let mut vh = Vec::new();
+    vh.extend_from_slice(&0u16.to_be_bytes()); // FULL_INTERLACE
+    vh.extend_from_slice(&(num_chunks as u32).to_be_bytes());
+    vh.extend_from_slice(&8u16.to_be_bytes()); // vsize
+    vh.extend_from_slice(&3u16.to_be_bytes()); // nfields
+    for ft in [25u16, 23, 23] {
+        vh.extend_from_slice(&ft.to_be_bytes());
+    }
+    for sz in [4u16, 2, 2] {
+        vh.extend_from_slice(&sz.to_be_bytes());
+    }
+    for off in [0u16, 4, 6] {
+        vh.extend_from_slice(&off.to_be_bytes());
+    }
+    for ord in [1u16, 1, 1] {
+        vh.extend_from_slice(&ord.to_be_bytes());
+    }
+    for fname in ["origin", "chk_tag", "chk_ref"] {
+        vh.extend_from_slice(&(fname.len() as u16).to_be_bytes());
+        vh.extend_from_slice(fname.as_bytes());
+    }
+    let tbl_name = b"_HDF_CHK_TBL_";
+    vh.extend_from_slice(&(tbl_name.len() as u16).to_be_bytes());
+    vh.extend_from_slice(tbl_name);
+    vh.extend_from_slice(&(tbl_name.len() as u16).to_be_bytes());
+    vh.extend_from_slice(tbl_name);
+    b.add(1962, 5, vh);
+
+    let mut vs = Vec::new();
+    for idx in 0..num_chunks {
+        vs.extend_from_slice(&(idx as u32).to_be_bytes());
+        vs.extend_from_slice(&61u16.to_be_bytes());
+        vs.extend_from_slice(&((100 + idx) as u16).to_be_bytes());
+    }
+    b.add(1963, 5, vs);
+
+    let mut sp_chk = Vec::new();
+    sp_chk.extend_from_slice(&5u16.to_be_bytes()); // SPECIAL_CHUNKED
+    sp_chk.extend_from_slice(&0u8.to_be_bytes());
+    sp_chk.extend_from_slice(&0u32.to_be_bytes());
+    let flag = if deflate_chunks { 3u32 } else { 0u32 };
+    sp_chk.extend_from_slice(&flag.to_be_bytes());
+    sp_chk.extend_from_slice(&logical_bytes.to_be_bytes());
+    sp_chk.extend_from_slice(&0u64.to_be_bytes());
+    sp_chk.extend_from_slice(&0u16.to_be_bytes());
+    sp_chk.extend_from_slice(&5u16.to_be_bytes()); // chunk_table_ref
+    sp_chk.extend_from_slice(&0u32.to_be_bytes());
+    sp_chk.extend_from_slice(&1u32.to_be_bytes()); // ndims = 1
+    sp_chk.extend_from_slice(&0u32.to_be_bytes());
+    sp_chk.extend_from_slice(&total_elems.to_be_bytes());
+    sp_chk.extend_from_slice(&(chunk_len as u32).to_be_bytes());
+    sp_chk.extend_from_slice(&4u32.to_be_bytes());
+    sp_chk.extend_from_slice(&(-999i32).to_be_bytes());
+    b.add(0x4000 | 702, 1, sp_chk);
+
+    let mut sdl = var_name.as_bytes().to_vec();
+    sdl.extend_from_slice(b"\0x\0");
+    b.add(704, 1, sdl);
+
+    let mut ndg = Vec::new();
+    for (t, r) in [(701u16, 1u16), (106, 1), (702, 1), (704, 1)] {
+        ndg.extend_from_slice(&t.to_be_bytes());
+        ndg.extend_from_slice(&r.to_be_bytes());
+    }
+    b.add(720, 1, ndg);
+    b.build()
+}
+
+#[test]
+fn hdf4_chunked_plain_hyperslab_uses_read_ranges_into() {
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    let raw = build_synthetic_chunked_i32_hdf4("plain_chunks", 6, 4, false);
+    let spy = Arc::new(SpyHdf4Storage::new(raw));
+    let hdf4 = netcdf_reader::hdf4::Hdf4File::from_storage_with_options(
+        spy.clone(),
+        NcOpenOptions::default(),
+    )
+    .expect("open synthetic plain chunked HDF4");
+
+    // Warm the OnceLock chunk table so counts reflect only chunk payload I/O.
+    let _ = hdf4.variable_manifest("plain_chunks").unwrap();
+    spy.reset();
+
+    let full = hdf4.read_variable::<i32>("plain_chunks").unwrap();
+    assert_eq!(spy.read_ranges_into_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(spy.read_ranges_into_items.load(Ordering::Relaxed), 6);
+    assert_eq!(spy.read_range_calls.load(Ordering::Relaxed), 0);
+    assert!(spy.all_ranges_sorted.load(Ordering::Relaxed));
+    let expected: Vec<i32> = (0..24).map(|i| i * 7 - 100).collect();
+    assert_eq!(full.as_slice().unwrap(), expected.as_slice());
+
+    // Sub-slice intersecting 4 chunks -> 1 read_ranges_into call with 4 ranges.
+    spy.reset();
+    let sel = NcSliceInfo {
+        selections: vec![NcSliceInfoElem::Slice {
+            start: 4,
+            end: 20,
+            step: 1,
+        }],
+    };
+    let sub = hdf4
+        .read_variable_slice::<i32>("plain_chunks", &sel)
+        .unwrap();
+    assert_eq!(spy.read_ranges_into_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(spy.read_ranges_into_items.load(Ordering::Relaxed), 4);
+    assert_eq!(spy.read_range_calls.load(Ordering::Relaxed), 0);
+    assert!(spy.all_ranges_sorted.load(Ordering::Relaxed));
+    assert_eq!(sub.as_slice().unwrap(), &expected[4..20]);
+}
+
+#[test]
+fn hdf4_chunked_special_comp_hyperslab_uses_two_pass_read_ranges_into() {
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    // 1. Real HDF4 fixture with 3D DEFLATE SPECIAL_COMP chunks.
+    let fixture = gunzip(CHUNKED_GZ);
+    let baseline = NcFile::from_bytes(&fixture)
+        .unwrap()
+        .read_variable::<i32>("chunk_deflate_i4")
+        .unwrap();
+
+    let spy = Arc::new(SpyHdf4Storage::new(fixture));
+    let hdf4 = netcdf_reader::hdf4::Hdf4File::from_storage_with_options(
+        spy.clone(),
+        NcOpenOptions::default(),
+    )
+    .expect("open chunked.hdf via SpyHdf4Storage");
+    let _ = hdf4.variable_manifest("chunk_deflate_i4").unwrap();
+    spy.reset();
+
+    let actual = hdf4.read_variable::<i32>("chunk_deflate_i4").unwrap();
+    assert_eq!(actual, baseline);
+    assert_eq!(spy.read_ranges_into_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(spy.read_range_calls.load(Ordering::Relaxed), 0);
+    assert!(spy.all_ranges_sorted.load(Ordering::Relaxed));
+
+    // 2. Synthetic 8-chunk DEFLATE dataset in reverse offset order.
+    let syn_raw = build_synthetic_chunked_i32_hdf4("comp_chunks", 8, 4, true);
+    let syn_spy = Arc::new(SpyHdf4Storage::new(syn_raw));
+    let syn_hdf4 = netcdf_reader::hdf4::Hdf4File::from_storage_with_options(
+        syn_spy.clone(),
+        NcOpenOptions::default(),
+    )
+    .unwrap();
+    let _ = syn_hdf4.variable_manifest("comp_chunks").unwrap();
+    syn_spy.reset();
+
+    let syn_vals = syn_hdf4.read_variable::<i32>("comp_chunks").unwrap();
+    assert_eq!(syn_spy.read_ranges_into_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(syn_spy.read_ranges_into_items.load(Ordering::Relaxed), 16);
+    assert_eq!(syn_spy.read_range_calls.load(Ordering::Relaxed), 0);
+    assert!(syn_spy.all_ranges_sorted.load(Ordering::Relaxed));
+    let expected: Vec<i32> = (0..32).map(|i| i * 7 - 100).collect();
+    assert_eq!(syn_vals.as_slice().unwrap(), expected.as_slice());
+}
+
+#[test]
+fn hdf4_chunked_single_chunk_uses_direct_read_range() {
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    // Single plain chunk slice -> direct read_range, 0 read_ranges_into.
+    let plain_raw = build_synthetic_chunked_i32_hdf4("plain_single", 4, 4, false);
+    let plain_spy = Arc::new(SpyHdf4Storage::new(plain_raw));
+    let plain_hdf4 = netcdf_reader::hdf4::Hdf4File::from_storage_with_options(
+        plain_spy.clone(),
+        NcOpenOptions::default(),
+    )
+    .unwrap();
+    let _ = plain_hdf4.variable_manifest("plain_single").unwrap();
+    plain_spy.reset();
+
+    let sel = NcSliceInfo {
+        selections: vec![NcSliceInfoElem::Slice {
+            start: 4,
+            end: 8,
+            step: 1,
+        }],
+    };
+    let sub = plain_hdf4
+        .read_variable_slice::<i32>("plain_single", &sel)
+        .unwrap();
+    assert_eq!(plain_spy.read_ranges_into_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(plain_spy.read_range_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        sub.as_slice().unwrap(),
+        &[4 * 7 - 100, 5 * 7 - 100, 6 * 7 - 100, 7 * 7 - 100]
+    );
+
+    // Single SPECIAL_COMP chunk slice -> 2 direct read_range calls, 0 read_ranges_into.
+    let comp_raw = build_synthetic_chunked_i32_hdf4("comp_single", 4, 4, true);
+    let comp_spy = Arc::new(SpyHdf4Storage::new(comp_raw));
+    let comp_hdf4 = netcdf_reader::hdf4::Hdf4File::from_storage_with_options(
+        comp_spy.clone(),
+        NcOpenOptions::default(),
+    )
+    .unwrap();
+    let _ = comp_hdf4.variable_manifest("comp_single").unwrap();
+    comp_spy.reset();
+
+    let sub_comp = comp_hdf4
+        .read_variable_slice::<i32>("comp_single", &sel)
+        .unwrap();
+    assert_eq!(comp_spy.read_ranges_into_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(comp_spy.read_range_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        sub_comp.as_slice().unwrap(),
+        &[4 * 7 - 100, 5 * 7 - 100, 6 * 7 - 100, 7 * 7 - 100]
+    );
+}
+
+#[test]
+fn hdf4_chunked_special_linked_fallback_reads_exact_values() {
+    // 1-D i32[4] chunked with chunk_length=2:
+    // - chunk [0] is SPECIAL_LINKED across two 4-byte DFTAG_LINKED blocks ([10, 20])
+    // - chunk [1] is plain contiguous ([30, 40])
+    let mut b = Hdf4SyntheticBuilder::new();
+    b.add(106, 1, nt_be(24)); // DFNT_INT32 BE
+    b.add(701, 1, make_sdd(&[4], 1));
+
+    // Linked blocks for chunk [0]
+    b.add(20, 50, 10i32.to_be_bytes().to_vec()); // DFTAG_LINKED block 1
+    b.add(20, 51, 20i32.to_be_bytes().to_vec()); // DFTAG_LINKED block 2
+    let mut link_tbl = Vec::new();
+    link_tbl.extend_from_slice(&0u16.to_be_bytes()); // next_ref = 0
+    link_tbl.extend_from_slice(&50u16.to_be_bytes());
+    link_tbl.extend_from_slice(&51u16.to_be_bytes());
+    b.add(20, 49, link_tbl);
+
+    let mut sp_linked = Vec::new();
+    sp_linked.extend_from_slice(&1u16.to_be_bytes()); // SPECIAL_LINKED
+    sp_linked.extend_from_slice(&8u32.to_be_bytes()); // logical_len = 8
+    sp_linked.extend_from_slice(&4u32.to_be_bytes()); // first_len
+    sp_linked.extend_from_slice(&4u32.to_be_bytes()); // blk_len
+    sp_linked.extend_from_slice(&49u16.to_be_bytes()); // link_ref = 49
+    b.add(0x4000 | 61, 10, sp_linked);
+
+    // Plain chunk [1]
+    let mut c1 = Vec::new();
+    c1.extend_from_slice(&30i32.to_be_bytes());
+    c1.extend_from_slice(&40i32.to_be_bytes());
+    b.add(61, 11, c1);
+
+    let mut vh = Vec::new();
+    vh.extend_from_slice(&0u16.to_be_bytes());
+    vh.extend_from_slice(&2u32.to_be_bytes());
+    vh.extend_from_slice(&8u16.to_be_bytes());
+    vh.extend_from_slice(&3u16.to_be_bytes());
+    for ft in [25u16, 23, 23] {
+        vh.extend_from_slice(&ft.to_be_bytes());
+    }
+    for sz in [4u16, 2, 2] {
+        vh.extend_from_slice(&sz.to_be_bytes());
+    }
+    for off in [0u16, 4, 6] {
+        vh.extend_from_slice(&off.to_be_bytes());
+    }
+    for ord in [1u16, 1, 1] {
+        vh.extend_from_slice(&ord.to_be_bytes());
+    }
+    for fname in ["origin", "chk_tag", "chk_ref"] {
+        vh.extend_from_slice(&(fname.len() as u16).to_be_bytes());
+        vh.extend_from_slice(fname.as_bytes());
+    }
+    let tbl_name = b"_HDF_CHK_TBL_";
+    vh.extend_from_slice(&(tbl_name.len() as u16).to_be_bytes());
+    vh.extend_from_slice(tbl_name);
+    vh.extend_from_slice(&(tbl_name.len() as u16).to_be_bytes());
+    vh.extend_from_slice(tbl_name);
+    b.add(1962, 5, vh);
+
+    let mut vs = Vec::new();
+    vs.extend_from_slice(&0u32.to_be_bytes());
+    vs.extend_from_slice(&61u16.to_be_bytes());
+    vs.extend_from_slice(&10u16.to_be_bytes());
+    vs.extend_from_slice(&1u32.to_be_bytes());
+    vs.extend_from_slice(&61u16.to_be_bytes());
+    vs.extend_from_slice(&11u16.to_be_bytes());
+    b.add(1963, 5, vs);
+
+    let mut sp_chk = Vec::new();
+    sp_chk.extend_from_slice(&5u16.to_be_bytes());
+    sp_chk.extend_from_slice(&0u8.to_be_bytes());
+    sp_chk.extend_from_slice(&0u32.to_be_bytes());
+    sp_chk.extend_from_slice(&0u32.to_be_bytes());
+    sp_chk.extend_from_slice(&16u32.to_be_bytes());
+    sp_chk.extend_from_slice(&0u64.to_be_bytes());
+    sp_chk.extend_from_slice(&0u16.to_be_bytes());
+    sp_chk.extend_from_slice(&5u16.to_be_bytes());
+    sp_chk.extend_from_slice(&0u32.to_be_bytes());
+    sp_chk.extend_from_slice(&1u32.to_be_bytes());
+    sp_chk.extend_from_slice(&0u32.to_be_bytes());
+    sp_chk.extend_from_slice(&4u32.to_be_bytes());
+    sp_chk.extend_from_slice(&2u32.to_be_bytes());
+    sp_chk.extend_from_slice(&4u32.to_be_bytes());
+    sp_chk.extend_from_slice(&(-999i32).to_be_bytes());
+    b.add(0x4000 | 702, 1, sp_chk);
+
+    b.add(704, 1, b"mixed_linked_chunk\0x\0".to_vec());
+    let mut ndg = Vec::new();
+    for (t, r) in [(701u16, 1u16), (106, 1), (702, 1), (704, 1)] {
+        ndg.extend_from_slice(&t.to_be_bytes());
+        ndg.extend_from_slice(&r.to_be_bytes());
+    }
+    b.add(720, 1, ndg);
+
+    let nc = NcFile::from_bytes(&b.build()).unwrap();
+    let arr = nc.read_variable::<i32>("mixed_linked_chunk").unwrap();
+    assert_eq!(arr.as_slice().unwrap(), &[10, 20, 30, 40]);
+}
+
+#[test]
+fn hdf4_raw_chunks_uses_single_read_ranges_into_and_preserves_order() {
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    let raw = build_synthetic_chunked_i32_hdf4("raw_chunks", 6, 4, false);
+    let spy = Arc::new(SpyHdf4Storage::new(raw.clone()));
+    let hdf4 = netcdf_reader::hdf4::Hdf4File::from_storage_with_options(
+        spy.clone(),
+        NcOpenOptions::default(),
+    )
+    .unwrap();
+    let _ = hdf4.variable_manifest("raw_chunks").unwrap();
+    spy.reset();
+
+    // Request chunks out of both logical and physical offset order.
+    let requested = vec![vec![5], vec![1], vec![4], vec![0]];
+    let res = hdf4
+        .read_raw_chunks("raw_chunks", Some(&requested), true)
+        .unwrap();
+    assert_eq!(spy.read_ranges_into_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(spy.read_ranges_into_items.load(Ordering::Relaxed), 4);
+    assert_eq!(spy.read_range_calls.load(Ordering::Relaxed), 0);
+    assert!(spy.all_ranges_sorted.load(Ordering::Relaxed));
+
+    let payloads = res.payloads.expect("payloads included");
+    assert_eq!(payloads.len(), 4);
+    for (req_coord, bytes) in requested.iter().zip(&payloads) {
+        let idx = req_coord[0] as usize;
+        let expected_vals: Vec<i32> = (0..4).map(|j| (idx * 4 + j) as i32 * 7 - 100).collect();
+        let actual_vals: Vec<i32> = bytes
+            .chunks_exact(4)
+            .map(|c| i32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(actual_vals, expected_vals);
+    }
+
+    // Up-front max_read_bytes validation rejects before issuing any storage I/O.
+    let tight_spy = Arc::new(SpyHdf4Storage::new(raw));
+    let tight_opts = NcOpenOptions::default().with_max_read_bytes(32); // 4 chunks * 16 bytes = 64 > 32
+    let tight_hdf4 =
+        netcdf_reader::hdf4::Hdf4File::from_storage_with_options(tight_spy.clone(), tight_opts)
+            .unwrap();
+    let _ = tight_hdf4.variable_manifest("raw_chunks").unwrap();
+    tight_spy.reset();
+
+    let err = tight_hdf4
+        .read_raw_chunks("raw_chunks", Some(&requested), true)
+        .err()
+        .expect("exceeding max_read_bytes must fail");
+    assert!(matches!(err, Error::InvalidData(_)));
+    assert_eq!(tight_spy.read_ranges_into_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(tight_spy.read_range_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn hdf4_linked_variable_multi_span_uses_read_ranges_into() {
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    // 1-D i32[6] stored as SPECIAL_LINKED across 3 disjoint DFTAG_LINKED blocks
+    // emitted in reverse file-offset order.
+    let mut b = Hdf4SyntheticBuilder::new();
+    b.add(106, 1, nt_be(24)); // DFNT_INT32 BE
+    b.add(701, 1, make_sdd(&[6], 1));
+
+    let make_pair = |a: i32, c: i32| -> Vec<u8> {
+        let mut v = Vec::with_capacity(8);
+        v.extend_from_slice(&a.to_be_bytes());
+        v.extend_from_slice(&c.to_be_bytes());
+        v
+    };
+    b.add(20, 52, make_pair(50, 60)); // span 2 at lowest offset
+    b.add(20, 51, make_pair(30, 40)); // span 1 at middle offset
+    b.add(20, 50, make_pair(10, 20)); // span 0 at highest offset
+
+    let mut link_tbl = Vec::new();
+    link_tbl.extend_from_slice(&0u16.to_be_bytes()); // next_ref = 0
+    link_tbl.extend_from_slice(&50u16.to_be_bytes());
+    link_tbl.extend_from_slice(&51u16.to_be_bytes());
+    link_tbl.extend_from_slice(&52u16.to_be_bytes());
+    b.add(20, 49, link_tbl);
+
+    let mut sp_linked = Vec::new();
+    sp_linked.extend_from_slice(&1u16.to_be_bytes()); // SPECIAL_LINKED
+    sp_linked.extend_from_slice(&24u32.to_be_bytes()); // logical_len = 24
+    sp_linked.extend_from_slice(&8u32.to_be_bytes()); // first_len
+    sp_linked.extend_from_slice(&8u32.to_be_bytes()); // blk_len
+    sp_linked.extend_from_slice(&49u16.to_be_bytes()); // link_ref = 49
+    b.add(0x4000 | 702, 1, sp_linked);
+
+    b.add(704, 1, b"multi_span_linked\0x\0".to_vec());
+    let mut ndg = Vec::new();
+    for (t, r) in [(701u16, 1u16), (106, 1), (702, 1), (704, 1)] {
+        ndg.extend_from_slice(&t.to_be_bytes());
+        ndg.extend_from_slice(&r.to_be_bytes());
+    }
+    b.add(720, 1, ndg);
+
+    let raw = b.build();
+    let spy = Arc::new(SpyHdf4Storage::new(raw));
+    let hdf4 = netcdf_reader::hdf4::Hdf4File::from_storage_with_options(
+        spy.clone(),
+        NcOpenOptions::default(),
+    )
+    .unwrap();
+    spy.reset();
+
+    let actual = hdf4.read_variable::<i32>("multi_span_linked").unwrap();
+    assert_eq!(actual.as_slice().unwrap(), &[10, 20, 30, 40, 50, 60]);
+    assert_eq!(spy.read_ranges_into_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(spy.read_ranges_into_items.load(Ordering::Relaxed), 3);
+    assert_eq!(spy.read_range_into_calls.load(Ordering::Relaxed), 0);
+    assert!(spy.all_ranges_sorted.load(Ordering::Relaxed));
+}
+
+#[test]
+fn hdf4_remote_latency_chunk_read_round_trip_reduction() {
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let latency = Duration::from_millis(2);
+    let num_chunks = 16usize;
+
+    // 1. Plain chunks: 16 serial read_range calls vs 1 read_ranges_into call.
+    let plain_raw = build_synthetic_chunked_i32_hdf4("lat_plain", num_chunks, 8, false);
+    let plain_spy = Arc::new(SpyHdf4Storage::with_latency(plain_raw, latency));
+    let plain_hdf4 = netcdf_reader::hdf4::Hdf4File::from_storage_with_options(
+        plain_spy.clone(),
+        NcOpenOptions::default(),
+    )
+    .unwrap();
+    let plain_manifest = plain_hdf4.variable_manifest("lat_plain").unwrap();
+    plain_spy.reset();
+
+    let t_serial_plain = Instant::now();
+    for ch in &plain_manifest.chunks {
+        let _ =
+            netcdf_reader::Storage::read_range(plain_spy.as_ref(), ch.offset, ch.length as usize)
+                .unwrap();
+    }
+    let serial_plain_elapsed = t_serial_plain.elapsed();
+    let serial_plain_rpcs = plain_spy.read_range_calls.load(Ordering::Relaxed);
+
+    plain_spy.reset();
+    let t_batched_plain = Instant::now();
+    let _ = plain_hdf4.read_variable::<i32>("lat_plain").unwrap();
+    let batched_plain_elapsed = t_batched_plain.elapsed();
+    let batched_plain_rpcs = plain_spy.read_ranges_into_calls.load(Ordering::Relaxed)
+        + plain_spy.read_range_calls.load(Ordering::Relaxed);
+
+    assert_eq!(serial_plain_rpcs, num_chunks);
+    assert_eq!(batched_plain_rpcs, 1);
+    assert!(
+        batched_plain_elapsed * 4 < serial_plain_elapsed,
+        "expected >=4x wall-clock speedup on plain chunks: batched={batched_plain_elapsed:?} vs serial={serial_plain_elapsed:?}"
+    );
+
+    // 2. SPECIAL_COMP chunks: 32 serial read_range calls vs 2 read_ranges_into calls.
+    let comp_raw = build_synthetic_chunked_i32_hdf4("lat_comp", num_chunks, 8, true);
+    let comp_spy = Arc::new(SpyHdf4Storage::with_latency(comp_raw, latency));
+    let comp_hdf4 = netcdf_reader::hdf4::Hdf4File::from_storage_with_options(
+        comp_spy.clone(),
+        NcOpenOptions::default(),
+    )
+    .unwrap();
+    let comp_manifest = comp_hdf4.variable_manifest("lat_comp").unwrap();
+    comp_spy.reset();
+
+    let t_serial_comp = Instant::now();
+    for ch in &comp_manifest.chunks {
+        // Simulate legacy 2-RPC per SPECIAL_COMP chunk (header + DFTAG_COMPRESSED payload).
+        let _ =
+            netcdf_reader::Storage::read_range(comp_spy.as_ref(), ch.offset, ch.length as usize)
+                .unwrap();
+        let _ = netcdf_reader::Storage::read_range(comp_spy.as_ref(), ch.offset, 1).unwrap();
+    }
+    let serial_comp_elapsed = t_serial_comp.elapsed();
+    let serial_comp_rpcs = comp_spy.read_range_calls.load(Ordering::Relaxed);
+
+    comp_spy.reset();
+    let t_batched_comp = Instant::now();
+    let _ = comp_hdf4.read_variable::<i32>("lat_comp").unwrap();
+    let batched_comp_elapsed = t_batched_comp.elapsed();
+    let batched_comp_rpcs = comp_spy.read_ranges_into_calls.load(Ordering::Relaxed)
+        + comp_spy.read_range_calls.load(Ordering::Relaxed);
+
+    assert_eq!(serial_comp_rpcs, num_chunks * 2);
+    assert_eq!(batched_comp_rpcs, 2);
+    assert!(
+        batched_comp_elapsed * 4 < serial_comp_elapsed,
+        "expected >=4x wall-clock speedup on SPECIAL_COMP chunks: batched={batched_comp_elapsed:?} vs serial={serial_comp_elapsed:?}"
+    );
+    eprintln!(
+        "HDF4 remote-latency benchmark (K={num_chunks}, 2ms/RPC): plain serial={serial_plain_elapsed:?} ({serial_plain_rpcs} RPCs) vs batched={batched_plain_elapsed:?} ({batched_plain_rpcs} RPC); SPECIAL_COMP serial={serial_comp_elapsed:?} ({serial_comp_rpcs} RPCs) vs batched={batched_comp_elapsed:?} ({batched_comp_rpcs} RPCs)"
+    );
+}

@@ -18,7 +18,7 @@ workspace = true
 io-guard = { path = "../io-guard" }
 netcdf-core = { path = "../netcdf-core" }
 netcdf-planner = { workspace = true, optional = true }
-hdf5-writer = { path = "../hdf5-writer", optional = true }
+hdf5-writer = { path = "../hdf5-writer", default-features = false, features = ["lz4"], optional = true }
 thiserror = { workspace = true }
 
 [features]

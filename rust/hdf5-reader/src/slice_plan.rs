@@ -516,10 +516,10 @@ fn fill_bytes_maybe_par(
 ) {
     #[cfg(feature = "rayon")]
     if parallel && dst.len() >= FILL_PAR_MIN_ELEMS.saturating_mul(elem_scale.max(1)) {
-        crate::parallel::par_for_each_byte_chunk_mut(
+        netcdf_parallel::par_for_each_byte_chunk_mut(
             dst,
             FILL_PAR_CHUNK_ELEMS.saturating_mul(elem_scale.max(1)),
-            fill_chunk,
+            &|_, chunk| fill_chunk(chunk),
         );
         return;
     }
@@ -535,7 +535,7 @@ fn fill_uninit_bytes_maybe_par(
 ) {
     #[cfg(feature = "rayon")]
     if parallel && dst.len() >= FILL_PAR_MIN_ELEMS.saturating_mul(elem_scale.max(1)) {
-        crate::parallel::par_for_each_uninit_byte_chunk_mut(
+        netcdf_parallel::par_for_each_uninit_byte_chunk_mut(
             dst,
             FILL_PAR_CHUNK_ELEMS.saturating_mul(elem_scale.max(1)),
             fill_chunk,
@@ -1104,10 +1104,10 @@ impl Dataset {
         &self,
         selection: &SliceInfo,
         dst: &mut [T],
-        pool: &crate::parallel::ThreadPool,
+        pool: &netcdf_parallel::ThreadPool,
     ) -> Result<()> {
         let mut out: Option<Result<()>> = None;
-        crate::parallel::run_in_pool_erased(pool, &mut || {
+        netcdf_parallel::run_in_pool_erased(pool, &mut || {
             out = Some(self.read_slice_into_impl(selection, dst, true));
         });
         match out {
@@ -1123,10 +1123,10 @@ impl Dataset {
     pub fn read_slice_in_pool<T: H5Type>(
         &self,
         selection: &SliceInfo,
-        pool: &crate::parallel::ThreadPool,
+        pool: &netcdf_parallel::ThreadPool,
     ) -> Result<ndarray::ArrayD<T>> {
         let mut out: Option<Result<ndarray::ArrayD<T>>> = None;
-        crate::parallel::run_in_pool_erased(pool, &mut || {
+        netcdf_parallel::run_in_pool_erased(pool, &mut || {
             out = Some(self.read_slice_parallel::<T>(selection));
         });
         match out {
@@ -1150,7 +1150,7 @@ impl Dataset {
         plan.prefetch_all(self);
         #[cfg(feature = "rayon")]
         if parallel && plan.span_count() > 1 {
-            return crate::parallel::par_try_for_each_index(plan.span_count(), &|idx| {
+            return netcdf_parallel::par_try_for_each_index(plan.span_count(), &|idx| {
                 let target = dst_ptr;
                 // SAFETY: caller upholds buffer lifetime and disjoint-write invariants.
                 unsafe { plan.execute_span_into_raw(self, idx, target.ptr, target.len, None, None) }

@@ -34,7 +34,6 @@ pub mod error;
 mod json;
 pub mod manifest;
 pub mod masked;
-mod parallel;
 pub mod scatter;
 mod text;
 pub mod types;
@@ -123,10 +122,10 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 
-#[cfg(feature = "rayon")]
-use crate::parallel::ThreadPool;
 use memmap2::Mmap;
 use ndarray::ArrayD;
+#[cfg(feature = "rayon")]
+use netcdf_parallel::ThreadPool;
 
 /// Trait alias for types readable from both classic and NetCDF-4 files.
 ///
@@ -1590,7 +1589,7 @@ impl NcFile {
         match &self.inner {
             NcFileInner::Classic(c) => {
                 let mut out: Option<Result<ArrayD<T>>> = None;
-                crate::parallel::run_in_pool_erased(pool, &mut || {
+                netcdf_parallel::run_in_pool_erased(pool, &mut || {
                     out = Some(c.read_variable_parallel::<T>(name));
                 });
                 match out {
@@ -2098,7 +2097,7 @@ impl NcFile {
         match &self.inner {
             NcFileInner::Classic(c) => {
                 let mut out: Option<Result<ArrayD<T>>> = None;
-                crate::parallel::run_in_pool_erased(pool, &mut || {
+                netcdf_parallel::run_in_pool_erased(pool, &mut || {
                     out = Some(c.read_variable_slice_parallel::<T>(name, selection));
                 });
                 match out {
@@ -2130,7 +2129,7 @@ impl NcFile {
         match &self.inner {
             NcFileInner::Classic(c) => {
                 let mut out: Option<Result<()>> = None;
-                crate::parallel::run_in_pool_erased(pool, &mut || {
+                netcdf_parallel::run_in_pool_erased(pool, &mut || {
                     out = Some(c.read_variable_slice_into_parallel::<T>(name, selection, dst));
                 });
                 match out {
@@ -2868,7 +2867,14 @@ fn copy_decoded_into_slice<T: Copy>(arr: &ArrayD<T>, dst: &mut [T]) -> Result<()
 /// Return the active Rayon thread-pool width (`1` when compiled without `rayon`).
 #[inline]
 pub fn active_rayon_threads() -> usize {
-    crate::parallel::active_rayon_threads()
+    #[cfg(feature = "rayon")]
+    {
+        netcdf_parallel::current_num_threads()
+    }
+    #[cfg(not(feature = "rayon"))]
+    {
+        1
+    }
 }
 
 /// Run `f(idx)` for `0..count`, stealing across the active Rayon pool when
@@ -2880,27 +2886,7 @@ where
 {
     #[cfg(feature = "rayon")]
     if parallel && count > 1 {
-        let first_err: std::sync::Mutex<Option<E>> = std::sync::Mutex::new(None);
-        let failed = std::sync::atomic::AtomicBool::new(false);
-        crate::parallel::par_try_for_each_bool(count, &|idx| {
-            if failed.load(std::sync::atomic::Ordering::Relaxed) {
-                return false;
-            }
-            if let Err(err) = f(idx) {
-                if let Ok(mut slot) = first_err.lock() {
-                    if slot.is_none() {
-                        *slot = Some(err);
-                    }
-                }
-                failed.store(true, std::sync::atomic::Ordering::Relaxed);
-                return false;
-            }
-            true
-        });
-        if let Some(err) = first_err.into_inner().ok().and_then(|g| g) {
-            return Err(err);
-        }
-        return Ok(());
+        return netcdf_parallel::par_try_for_each_index(count, &f);
     }
     let _ = parallel;
     for idx in 0..count {

@@ -621,7 +621,7 @@ pub fn quantize_f32_le_in_place(
     #[cfg(feature = "rayon")]
     if bytes.len() / 4 >= PARALLEL_THRESHOLD_ELEMS {
         let chunk_bytes = PARALLEL_CHUNK_ELEMS * 4;
-        crate::parallel::par_for_each_byte_chunk_mut(bytes, chunk_bytes, &|cidx, slice| {
+        netcdf_parallel::par_for_each_byte_chunk_mut(bytes, chunk_bytes, &|cidx, slice| {
             let off = element_offset.wrapping_add((cidx * PARALLEL_CHUNK_ELEMS) as u64);
             quantize_f32_le_slice_seq(slice, config, off, exempt_bits, clear_bits, mask);
         });
@@ -660,7 +660,7 @@ pub fn quantize_f64_le_in_place(
     #[cfg(feature = "rayon")]
     if bytes.len() / 8 >= PARALLEL_THRESHOLD_ELEMS {
         let chunk_bytes = PARALLEL_CHUNK_ELEMS * 8;
-        crate::parallel::par_for_each_byte_chunk_mut(bytes, chunk_bytes, &|cidx, slice| {
+        netcdf_parallel::par_for_each_byte_chunk_mut(bytes, chunk_bytes, &|cidx, slice| {
             let off = element_offset.wrapping_add((cidx * PARALLEL_CHUNK_ELEMS) as u64);
             quantize_f64_le_slice_seq(slice, config, off, exempt_bits, clear_bits, mask);
         });
