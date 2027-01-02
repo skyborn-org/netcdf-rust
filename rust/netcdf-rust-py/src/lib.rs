@@ -2507,6 +2507,41 @@ impl NcFileHandle {
         }
     }
 
+    #[pyo3(signature = (
+        *,
+        output_format="cdl",
+        header_only=false,
+        coord_data_only=false,
+        dataset_name=None,
+        location=None,
+        output_path=None,
+    ))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors dump_cdl options for open NcFileHandle snapshots"
+    )]
+    fn dump_cdl(
+        &self,
+        py: Python<'_>,
+        output_format: &str,
+        header_only: bool,
+        coord_data_only: bool,
+        dataset_name: Option<&str>,
+        location: Option<&str>,
+        output_path: Option<&str>,
+    ) -> PyResult<Option<String>> {
+        cdl::dump_nc_file_py(
+            py,
+            Arc::clone(&self.file),
+            output_format,
+            header_only,
+            coord_data_only,
+            dataset_name,
+            location,
+            output_path,
+        )
+    }
+
     fn remote_io_stats<'py>(&self, py: Python<'py>) -> PyResult<Option<Py<PyDict>>> {
         match &self.remote_http {
             Some(http) => Ok(Some(remote::remote_stats_to_dict(py, http.stats())?)),
