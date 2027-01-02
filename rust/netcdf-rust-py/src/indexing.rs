@@ -19,8 +19,8 @@ use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
 use crate::{
-    array_to_object_py, empty_object_array_py, empty_udt_array_py, nc_err_to_py, read_strings_py,
-    read_structured_or_dict_py, typed_value_to_py, udt_values_slice_to_py, validate_udt_modes,
+    array_to_object_py, empty_udt_array_py, nc_err_to_py, read_strings_py,
+    read_structured_or_dict_py, udt_values_slice_to_py, validate_udt_modes,
 };
 
 /// Normalized selection along one axis with exact Python semantics.
