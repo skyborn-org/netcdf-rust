@@ -308,7 +308,7 @@ pre {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-left: 1px solid var(--line);
+  border-left: 1px solid var(--line-control);
   color: var(--ink);
   font-size: 15px;
   transition: background-color 140ms ease, color 140ms ease;
@@ -482,7 +482,7 @@ pre {
   gap: 8px;
   height: 44px;
   padding: 0 22px;
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--line-control);
   background: var(--bg-raised);
   color: var(--ink-strong);
   transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
@@ -850,7 +850,7 @@ pre {
   padding: 12px 11px;
   font-size: 10px;
   letter-spacing: 0.1em;
-  border-right: 1px solid var(--line);
+  border-right: 1px solid var(--line-control);
   color: var(--muted);
   white-space: nowrap;
   transition: background-color 140ms ease, color 140ms ease;
@@ -868,7 +868,7 @@ pre {
 
 .copy-btn {
   padding: 0 18px;
-  border-left: 1px solid var(--line);
+  border-left: 1px solid var(--line-control);
   color: var(--ink);
   white-space: nowrap;
   transition: background-color 140ms ease, color 140ms ease;
@@ -1558,7 +1558,7 @@ html[data-ruler-scrub="on"] {
 
   .code-tab {
     padding: 10px 12px;
-    border-bottom: 1px solid var(--line);
+    border-bottom: 1px solid var(--line-control);
   }
 
   .copy-btn {
