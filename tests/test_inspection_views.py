@@ -255,6 +255,54 @@ def test_repr_summary_helpers_and_format_bytes() -> None:
     assert "(empty)" in _repr.render_summary_html("netcdfrust.Empty")
 
 
+def test_display_source_name_strips_url_userinfo_and_query() -> None:
+    from netcdfrust._repr import display_source_name
+
+    assert display_source_name(None) is None
+    assert display_source_name("") is None
+
+    # Pathless URLs must strip userinfo, query, and fragment instead of returning netloc.
+    pathless_https = "https://user:secret@example.com/?token=x#frag"
+    label = display_source_name(pathless_https)
+    assert label == "example.com"
+    assert "user" not in label and "secret" not in label and "token" not in label
+
+    s3_label = display_source_name("s3://ak:sk@bucket/")
+    assert s3_label == "bucket"
+    assert "ak" not in s3_label and "sk" not in s3_label
+    assert display_source_name("s3://ak:sk@bucket") == "bucket"
+
+    # IPv6 hosts retain brackets and valid ports without leaking userinfo.
+    ipv6_label = display_source_name("https://user:secret@[::1]:8443/?token=x")
+    assert ipv6_label == "[::1]:8443"
+    assert "secret" not in ipv6_label
+    assert display_source_name("https://user:secret@[2001:db8::1]/") == "[2001:db8::1]"
+
+    # URLs with a non-empty path derive basename while stripping userinfo and query.
+    path_label = display_source_name("https://user:secret@example.com/nested/obs.nc?token=x#v")
+    assert path_label == "obs.nc"
+    assert display_source_name("https://user:secret@example.com/nested/dir/?token=x") == "dir"
+
+    # Malformed port or IPv6 authority must never leak embedded credentials.
+    bad_port = display_source_name("https://user:secret@example.com:notaport/?token=x")
+    assert bad_port is not None
+    assert "user" not in bad_port and "secret" not in bad_port and "token" not in bad_port
+    assert "example.com" in bad_port
+
+    bad_ipv6 = display_source_name("https://user:secret@[::1/?token=x")
+    assert bad_ipv6 is not None
+    assert "user" not in bad_ipv6 and "secret" not in bad_ipv6 and "token" not in bad_ipv6
+
+    empty_host = display_source_name("https://user:secret@/?token=x")
+    assert empty_host is not None
+    assert "user" not in empty_host and "secret" not in empty_host
+
+    # Plain local file paths preserve basename semantics.
+    assert display_source_name("/var/data/climate/tas_2025.nc") == "tas_2025.nc"
+    assert display_source_name("tas_2025.nc") == "tas_2025.nc"
+    assert display_source_name("/") == "/"
+
+
 def test_compat_h5netcdf_repr_html_escaping_and_closed(tmp_path: Path) -> None:
     from netcdfrust import compat_h5netcdf as h5nc
 

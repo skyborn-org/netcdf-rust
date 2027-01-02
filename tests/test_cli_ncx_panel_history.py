@@ -411,3 +411,13 @@ def test_console_text_wrap_hanging_indent_and_cjk_header_width() -> None:
     assert len(long_wrapped) == 1999  # 20 + 1998 * 10
     assert all(cell_len(ln.plain()) <= 20 for ln in long_wrapped)
     assert "".join(ln.plain().lstrip() for ln in long_wrapped) == "a" * 20000
+
+
+def test_sanitize_history_path_strips_url_userinfo() -> None:
+    from netcdfrust.cli import _sanitize_history_path
+
+    assert _sanitize_history_path("https://user:secret@example.com/?token=x") == "example.com"
+    assert _sanitize_history_path("https://user:secret@example.com/dir/data.nc?token=x") == "data.nc"
+    assert _sanitize_history_path("s3://ak:sk@bucket/") == "bucket"
+    assert _sanitize_history_path("/var/data/private_dir/sample.nc") == "sample.nc"
+    assert _sanitize_history_path(r"C:\private_dir\sample.nc") == "sample.nc"

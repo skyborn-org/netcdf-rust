@@ -1608,6 +1608,10 @@ def _rewrite_shortcut_argv(argv: list[str]) -> list[str]:
 
 
 def _sanitize_history_path(raw: str) -> str:
+    if "://" in raw:
+        from ._repr import display_source_name
+
+        return display_source_name(raw) or raw
     cleaned = raw.split("#", 1)[0].split("?", 1)[0].rstrip("/\\")
     if not cleaned:
         return raw
@@ -1855,6 +1859,7 @@ def _build_group_tree_nodes(group_map: dict[str, Any]) -> tuple[list[Any], int]:
 
 def _cmd_info(args: argparse.Namespace) -> int:
     from ._console import Column, Console, Panel, Table, Text, Tree
+    from ._repr import display_source_name
     from .dataset import open as open_nc
 
     with open_nc(args.path, group=args.group, security=_security_from_args(args)) as ds:
@@ -1949,7 +1954,7 @@ def _cmd_info(args: argparse.Namespace) -> int:
     panels: list[Panel] = [
         Panel(
             [summary_line, counts_line, legend_line],
-            title=os.path.basename(args.path) or args.path,
+            title=display_source_name(args.path) or args.path,
             badge=file_format,
             badge_style="healthy",
         )

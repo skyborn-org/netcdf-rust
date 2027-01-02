@@ -163,10 +163,56 @@ def format_attr_value(value: Any, *, max_len: int = MAX_ATTR_LEN) -> str:
     return text
 
 
+def _strip_url_display_label(raw_url: str) -> str:
+    """Return a concise, credential-free display label for a URL string."""
+    import urllib.parse
+
+    clean = raw_url.split("?", 1)[0].split("#", 1)[0]
+    try:
+        parts = urllib.parse.urlsplit(raw_url)
+    except ValueError:
+        parts = None
+
+    if parts is not None and parts.scheme:
+        base = os.path.basename(parts.path.rstrip("/"))
+        if base:
+            return base
+        try:
+            host = parts.hostname
+        except ValueError:
+            host = None
+        if host:
+            label = f"[{host}]" if ":" in host else host
+            try:
+                port = parts.port
+            except ValueError:
+                port = None
+            return f"{label}:{port}" if port is not None else label
+        host_fallback = parts.netloc.rsplit("@", 1)[-1]
+        if host_fallback:
+            return host_fallback
+        suffix = "/" if parts.path.startswith("/") else ""
+        return f"{parts.scheme}://{suffix}"
+
+    scheme, _, rest = clean.partition("://")
+    authority, sep, url_path = rest.partition("/")
+    base = os.path.basename(url_path.rstrip("/"))
+    if base:
+        return base
+    host_fallback = authority.rsplit("@", 1)[-1]
+    if host_fallback:
+        return host_fallback
+    if scheme:
+        return f"{scheme}://{sep}"
+    return "/" if sep else clean
+
+
 def display_source_name(path: str | None) -> str | None:
-    """Return a concise display label for a file path or URI."""
+    """Return a concise, credential-free display label for a file path or URI."""
     if not path:
         return None
+    if "://" in path:
+        return _strip_url_display_label(path)
     clean = path.split("?", 1)[0].split("#", 1)[0]
     base = os.path.basename(clean.rstrip("/"))
     return base or clean
