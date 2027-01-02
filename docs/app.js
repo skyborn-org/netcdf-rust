@@ -296,6 +296,8 @@
       'aria.benchMode': 'Benchmark view mode',
       'aria.benchTable': 'Benchmark comparison table',
       'aria.installExtras': 'Optional installation commands',
+      'aria.sectionShortcuts': 'Section shortcuts',
+      'aria.scrollRuler': 'Page scroll ruler',
       'skip.main': 'Skip to main content'
     },
     zh: {
@@ -407,6 +409,8 @@
       'aria.benchMode': '基准视图模式',
       'aria.benchTable': '性能基准对比表',
       'aria.installExtras': '可选扩展安装命令',
+      'aria.sectionShortcuts': '章节快捷导航',
+      'aria.scrollRuler': '页面滚动标尺',
       'skip.main': '跳至主要内容'
     }
   };
