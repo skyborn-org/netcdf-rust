@@ -3149,7 +3149,7 @@ mod tests {
         let zero_group = zero_file.group("/").unwrap();
         let zero_layout = zero_file.dsg_layout("/").unwrap().unwrap();
         let mut zero_prod = build_dsg_producer(
-            zero_file,
+            Arc::clone(&zero_file),
             &zero_group,
             "",
             &zero_layout,
@@ -3185,7 +3185,7 @@ mod tests {
             id_variables: Vec::new(),
         };
         assert!(build_dsg_producer(
-            file,
+            Arc::clone(&file),
             &group,
             "",
             &overflow_layout,
