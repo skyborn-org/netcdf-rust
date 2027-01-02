@@ -311,3 +311,102 @@ def test_lazy_import_hygiene_excludes_dataframe_engines() -> None:
         check=True,
     )
     assert res.returncode == 0
+
+
+def _write_dsg_orthogonal_nc(path: Path, *, time_len: int = 5) -> dict[str, np.ndarray]:
+    import netCDF4
+
+    temp_vals = np.array(
+        [[10.0 * s + float(t) for t in range(time_len)] for s in range(3)],
+        dtype=np.float32,
+    )
+    if time_len >= 5:
+        temp_vals[1, 2] = -999.0
+        temp_vals[2, 4] = np.nan
+
+    humidity_vals = np.array(
+        [[50.0 + 5.0 * s + 0.5 * float(t) for s in range(3)] for t in range(time_len)],
+        dtype=np.float64,
+    )
+
+    with netCDF4.Dataset(path, "w", format="NETCDF4") as ds:
+        ds.featureType = "timeSeries"
+        ds.createDimension("station", 3)
+        ds.createDimension("time", time_len)
+
+        sid = ds.createVariable("station_id", "i4", ("station",))
+        sid.cf_role = "timeseries_id"
+        sid[:] = np.array([101, 202, 303], dtype=np.int32)
+
+        lat = ds.createVariable("lat", "f8", ("station",))
+        lat.units = "degrees_north"
+        lat.standard_name = "latitude"
+        lat[:] = np.array([10.0, 25.0, 60.0], dtype=np.float64)
+
+        lon = ds.createVariable("lon", "f8", ("station",))
+        lon.units = "degrees_east"
+        lon.standard_name = "longitude"
+        lon[:] = np.array([110.0, 120.0, -50.0], dtype=np.float64)
+
+        t_var = ds.createVariable("time", "f8", ("time",))
+        t_var.units = "days since 2024-01-01"
+        t_var[:] = np.arange(time_len, dtype=np.float64)
+
+        temp = ds.createVariable("temp", "f4", ("station", "time"), fill_value=np.float32(-999.0))
+        temp.units = "degC"
+        temp[:] = temp_vals
+
+        hum = ds.createVariable("humidity", "f8", ("time", "station"))
+        hum.units = "%"
+        hum[:] = humidity_vals
+
+    return {"temp": temp_vals, "humidity": humidity_vals}
+
+
+def test_dsg_orthogonal_multidim_streaming_and_bbox_prune(tmp_path: Path) -> None:
+    pa = pytest.importorskip("pyarrow")
+
+    src = tmp_path / "dsg_orth.nc"
+    arrays = _write_dsg_orthogonal_nc(src, time_len=5)
+
+    for rg in (2, 4, 5, 7, 64):
+        stream = ncr.to_arrow_stream(src, row_group_rows=rg)
+        table = pa.RecordBatchReader.from_stream(stream).read_all()
+        assert table.num_rows == 15
+        assert pa.types.is_dictionary(table.schema.field("station_id").type)
+        assert table.column("station_id").to_pylist() == [101] * 5 + [202] * 5 + [303] * 5
+        assert table.column("time").to_pylist() == [0.0, 1.0, 2.0, 3.0, 4.0] * 3
+
+        got_temp = table.column("temp").to_pylist()
+        assert got_temp[1 * 5 + 2] is None  # _FillValue=-999.0
+        assert got_temp[2 * 5 + 4] is None  # NaN -> Arrow null
+        for idx, expected in enumerate(arrays["temp"].ravel()):
+            if idx in (7, 14):
+                assert got_temp[idx] is None
+            else:
+                assert got_temp[idx] == pytest.approx(float(expected))
+
+        expected_hum = arrays["humidity"].T.ravel().tolist()
+        assert table.column("humidity").to_pylist() == pytest.approx(expected_hum)
+
+    # Full table helper and variable subset selection.
+    full_tbl = ncr.to_arrow_table(src, variables=["temp"])
+    assert full_tbl.num_rows == 15
+    assert "temp" in full_tbl.schema.names
+    assert "time" not in full_tbl.schema.names
+    assert "humidity" not in full_tbl.schema.names
+
+    # Prune middle station (lat=25, lon=120) so sample ranges contain a gap.
+    pruned_stream = ncr.to_arrow_stream(src, bbox=(-60.0, 0.0, 115.0, 70.0), row_group_rows=4)
+    pruned = pa.RecordBatchReader.from_stream(pruned_stream).read_all()
+    assert pruned.num_rows == 10
+    assert pruned.column("station_id").to_pylist() == [101] * 5 + [303] * 5
+    assert pruned.column("time").to_pylist() == [0.0, 1.0, 2.0, 3.0, 4.0] * 2
+    assert pruned_stream.pushdown_stats()["skipped_chunks"] == 1
+
+    # Zero-length element dimension streams 0 rows with full schema intact.
+    zero_src = tmp_path / "dsg_orth_zero.nc"
+    _write_dsg_orthogonal_nc(zero_src, time_len=0)
+    zero_tbl = ncr.to_arrow_table(zero_src)
+    assert zero_tbl.num_rows == 0
+    assert {"station_id", "time", "temp", "humidity"}.issubset(set(zero_tbl.schema.names))
