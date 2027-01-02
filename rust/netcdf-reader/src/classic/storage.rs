@@ -223,6 +223,19 @@ impl ClassicStorage {
         ClassicParallelReadPolicy::for_kind(self.kind())
     }
 
+    /// Returns `true` when backed by a dynamic `Storage` implementation (such as
+    /// `HttpRangeStorage`) that manages its own internal multi-range concurrency.
+    pub(crate) fn is_range_backing(&self) -> bool {
+        #[cfg(any(feature = "netcdf4", feature = "hdf4"))]
+        {
+            matches!(self.backing, ClassicStorageBacking::Range(_))
+        }
+        #[cfg(not(any(feature = "netcdf4", feature = "hdf4")))]
+        {
+            false
+        }
+    }
+
     pub(crate) fn initial_header_len(&self) -> usize {
         usize::try_from(self.len.min(INITIAL_HEADER_READ as u64)).unwrap_or(INITIAL_HEADER_READ)
     }

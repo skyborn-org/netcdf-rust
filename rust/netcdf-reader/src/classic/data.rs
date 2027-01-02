@@ -175,6 +175,20 @@ pub(super) fn read_and_decode_range_into_uninit<T: NcReadType>(
 pub(super) trait NcSlot<T: NcReadType>: Sized {
     fn decode_slice(raw: &[u8], dst: &mut [Self]) -> Result<()>;
     fn read_range(storage: &ClassicStorage, offset: u64, dst: &mut [Self]) -> Result<()>;
+
+    /// Whether `&mut [Self]` can be viewed directly as initialized `&mut [u8]`
+    /// for zero-copy multi-range reads followed by in-place byte-swapping.
+    fn supports_direct_bytes() -> bool {
+        false
+    }
+
+    /// Reinterpret initialized built-in numeric `&mut [Self]` as `&mut [u8]`.
+    fn as_direct_bytes_mut(_dst: &mut [Self]) -> Option<&mut [u8]> {
+        None
+    }
+
+    /// Byte-swap big-endian elements in place after a direct zero-copy read.
+    fn finish_direct_bytes(_dst: &mut [Self]) {}
 }
 
 impl<T: NcReadType> NcSlot<T> for T {
@@ -184,6 +198,29 @@ impl<T: NcReadType> NcSlot<T> for T {
 
     fn read_range(storage: &ClassicStorage, offset: u64, dst: &mut [Self]) -> Result<()> {
         read_and_decode_range_into(storage, offset, dst)
+    }
+
+    fn supports_direct_bytes() -> bool {
+        is_builtin_numeric::<T>()
+    }
+
+    fn as_direct_bytes_mut(dst: &mut [Self]) -> Option<&mut [u8]> {
+        if !is_builtin_numeric::<T>() {
+            return None;
+        }
+        let byte_len = dst.len().checked_mul(T::element_size())?;
+        // SAFETY: `is_builtin_numeric::<T>()` guarantees `T` is a plain numeric
+        // primitive (no padding, no Drop, every bit pattern valid), and `dst`
+        // holds initialized `T` values.
+        Some(unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), byte_len) })
+    }
+
+    fn finish_direct_bytes(dst: &mut [Self]) {
+        if T::element_size() > 1 {
+            if let Some(raw) = Self::as_direct_bytes_mut(dst) {
+                netcdf_core::byteswap::be_to_native_in_place(raw, T::element_size());
+            }
+        }
     }
 }
 
@@ -199,7 +236,7 @@ impl<T: NcReadType> NcSlot<T> for MaybeUninit<T> {
 
 /// Read `len` bytes at `offset` into reusable `scratch` without zero-fill and
 /// return the initialized byte slice.
-pub(super) fn read_window_into_scratch<'a>(
+fn read_window_into_scratch<'a>(
     storage: &ClassicStorage,
     offset: u64,
     len: usize,
@@ -221,6 +258,450 @@ pub(super) fn read_window_into_scratch<'a>(
     storage.read_range_into_uninit(offset, dst)?;
     // SAFETY: `read_range_into_uninit` filled all `len` bytes on `Ok(())`.
     Ok(unsafe { std::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), len) })
+}
+
+/// Sub-slice within a coalesced multi-range window.
+pub(super) struct WindowSlice {
+    pub(super) rel_offset: usize,
+    pub(super) byte_len: usize,
+    pub(super) dst_start: usize,
+    pub(super) dst_elements: usize,
+}
+
+enum QueuedRangeKind {
+    Direct {
+        dst_start: usize,
+        dst_elements: usize,
+    },
+    Window {
+        slice_start: usize,
+        slice_end: usize,
+    },
+}
+
+struct QueuedRangeOp {
+    offset: u64,
+    byte_len: usize,
+    kind: QueuedRangeKind,
+}
+
+/// Memory-bounded multi-range reader that dispatches planned coalesced windows
+/// and direct ranges in bounded groups through [`ClassicStorage::read_ranges_into`].
+///
+/// Single-range groups stay on the zero-overhead `NcSlot::read_range` /
+/// `read_range_into_uninit` fast paths. Multi-range groups share one reusable
+/// staging slab capped by `budget_bytes`, while initialized built-in numeric
+/// `&mut [T]` destinations perform direct zero-copy reads for 1-to-1 ranges.
+///
+/// Heavy allocation, slice assembly, `read_ranges_into` dispatch, and in-place
+/// byte-swapping live in non-generic `#[inline(never)]` helpers so code size
+/// does not multiply across every `(T, S)` instantiation.
+pub(super) struct ClassicMultiRangeReader {
+    budget_bytes: usize,
+    queued_bytes: usize,
+    is_range_backing: bool,
+    ops: Vec<QueuedRangeOp>,
+    window_slices: Vec<WindowSlice>,
+    staging_slab: Vec<u8>,
+    single_scratch: Vec<MaybeUninit<u8>>,
+}
+
+impl ClassicMultiRangeReader {
+    pub(super) fn for_storage(storage: &ClassicStorage) -> Self {
+        let is_range = storage.is_range_backing();
+        let budget = if is_range {
+            MULTI_RANGE_STAGING_BUDGET_BYTES
+        } else {
+            COALESCE_MAX_WINDOW_BYTES
+        };
+        Self {
+            budget_bytes: budget.max(1),
+            queued_bytes: 0,
+            is_range_backing: is_range,
+            ops: Vec::new(),
+            window_slices: Vec::new(),
+            staging_slab: Vec::new(),
+            single_scratch: Vec::new(),
+        }
+    }
+
+    fn should_flush_before(&self, next_bytes: usize) -> bool {
+        !self.ops.is_empty()
+            && (self.queued_bytes.saturating_add(next_bytes) > self.budget_bytes
+                || self.ops.len() >= MULTI_RANGE_MAX_OPS)
+    }
+
+    fn should_flush_after(&self) -> bool {
+        self.queued_bytes >= self.budget_bytes || self.ops.len() >= MULTI_RANGE_MAX_OPS
+    }
+
+    fn clear_queue(&mut self) {
+        self.ops.clear();
+        self.window_slices.clear();
+        self.queued_bytes = 0;
+    }
+
+    #[inline(never)]
+    fn execute_multi_range_io(
+        &mut self,
+        storage: &ClassicStorage,
+        mut direct_dst: Option<&mut [u8]>,
+        elem_size: usize,
+    ) -> Result<usize> {
+        let direct_capable = direct_dst.is_some();
+        let mut total_staging_bytes = 0usize;
+        for op in &self.ops {
+            let needs_staging = match op.kind {
+                QueuedRangeKind::Direct { .. } => !direct_capable,
+                QueuedRangeKind::Window { .. } => true,
+            };
+            if needs_staging {
+                total_staging_bytes =
+                    total_staging_bytes
+                        .checked_add(op.byte_len)
+                        .ok_or_else(|| {
+                            Error::InvalidData(
+                                "classic multi-range staging size exceeds usize".into(),
+                            )
+                        })?;
+            }
+        }
+
+        if self.staging_slab.len() < total_staging_bytes {
+            let extra = total_staging_bytes.saturating_sub(self.staging_slab.len());
+            self.staging_slab.try_reserve(extra).map_err(|_| {
+                Error::InvalidData(format!(
+                    "cannot allocate {total_staging_bytes} bytes for classic multi-range staging"
+                ))
+            })?;
+            self.staging_slab.resize(total_staging_bytes, 0);
+        }
+
+        {
+            let mut rem_direct: Option<&mut [u8]> = direct_dst.as_deref_mut();
+            let mut rem_direct_byte_off = 0usize;
+            let mut rem_staging = subslice_mut(&mut self.staging_slab, 0, total_staging_bytes)?;
+            let mut io_ops: Vec<(u64, &mut [u8])> = Vec::with_capacity(self.ops.len());
+
+            for op in &self.ops {
+                match op.kind {
+                    QueuedRangeKind::Direct {
+                        dst_start,
+                        dst_elements,
+                    } if direct_capable => {
+                        let byte_start = dst_start.checked_mul(elem_size).ok_or_else(|| {
+                            Error::InvalidData("classic direct byte offset overflow".into())
+                        })?;
+                        let byte_len = dst_elements.checked_mul(elem_size).ok_or_else(|| {
+                            Error::InvalidData("classic direct byte length overflow".into())
+                        })?;
+                        if byte_len != op.byte_len {
+                            return Err(Error::InvalidData(format!(
+                                "classic direct byte length {byte_len} does not match expected {}",
+                                op.byte_len
+                            )));
+                        }
+                        let skip =
+                            byte_start.checked_sub(rem_direct_byte_off).ok_or_else(|| {
+                                Error::InvalidData(
+                                    "classic direct destination offsets must be monotonic".into(),
+                                )
+                            })?;
+                        let cur = rem_direct.take().ok_or_else(|| {
+                            Error::InvalidData(
+                                "classic direct byte view unavailable for slot".into(),
+                            )
+                        })?;
+                        let (_, after_skip) = cur.split_at_mut_checked(skip).ok_or_else(|| {
+                            Error::InvalidData(
+                                "classic direct destination offset out of bounds".into(),
+                            )
+                        })?;
+                        let (slot_bytes, tail) =
+                            after_skip.split_at_mut_checked(byte_len).ok_or_else(|| {
+                                Error::InvalidData(
+                                    "classic direct destination length out of bounds".into(),
+                                )
+                            })?;
+                        rem_direct = Some(tail);
+                        rem_direct_byte_off =
+                            byte_start.checked_add(byte_len).ok_or_else(|| {
+                                Error::InvalidData(
+                                    "classic direct destination offset overflow".into(),
+                                )
+                            })?;
+                        io_ops.push((op.offset, slot_bytes));
+                    }
+                    QueuedRangeKind::Direct { .. } | QueuedRangeKind::Window { .. } => {
+                        let (buf, tail) = rem_staging
+                            .split_at_mut_checked(op.byte_len)
+                            .ok_or_else(|| {
+                                Error::InvalidData("classic staging buffer too small".into())
+                            })?;
+                        rem_staging = tail;
+                        io_ops.push((op.offset, buf));
+                    }
+                }
+            }
+
+            storage.read_ranges_into(&mut io_ops)?;
+        }
+
+        // Perform in-place big-endian conversion for direct numeric reads.
+        if elem_size > 1 {
+            if let Some(full_bytes) = direct_dst {
+                for op in &self.ops {
+                    if let QueuedRangeKind::Direct {
+                        dst_start,
+                        dst_elements,
+                    } = op.kind
+                    {
+                        let byte_start = dst_start.checked_mul(elem_size).ok_or_else(|| {
+                            Error::InvalidData("classic direct byte offset overflow".into())
+                        })?;
+                        let byte_len = dst_elements.checked_mul(elem_size).ok_or_else(|| {
+                            Error::InvalidData("classic direct byte length overflow".into())
+                        })?;
+                        let byte_end = byte_start.checked_add(byte_len).ok_or_else(|| {
+                            Error::InvalidData("classic direct byte end overflow".into())
+                        })?;
+                        let raw = subslice_mut(full_bytes, byte_start, byte_end)?;
+                        netcdf_core::byteswap::be_to_native_in_place(raw, elem_size);
+                    }
+                }
+            }
+        }
+
+        Ok(total_staging_bytes)
+    }
+
+    #[inline(never)]
+    fn push_direct_op(
+        &mut self,
+        offset: u64,
+        byte_len: usize,
+        dst_start: usize,
+        dst_elements: usize,
+    ) {
+        self.ops.push(QueuedRangeOp {
+            offset,
+            byte_len,
+            kind: QueuedRangeKind::Direct {
+                dst_start,
+                dst_elements,
+            },
+        });
+        self.queued_bytes = self.queued_bytes.saturating_add(byte_len);
+    }
+
+    #[inline(never)]
+    fn push_window_op(
+        &mut self,
+        offset: u64,
+        byte_len: usize,
+        fill_slices: &mut dyn FnMut(&mut Vec<WindowSlice>) -> Result<()>,
+    ) -> Result<()> {
+        let slice_start = self.window_slices.len();
+        fill_slices(&mut self.window_slices)?;
+        let slice_end = self.window_slices.len();
+        if slice_end > slice_start {
+            self.ops.push(QueuedRangeOp {
+                offset,
+                byte_len,
+                kind: QueuedRangeKind::Window {
+                    slice_start,
+                    slice_end,
+                },
+            });
+            self.queued_bytes = self.queued_bytes.saturating_add(byte_len);
+        }
+        Ok(())
+    }
+
+    /// Queue a 1-to-1 direct range read, flushing the current group if adding
+    /// this range would exceed the memory or op-count budget.
+    pub(super) fn push_direct<T: NcReadType, S: NcSlot<T>>(
+        &mut self,
+        storage: &ClassicStorage,
+        dst: &mut [S],
+        offset: u64,
+        byte_len: usize,
+        dst_start: usize,
+        dst_elements: usize,
+    ) -> Result<()> {
+        if byte_len == 0 || dst_elements == 0 {
+            return Ok(());
+        }
+        // On local positional files, avoid staging uninitialized destinations
+        // (`MaybeUninit<T>`) through a zero-filled slab + extra copy.
+        if !self.is_range_backing && !S::supports_direct_bytes() {
+            if !self.ops.is_empty() {
+                self.flush::<T, S>(storage, dst)?;
+            }
+            let dst_end = dst_start.checked_add(dst_elements).ok_or_else(|| {
+                Error::InvalidData("classic destination range exceeds usize".into())
+            })?;
+            return S::read_range(storage, offset, subslice_mut(dst, dst_start, dst_end)?);
+        }
+        if self.should_flush_before(byte_len) {
+            self.flush::<T, S>(storage, dst)?;
+        }
+        self.push_direct_op(offset, byte_len, dst_start, dst_elements);
+        if self.should_flush_after() {
+            self.flush::<T, S>(storage, dst)?;
+        }
+        Ok(())
+    }
+
+    /// Queue a coalesced window read whose sub-slices are populated by `fill_slices`.
+    pub(super) fn push_window<T: NcReadType, S: NcSlot<T>>(
+        &mut self,
+        storage: &ClassicStorage,
+        dst: &mut [S],
+        offset: u64,
+        byte_len: usize,
+        fill_slices: &mut dyn FnMut(&mut Vec<WindowSlice>) -> Result<()>,
+    ) -> Result<()> {
+        if byte_len == 0 {
+            return Ok(());
+        }
+        if self.should_flush_before(byte_len) {
+            self.flush::<T, S>(storage, dst)?;
+        }
+        self.push_window_op(offset, byte_len, fill_slices)?;
+        if self.should_flush_after() {
+            self.flush::<T, S>(storage, dst)?;
+        }
+        Ok(())
+    }
+
+    /// Execute any remaining queued operations in the final group.
+    pub(super) fn finish<T: NcReadType, S: NcSlot<T>>(
+        &mut self,
+        storage: &ClassicStorage,
+        dst: &mut [S],
+    ) -> Result<()> {
+        self.flush::<T, S>(storage, dst)
+    }
+
+    fn flush<T: NcReadType, S: NcSlot<T>>(
+        &mut self,
+        storage: &ClassicStorage,
+        dst: &mut [S],
+    ) -> Result<()> {
+        if self.ops.is_empty() {
+            return Ok(());
+        }
+        let res = self.flush_inner::<T, S>(storage, dst);
+        self.clear_queue();
+        res
+    }
+
+    fn flush_inner<T: NcReadType, S: NcSlot<T>>(
+        &mut self,
+        storage: &ClassicStorage,
+        dst: &mut [S],
+    ) -> Result<()> {
+        if self.ops.len() == 1 {
+            let op = &self.ops[0];
+            return match op.kind {
+                QueuedRangeKind::Direct {
+                    dst_start,
+                    dst_elements,
+                } => {
+                    let dst_end = dst_start.checked_add(dst_elements).ok_or_else(|| {
+                        Error::InvalidData("classic destination range exceeds usize".into())
+                    })?;
+                    S::read_range(storage, op.offset, subslice_mut(dst, dst_start, dst_end)?)
+                }
+                QueuedRangeKind::Window {
+                    slice_start,
+                    slice_end,
+                } => {
+                    let raw = read_window_into_scratch(
+                        storage,
+                        op.offset,
+                        op.byte_len,
+                        &mut self.single_scratch,
+                    )?;
+                    decode_window_slices::<T, S>(
+                        raw,
+                        &self.window_slices[slice_start..slice_end],
+                        dst,
+                    )
+                }
+            };
+        }
+
+        let direct_capable = S::supports_direct_bytes();
+        let total_staging_bytes = {
+            let direct_dst = S::as_direct_bytes_mut(dst);
+            self.execute_multi_range_io(storage, direct_dst, T::element_size())?
+        };
+        if total_staging_bytes == 0 {
+            return Ok(());
+        }
+
+        let mut slab_offset = 0usize;
+        for op in &self.ops {
+            match op.kind {
+                QueuedRangeKind::Direct {
+                    dst_start,
+                    dst_elements,
+                } if !direct_capable => {
+                    let slab_end = slab_offset.checked_add(op.byte_len).ok_or_else(|| {
+                        Error::InvalidData("classic staging offset exceeds usize".into())
+                    })?;
+                    let dst_end = dst_start.checked_add(dst_elements).ok_or_else(|| {
+                        Error::InvalidData("classic destination range exceeds usize".into())
+                    })?;
+                    S::decode_slice(
+                        subslice(&self.staging_slab, slab_offset, slab_end)?,
+                        subslice_mut(dst, dst_start, dst_end)?,
+                    )?;
+                    slab_offset = slab_end;
+                }
+                QueuedRangeKind::Window {
+                    slice_start,
+                    slice_end,
+                } => {
+                    let slab_end = slab_offset.checked_add(op.byte_len).ok_or_else(|| {
+                        Error::InvalidData("classic staging offset exceeds usize".into())
+                    })?;
+                    let raw = subslice(&self.staging_slab, slab_offset, slab_end)?;
+                    decode_window_slices::<T, S>(
+                        raw,
+                        &self.window_slices[slice_start..slice_end],
+                        dst,
+                    )?;
+                    slab_offset = slab_end;
+                }
+                QueuedRangeKind::Direct { .. } => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+fn decode_window_slices<T: NcReadType, S: NcSlot<T>>(
+    raw: &[u8],
+    slices: &[WindowSlice],
+    dst: &mut [S],
+) -> Result<()> {
+    for s in slices {
+        let rel_end = s.rel_offset.checked_add(s.byte_len).ok_or_else(|| {
+            Error::InvalidData("classic coalesced slice end exceeds usize".into())
+        })?;
+        let dst_end = s
+            .dst_start
+            .checked_add(s.dst_elements)
+            .ok_or_else(|| Error::InvalidData("classic destination range exceeds usize".into()))?;
+        S::decode_slice(
+            subslice(raw, s.rel_offset, rel_end)?,
+            subslice_mut(dst, s.dst_start, dst_end)?,
+        )?;
+    }
+    Ok(())
 }
 
 /// Trait for types that can be read from classic NetCDF data.
@@ -389,6 +870,10 @@ impl_nc_read_type!(u64, NcType::UInt64, 8);
 pub(super) const COALESCE_MAX_GAP_BYTES: u64 = 64 * 1024;
 /// Largest single coalesced read window (bytes) issued on positional storage.
 pub(super) const COALESCE_MAX_WINDOW_BYTES: usize = 4 * 1024 * 1024;
+/// Fixed staging memory budget per multi-range group on dynamic range storage.
+pub(super) const MULTI_RANGE_STAGING_BUDGET_BYTES: usize = 4 * COALESCE_MAX_WINDOW_BYTES;
+/// Maximum number of range operations dispatched in a single multi-range group.
+const MULTI_RANGE_MAX_OPS: usize = 512;
 
 /// Reject classic reads whose decoded buffer would exceed `max_read_bytes`.
 pub(crate) fn check_read_budget(bytes: usize, max_read_bytes: usize, context: &str) -> Result<()> {
@@ -810,7 +1295,10 @@ pub(crate) fn read_record_variable_parallel_from_storage<T: NcReadType>(
         logical_bytes,
     } = prepare_record_variable_read::<T>(storage, var, numrecs, record_stride, max_read_bytes)?;
     let policy = storage.parallel_read_policy();
-    if logical_bytes < policy.min_bytes || numrecs_usize <= 1 {
+    // Dynamic range backings (such as HttpRangeStorage) manage their own
+    // internal concurrency inside `read_ranges_into`; avoid multiplying Rayon
+    // worker threads by HTTP worker threads.
+    if storage.is_range_backing() || logical_bytes < policy.min_bytes || numrecs_usize <= 1 {
         let mut values = try_uninit_vec::<T>(total_elements)?;
         read_record_variable_into_slots_from_storage::<T, MaybeUninit<T>>(
             storage,
@@ -1137,11 +1625,13 @@ pub(super) fn read_strided_record_slabs_into<T: NcReadType, S: NcSlot<T>>(
         return Ok(());
     }
 
-    // Fast path 3: positional storage coalescing nearby record slabs into a reusable window.
+    // Fast path 3: positional/range storage coalescing nearby record slabs into
+    // bounded multi-range groups.
     let gap = eff_stride.saturating_sub(plan.bytes_per_record as u64);
     let can_coalesce = gap <= COALESCE_MAX_GAP_BYTES
         && plan.bytes_per_record <= COALESCE_MAX_WINDOW_BYTES
         && eff_stride <= COALESCE_MAX_WINDOW_BYTES as u64;
+    let mut reader = ClassicMultiRangeReader::for_storage(storage);
     if can_coalesce && eff_stride > 0 {
         let eff_stride_usize =
             crate::types::checked_usize_from_u64(eff_stride, "classic effective record stride")?;
@@ -1149,7 +1639,6 @@ pub(super) fn read_strided_record_slabs_into<T: NcReadType, S: NcSlot<T>>(
         let batch_cap = (max_extra.checked_div(eff_stride_usize).unwrap_or(0))
             .saturating_add(1)
             .max(1);
-        let mut scratch: Vec<MaybeUninit<u8>> = Vec::new();
         let mut ordinal = 0usize;
         while ordinal < records {
             let batch = records.saturating_sub(ordinal).min(batch_cap);
@@ -1166,12 +1655,14 @@ pub(super) fn read_strided_record_slabs_into<T: NcReadType, S: NcSlot<T>>(
                     .ok_or_else(|| {
                         Error::InvalidData("classic destination offset exceeds usize".into())
                     })?;
-                let dst_end = dst_start
-                    .checked_add(plan.elements_per_record)
-                    .ok_or_else(|| {
-                        Error::InvalidData("classic destination range exceeds usize".into())
-                    })?;
-                S::read_range(storage, win_start, subslice_mut(dst, dst_start, dst_end)?)?;
+                reader.push_direct::<T, S>(
+                    storage,
+                    dst,
+                    win_start,
+                    plan.bytes_per_record,
+                    dst_start,
+                    plan.elements_per_record,
+                )?;
                 ordinal = ordinal.saturating_add(1);
                 continue;
             }
@@ -1181,40 +1672,34 @@ pub(super) fn read_strided_record_slabs_into<T: NcReadType, S: NcSlot<T>>(
                 .ok_or_else(|| {
                     Error::InvalidData("classic coalesced window size exceeds usize".into())
                 })?;
-            let raw = read_window_into_scratch(storage, win_start, win_bytes, &mut scratch)?;
-            for inner in 0..batch {
-                let rel_start = inner.checked_mul(eff_stride_usize).ok_or_else(|| {
-                    Error::InvalidData("classic coalesced record offset exceeds usize".into())
-                })?;
-                let rel_end = rel_start
-                    .checked_add(plan.bytes_per_record)
-                    .ok_or_else(|| {
-                        Error::InvalidData("classic coalesced record range exceeds usize".into())
+            reader.push_window::<T, S>(storage, dst, win_start, win_bytes, &mut |slices| {
+                for inner in 0..batch {
+                    let rel_offset = inner.checked_mul(eff_stride_usize).ok_or_else(|| {
+                        Error::InvalidData("classic coalesced record offset exceeds usize".into())
                     })?;
-                let dst_ordinal = ordinal.checked_add(inner).ok_or_else(|| {
-                    Error::InvalidData("classic destination ordinal exceeds usize".into())
-                })?;
-                let dst_start = dst_ordinal
-                    .checked_mul(plan.elements_per_record)
-                    .ok_or_else(|| {
-                        Error::InvalidData("classic destination offset exceeds usize".into())
+                    let dst_ordinal = ordinal.checked_add(inner).ok_or_else(|| {
+                        Error::InvalidData("classic destination ordinal exceeds usize".into())
                     })?;
-                let dst_end = dst_start
-                    .checked_add(plan.elements_per_record)
-                    .ok_or_else(|| {
-                        Error::InvalidData("classic destination range exceeds usize".into())
-                    })?;
-                S::decode_slice(
-                    subslice(raw, rel_start, rel_end)?,
-                    subslice_mut(dst, dst_start, dst_end)?,
-                )?;
-            }
+                    let dst_start = dst_ordinal
+                        .checked_mul(plan.elements_per_record)
+                        .ok_or_else(|| {
+                            Error::InvalidData("classic destination offset exceeds usize".into())
+                        })?;
+                    slices.push(WindowSlice {
+                        rel_offset,
+                        byte_len: plan.bytes_per_record,
+                        dst_start,
+                        dst_elements: plan.elements_per_record,
+                    });
+                }
+                Ok(())
+            })?;
             ordinal = ordinal.saturating_add(batch);
         }
-        return Ok(());
+        return reader.finish::<T, S>(storage, dst);
     }
 
-    // Fallback: sparse large-stride records read directly into destination slots.
+    // Fallback: sparse large-stride records dispatched in memory-bounded groups.
     for ordinal in 0..records {
         let rec_offset = first_offset
             .checked_add((ordinal as u64).checked_mul(eff_stride).ok_or_else(|| {
@@ -1226,15 +1711,17 @@ pub(super) fn read_strided_record_slabs_into<T: NcReadType, S: NcSlot<T>>(
             .ok_or_else(|| {
                 Error::InvalidData("classic record destination offset exceeds usize".into())
             })?;
-        let dst_end = dst_start
-            .checked_add(plan.elements_per_record)
-            .ok_or_else(|| {
-                Error::InvalidData("classic record destination range exceeds usize".into())
-            })?;
-        S::read_range(storage, rec_offset, subslice_mut(dst, dst_start, dst_end)?)?;
+        reader.push_direct::<T, S>(
+            storage,
+            dst,
+            rec_offset,
+            plan.bytes_per_record,
+            dst_start,
+            plan.elements_per_record,
+        )?;
     }
 
-    Ok(())
+    reader.finish::<T, S>(storage, dst)
 }
 
 /// Compute the record stride: total bytes per record across all record variables.
