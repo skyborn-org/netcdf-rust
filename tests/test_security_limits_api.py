@@ -634,3 +634,85 @@ def test_phony_dims_propagates_resource_limit(tmp_path: Path) -> None:
                 security=SecurityLimits(max_total_alloc_bytes=16),
             ) as _:
                 pass
+
+
+def test_external_links_blocked_by_default_and_untrusted_opt_in_allowed(tmp_path: Path) -> None:
+    from netcdfrust import compat_h5py
+
+    ext_path = tmp_path / "target.h5"
+    secret = np.array([42.0, 84.0], dtype=np.float64)
+    with compat_h5py.File(ext_path, "w") as ef:
+        ef.create_dataset("secret", data=secret)
+
+    main_path = tmp_path / "main.h5"
+    with compat_h5py.File(main_path, "w") as mf:
+        mf.create_dataset("local", data=np.array([1.0, 2.0], dtype=np.float64))
+        mf["ext_link"] = compat_h5py.ExternalLink("target.h5", "/secret")
+
+    # Default (allow_external_links=False) and security="untrusted" must block external link resolution.
+    for kwargs in (
+        {},
+        {"allow_external_links": False},
+        {"security": "untrusted"},
+        {"allow_external_links": False, "security": "untrusted"},
+    ):
+        handle = NcFileHandle.open(str(main_path), **kwargs)
+        try:
+            var_names = {v[0] for v in handle.group_metadata()[1]}
+            assert "local" in var_names
+            assert "ext_link" not in var_names
+            with pytest.raises(KeyError):
+                handle.read_variable("ext_link")
+        finally:
+            del handle
+
+        with compat_h5py.File(main_path, "r", **kwargs) as hf:
+            assert isinstance(hf.get("ext_link", getlink=True), compat_h5py.ExternalLink)
+            with pytest.raises(KeyError):
+                _ = hf["ext_link"]
+
+        with netcdfrust.open(main_path, **kwargs) as ds:
+            assert "local" in ds.variables
+            assert "ext_link" not in ds.variables
+
+        with xr.open_dataset(main_path, engine="netcdfrust", **kwargs) as xds:
+            assert "local" in xds.variables
+            assert "ext_link" not in xds.variables
+
+    raw = main_path.read_bytes()
+    for kwargs in (
+        {},
+        {"allow_external_links": False},
+        {"security": "untrusted"},
+    ):
+        mem_handle = NcFileHandle.from_bytes(raw, **kwargs)
+        try:
+            assert "ext_link" not in {v[0] for v in mem_handle.group_metadata()[1]}
+            with pytest.raises(KeyError):
+                mem_handle.read_variable("ext_link")
+        finally:
+            del mem_handle
+
+    # Explicit opt-in allows external link resolution within the confined base directory.
+    opt_in = NcFileHandle.open(str(main_path), allow_external_links=True)
+    try:
+        assert "ext_link" in {v[0] for v in opt_in.group_metadata()[1]}
+        np.testing.assert_array_equal(np.asarray(opt_in.read_variable("ext_link")), secret)
+    finally:
+        del opt_in
+
+    mem_opt_in = NcFileHandle.from_bytes(raw, allow_external_links=True, external_base_dir=str(tmp_path))
+    try:
+        assert "ext_link" in {v[0] for v in mem_opt_in.group_metadata()[1]}
+        np.testing.assert_array_equal(np.asarray(mem_opt_in.read_variable("ext_link")), secret)
+    finally:
+        del mem_opt_in
+
+    with compat_h5py.File(main_path, "r", allow_external_links=True) as hf:
+        np.testing.assert_array_equal(hf["ext_link"][:], secret)
+
+    with netcdfrust.open(main_path, allow_external_links=True) as ds:
+        np.testing.assert_array_equal(np.asarray(ds.variables["ext_link"][:]), secret)
+
+    with xr.open_dataset(main_path, engine="netcdfrust", allow_external_links=True) as xds:
+        np.testing.assert_array_equal(xds["ext_link"].values, secret)
