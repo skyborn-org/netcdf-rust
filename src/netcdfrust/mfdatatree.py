@@ -11,7 +11,7 @@ import itertools
 import math
 import os
 import threading
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from .budget import active_max_mem
@@ -1174,45 +1174,6 @@ def _emit_dt_var_slabs(
     )
 
 
-def _write_exclusive_datatree(
-    path_str: str,
-    *,
-    atomic: bool,
-    write_fn: Callable[[str], Any],
-) -> str:
-    from .write import _make_exclusive_temp_path, _publish_exclusive_atomic
-
-    if os.path.exists(path_str):
-        raise FileExistsError(f"File already exists: {path_str!r}")
-    parent = os.path.dirname(os.path.abspath(path_str)) or "."
-    os.makedirs(parent, exist_ok=True)
-    if atomic:
-        tmp_path = _make_exclusive_temp_path(path_str)
-        try:
-            write_fn(tmp_path)
-            _publish_exclusive_atomic(tmp_path, path_str)
-        except BaseException:
-            if os.path.exists(tmp_path):
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-            raise
-        return path_str
-    fd = os.open(path_str, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
-    os.close(fd)
-    try:
-        write_fn(path_str)
-    except BaseException:
-        if os.path.exists(path_str):
-            try:
-                os.unlink(path_str)
-            except OSError:
-                pass
-        raise
-    return path_str
-
-
 def _stream_datatree_to_netcdf(
     path_str: str,
     format: str,
@@ -1293,11 +1254,14 @@ def _stream_datatree_to_netcdf(
                 raise
 
         if mode == "x":
-            return _write_exclusive_datatree(
+            from .write import _write_exclusive_path
+
+            _write_exclusive_path(
                 path_str,
                 atomic=atomic,
                 write_fn=lambda target: _run_streaming_writer(target, use_atomic=False),
             )
+            return path_str
         _run_streaming_writer(path_str, use_atomic=atomic)
         return path_str
 
@@ -1370,7 +1334,10 @@ def _stream_datatree_to_netcdf(
             editor.close()
 
     if mode == "x":
-        return _write_exclusive_datatree(path_str, atomic=atomic, write_fn=_run_nc4_editor)
+        from .write import _write_exclusive_path
+
+        _write_exclusive_path(path_str, atomic=atomic, write_fn=_run_nc4_editor)
+        return path_str
 
     parent = os.path.dirname(os.path.abspath(path_str)) or "."
     os.makedirs(parent, exist_ok=True)
@@ -1623,12 +1590,15 @@ def _execute_datatree_to_netcdf(
         return None
     assert path_str is not None
     if mode == "x":
+        from .write import _write_exclusive_path
+
         excl_spec = dict(spec, atomic=False)
-        return _write_exclusive_datatree(
+        _write_exclusive_path(
             path_str,
             atomic=atomic,
             write_fn=lambda target: _emit_compat_dataset_spec(excl_spec, path=target),
         )
+        return path_str
     out = _emit_compat_dataset_spec(spec, path=path_str)
     assert isinstance(out, str)
     return out
