@@ -1713,7 +1713,8 @@ data:
 #[test]
 fn cdl_dump_and_compile_preserves_string_and_user_defined_attributes() {
     use netcdf_core::{
-        NcCompoundField, NcCompoundValueField, NcEnumMember, NcEnumValue, NcIntegerValue, NcType,
+        NcArrayValue, NcCompoundField, NcCompoundValueField, NcEnumMember, NcEnumValue,
+        NcIntegerValue, NcType,
     };
     use netcdf_writer::{NcFileBuilder, NcWriteOptions};
 
@@ -1732,10 +1733,10 @@ fn cdl_dump_and_compile_preserves_string_and_user_defined_attributes() {
     };
     let opaque_ty = NcType::Opaque {
         size: 3,
-        name: "tag_opaque".into(),
+        tag: "tag_opaque".into(),
     };
-    let compound_ty = NcType::Compound {
-        size: 8,
+    let inner_compound_ty = NcType::Compound {
+        size: 5,
         fields: vec![
             NcCompoundField {
                 name: "id".into(),
@@ -1749,22 +1750,55 @@ fn cdl_dump_and_compile_preserves_string_and_user_defined_attributes() {
             },
         ],
     };
+    let compound_ty = NcType::Compound {
+        size: 10,
+        fields: vec![NcCompoundField {
+            name: "pts".into(),
+            offset: 0,
+            dtype: NcType::Array {
+                base: Box::new(inner_compound_ty.clone()),
+                dims: vec![2],
+            },
+        }],
+    };
 
     let enum_val = NcValue::Enum(NcEnumValue {
         value: NcIntegerValue::I8(1),
         member: Some("ON".into()),
     });
+    let enum_off_val = NcValue::Enum(NcEnumValue {
+        value: NcIntegerValue::I8(0),
+        member: Some("OFF".into()),
+    });
     let opaque_val = NcValue::Opaque(vec![0xDE, 0xAD, 0xBE]);
-    let compound_val = NcValue::Compound(vec![
-        NcCompoundValueField {
-            name: "id".into(),
-            value: NcValue::Int(42),
-        },
-        NcCompoundValueField {
-            name: "code".into(),
-            value: enum_val.clone(),
-        },
-    ]);
+    let compound_val = NcValue::Compound(vec![NcCompoundValueField {
+        name: "pts".into(),
+        value: NcValue::Array(NcArrayValue {
+            dims: vec![2],
+            values: vec![
+                NcValue::Compound(vec![
+                    NcCompoundValueField {
+                        name: "id".into(),
+                        value: NcValue::Int(42),
+                    },
+                    NcCompoundValueField {
+                        name: "code".into(),
+                        value: enum_val.clone(),
+                    },
+                ]),
+                NcValue::Compound(vec![
+                    NcCompoundValueField {
+                        name: "id".into(),
+                        value: NcValue::Int(7),
+                    },
+                    NcCompoundValueField {
+                        name: "code".into(),
+                        value: enum_off_val,
+                    },
+                ]),
+            ],
+        }),
+    }]);
 
     let mut b = NcFileBuilder::new();
     let x = b.add_dimension("x", 2).unwrap();
@@ -1826,8 +1860,11 @@ fn cdl_dump_and_compile_preserves_string_and_user_defined_attributes() {
     assert!(dumped.contains("\tdata:units = \"K\" ;"), "{dumped}");
     assert!(dumped.contains("mode_enum :mode = ON ;"), "{dumped}");
     assert!(dumped.contains("sig_opaque :sig = 0XDEADBE ;"), "{dumped}");
-    assert!(dumped.contains("meta_t :meta = {42, ON} ;"), "{dumped}");
-    assert!(dumped.contains("vmode_enum data:vmode = ON ;"), "{dumped}");
+    assert!(
+        dumped.contains("meta_t :meta = {{{42, ON}, {7, OFF}}} ;"),
+        "{dumped}"
+    );
+    assert!(dumped.contains("mode_enum data:vmode = ON ;"), "{dumped}");
 
     let (_, recompiled_bytes) = compile_cdl_to_bytes(&dumped, Some(NcWriteFormat::Nc4)).unwrap();
     let rt = NcFile::from_bytes(&recompiled_bytes).unwrap();

@@ -1207,6 +1207,31 @@ fn attr_value_to_data_value(val: &CdlAttrValue, fallback_span: Span) -> CdlDataV
     }
 }
 
+fn collect_array_attr_items<'a>(
+    val: &'a CdlDataValue,
+    dims: &[u64],
+    expected: usize,
+    out: &mut Vec<&'a CdlDataValue>,
+) {
+    match val {
+        CdlDataValue::Braced(items, _) => {
+            if items.len() == expected {
+                out.extend(items.iter());
+            } else if dims.len() >= 2 && items.len() as u64 == dims[0] {
+                let sub_expected = usize::try_from(
+                    checked_shape_elements(&dims[1..], "array attribute sub-shape").unwrap_or(0),
+                )
+                .unwrap_or(0);
+                for item in items {
+                    collect_array_attr_items(item, &dims[1..], sub_expected, out);
+                }
+            }
+        }
+        scalar if expected == 1 => out.push(scalar),
+        _ => {}
+    }
+}
+
 fn compile_udt_attr_value(
     val: &CdlDataValue,
     dtype: &NcType,
@@ -1246,7 +1271,7 @@ fn compile_udt_attr_value(
                 sem_err(fallback_span, "array attribute element count exceeds usize")
             })?;
             let mut flat: Vec<&CdlDataValue> = Vec::with_capacity(expected);
-            flatten_data_values(val, &mut flat);
+            collect_array_attr_items(val, dims, expected, &mut flat);
             if flat.len() != expected {
                 return Err(sem_err(
                     fallback_span,
