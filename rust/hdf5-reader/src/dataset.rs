@@ -1056,9 +1056,13 @@ impl Dataset {
             },
             dataspace: DataspaceMessage {
                 rank,
+                dataspace_type: if dims.is_empty() {
+                    DataspaceType::Scalar
+                } else {
+                    DataspaceType::Simple
+                },
                 dims,
                 max_dims: None,
-                dataspace_type: DataspaceType::Simple,
             },
             datatype,
             bit_layout: None,
