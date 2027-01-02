@@ -912,6 +912,58 @@ impl Storage for AsyncToSyncStorage {
         block_on(self.inner.read_range(offset, len))
     }
 
+    fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+        check_storage_range(self.len(), offset, dst.len())?;
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let buf = self.read_range(offset, dst.len())?;
+        if buf.len() != dst.len() {
+            return Err(Error::UnexpectedEof {
+                offset,
+                needed: u64::try_from(dst.len()).unwrap_or(u64::MAX),
+                available: u64::try_from(buf.len()).unwrap_or(u64::MAX),
+            });
+        }
+        dst.copy_from_slice(buf.as_ref());
+        Ok(())
+    }
+
+    fn read_ranges_into(&self, ops: &mut [(u64, &mut [u8])]) -> Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        if let [(offset, dst)] = ops {
+            return self.read_range_into(*offset, dst);
+        }
+        let total_len = self.len();
+        let mut ranges = Vec::with_capacity(ops.len());
+        for (offset, dst) in ops.iter() {
+            check_storage_range(total_len, *offset, dst.len())?;
+            ranges.push((*offset, dst.len()));
+        }
+        let buffers = block_on(self.inner.read_ranges(&ranges))?;
+        if buffers.len() != ops.len() {
+            let offset = ops.first().map_or(0, |(off, _)| *off);
+            return Err(Error::UnexpectedEof {
+                offset,
+                needed: u64::try_from(ops.len()).unwrap_or(u64::MAX),
+                available: u64::try_from(buffers.len()).unwrap_or(u64::MAX),
+            });
+        }
+        for ((offset, dst), buf) in ops.iter_mut().zip(buffers) {
+            if buf.len() != dst.len() {
+                return Err(Error::UnexpectedEof {
+                    offset: *offset,
+                    needed: u64::try_from(dst.len()).unwrap_or(u64::MAX),
+                    available: u64::try_from(buf.len()).unwrap_or(u64::MAX),
+                });
+            }
+            dst.copy_from_slice(buf.as_ref());
+        }
+        Ok(())
+    }
+
     fn storage_kind(&self) -> &'static str {
         self.inner.storage_kind()
     }
@@ -1069,6 +1121,240 @@ mod tests {
         assert!(
             msg.contains("worker failure"),
             "unexpected panic payload: {msg}"
+        );
+    }
+
+    enum MockMultiMode {
+        Exact,
+        DropLastBuffer,
+        ShortenSecondBuffer,
+    }
+
+    struct CountingAsyncStorage {
+        data: Arc<[u8]>,
+        single_calls: AtomicUsize,
+        multi_calls: AtomicUsize,
+        last_multi_ranges: StdMutex<Vec<(u64, usize)>>,
+        mode: MockMultiMode,
+    }
+
+    impl CountingAsyncStorage {
+        fn new(data: Vec<u8>, mode: MockMultiMode) -> Self {
+            Self {
+                data: Arc::from(data),
+                single_calls: AtomicUsize::new(0),
+                multi_calls: AtomicUsize::new(0),
+                last_multi_ranges: StdMutex::new(Vec::new()),
+                mode,
+            }
+        }
+    }
+
+    impl AsyncStorage for CountingAsyncStorage {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+
+        fn read_range<'a>(
+            &'a self,
+            offset: u64,
+            len: usize,
+        ) -> BoxFuture<'a, Result<StorageBuffer>> {
+            self.single_calls.fetch_add(1, Ordering::SeqCst);
+            let data = Arc::clone(&self.data);
+            Box::pin(async move {
+                check_storage_range(data.len() as u64, offset, len)?;
+                let start =
+                    usize::try_from(offset).map_err(|_| Error::OffsetOutOfBounds(offset))?;
+                Ok(StorageBuffer::from_vec(data[start..start + len].to_vec()))
+            })
+        }
+
+        fn read_ranges<'a>(
+            &'a self,
+            ranges: &'a [(u64, usize)],
+        ) -> BoxFuture<'a, Result<Vec<StorageBuffer>>> {
+            self.multi_calls.fetch_add(1, Ordering::SeqCst);
+            *self.last_multi_ranges.lock().unwrap() = ranges.to_vec();
+            let data = Arc::clone(&self.data);
+            let owned = ranges.to_vec();
+            let mode = match self.mode {
+                MockMultiMode::Exact => 0u8,
+                MockMultiMode::DropLastBuffer => 1u8,
+                MockMultiMode::ShortenSecondBuffer => 2u8,
+            };
+            Box::pin(async move {
+                let mut out = Vec::with_capacity(owned.len());
+                for (idx, (offset, len)) in owned.into_iter().enumerate() {
+                    check_storage_range(data.len() as u64, offset, len)?;
+                    let start =
+                        usize::try_from(offset).map_err(|_| Error::OffsetOutOfBounds(offset))?;
+                    let mut slice = data[start..start + len].to_vec();
+                    if mode == 2 && idx == 1 && !slice.is_empty() {
+                        slice.pop();
+                    }
+                    out.push(StorageBuffer::from_vec(slice));
+                }
+                if mode == 1 {
+                    out.pop();
+                }
+                Ok(out)
+            })
+        }
+    }
+
+    #[test]
+    fn async_to_sync_read_ranges_into_forwards_multi_range_and_handles_edge_cases() {
+        let mock = Arc::new(CountingAsyncStorage::new(
+            (0u8..64).collect(),
+            MockMultiMode::Exact,
+        ));
+        let adapter = AsyncToSyncStorage::new(Arc::clone(&mock) as DynAsyncStorage);
+
+        // Empty ops must return Ok without calling the async backend.
+        let mut empty_ops: [(u64, &mut [u8]); 0] = [];
+        adapter.read_ranges_into(&mut empty_ops).unwrap();
+        assert_eq!(mock.single_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock.multi_calls.load(Ordering::SeqCst), 0);
+
+        // Single-entry ops must forward to read_range_into (no read_ranges call).
+        let mut single_dst = [0u8; 4];
+        let mut single_ops: [(u64, &mut [u8]); 1] = [(8, &mut single_dst[..])];
+        adapter.read_ranges_into(&mut single_ops).unwrap();
+        assert_eq!(&single_dst, &[8, 9, 10, 11]);
+        assert_eq!(mock.single_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.multi_calls.load(Ordering::SeqCst), 0);
+
+        // Single zero-length in-bounds op must succeed without calling backend.
+        let mut zero_dst = [];
+        adapter.read_range_into(64, &mut zero_dst).unwrap();
+        assert_eq!(mock.single_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.multi_calls.load(Ordering::SeqCst), 0);
+
+        // Single zero-length out-of-bounds op must fail with UnexpectedEof.
+        let err = adapter.read_range_into(65, &mut zero_dst).unwrap_err();
+        assert!(matches!(err, Error::UnexpectedEof { .. }));
+        assert_eq!(mock.single_calls.load(Ordering::SeqCst), 1);
+
+        // Multi-range ops must call read_ranges once and read_range zero additional times.
+        let mut a = [0u8; 4];
+        let mut b = [0u8; 0];
+        let mut c = [0u8; 6];
+        let mut multi_ops: [(u64, &mut [u8]); 3] =
+            [(4, &mut a[..]), (64, &mut b[..]), (40, &mut c[..])];
+        adapter.read_ranges_into(&mut multi_ops).unwrap();
+        assert_eq!(&a, &[4, 5, 6, 7]);
+        assert_eq!(&c, &[40, 41, 42, 43, 44, 45]);
+        assert_eq!(mock.single_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.multi_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *mock.last_multi_ranges.lock().unwrap(),
+            vec![(4, 4), (64, 0), (40, 6)]
+        );
+
+        // Out-of-bounds zero-length range in multi-range ops must fail before calling backend.
+        let mut oob_zero = [];
+        let mut oob_ops: [(u64, &mut [u8]); 2] = [(0, &mut a[..]), (65, &mut oob_zero[..])];
+        let err = adapter.read_ranges_into(&mut oob_ops).unwrap_err();
+        assert!(matches!(err, Error::UnexpectedEof { .. }));
+        assert_eq!(mock.multi_calls.load(Ordering::SeqCst), 1);
+
+        // Overflowing offset + len must fail with OffsetOutOfBounds before calling backend.
+        let mut ovf_ops: [(u64, &mut [u8]); 2] = [(0, &mut a[..]), (u64::MAX, &mut c[..])];
+        let err = adapter.read_ranges_into(&mut ovf_ops).unwrap_err();
+        assert!(matches!(err, Error::OffsetOutOfBounds(u64::MAX)));
+        assert_eq!(mock.multi_calls.load(Ordering::SeqCst), 1);
+
+        // Backend returning fewer buffers than requested must fail with UnexpectedEof.
+        let drop_mock = Arc::new(CountingAsyncStorage::new(
+            (0u8..64).collect(),
+            MockMultiMode::DropLastBuffer,
+        ));
+        let drop_adapter = AsyncToSyncStorage::new(drop_mock as DynAsyncStorage);
+        let mut d0 = [0u8; 4];
+        let mut d1 = [0u8; 4];
+        let mut drop_ops: [(u64, &mut [u8]); 2] = [(0, &mut d0[..]), (16, &mut d1[..])];
+        let err = drop_adapter.read_ranges_into(&mut drop_ops).unwrap_err();
+        assert!(matches!(err, Error::UnexpectedEof { .. }));
+
+        // Backend returning a short buffer must fail with UnexpectedEof.
+        let short_mock = Arc::new(CountingAsyncStorage::new(
+            (0u8..64).collect(),
+            MockMultiMode::ShortenSecondBuffer,
+        ));
+        let short_adapter = AsyncToSyncStorage::new(short_mock as DynAsyncStorage);
+        let mut s0 = [0u8; 4];
+        let mut s1 = [0u8; 4];
+        let mut short_ops: [(u64, &mut [u8]); 2] = [(0, &mut s0[..]), (16, &mut s1[..])];
+        let err = short_adapter.read_ranges_into(&mut short_ops).unwrap_err();
+        assert!(matches!(err, Error::UnexpectedEof { .. }));
+    }
+
+    #[test]
+    fn async_to_sync_read_ranges_into_fetches_concurrently_through_block_cache() {
+        let data: Arc<[u8]> = Arc::from((0u8..128).collect::<Vec<_>>());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+        let rendezvous = Arc::new((StdMutex::new(0usize), Condvar::new()));
+        let inner: DynAsyncStorage = Arc::new(AsyncRangeRequestStorage::new(
+            data.len() as u64,
+            CoalescePolicy {
+                max_gap_bytes: 0,
+                max_coalesced_bytes: 16,
+                max_concurrency: 4,
+            },
+            {
+                let data = Arc::clone(&data);
+                let calls = Arc::clone(&calls);
+                let in_flight = Arc::clone(&in_flight);
+                let peak_in_flight = Arc::clone(&peak_in_flight);
+                let rendezvous = Arc::clone(&rendezvous);
+                move |offset, len| {
+                    let data = Arc::clone(&data);
+                    let calls = Arc::clone(&calls);
+                    let in_flight = Arc::clone(&in_flight);
+                    let peak_in_flight = Arc::clone(&peak_in_flight);
+                    let rendezvous = Arc::clone(&rendezvous);
+                    Box::pin(async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let res = spawn_async(move || {
+                            let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak_in_flight.fetch_max(cur, Ordering::SeqCst);
+                            let (lock, cv) = &*rendezvous;
+                            let mut arrived = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            *arrived += 1;
+                            cv.notify_all();
+                            let _ = cv.wait_timeout_while(arrived, Duration::from_secs(2), |cnt| {
+                                *cnt < 2
+                            });
+                            let start = usize::try_from(offset).unwrap();
+                            let slice = data[start..start + len].to_vec();
+                            in_flight.fetch_sub(1, Ordering::SeqCst);
+                            slice
+                        })
+                        .await;
+                        Ok(res)
+                    })
+                }
+            },
+        ));
+
+        let cache: DynAsyncStorage = Arc::new(AsyncBlockCacheStorage::new(inner, 16, 8));
+        let adapter = AsyncToSyncStorage::new(cache);
+
+        let mut dst0 = [0u8; 4];
+        let mut dst1 = [0u8; 4];
+        let mut ops: [(u64, &mut [u8]); 2] = [(16, &mut dst0[..]), (96, &mut dst1[..])];
+        adapter.read_ranges_into(&mut ops).unwrap();
+
+        assert_eq!(&dst0, &[16, 17, 18, 19]);
+        assert_eq!(&dst1, &[96, 97, 98, 99]);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(
+            peak_in_flight.load(Ordering::SeqCst) >= 2,
+            "expected >= 2 concurrent range fetches through AsyncToSyncStorage, got {}",
+            peak_in_flight.load(Ordering::SeqCst)
         );
     }
 }
