@@ -281,12 +281,19 @@ impl Nc4SinkBuilder {
             if let Some(ms) = max_shape {
                 def = def.max_shape(ms);
             }
+            let is_unlim: Vec<bool> = var
+                .dims
+                .iter()
+                .map(|&d| self.dims[d].is_unlimited)
+                .collect();
+            let has_unlimited = is_unlim.iter().any(|&u| u);
             let effective_chunk = match &var.chunk_shape {
                 Some(cs) => Some(cs.clone()),
-                None if var.dims.iter().any(|&d| self.dims[d].is_unlimited)
-                    || !var.filters.is_empty() =>
-                {
-                    Some(var.shape.iter().map(|&s| s.clamp(1, 64)).collect())
+                None if !var.shape.is_empty() && (has_unlimited || !var.filters.is_empty()) => {
+                    let elem_size = hdf5_writer::datatype_element_size(&var.datatype)?;
+                    Some(crate::common::choose_default_nc4_chunk_shape(
+                        &var.shape, &is_unlim, elem_size,
+                    )?)
                 }
                 None => None,
             };

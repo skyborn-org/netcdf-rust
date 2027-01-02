@@ -495,7 +495,7 @@ fn convert_filter_overrides_autochunk_validate_and_preserve_scalars() {
     .unwrap();
 
     // 1. default_override with deflate/shuffle/fletcher32 and no chunk_shape auto-chunks
-    //    non-scalar variables to shape.clamp(1, 64) and keeps 0-D scalar contiguous/unfiltered.
+    //    non-scalar variables via nc4_find_default_chunksizes2 and keeps 0-D scalar contiguous/unfiltered.
     let dst = dir.path().join("converted_nc4.nc");
     let mut opts = ConvertOptions::new(NcWriteFormat::Nc4);
     opts.default_override = Some(VarOverride {
@@ -508,7 +508,7 @@ fn convert_filter_overrides_autochunk_validate_and_preserve_scalars() {
     assert!(rep.chunks_recoded > 0);
     let h5 = Hdf5File::open(&dst).unwrap();
     let arr_ds = h5.dataset("/arr").unwrap();
-    assert_eq!(arr_ds.chunk_shape(), Some(&[4, 64][..]));
+    assert_eq!(arr_ds.chunk_shape(), Some(&[4, 100][..]));
     let filter_ids: Vec<u16> = arr_ds.filters().iter().map(|f| f.id).collect();
     assert_eq!(
         filter_ids,
