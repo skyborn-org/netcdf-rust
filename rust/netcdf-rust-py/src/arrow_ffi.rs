@@ -337,13 +337,44 @@ pub(crate) struct AlignedArrowBuffer {
 }
 
 #[inline]
-pub(crate) fn write_uninit_slice(dst: &mut [MaybeUninit<u8>], src: &[u8]) {
+fn write_uninit_slice(dst: &mut [MaybeUninit<u8>], src: &[u8]) {
     debug_assert_eq!(dst.len(), src.len());
     // SAFETY: `src` is an initialized `[u8]` of length `src.len()`, and `MaybeUninit<u8>`
     // has identical size, alignment, and layout to `u8`.
     let src_uninit =
         unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<MaybeUninit<u8>>(), src.len()) };
     dst.copy_from_slice(src_uninit);
+}
+
+/// Safe append-only writer for initializing `AlignedArrowBuffer` payloads in place.
+pub(crate) struct UninitByteWriter<'a> {
+    dst: &'a mut [MaybeUninit<u8>],
+    written: usize,
+}
+
+impl UninitByteWriter<'_> {
+    #[inline]
+    pub(crate) fn write_bytes(&mut self, src: &[u8]) -> Result<(), String> {
+        let end = self
+            .written
+            .checked_add(src.len())
+            .filter(|&e| e <= self.dst.len())
+            .ok_or_else(|| "Arrow buffer write exceeds allocated capacity".to_string())?;
+        write_uninit_slice(&mut self.dst[self.written..end], src);
+        self.written = end;
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn fill(&mut self, byte: u8) {
+        self.dst[self.written..].fill(MaybeUninit::new(byte));
+        self.written = self.dst.len();
+    }
+
+    #[inline]
+    pub(crate) fn written(&self) -> usize {
+        self.written
+    }
 }
 
 impl AlignedArrowBuffer {
@@ -355,11 +386,12 @@ impl AlignedArrowBuffer {
     }
 
     /// Allocate a 64-byte-aligned buffer of `byte_len` bytes, invoking `init`
-    /// to initialize `0..byte_len` in place without pre-zeroing the payload.
-    /// Only the trailing padding bytes (`<= 63`) up to the 64-byte boundary are zero-filled.
+    /// to initialize `0..byte_len` sequentially via [`UninitByteWriter`].
+    /// Verifies `writer.written() == byte_len` before exposing the buffer and
+    /// zeroes only the trailing padding bytes (`<= 63`) up to the 64-byte boundary.
     pub(crate) fn try_init<F>(byte_len: usize, init: F) -> Result<Self, String>
     where
-        F: FnOnce(&mut [MaybeUninit<u8>]) -> Result<(), String>,
+        F: FnOnce(&mut UninitByteWriter<'_>) -> Result<(), String>,
     {
         if byte_len == 0 {
             return Ok(Self::empty());
@@ -379,11 +411,24 @@ impl AlignedArrowBuffer {
                 total_bytes,
             )
         };
-        init(&mut uninit_bytes[..byte_len])?;
+        let written = {
+            let mut writer = UninitByteWriter {
+                dst: &mut uninit_bytes[..byte_len],
+                written: 0,
+            };
+            init(&mut writer)?;
+            writer.written()
+        };
+        if written != byte_len {
+            return Err(format!(
+                "Arrow buffer initialization incomplete: wrote {written} of {byte_len} bytes"
+            ));
+        }
         for b in &mut uninit_bytes[byte_len..] {
             b.write(0);
         }
-        // SAFETY: `init` initialized `0..byte_len` and the loop initialized `byte_len..total_bytes`.
+        // SAFETY: `written == byte_len` proves `0..byte_len` was initialized via
+        // `UninitByteWriter`, and the loop initialized `byte_len..total_bytes`.
         unsafe { blocks.set_len(n_blocks) };
         let boxed_uninit: Box<[MaybeUninit<Aligned64>]> = blocks.into_boxed_slice();
         let raw_ptr = Box::into_raw(boxed_uninit).cast::<Aligned64>();
@@ -398,10 +443,7 @@ impl AlignedArrowBuffer {
     }
 
     pub(crate) fn from_slice(src: &[u8]) -> Result<Self, String> {
-        Self::try_init(src.len(), |dst| {
-            write_uninit_slice(dst, src);
-            Ok(())
-        })
+        Self::try_init(src.len(), |w| w.write_bytes(src))
     }
 
     pub(crate) fn from_typed_vec<T: Copy>(mut values: Vec<T>) -> Result<Self, String> {
@@ -565,26 +607,21 @@ impl OwnedArrowArray {
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| format!("Arrow {label} offset buffer size overflow"))?;
         let mut total_bytes = 0usize;
-        let offset_buf = AlignedArrowBuffer::try_init(off_bytes_len, |off_dst| {
-            write_uninit_slice(&mut off_dst[..4], &0i32.to_le_bytes());
-            let mut off_pos = 4usize;
+        let offset_buf = AlignedArrowBuffer::try_init(off_bytes_len, |w| {
+            w.write_bytes(&0i32.to_le_bytes())?;
             for bytes in items.clone() {
                 total_bytes = total_bytes
                     .checked_add(bytes.len())
                     .ok_or_else(|| format!("Arrow {label} buffer size overflow"))?;
                 let off = i32::try_from(total_bytes)
                     .map_err(|_| format!("Arrow {label} offset exceeds i32"))?;
-                write_uninit_slice(&mut off_dst[off_pos..off_pos + 4], &off.to_le_bytes());
-                off_pos += 4;
+                w.write_bytes(&off.to_le_bytes())?;
             }
             Ok(())
         })?;
-        let data = AlignedArrowBuffer::try_init(total_bytes, |dst| {
-            let mut pos = 0usize;
+        let data = AlignedArrowBuffer::try_init(total_bytes, |w| {
             for bytes in items {
-                let end = pos + bytes.len();
-                write_uninit_slice(&mut dst[pos..end], bytes);
-                pos = end;
+                w.write_bytes(bytes)?;
             }
             Ok(())
         })?;
@@ -642,8 +679,8 @@ pub(crate) fn build_validity_bitmap(
                 Some(ref mut existing) => existing,
                 None => {
                     let byte_len = len.div_ceil(8);
-                    let mut buf = AlignedArrowBuffer::try_init(byte_len, |dst| {
-                        dst.fill(MaybeUninit::new(0xFFu8));
+                    let mut buf = AlignedArrowBuffer::try_init(byte_len, |w| {
+                        w.fill(0xFFu8);
                         Ok(())
                     })?;
                     let rem = len % 8;
@@ -1232,5 +1269,11 @@ mod tests {
 
         let empty_bin = OwnedArrowArray::binary(&[], None, 0).unwrap();
         assert_exported_buffers_aligned::<i32>(empty_bin, &[1, 2]);
+    }
+
+    #[test]
+    fn try_init_rejects_incomplete_or_overflowing_writes() {
+        assert!(AlignedArrowBuffer::try_init(8, |w| w.write_bytes(&[1, 2, 3])).is_err());
+        assert!(AlignedArrowBuffer::try_init(4, |w| w.write_bytes(&[1, 2, 3, 4, 5])).is_err());
     }
 }
