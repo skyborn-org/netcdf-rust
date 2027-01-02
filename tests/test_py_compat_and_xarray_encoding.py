@@ -1252,3 +1252,168 @@ def test_compat_dataset_disk_format_tocdl_and_fromcdl(tmp_path: pathlib.Path) ->
 
     with pytest.raises(ValueError, match="unsupported NetCDF format"):
         netcdfrust.Dataset.fromcdl(cdl_default, tmp_path / "bad.nc", format="INVALID_FMT")
+
+
+def test_compat_fromcdl_write_exclusive_modes_and_readonly_memory_tocdl(tmp_path: pathlib.Path) -> None:
+    src_nc = tmp_path / "mem_cdl_src.nc"
+    with netcdfrust.Dataset(src_nc, "w", format="NETCDF4") as ds:
+        ds.title = "memory tocdl"
+        ds.createDimension("x", 3)
+        vx = ds.createVariable("x", "f4", ("x",))
+        vx[:] = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+        vt = ds.createVariable("temp", "f4", ("x",))
+        vt.units = "K"
+        vt[:] = np.array([280.0, 285.0, 290.0], dtype=np.float32)
+
+    raw_bytes = src_nc.read_bytes()
+    with netcdfrust.Dataset("mem.nc", mode="r", memory=raw_bytes) as ds_mem:
+        cdl_hdr = ds_mem.tocdl()
+        assert isinstance(cdl_hdr, str)
+        assert "float temp(x)" in cdl_hdr
+        assert "data:" not in cdl_hdr
+
+        cdl_coords = ds_mem.tocdl(coordvars=True)
+        assert isinstance(cdl_coords, str)
+        assert "x = 1.f, 2.f, 3.f" in cdl_coords
+        assert "temp =" not in cdl_coords
+
+        cdl_full = ds_mem.tocdl(data=True)
+        assert isinstance(cdl_full, str)
+        assert cdl_full.startswith("netcdf mem {")
+        assert "temp = 280.f, 285.f, 290.f" in cdl_full
+
+        out_cdl = tmp_path / "from_mem.cdl"
+        assert ds_mem.tocdl(data=True, outfile=out_cdl) is None
+        assert out_cdl.read_text(encoding="utf-8") == cdl_full
+
+    # Closing read-only in-memory dataset clears retained buffer
+    assert ds_mem._memory_bytes is None
+
+    # Direct bytes source also supports tocdl
+    with netcdfrust.Dataset(bytearray(raw_bytes), mode="r") as ds_ba:
+        cdl_ba = ds_ba.tocdl(data=True)
+        assert isinstance(cdl_ba, str)
+        assert "temp = 280.f, 285.f, 290.f" in cdl_ba
+
+    # Memory dataset must dump its own bytes even if a file with the same label exists
+    other_nc = tmp_path / "shadow.nc"
+    with netcdfrust.Dataset(other_nc, "w", format="NETCDF4") as ds_other:
+        ds_other.createDimension("y", 2)
+        ds_other.createVariable("other", "i4", ("y",))[:] = np.array([7, 8], dtype=np.int32)
+    with netcdfrust.Dataset(other_nc, mode="r", memory=raw_bytes) as ds_shadow:
+        cdl_shadow = ds_shadow.tocdl(data=True)
+        assert isinstance(cdl_shadow, str)
+        assert "temp = 280.f, 285.f, 290.f" in cdl_shadow
+        assert "other" not in cdl_shadow
+
+    # Invalid mode fails before writing output file
+    bad_out = tmp_path / "bad_mode.nc"
+    with pytest.raises(ValueError, match="unsupported NetCDF open mode"):
+        netcdfrust.Dataset.fromcdl(out_cdl, bad_out, mode="z")
+    assert not bad_out.exists()
+
+    # fromcdl(..., mode="w") preserves compiled contents and remains writable
+    out_w = tmp_path / "fromcdl_w.nc"
+    with netcdfrust.Dataset.fromcdl(out_cdl, out_w, mode="w") as ds_w:
+        assert "temp" in ds_w.variables
+        assert ds_w.title == "memory tocdl"
+        np.testing.assert_allclose(ds_w["temp"][:], np.array([280.0, 285.0, 290.0], dtype=np.float32))
+        ds_w.extra_attr = "kept"
+    with netcdfrust.Dataset(out_w, "r") as ds_check:
+        assert ds_check.extra_attr == "kept"
+        np.testing.assert_allclose(ds_check["temp"][:], np.array([280.0, 285.0, 290.0], dtype=np.float32))
+
+    # fromcdl(..., mode="x") succeeds for a new file and rejects an existing file before compiling
+    out_x = tmp_path / "fromcdl_x.nc"
+    with netcdfrust.Dataset.fromcdl(out_cdl, out_x, mode="x") as ds_x:
+        assert "temp" in ds_x.variables
+        assert ds_x.title == "memory tocdl"
+        np.testing.assert_allclose(ds_x["temp"][:], np.array([280.0, 285.0, 290.0], dtype=np.float32))
+    existing_bytes = out_x.read_bytes()
+    with pytest.raises(FileExistsError):
+        netcdfrust.Dataset.fromcdl(out_cdl, out_x, mode="x")
+    assert out_x.read_bytes() == existing_bytes
+
+
+def test_compat_variable_and_mfvariable_array_protocol_preserves_mask_and_avoids_double_copy(
+    tmp_path: pathlib.Path,
+) -> None:
+    fv = np.float32(9.96921e36)
+    p1 = tmp_path / "masked_part1.nc"
+    p2 = tmp_path / "masked_part2.nc"
+    with netcdfrust.Dataset(p1, "w", format="NETCDF4") as ds:
+        ds.createDimension("t", None)
+        ds.createDimension("x", 3)
+        v = ds.createVariable("temp", "f4", ("t", "x"), fill_value=fv)
+        v.set_auto_mask(False)
+        v[:] = np.array([[1.0, fv, 3.0]], dtype=np.float32)
+    with netcdfrust.Dataset(p2, "w", format="NETCDF4") as ds:
+        ds.createDimension("t", None)
+        ds.createDimension("x", 3)
+        v = ds.createVariable("temp", "f4", ("t", "x"), fill_value=fv)
+        v.set_auto_mask(False)
+        v[:] = np.array([[4.0, 5.0, fv]], dtype=np.float32)
+
+    expected_mask_1 = np.array([[False, True, False]])
+    expected_mask_mf = np.array([[False, True, False], [False, False, True]])
+
+    with netcdfrust.Dataset(p1, "r") as ds:
+        var = ds.variables["temp"]
+        via_asany = np.asanyarray(var)
+        via_ma_asany = np.ma.asanyarray(var)
+        via_ma_asarray = np.ma.asarray(var)
+        via_ufunc = np.add(via_asany, 1.0)
+        assert np.ma.isMaskedArray(via_asany)
+        assert np.ma.isMaskedArray(via_ma_asany)
+        assert np.ma.isMaskedArray(via_ma_asarray)
+        assert np.ma.isMaskedArray(via_ufunc)
+        np.testing.assert_array_equal(via_asany.mask, expected_mask_1)
+        np.testing.assert_array_equal(via_ma_asany.mask, expected_mask_1)
+        np.testing.assert_array_equal(via_ma_asarray.mask, expected_mask_1)
+        np.testing.assert_array_equal(via_ufunc.mask, expected_mask_1)
+        np.testing.assert_allclose(via_asany.compressed(), np.array([1.0, 3.0], dtype=np.float32))
+
+        via_dtype = var.__array__(dtype=np.float64, copy=True)
+        assert np.ma.isMaskedArray(via_dtype)
+        assert via_dtype.dtype == np.dtype(np.float64)
+        np.testing.assert_array_equal(via_dtype.mask, expected_mask_1)
+
+        # Avoid redundant copy on fresh handle-backed reads when copy=True
+        fresh = var[...]
+        orig_getitem = type(var).__getitem__
+        try:
+            type(var).__getitem__ = lambda self, key: fresh  # type: ignore[method-assign]
+            returned = var.__array__(copy=True)
+            assert returned is fresh
+        finally:
+            type(var).__getitem__ = orig_getitem  # type: ignore[method-assign]
+
+    # Staged diskless array must still copy on copy=True to avoid aliasing _staged_data
+    with netcdfrust.Dataset("staged.nc", "w", format="NETCDF4", diskless=True, persist=False) as dmem:
+        dmem.createDimension("x", 3)
+        sv = dmem.createVariable("vals", "f4", ("x",))
+        sv.set_auto_mask(False)
+        sv[:] = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+        copied = sv.__array__(copy=True)
+        copied[0] = 99.0
+        np.testing.assert_array_equal(sv[:], np.array([1.0, 2.0, 3.0], dtype=np.float32))
+
+    # _MFVariable.__array__ preserves mask and avoids redundant double-copy
+    with netcdfrust.MFDataset([p1, p2], aggdim="t") as mf:
+        mf_var = mf.variables["temp"]
+        mf_asany = np.asanyarray(mf_var)
+        mf_ma = np.ma.asanyarray(mf_var)
+        assert np.ma.isMaskedArray(mf_asany)
+        assert np.ma.isMaskedArray(mf_ma)
+        np.testing.assert_array_equal(mf_asany.mask, expected_mask_mf)
+        np.testing.assert_array_equal(mf_ma.mask, expected_mask_mf)
+        np.testing.assert_allclose(mf_asany.compressed(), np.array([1.0, 3.0, 4.0, 5.0], dtype=np.float32))
+
+        fresh_mf = mf_var[...]
+        orig_mf_getitem = type(mf_var).__getitem__
+        try:
+            type(mf_var).__getitem__ = lambda self, key: fresh_mf  # type: ignore[method-assign]
+            returned_mf = mf_var.__array__(copy=True)
+            assert returned_mf is fresh_mf
+        finally:
+            type(mf_var).__getitem__ = orig_mf_getitem  # type: ignore[method-assign]

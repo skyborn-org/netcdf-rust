@@ -1164,6 +1164,23 @@ def _build_extra_filter_entry(
     return None
 
 
+def _coerce_variable_array(
+    data: Any,
+    *,
+    dtype: Any = None,
+    copy: bool | None = None,
+    backing_array: np.ndarray | None = None,
+) -> np.ndarray:
+    arr = np.asanyarray(data)
+    if dtype is not None:
+        arr = np.asanyarray(arr, dtype=dtype)
+    if copy and backing_array is not None:
+        raw_view = arr.data if np.ma.isMaskedArray(arr) else arr
+        if np.shares_memory(raw_view, backing_array):
+            return arr.copy()
+    return arr
+
+
 _COMPAT_UDT_READ_KWARGS: dict[str, Any] = {
     "decode_complex": False,
     "compound_mode": "structured",
@@ -1402,10 +1419,12 @@ class Variable(_AttrObject):
         return self.shape[0]
 
     def __array__(self, dtype: Any = None, copy: bool | None = None) -> np.ndarray:
-        arr = np.asarray(self[...], dtype=dtype)
-        if copy:
-            return arr.copy()
-        return arr
+        return _coerce_variable_array(
+            self[...],
+            dtype=dtype,
+            copy=copy,
+            backing_array=self._staged_data,
+        )
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -3437,6 +3456,8 @@ class Dataset(Group):
             )
             if resolved_path is not None:
                 self.__dict__["_filename"] = resolved_path
+            elif isinstance(src, (bytes, bytearray, memoryview)):
+                self.__dict__["_memory_bytes"] = src if isinstance(src, bytes) else bytes(src)
             self.__dict__["_handle"] = handle
             self.__dict__["_format"] = data_model_from_format(handle.format)
             self.__dict__["_disk_format"] = disk_format_from_format(handle.format)
@@ -3590,6 +3611,28 @@ class Dataset(Group):
         )
         return None
 
+    def _dump_cdl_bytes(
+        self,
+        raw: bytes | bytearray | memoryview,
+        *,
+        header_only: bool,
+        coord_data_only: bool,
+        outfile: str | os.PathLike[str] | None,
+    ) -> str | None:
+        base_name = os.path.basename(self._filename) if self._filename else "memory.nc"
+        if not base_name or base_name in {".", ".."}:
+            base_name = "memory.nc"
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = os.path.join(tmp_dir, base_name)
+            with open(tmp_path, "wb") as fh:
+                fh.write(raw)
+            return self._dump_cdl_path(
+                tmp_path,
+                header_only=header_only,
+                coord_data_only=coord_data_only,
+                outfile=outfile,
+            )
+
     def tocdl(
         self,
         coordvars: bool = False,
@@ -3600,23 +3643,23 @@ class Dataset(Group):
             raise RuntimeError("Dataset is closed")
         header_only = not data and not coordvars
         coord_data_only = not data and bool(coordvars)
+        if self._mode == "r" and self._memory_bytes is not None:
+            return self._dump_cdl_bytes(
+                self._memory_bytes,
+                header_only=header_only,
+                coord_data_only=coord_data_only,
+                outfile=outfile,
+            )
         if self._mode != "r" and self._diskless and not self._persist:
             raw = self._write_spec()
             if raw is None:
                 raise RuntimeError("failed to serialize diskless Dataset for tocdl")
-            fd, tmp_path = tempfile.mkstemp(suffix=".nc")
-            try:
-                with os.fdopen(fd, "wb") as fh:
-                    fh.write(raw)
-                return self._dump_cdl_path(
-                    tmp_path,
-                    header_only=header_only,
-                    coord_data_only=coord_data_only,
-                    outfile=outfile,
-                )
-            finally:
-                if os.path.exists(tmp_path):
-                    os.unlink(tmp_path)
+            return self._dump_cdl_bytes(
+                raw,
+                header_only=header_only,
+                coord_data_only=coord_data_only,
+                outfile=outfile,
+            )
         if self._mode != "r":
             if self._editor is not None:
                 self._apply_pending_history()
@@ -3661,6 +3704,8 @@ class Dataset(Group):
         mode: str = "a",
         format: str = "NETCDF4",
     ) -> Dataset:
+        if mode not in {"r", "w", "x", "a", "r+"}:
+            raise ValueError(f"unsupported NetCDF open mode {mode!r}")
         cdl_path = os.fspath(cdlfilename)
         fmt_norm = _FORMAT_ALIASES.get(format.strip().upper())
         if fmt_norm is None or fmt_norm not in _CDL_COMPILE_FORMATS:
@@ -3670,10 +3715,13 @@ class Dataset(Group):
             nc_path = f"{base}.nc" if ext.lower() == ".cdl" else f"{cdl_path}.nc"
         else:
             nc_path = os.fspath(ncfilename)
+        if mode == "x" and os.path.exists(nc_path):
+            raise FileExistsError(f"File already exists: {nc_path!r}")
         with open(cdl_path, encoding="utf-8") as fh:
             cdl_text = fh.read()
         compile_cdl(cdl_text, nc_path, format=_CDL_COMPILE_FORMATS[fmt_norm])
-        return cls(nc_path, mode=mode)
+        reopen_mode = "a" if mode in {"w", "x"} else mode
+        return cls(nc_path, mode=reopen_mode)
 
     def _apply_pending_history(self) -> None:
         if not self._history_applied and self._append_history_entry is not None:
@@ -3737,6 +3785,8 @@ class Dataset(Group):
             elif self._dirty or self._mode in {"w", "x"}:
                 mem_out = self._write_spec()
         object.__setattr__(self, "_handle", None)
+        if self._mode == "r":
+            object.__setattr__(self, "_memory_bytes", None)
         object.__setattr__(self, "_closed", True)
         object.__setattr__(self, "_dirty", False)
         return memoryview(mem_out) if mem_out is not None else None
@@ -3844,10 +3894,7 @@ class _MFVariable:
         return self.shape[0]
 
     def __array__(self, dtype: Any = None, copy: bool | None = None) -> np.ndarray:
-        arr = np.asarray(self[...], dtype=dtype)
-        if copy:
-            return arr.copy()
-        return arr
+        return _coerce_variable_array(self[...], dtype=dtype, copy=copy)
 
     def __getitem__(self, key: Any) -> Any:
         store = self._mf._store
