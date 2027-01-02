@@ -138,7 +138,7 @@ use crate::FileContext;
 use hdf5_core::FilterDescription;
 
 #[cfg(feature = "rayon")]
-type GatherPool<'a> = Option<&'a crate::parallel::ThreadPool>;
+type GatherPool<'a> = Option<&'a netcdf_parallel::ThreadPool>;
 #[cfg(not(feature = "rayon"))]
 type GatherPool<'a> = Option<&'a ()>;
 
@@ -2468,7 +2468,7 @@ impl Dataset {
     #[cfg(feature = "rayon")]
     pub fn read_array_in_pool<T: H5Type>(
         &self,
-        pool: &crate::parallel::ThreadPool,
+        pool: &netcdf_parallel::ThreadPool,
     ) -> Result<ArrayD<T>> {
         self.check_full_read_budget()?;
         match &self.layout {
@@ -2479,7 +2479,7 @@ impl Dataset {
                 chunk_indexing,
             } => {
                 let mut out: Option<Result<ArrayD<T>>> = None;
-                crate::parallel::run_in_pool_erased(pool, &mut || {
+                netcdf_parallel::run_in_pool_erased(pool, &mut || {
                     out = Some(self.read_chunked_parallel::<T>(
                         *address,
                         dims,
@@ -3858,7 +3858,7 @@ impl Dataset {
         &self,
         rows: (u64, u64, u64),
         columns: &[u64],
-        pool: &crate::parallel::ThreadPool,
+        pool: &netcdf_parallel::ThreadPool,
     ) -> Result<Option<ArrayD<T>>> {
         self.read_rows_columns_impl(rows, columns, true, Some(pool))
     }
@@ -4049,9 +4049,12 @@ impl Dataset {
                 });
             #[cfg(feature = "rayon")]
             if use_parallel {
-                let pieces = crate::parallel::par_try_map_in_pool(pool, entries.len(), &|idx| {
-                    gather_chunk(&entries[idx], None)
-                })?;
+                let pieces = netcdf_parallel::par_try_map_in_pool(
+                    pool,
+                    entries.len(),
+                    &|idx| gather_chunk(&entries[idx], None),
+                    &|| Error::InvalidData("thread pool task did not execute".into()),
+                )?;
                 for piece in pieces {
                     scatter(piece);
                 }
@@ -4199,8 +4202,8 @@ impl Dataset {
                 self.context.storage.prefetch_range(span.start, span_len);
             }
         }
-        if spans.len() >= crate::parallel::current_num_threads() || entries.len() == spans.len() {
-            return crate::parallel::par_try_for_each_index(spans.len(), &|idx| {
+        if spans.len() >= netcdf_parallel::current_num_threads() || entries.len() == spans.len() {
+            return netcdf_parallel::par_try_for_each_index(spans.len(), &|idx| {
                 let span = &spans[idx];
                 let res = self.visit_coalesced_span(
                     entries,
@@ -4219,7 +4222,7 @@ impl Dataset {
             });
         }
         if spans.len() >= 2 {
-            return crate::parallel::par_try_for_each_index(spans.len(), &|idx| {
+            return netcdf_parallel::par_try_for_each_index(spans.len(), &|idx| {
                 let span = &spans[idx];
                 let res = self.visit_coalesced_span_parallel(
                     entries,
@@ -4302,7 +4305,7 @@ impl Dataset {
             miss_runs.push(&span.entries[start..]);
         }
 
-        crate::parallel::par_try_for_each_index(hits.len(), &|pos| {
+        netcdf_parallel::par_try_for_each_index(hits.len(), &|pos| {
             let (idx, cached) = &hits[pos];
             let entry = &entries[*idx];
             let data = self.finalize_cached_chunk(entry, chunk_shape, elem_size, cached)?;
@@ -4342,7 +4345,7 @@ impl Dataset {
         if run.len() > 1 {
             if let Some((run_start_addr, span_buf)) = self.try_read_contiguous_run(entries, run)? {
                 let slice = span_buf.as_ref();
-                return crate::parallel::par_try_for_each_index(run.len(), &|pos| {
+                return netcdf_parallel::par_try_for_each_index(run.len(), &|pos| {
                     let entry = &entries[run[pos]];
                     let raw = slice_chunk_from_span(entry, run_start_addr, slice)?;
                     self.with_exact_chunk_bytes(
@@ -4358,7 +4361,7 @@ impl Dataset {
                 });
             }
         }
-        crate::parallel::par_try_for_each_index(run.len(), &|pos| {
+        netcdf_parallel::par_try_for_each_index(run.len(), &|pos| {
             self.with_exact_chunk_bytes(
                 &entries[run[pos]],
                 None,
@@ -5800,7 +5803,7 @@ impl Dataset {
         if use_parallel {
             let base_ptr = result_buf.as_mut_ptr() as usize;
             let total_len = result_buf.len();
-            crate::parallel::par_try_for_each_index(blocks.len(), &|pos| {
+            netcdf_parallel::par_try_for_each_index(blocks.len(), &|pos| {
                 let (file_offset, dst_start) = blocks[pos];
                 let dst_end = checked_add_usize(
                     dst_start,

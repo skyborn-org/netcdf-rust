@@ -626,7 +626,7 @@ fn elem_byte_estimate(dtype: &NcType) -> usize {
 fn run_slabs(
     ctx: &SlabCompareCtx<'_>,
     slabs: &[SlabBox],
-    pool: Option<&crate::parallel::ThreadPool>,
+    pool: Option<&netcdf_parallel::ThreadPool>,
 ) -> Result<Vec<StatsAccumulator>> {
     if slabs.len() <= 1 || ctx.opts.num_threads == Some(1) || ctx.stop.limit == Some(1) {
         let mut out = Vec::with_capacity(slabs.len());
@@ -639,9 +639,12 @@ fn run_slabs(
         return Ok(out);
     }
 
-    crate::parallel::par_try_map_in_pool(pool, slabs.len(), &|idx| {
-        compare_one_slab(ctx, &slabs[idx])
-    })
+    netcdf_parallel::par_try_map_in_pool(
+        pool,
+        slabs.len(),
+        &|idx| compare_one_slab(ctx, &slabs[idx]),
+        &|| Error::InvalidData("thread pool task did not execute".into()),
+    )
 }
 
 #[cfg(not(feature = "rayon"))]
@@ -663,7 +666,7 @@ pub(crate) fn compare_variable(
     matched: &MatchedVariable,
     opts: &DiffOptions,
     remaining_global: Option<usize>,
-    #[cfg(feature = "rayon")] pool: Option<&crate::parallel::ThreadPool>,
+    #[cfg(feature = "rayon")] pool: Option<&netcdf_parallel::ThreadPool>,
 ) -> Result<VariableDiffStats> {
     let shape = matched.left.shape();
     let n_elements = checked_elem_count(&shape)?;
