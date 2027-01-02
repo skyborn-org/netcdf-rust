@@ -822,7 +822,7 @@ fn streaming_hdf5_create_path_exclusive_rejects_existing_without_truncating() {
     let existing = dir.path().join("existing.h5");
     std::fs::write(&existing, b"keep-existing-h5").unwrap();
 
-    let ds = StreamingDatasetDef::typed::<i32>("v", vec![2]);
+    let ds = StreamingDatasetDef::typed::<i32>("v", vec![2]).chunked(vec![2]);
     let err = match StreamingHdf5Writer::create_path_exclusive(
         &existing,
         vec![ds.clone()],
