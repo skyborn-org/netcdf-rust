@@ -298,6 +298,8 @@
       'aria.benchTable': 'Benchmark comparison table',
       'aria.installExtras': 'Optional installation commands',
       'aria.ecosystemNav': 'Skyborn ecosystem',
+      'aria.sectionShortcuts': 'Section shortcuts',
+      'aria.scrollRuler': 'Page scroll ruler',
       'skip.main': 'Skip to main content'
     },
     zh: {
@@ -411,6 +413,8 @@
       'aria.benchTable': '性能基准对比表',
       'aria.installExtras': '可选扩展安装命令',
       'aria.ecosystemNav': 'Skyborn 生态',
+      'aria.sectionShortcuts': '章节快捷导航',
+      'aria.scrollRuler': '页面滚动标尺',
       'skip.main': '跳至主要内容'
     }
   };
