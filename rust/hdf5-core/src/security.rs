@@ -316,6 +316,27 @@ impl SecurityState {
             "cumulative decoded allocation bytes",
         )
     }
+
+    /// Release `bytes` previously reserved with [`Self::try_reserve_alloc`] when a
+    /// temporary or speculative allocation is dropped or superseded.
+    pub fn release_alloc(&self, bytes: usize, limits: &SecurityLimits) {
+        if limits.max_total_alloc_bytes == usize::MAX || bytes == 0 {
+            return;
+        }
+        let mut current = self.total_alloc_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = current.saturating_sub(bytes);
+            match self.total_alloc_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(observed) => current = observed,
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -365,6 +386,18 @@ mod tests {
         assert!(state.try_reserve_alloc(6, &limits).is_ok());
         assert!(state.try_reserve_alloc(5, &limits).is_err());
         assert!(state.try_reserve_alloc(4, &limits).is_ok());
+        state.release_alloc(6, &limits);
+        assert!(state.try_reserve_alloc(6, &limits).is_ok());
+        assert!(state.try_reserve_alloc(1, &limits).is_err());
+        // Saturating release never wraps below zero.
+        state.release_alloc(usize::MAX, &limits);
+        assert!(state.try_reserve_alloc(10, &limits).is_ok());
+        assert!(state.try_reserve_alloc(1, &limits).is_err());
+        // Unlimited mode ignores both reserve and release.
+        let unlimited = SecurityLimits::default();
+        let unlimited_state = SecurityState::new();
+        assert!(unlimited_state.try_reserve_alloc(100, &unlimited).is_ok());
+        unlimited_state.release_alloc(100, &unlimited);
     }
 
     #[test]

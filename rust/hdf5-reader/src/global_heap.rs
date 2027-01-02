@@ -57,6 +57,76 @@ struct OversizedGcolTail {
     collection_len: usize,
 }
 
+/// Scoped byte reservation against [`SecurityState::try_reserve_alloc`].
+///
+/// Any un-committed bytes are automatically returned via
+/// [`SecurityState::release_alloc`] when dropped, preventing speculative or
+/// failing reads from permanently exhausting tight security budgets.
+struct AllocReservation<'a> {
+    limits: Option<&'a SecurityLimits>,
+    state: Option<&'a SecurityState>,
+    reserved: usize,
+}
+
+impl<'a> AllocReservation<'a> {
+    fn try_new(
+        limits: Option<&'a SecurityLimits>,
+        state: Option<&'a SecurityState>,
+        bytes: usize,
+    ) -> std::result::Result<Self, String> {
+        if let (Some(limits), Some(state)) = (limits, state) {
+            state.try_reserve_alloc(bytes, limits)?;
+            Ok(Self {
+                limits: Some(limits),
+                state: Some(state),
+                reserved: bytes,
+            })
+        } else {
+            Ok(Self {
+                limits: None,
+                state: None,
+                reserved: 0,
+            })
+        }
+    }
+
+    /// Permanently retain `bytes` against the security budget; they will not be
+    /// released on drop.
+    fn commit(&mut self, bytes: usize) {
+        self.reserved = self.reserved.saturating_sub(bytes);
+    }
+
+    /// Permanently retain the entire reservation against the security budget.
+    fn commit_all(mut self) {
+        self.reserved = 0;
+    }
+
+    /// Transfer up to `bytes` into a separate scoped reservation.
+    fn take(&mut self, bytes: usize) -> Self {
+        let taken = bytes.min(self.reserved);
+        self.reserved = self.reserved.saturating_sub(taken);
+        Self {
+            limits: self.limits,
+            state: self.state,
+            reserved: taken,
+        }
+    }
+
+    /// Absorb `other`'s reserved bytes into `self` without releasing them.
+    fn merge(&mut self, mut other: Self) {
+        self.reserved = self.reserved.saturating_add(other.reserved);
+        other.reserved = 0;
+    }
+}
+
+impl Drop for AllocReservation<'_> {
+    fn drop(&mut self) {
+        if let (Some(limits), Some(state)) = (self.limits, self.state) {
+            state.release_alloc(self.reserved, limits);
+        }
+    }
+}
+
 /// A single object within a global heap collection.
 #[derive(Debug, Clone)]
 pub struct GlobalHeapObject {
@@ -243,14 +313,14 @@ impl GlobalHeapCollection {
                 "global heap collection ({collection_len} bytes) exceeds max_read_bytes ({max_read_bytes})"
             )));
         }
-        if let (Some(limits), Some(state)) = (security_limits, security_state) {
-            state
-                .try_reserve_alloc(collection_len, limits)
+        let reservation =
+            AllocReservation::try_new(security_limits, security_state, collection_len)
                 .map_err(Error::ResourceLimit)?;
-        }
         let bytes = storage.read_range(address, collection_len)?;
         let mut full_cursor = Cursor::new(bytes.as_ref());
-        Self::parse(&mut full_cursor, offset_size, length_size)
+        let collection = Self::parse(&mut full_cursor, offset_size, length_size)?;
+        reservation.commit_all();
+        Ok(collection)
     }
 
     /// Speculatively prefetch a sorted, deduplicated slice of uncached global heap
@@ -304,11 +374,11 @@ impl GlobalHeapCollection {
             return Vec::new();
         }
 
-        if let (Some(limits), Some(state)) = (security_limits, security_state) {
-            if state.try_reserve_alloc(total_window_bytes, limits).is_err() {
-                return Vec::new();
-            }
-        }
+        let Ok(mut initial_reservation) =
+            AllocReservation::try_new(security_limits, security_state, total_window_bytes)
+        else {
+            return Vec::new();
+        };
 
         let mut initial_buf = Vec::new();
         if initial_buf.try_reserve_exact(total_window_bytes).is_err() {
@@ -333,6 +403,7 @@ impl GlobalHeapCollection {
 
         let mut parsed: Vec<(u64, Arc<Self>)> = Vec::with_capacity(planned.len());
         let mut cached_bytes = 0usize;
+        let mut retained_small_bytes = 0usize;
         let mut oversized: Vec<OversizedGcolTail> = Vec::new();
         let mut pending_oversized_bytes = 0usize;
 
@@ -373,6 +444,7 @@ impl GlobalHeapCollection {
                 };
                 if next_cached <= max_cache_bytes {
                     cached_bytes = next_cached;
+                    retained_small_bytes = retained_small_bytes.saturating_add(collection_len);
                     parsed.push((address, Arc::new(col)));
                 }
             } else {
@@ -388,11 +460,6 @@ impl GlobalHeapCollection {
                 let Some(tail_offset) = address.checked_add(window_len_u64) else {
                     continue;
                 };
-                if let (Some(limits), Some(state)) = (security_limits, security_state) {
-                    if state.try_reserve_alloc(collection_len, limits).is_err() {
-                        continue;
-                    }
-                }
                 pending_oversized_bytes = pending_oversized_bytes.saturating_add(collection_len);
                 oversized.push(OversizedGcolTail {
                     address,
@@ -404,13 +471,24 @@ impl GlobalHeapCollection {
             }
         }
 
+        let mut stitched: Vec<(u64, usize, u64, Vec<u8>, AllocReservation<'_>)> =
+            Vec::with_capacity(oversized.len());
         if !oversized.is_empty() {
-            let mut stitched: Vec<(u64, usize, u64, Vec<u8>)> = Vec::with_capacity(oversized.len());
             for req in oversized {
                 let Some(window_end) = req.window_start.checked_add(req.window_len) else {
                     continue;
                 };
                 let Some(prefix) = initial_buf.get(req.window_start..window_end) else {
+                    continue;
+                };
+                let Some(tail_len) = req.collection_len.checked_sub(req.window_len) else {
+                    continue;
+                };
+                // Only reserve the uncharged tail delta; the prefix is already
+                // accounted for in `initial_reservation`.
+                let Ok(tail_reservation) =
+                    AllocReservation::try_new(security_limits, security_state, tail_len)
+                else {
                     continue;
                 };
                 let mut buf = Vec::new();
@@ -419,34 +497,50 @@ impl GlobalHeapCollection {
                 }
                 buf.extend_from_slice(prefix);
                 buf.resize(req.collection_len, 0);
-                stitched.push((req.address, req.window_len, req.tail_offset, buf));
+                let mut entry_reservation = initial_reservation.take(req.window_len);
+                entry_reservation.merge(tail_reservation);
+                stitched.push((
+                    req.address,
+                    req.window_len,
+                    req.tail_offset,
+                    buf,
+                    entry_reservation,
+                ));
             }
+        }
 
-            if !stitched.is_empty() {
-                let tail_ok = {
-                    let mut tail_ops = Vec::with_capacity(stitched.len());
-                    for (_, window_len, tail_offset, buf) in &mut stitched {
-                        if let Some(tail) = buf.get_mut(*window_len..) {
-                            tail_ops.push((*tail_offset, tail));
-                        }
+        // Permanently retain only the actual collection sizes of cached small
+        // collections, then free `initial_buf` and refund unused window slack
+        // plus skipped/malformed entries.
+        initial_reservation.commit(retained_small_bytes);
+        drop(initial_buf);
+        drop(initial_reservation);
+
+        if !stitched.is_empty() {
+            let tail_ok = {
+                let mut tail_ops = Vec::with_capacity(stitched.len());
+                for (_, window_len, tail_offset, buf, _) in &mut stitched {
+                    if let Some(tail) = buf.get_mut(*window_len..) {
+                        tail_ops.push((*tail_offset, tail));
                     }
-                    !tail_ops.is_empty() && storage.read_ranges_into(&mut tail_ops).is_ok()
-                };
+                }
+                !tail_ops.is_empty() && storage.read_ranges_into(&mut tail_ops).is_ok()
+            };
 
-                if tail_ok {
-                    for (address, _, _, buf) in stitched {
-                        let mut cursor = Cursor::new(buf.as_slice());
-                        let Ok(col) = Self::parse(&mut cursor, offset_size, length_size) else {
-                            continue;
-                        };
-                        let obj_bytes = col.data_bytes();
-                        let Some(next_cached) = cached_bytes.checked_add(obj_bytes) else {
-                            continue;
-                        };
-                        if next_cached <= max_cache_bytes {
-                            cached_bytes = next_cached;
-                            parsed.push((address, Arc::new(col)));
-                        }
+            if tail_ok {
+                for (address, _, _, buf, reservation) in stitched {
+                    let mut cursor = Cursor::new(buf.as_slice());
+                    let Ok(col) = Self::parse(&mut cursor, offset_size, length_size) else {
+                        continue;
+                    };
+                    let obj_bytes = col.data_bytes();
+                    let Some(next_cached) = cached_bytes.checked_add(obj_bytes) else {
+                        continue;
+                    };
+                    if next_cached <= max_cache_bytes {
+                        cached_bytes = next_cached;
+                        reservation.commit_all();
+                        parsed.push((address, Arc::new(col)));
                     }
                 }
             }
@@ -995,5 +1089,260 @@ mod tests {
             GlobalHeapCollection::prefetch_from_storage_with_security(&spy, &addresses, &config);
         assert_eq!(fetched.len(), 2);
         assert_eq!(*spy.read_ranges_into_sizes.lock().unwrap(), vec![2]);
+    }
+
+    struct FailingRangesStorage {
+        inner: crate::storage::BytesStorage,
+        fail_on_call: usize,
+        range_batch_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FailingRangesStorage {
+        fn new(data: Vec<u8>, fail_on_call: usize) -> Self {
+            Self {
+                inner: crate::storage::BytesStorage::new(data),
+                fail_on_call,
+                range_batch_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Storage for FailingRangesStorage {
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+
+        fn read_range(&self, offset: u64, len: usize) -> Result<crate::storage::StorageBuffer> {
+            self.inner.read_range(offset, len)
+        }
+
+        fn read_ranges_into(&self, ops: &mut [(u64, &mut [u8])]) -> Result<()> {
+            let call_idx = self
+                .range_batch_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if call_idx == self.fail_on_call {
+                return Err(Error::InvalidData("injected batch read failure".into()));
+            }
+            self.inner.read_ranges_into(ops)
+        }
+    }
+
+    #[test]
+    fn prefetch_hundred_oversized_collections_fits_tight_alloc_budget() {
+        const COUNT: usize = 100;
+        const GCOL_SIZE: usize = 8192;
+        const BUDGET: usize = 1_048_576;
+
+        let mut file_bytes = Vec::new();
+        let mut addresses = Vec::with_capacity(COUNT);
+        for i in 0..COUNT {
+            let payload = vec![(i % 251) as u8; 7000];
+            let gcol = build_padded_gcol(&[(1, 1, &payload)], 8, GCOL_SIZE);
+            assert_eq!(gcol.len(), GCOL_SIZE);
+            addresses.push(file_bytes.len() as u64);
+            file_bytes.extend_from_slice(&gcol);
+        }
+        // Append one genuinely oversized collection exceeding remaining budget.
+        let huge = build_padded_gcol(&[(1, 1, &[0xAB; 250_000])], 8, 262_144);
+        let huge_addr = file_bytes.len() as u64;
+        file_bytes.extend_from_slice(&huge);
+
+        let spy = crate::io::tests::SpyStorage::new(file_bytes);
+        let limits = SecurityLimits::untrusted().with_max_total_alloc_bytes(BUDGET);
+        let state = SecurityState::new();
+        let config = GlobalHeapPrefetchConfig {
+            offset_size: 8,
+            length_size: 8,
+            max_read_bytes: usize::MAX,
+            max_cache_bytes: GLOBAL_HEAP_CACHE_MAX_BYTES,
+            security_limits: Some(&limits),
+            security_state: Some(&state),
+        };
+
+        let fetched =
+            GlobalHeapCollection::prefetch_from_storage_with_security(&spy, &addresses, &config);
+        assert_eq!(fetched.len(), COUNT);
+        assert_eq!(
+            *spy.read_ranges_into_sizes.lock().unwrap(),
+            vec![COUNT, COUNT]
+        );
+        for (i, (addr, col)) in fetched.iter().enumerate() {
+            assert_eq!(*addr, addresses[i]);
+            assert_eq!(col.get_object(1).unwrap().data, vec![(i % 251) as u8; 7000]);
+        }
+
+        // Genuinely oversized collection still hits ResourceLimit under SecurityLimits.
+        let err = GlobalHeapCollection::parse_at_storage_with_security(
+            &spy,
+            huge_addr,
+            8,
+            8,
+            usize::MAX,
+            Some(&limits),
+            Some(&state),
+        );
+        assert!(matches!(err, Err(Error::ResourceLimit(_))));
+
+        // Exactly COUNT * GCOL_SIZE was permanently charged (no 4 KiB double-charge).
+        let expected_charged = COUNT * GCOL_SIZE;
+        let remaining = BUDGET - expected_charged;
+        assert!(state.try_reserve_alloc(remaining + 1, &limits).is_err());
+        assert!(state.try_reserve_alloc(remaining, &limits).is_ok());
+    }
+
+    #[test]
+    fn prefetch_small_collections_release_unused_window_slack() {
+        const COUNT: usize = 20;
+        let mut file_bytes = Vec::new();
+        let mut addresses = Vec::with_capacity(COUNT);
+        let mut actual_total = 0usize;
+        for i in 0..COUNT {
+            let payload = format!("tiny-{i:02}");
+            let gcol = build_gcol(&[(1, 1, payload.as_bytes())], 8);
+            assert!(gcol.len() < 128);
+            actual_total += gcol.len();
+            addresses.push(file_bytes.len() as u64);
+            file_bytes.extend_from_slice(&gcol);
+        }
+
+        let budget = COUNT * SPECULATIVE_GCOL_WINDOW_BYTES;
+        let spy = crate::io::tests::SpyStorage::new(file_bytes);
+        let limits = SecurityLimits::untrusted().with_max_total_alloc_bytes(budget);
+        let state = SecurityState::new();
+        let config = GlobalHeapPrefetchConfig {
+            offset_size: 8,
+            length_size: 8,
+            max_read_bytes: usize::MAX,
+            max_cache_bytes: GLOBAL_HEAP_CACHE_MAX_BYTES,
+            security_limits: Some(&limits),
+            security_state: Some(&state),
+        };
+
+        let fetched =
+            GlobalHeapCollection::prefetch_from_storage_with_security(&spy, &addresses, &config);
+        assert_eq!(fetched.len(), COUNT);
+
+        let expected_remaining = budget - actual_total;
+        assert!(state
+            .try_reserve_alloc(expected_remaining + 1, &limits)
+            .is_err());
+        assert!(state.try_reserve_alloc(expected_remaining, &limits).is_ok());
+    }
+
+    #[test]
+    fn prefetch_failed_reads_and_skipped_entries_refund_budget() {
+        let g0 = build_padded_gcol(&[(1, 1, &[1u8; 6000])], 8, 8192);
+        let g1 = build_padded_gcol(&[(1, 1, &[2u8; 6000])], 8, 8192);
+        let mut bad = build_padded_gcol(&[(1, 1, b"bad")], 8, 4096);
+        bad[0] = b'X';
+        let mut bad_body = build_padded_gcol(&[(1, 1, b"ok")], 8, 4096);
+        // Truncate object size past collection end to trigger parse error in body.
+        bad_body[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
+
+        let mut file_bytes = Vec::new();
+        let a0 = 0u64;
+        file_bytes.extend_from_slice(&g0);
+        let a1 = file_bytes.len() as u64;
+        file_bytes.extend_from_slice(&g1);
+        let a_bad = file_bytes.len() as u64;
+        file_bytes.extend_from_slice(&bad);
+        let a_bad_body = file_bytes.len() as u64;
+        file_bytes.extend_from_slice(&bad_body);
+
+        // Pass 1 read failure refunds the entire window reservation.
+        let fail_pass1 = FailingRangesStorage::new(file_bytes.clone(), 0);
+        let budget = 24_576usize;
+        let limits = SecurityLimits::untrusted().with_max_total_alloc_bytes(budget);
+        let state = SecurityState::new();
+        let config = GlobalHeapPrefetchConfig {
+            offset_size: 8,
+            length_size: 8,
+            max_read_bytes: usize::MAX,
+            max_cache_bytes: GLOBAL_HEAP_CACHE_MAX_BYTES,
+            security_limits: Some(&limits),
+            security_state: Some(&state),
+        };
+        assert!(GlobalHeapCollection::prefetch_from_storage_with_security(
+            &fail_pass1,
+            &[a0, a1, a_bad, a_bad_body],
+            &config,
+        )
+        .is_empty());
+        assert_eq!(
+            fail_pass1
+                .range_batch_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert!(state.try_reserve_alloc(budget, &limits).is_ok());
+        state.release_alloc(budget, &limits);
+
+        // Pass 2 tail read failure refunds all oversized reservations so fallback succeeds.
+        let fail_pass2 = FailingRangesStorage::new(file_bytes, 1);
+        assert!(GlobalHeapCollection::prefetch_from_storage_with_security(
+            &fail_pass2,
+            &[a0, a1, a_bad, a_bad_body],
+            &config,
+        )
+        .is_empty());
+        assert_eq!(
+            fail_pass2
+                .range_batch_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+
+        // Malformed fallback parses return parse errors and do not burn budget.
+        assert!(matches!(
+            GlobalHeapCollection::parse_at_storage_with_security(
+                &fail_pass2,
+                a_bad,
+                8,
+                8,
+                usize::MAX,
+                Some(&limits),
+                Some(&state),
+            ),
+            Err(Error::InvalidGlobalHeapSignature)
+        ));
+        assert!(matches!(
+            GlobalHeapCollection::parse_at_storage_with_security(
+                &fail_pass2,
+                a_bad_body,
+                8,
+                8,
+                usize::MAX,
+                Some(&limits),
+                Some(&state),
+            ),
+            Err(Error::UnexpectedEof { .. })
+        ));
+
+        // Exact 16 KiB of the 24 KiB budget is consumed by both valid 8 KiB fallback reads.
+        assert!(GlobalHeapCollection::parse_at_storage_with_security(
+            &fail_pass2,
+            a0,
+            8,
+            8,
+            usize::MAX,
+            Some(&limits),
+            Some(&state),
+        )
+        .is_ok());
+        assert!(GlobalHeapCollection::parse_at_storage_with_security(
+            &fail_pass2,
+            a1,
+            8,
+            8,
+            usize::MAX,
+            Some(&limits),
+            Some(&state),
+        )
+        .is_ok());
+        let expected_remaining = budget - 16_384;
+        assert!(state
+            .try_reserve_alloc(expected_remaining + 1, &limits)
+            .is_err());
+        assert!(state.try_reserve_alloc(expected_remaining, &limits).is_ok());
     }
 }
