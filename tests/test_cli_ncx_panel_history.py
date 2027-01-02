@@ -419,5 +419,7 @@ def test_sanitize_history_path_strips_url_userinfo() -> None:
     assert _sanitize_history_path("https://user:secret@example.com/?token=x") == "example.com"
     assert _sanitize_history_path("https://user:secret@example.com/dir/data.nc?token=x") == "data.nc"
     assert _sanitize_history_path("s3://ak:sk@bucket/") == "bucket"
+    assert _sanitize_history_path("simplecache::https://user:secret@example.com/?token=x") == "example.com"
+    assert _sanitize_history_path("zip://inner.nc::https://user:secret@example.com/") == "inner.nc"
     assert _sanitize_history_path("/var/data/private_dir/sample.nc") == "sample.nc"
     assert _sanitize_history_path(r"C:\private_dir\sample.nc") == "sample.nc"

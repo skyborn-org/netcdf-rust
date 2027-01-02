@@ -174,6 +174,10 @@ def _strip_url_display_label(raw_url: str) -> str:
         parts = None
 
     if parts is not None and parts.scheme:
+        if "://" in parts.path:
+            prefix, _, _ = parts.path.partition("://")
+            scheme_start = max(prefix.rfind("/"), prefix.rfind(":")) + 1
+            return _strip_url_display_label(parts.path[scheme_start:])
         base = os.path.basename(parts.path.rstrip("/"))
         if base:
             return base
@@ -196,6 +200,10 @@ def _strip_url_display_label(raw_url: str) -> str:
 
     scheme, _, rest = clean.partition("://")
     authority, sep, url_path = rest.partition("/")
+    if "://" in url_path:
+        prefix, _, _ = url_path.partition("://")
+        scheme_start = max(prefix.rfind("/"), prefix.rfind(":")) + 1
+        return _strip_url_display_label(url_path[scheme_start:])
     base = os.path.basename(url_path.rstrip("/"))
     if base:
         return base
@@ -207,13 +215,45 @@ def _strip_url_display_label(raw_url: str) -> str:
     return "/" if sep else clean
 
 
+def _strip_chained_url_display_label(raw: str) -> str:
+    """Return a concise, credential-free display label for chained fsspec URIs."""
+    candidates: list[str] = []
+    fallbacks: list[str] = []
+    for seg in raw.split("::"):
+        if not seg:
+            continue
+        if "://" in seg:
+            label = _strip_url_display_label(seg)
+            if not label.endswith(("://", ":///")):
+                candidates.append(label)
+            else:
+                fallbacks.append(label)
+            continue
+        clean_seg = seg.split("?", 1)[0].split("#", 1)[0]
+        if "/" in clean_seg or "\\" in clean_seg:
+            base = os.path.basename(clean_seg.rstrip("/\\"))
+            if base:
+                candidates.append(base.rsplit("@", 1)[-1])
+                continue
+        sanitized = clean_seg.rsplit("@", 1)[-1]
+        if sanitized:
+            fallbacks.append(sanitized)
+    if candidates:
+        return candidates[0]
+    if fallbacks:
+        return fallbacks[-1]
+    return raw.split("?", 1)[0].split("#", 1)[0].rsplit("@", 1)[-1]
+
+
 def display_source_name(path: str | None) -> str | None:
     """Return a concise, credential-free display label for a file path or URI."""
     if not path:
         return None
+    clean = path.split("?", 1)[0].split("#", 1)[0]
+    if "::" in clean:
+        return _strip_chained_url_display_label(path)
     if "://" in path:
         return _strip_url_display_label(path)
-    clean = path.split("?", 1)[0].split("#", 1)[0]
     base = os.path.basename(clean.rstrip("/"))
     return base or clean
 

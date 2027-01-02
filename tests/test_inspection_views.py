@@ -297,6 +297,38 @@ def test_display_source_name_strips_url_userinfo_and_query() -> None:
     assert empty_host is not None
     assert "user" not in empty_host and "secret" not in empty_host
 
+    # Chained fsspec URIs must peel "::" segments and never leak embedded credentials.
+    chained_https = display_source_name("simplecache::https://user:secret@example.com/?token=x")
+    assert chained_https == "example.com"
+    assert "user" not in chained_https and "secret" not in chained_https and "token" not in chained_https
+
+    chained_s3 = display_source_name("simplecache::s3://ak:sk@bucket/")
+    assert chained_s3 == "bucket"
+    assert "ak" not in chained_s3 and "sk" not in chained_s3
+
+    chained_zip = display_source_name("zip://inner.nc::https://user:secret@example.com/?token=x")
+    assert chained_zip == "inner.nc"
+    assert "secret" not in chained_zip
+
+    chained_zip_sub = display_source_name(
+        "simplecache::zip://sub/inner.nc::https://user:secret@example.com/archive.zip?token=x"
+    )
+    assert chained_zip_sub == "inner.nc"
+
+    chained_zip_empty = display_source_name("zip://::https://user:secret@example.com/?token=x")
+    assert chained_zip_empty == "example.com"
+
+    chained_malformed = display_source_name("simplecache::https://user:secret@[::1/?token=x")
+    assert chained_malformed is not None
+    assert "user" not in chained_malformed and "secret" not in chained_malformed
+    assert "token" not in chained_malformed
+
+    nested_colon = display_source_name("simplecache:https://user:secret@example.com/?token=x")
+    assert nested_colon == "example.com"
+
+    query_colons = display_source_name("https://user:secret@example.com/?q=a::/b/c")
+    assert query_colons == "example.com"
+
     # Plain local file paths preserve basename semantics.
     assert display_source_name("/var/data/climate/tas_2025.nc") == "tas_2025.nc"
     assert display_source_name("tas_2025.nc") == "tas_2025.nc"
