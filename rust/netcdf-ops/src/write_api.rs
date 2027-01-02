@@ -31,10 +31,10 @@ use netcdf_writer::{
 };
 
 use crate::common::{
-    check_chunk_nonzero, classic_write_scalar_bytes, classic_write_slab_bytes, copy_user_attrs,
-    for_each_box_row, is_hidden_dim_scale_attr, is_nc4_write_format, nc_attr_to_h5, nc_type_to_h5,
-    read_var_slab_bytes_le, row_major_strides, schema_add_variable, set_fill_value_from_le,
-    slice_for_box, unique_temp_path,
+    check_chunk_nonzero, choose_default_nc4_chunk_shape, classic_write_scalar_bytes,
+    classic_write_slab_bytes, copy_user_attrs, for_each_box_row, is_hidden_dim_scale_attr,
+    is_nc4_write_format, nc_attr_to_h5, nc_type_to_h5, read_var_slab_bytes_le, row_major_strides,
+    schema_add_variable, set_fill_value_from_le, slice_for_box, unique_temp_path,
 };
 use crate::filters::{
     is_active_compression, is_custom_compression, resolve_var_filters, VarFilterOptions,
@@ -426,13 +426,13 @@ fn prepare_write_batch<'a>(
     let prepared: Vec<PreparedWriteVar<'a>> = vars
         .iter()
         .map(|rv| {
-            let is_u = rv.dim_names.iter().any(|d| is_dim_unlim(d));
+            let unlim_flags: Vec<bool> = rv.dim_names.iter().map(|d| is_dim_unlim(d)).collect();
             prepare_write_var(
                 rv,
                 options.var_encodings.get(rv.name),
                 ext_dtypes.get(rv.name),
                 format,
-                is_u,
+                &unlim_flags,
                 true,
                 &mut reserved_names,
             )
@@ -713,11 +713,12 @@ fn prepare_write_var<'a>(
     enc: Option<&VarEncodingOptions>,
     ext: Option<&ExtendedVarOptions>,
     format: NcWriteFormat,
-    is_unlimited: bool,
+    is_unlim_dims: &[bool],
     pre_quantize: bool,
     reserved_names: &mut BTreeSet<String>,
 ) -> Result<PreparedWriteVar<'a>> {
     validate_var_payload(raw_var)?;
+    let is_unlimited = is_unlim_dims.iter().any(|&u| u);
     let is_nc4 = is_nc4_write_format(format);
     let (h5_datatype, byte_order) = resolve_extended_h5_dtype(raw_var.name, raw_var.dtype, ext)?;
     let is_ext_float_or_complex = ext.is_some_and(|e| e.float_kind.is_some())
@@ -822,7 +823,12 @@ fn prepare_write_var<'a>(
     let effective_chunk = match raw_var.chunk_shape {
         Some(cs) => Some(cs.to_vec()),
         None if is_nc4 && !raw_var.shape.is_empty() && (has_filters || is_unlimited) => {
-            Some(raw_var.shape.iter().map(|&s| s.clamp(1, 64)).collect())
+            let elem_size = dtype.size()?;
+            Some(choose_default_nc4_chunk_shape(
+                raw_var.shape,
+                is_unlim_dims,
+                elem_size,
+            )?)
         }
         None => None,
     };
@@ -1509,7 +1515,7 @@ fn write_add_new_vars_filtered(
         reserved_names.insert(raw_var.name.trim_matches('/').to_string());
     }
     for raw_var in vars {
-        let mut has_unlimited = false;
+        let mut unlim_flags = Vec::with_capacity(raw_var.dim_names.len());
         let mut target_refs = Vec::with_capacity(raw_var.dim_names.len());
         let mut scale_addrs = BTreeMap::new();
         let mut scale_paths = Vec::with_capacity(raw_var.dim_names.len());
@@ -1518,19 +1524,18 @@ fn write_add_new_vars_filtered(
             let info = appender
                 .dataset_info(dkey)
                 .ok_or_else(|| OpsError::SchemaMismatch(format!("dimension '{dkey}' not found")))?;
-            if info.is_unlimited_dim(0) {
-                has_unlimited = true;
-            }
+            unlim_flags.push(info.is_unlimited_dim(0));
             target_refs.push(vec![info.path.clone()]);
             scale_addrs.insert(info.path.clone(), info.address);
             scale_paths.push(info.path.clone());
         }
+        let has_unlimited = unlim_flags.iter().any(|&u| u);
         let prep = prepare_write_var(
             raw_var,
             options.var_encodings.get(raw_var.name),
             ext_dtypes.get(raw_var.name),
             NcWriteFormat::Nc4,
-            has_unlimited,
+            &unlim_flags,
             true,
             &mut reserved_names,
         )?;
@@ -1692,16 +1697,17 @@ pub fn write_dataset_bytes_refs_ext<'a>(
         .collect();
     let mut cf_containers = Vec::new();
     for raw_var in vars {
-        let is_unlim = raw_var
+        let unlim_flags: Vec<bool> = raw_var
             .dim_names
             .iter()
-            .any(|d| options.unlimited_dims.contains(d));
+            .map(|d| options.unlimited_dims.contains(d))
+            .collect();
         let prep = prepare_write_var(
             raw_var,
             options.var_encodings.get(raw_var.name),
             ext_dtypes.get(raw_var.name),
             format,
-            is_unlim,
+            &unlim_flags,
             false,
             &mut reserved_names,
         )?;

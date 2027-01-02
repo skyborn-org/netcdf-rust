@@ -1402,8 +1402,7 @@ def _add_nc4_editor_variable(
     default_chunks_shape: Sequence[int] | None = None,
 ) -> None:
     chunks = storage.get("chunksizes") if "chunksizes" in storage else storage.get("chunks")
-    if chunks is None and default_chunks_shape:
-        chunks = [min(64, max(1, int(s))) for s in default_chunks_shape]
+    _ = default_chunks_shape
     qcfg = storage.get("quantize")
     q_digits = qcfg["precision"] if isinstance(qcfg, Mapping) else storage.get("quantize_digits")
     q_mode = qcfg["mode"] if isinstance(qcfg, Mapping) else storage.get("quantize_mode")
