@@ -498,6 +498,7 @@ fn decode_fill_c_void(dtype: &NcType, fill_value: *const c_void) -> Result<NcAtt
             | NcType::Opaque { .. }
             | NcType::Array { .. }) => {
                 let elem_c = crate::udt::c_udt_size(dtype)?;
+                check_slice_byte_len::<u8>(elem_c)?;
                 // SAFETY: caller guarantees `fill_value` holds `elem_c` readable bytes.
                 let src = std::slice::from_raw_parts(fill_value.cast::<u8>(), elem_c);
                 let val = crate::udt::decode_c_bytes_to_nc_value(dtype, src)?;
@@ -2651,4 +2652,22 @@ pub unsafe extern "C" fn nc_put_att_string(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_fill_c_void_rejects_oversized_udt_array() {
+        let oversized_array = NcType::Array {
+            base: Box::new(NcType::Double),
+            dims: vec![(isize::MAX as u64 / 8) + 1],
+        };
+        let dummy = [0u8; 8];
+        assert_eq!(
+            decode_fill_c_void(&oversized_array, dummy.as_ptr().cast::<c_void>()),
+            Err(NC_ENOMEM)
+        );
+    }
 }
