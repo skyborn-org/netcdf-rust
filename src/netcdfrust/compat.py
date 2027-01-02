@@ -233,11 +233,20 @@ def chartostring(b: Any, encoding: str = "utf-8") -> Any:
     width = arr.shape[-1]
     out_shape = arr.shape[:-1]
     flat = np.ascontiguousarray(arr).reshape(-1, width)
-    decoded = [row.tobytes().split(b"\x00", 1)[0].decode(encoding) for row in flat]
+    row_mask = (
+        np.all(char_mask, axis=-1) if (char_mask is not None and char_mask.shape == arr.shape) else None
+    )
+    if row_mask is not None:
+        flat_mask = np.ascontiguousarray(row_mask).reshape(-1)
+        decoded = [
+            "" if bool(is_m) else row.tobytes().split(b"\x00", 1)[0].decode(encoding)
+            for row, is_m in zip(flat, flat_mask, strict=True)
+        ]
+    else:
+        decoded = [row.tobytes().split(b"\x00", 1)[0].decode(encoding) for row in flat]
     max_len = max((len(s) for s in decoded), default=0)
     out = np.array(decoded, dtype=f"U{max(1, max_len)}" if max_len == 0 else f"U{max_len}").reshape(out_shape)
-    if char_mask is not None and char_mask.shape == arr.shape:
-        row_mask = np.all(char_mask, axis=-1)
+    if row_mask is not None:
         if out_shape == ():
             return np.ma.masked if bool(row_mask.item()) else str(out.item())
         if bool(np.any(row_mask)):
@@ -902,6 +911,93 @@ def _normalize_s1_fill(raw_val: Any) -> np.bytes_ | None:
     return np.bytes_(raw_bytes[:1] if raw_bytes else b"\x00")
 
 
+def _attr_value_matches(actual: Any, expected: Any) -> bool:
+    if isinstance(actual, np.ndarray) or isinstance(expected, np.ndarray):
+        a_arr = np.asarray(actual)
+        e_arr = np.asarray(expected)
+        if a_arr.shape != e_arr.shape:
+            return False
+        try:
+            return bool(np.all(a_arr == e_arr))
+        except (TypeError, ValueError):
+            return False
+    try:
+        return bool(actual == expected)
+    except (TypeError, ValueError):
+        return False
+
+
+def _filter_variables_by_attributes(variables: Iterable[Any], filters: Mapping[str, Any]) -> list[Any]:
+    if not filters:
+        return []
+    matches: list[Any] = []
+    for var in variables:
+        present_attrs = set(var.ncattrs())
+        matched = True
+        for key, expected in filters.items():
+            present = key in present_attrs
+            if callable(expected):
+                actual = var.getncattr(key) if present else None
+                if not expected(actual):
+                    matched = False
+                    break
+            elif expected is None:
+                if present:
+                    matched = False
+                    break
+            else:
+                if not present or not _attr_value_matches(var.getncattr(key), expected):
+                    matched = False
+                    break
+        if matched:
+            matches.append(var)
+    return matches
+
+
+def _decode_encoding_attr(attrs: Mapping[str, Any]) -> str | None:
+    if "_Encoding" not in attrs:
+        return None
+    raw_enc = attrs["_Encoding"]
+    if isinstance(raw_enc, (bytes, bytearray, np.bytes_)):
+        return bytes(raw_enc).decode("ascii")
+    return str(raw_enc)
+
+
+def _maybe_decode_chartostring(
+    result: Any,
+    *,
+    key: Any,
+    cur_shape: tuple[int, ...],
+    attrs: Mapping[str, Any],
+    auto_chartostring: bool,
+) -> Any:
+    if not auto_chartostring or len(cur_shape) == 0:
+        return result
+    encoding = _decode_encoding_attr(attrs)
+    if encoding is None:
+        return result
+    _normalized, bool_full, scalar_axes = _parse_indexing_key(key, cur_shape)
+    if bool_full is not None:
+        return result
+    last_ax = len(cur_shape) - 1
+    if last_ax in scalar_axes:
+        return result
+    res_shape = np.shape(result)
+    if len(res_shape) == 0 or res_shape[-1] != cur_shape[-1]:
+        return result
+    return chartostring(result, encoding=encoding)
+
+
+def _align_encoded_chars(chars: np.ndarray, target_width: int, *, last_dim_unlimited: bool) -> np.ndarray:
+    if target_width == 0 and last_dim_unlimited:
+        return chars
+    out = np.zeros((*chars.shape[:-1], target_width), dtype="S1")
+    take = min(chars.shape[-1], target_width)
+    if take > 0:
+        out[..., :take] = chars[..., :take]
+    return out
+
+
 def _build_outer_index_tuple(
     elems: Sequence[Any],
     shape: tuple[int, ...],
@@ -1280,6 +1376,7 @@ class Variable(_AttrObject):
             "_auto_mask",
             "_auto_scale",
             "_always_mask",
+            "_auto_chartostring",
         }
     )
 
@@ -1300,6 +1397,7 @@ class Variable(_AttrObject):
         auto_mask: bool = True,
         auto_scale: bool = True,
         always_mask: bool = False,
+        auto_chartostring: bool = True,
     ) -> None:
         self.__dict__.update(
             {
@@ -1313,6 +1411,7 @@ class Variable(_AttrObject):
                 "_auto_mask": bool(auto_mask),
                 "_auto_scale": bool(auto_scale),
                 "_always_mask": bool(always_mask),
+                "_auto_chartostring": bool(auto_chartostring),
                 "name": name,
                 "dimensions": dimensions,
                 "dtype": np_dtype,
@@ -1457,6 +1556,10 @@ class Variable(_AttrObject):
     def always_mask(self) -> bool:
         return self._always_mask
 
+    @property
+    def chartostring(self) -> bool:
+        return self._auto_chartostring
+
     def set_auto_mask(self, value: bool) -> None:
         object.__setattr__(self, "_auto_mask", bool(value))
 
@@ -1470,6 +1573,9 @@ class Variable(_AttrObject):
 
     def set_always_mask(self, value: bool) -> None:
         object.__setattr__(self, "_always_mask", bool(value))
+
+    def set_auto_chartostring(self, value: bool) -> None:
+        object.__setattr__(self, "_auto_chartostring", bool(value))
 
     def chunking(self) -> str | list[int]:
         storage = self._ensure_storage()
@@ -1710,16 +1816,28 @@ class Variable(_AttrObject):
                 auto_scale=False,
                 always_mask=self._always_mask,
             )
-        if not self._auto_mask and not self._auto_scale:
-            return raw
-        return _apply_mask_and_scale(
-            raw,
-            self._dtype_tag,
-            self._attr_store(),
-            auto_mask=self._auto_mask,
-            auto_scale=self._auto_scale,
-            always_mask=self._always_mask,
-        )
+        if self._auto_mask or self._auto_scale:
+            attrs = self._attr_store()
+            result: Any = _apply_mask_and_scale(
+                raw,
+                self._dtype_tag,
+                attrs,
+                auto_mask=self._auto_mask,
+                auto_scale=self._auto_scale,
+                always_mask=self._always_mask,
+            )
+        else:
+            attrs = self._attr_store() if (self._dtype_tag == "S1" and self._auto_chartostring) else {}
+            result = raw
+        if self._dtype_tag == "S1" and self._auto_chartostring:
+            return _maybe_decode_chartostring(
+                result,
+                key=key,
+                cur_shape=self.shape,
+                attrs=attrs,
+                auto_chartostring=self._auto_chartostring,
+            )
+        return result
 
     def _init_staged_buffer(self, shape: tuple[int, ...]) -> np.ndarray:
         spec = (self._write_spec or {}).get("dtype_spec", self._dtype_tag)
@@ -1820,8 +1938,45 @@ class Variable(_AttrObject):
         packed = self._pack_for_write(arr, is_unsigned_attr=is_unsigned_attr)
         return packed.item() if arr.ndim == 0 else packed
 
+    def _encode_s1_unicode_value(self, value: Any, encoding: str) -> Any | None:
+        if self.ndim == 0:
+            return None
+        target_width = self.shape[-1]
+        last_dim_unlim = self._group._lookup_dimension(self.dimensions[-1]).isunlimited()
+        if isinstance(value, str):
+            chars = stringtochar(np.asarray(value, dtype=f"U{max(1, len(value))}"), encoding=encoding)
+            return _align_encoded_chars(chars, target_width, last_dim_unlimited=last_dim_unlim)
+        if np.ma.isMaskedArray(value):
+            if value is np.ma.masked:
+                return None
+            data = np.asarray(value.data)
+            if data.dtype.kind != "U":
+                return None
+            chars = stringtochar(data, encoding=encoding)
+            out = _align_encoded_chars(chars, target_width, last_dim_unlimited=last_dim_unlim)
+            if self._auto_mask:
+                mask = np.ma.getmaskarray(value)
+                fill_s1 = _normalize_s1_fill(self._effective_fill_value())
+                fill_byte = fill_s1 if fill_s1 is not None else np.bytes_(b"\x00")
+                if data.ndim == 0:
+                    if bool(mask.item()):
+                        out[...] = fill_byte
+                elif bool(np.any(mask)):
+                    out[mask, ...] = fill_byte
+            return out
+        if isinstance(value, np.ndarray) and value.dtype.kind == "U":
+            chars = stringtochar(value, encoding=encoding)
+            return _align_encoded_chars(chars, target_width, last_dim_unlimited=last_dim_unlim)
+        return None
+
     def _prepare_write_value(self, value: Any) -> Any:
         attrs = self._attr_store()
+        if self._dtype_tag == "S1" and self._auto_chartostring:
+            encoding = _decode_encoding_attr(attrs)
+            if encoding is not None:
+                encoded = self._encode_s1_unicode_value(value, encoding)
+                if encoded is not None:
+                    return encoded
         spec = (self._write_spec or {}).get("dtype_spec", self._dtype_tag)
         udt_kind = self._udt_kind()
         is_udt = isinstance(spec, dict) or udt_kind is not None
@@ -2433,13 +2588,14 @@ class Group(_AttrObject):
             "disk_format",
         }
     )
-    _INTERNAL_ATTRS = frozenset({"_attrs", "_auto_mask", "_auto_scale", "_always_mask"})
+    _INTERNAL_ATTRS = frozenset({"_attrs", "_auto_mask", "_auto_scale", "_always_mask", "_auto_chartostring"})
 
     def __init__(self, parent: Group | None, name: str, path: str) -> None:
         object.__setattr__(self, "_attrs", {})
         object.__setattr__(self, "_auto_mask", True)
         object.__setattr__(self, "_auto_scale", True)
         object.__setattr__(self, "_always_mask", False)
+        object.__setattr__(self, "_auto_chartostring", True)
         object.__setattr__(self, "parent", parent)
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "path", path)
@@ -2527,6 +2683,19 @@ class Group(_AttrObject):
             v.set_always_mask(flag)
         for g in self.groups.values():
             g.set_always_mask(flag)
+
+    def set_auto_chartostring(self, value: bool) -> None:
+        flag = bool(value)
+        object.__setattr__(self, "_auto_chartostring", flag)
+        for v in self.variables.values():
+            v.set_auto_chartostring(flag)
+        for g in self.groups.values():
+            g.set_auto_chartostring(flag)
+
+    def get_variables_by_attributes(self, **kwargs: Any) -> list[Variable]:
+        if self._root()._closed:
+            raise RuntimeError("Dataset is closed")
+        return _filter_variables_by_attributes(self.variables.values(), kwargs)
 
     def set_fill_on(self) -> int:
         root = self._root()
@@ -2655,6 +2824,7 @@ class Group(_AttrObject):
                 object.__setattr__(child, "_auto_mask", cur._auto_mask)
                 object.__setattr__(child, "_auto_scale", cur._auto_scale)
                 object.__setattr__(child, "_always_mask", cur._always_mask)
+                object.__setattr__(child, "_auto_chartostring", cur._auto_chartostring)
                 cur.groups[part] = child
                 root._dirty = True
             cur = cur.groups[part]
@@ -2982,6 +3152,7 @@ class Group(_AttrObject):
             auto_mask=self._auto_mask,
             auto_scale=self._auto_scale,
             always_mask=self._always_mask,
+            auto_chartostring=self._auto_chartostring,
         )
         self.variables[varname] = var
         root._dirty = True
@@ -3230,6 +3401,7 @@ class Group(_AttrObject):
                 auto_mask=self._auto_mask,
                 auto_scale=self._auto_scale,
                 always_mask=self._always_mask,
+                auto_chartostring=self._auto_chartostring,
             )
         self.groups.clear()
         for cname in child_names:
@@ -3238,6 +3410,7 @@ class Group(_AttrObject):
             object.__setattr__(child, "_auto_mask", self._auto_mask)
             object.__setattr__(child, "_auto_scale", self._auto_scale)
             object.__setattr__(child, "_always_mask", self._always_mask)
+            object.__setattr__(child, "_auto_chartostring", self._auto_chartostring)
             child._populate_from_handle(
                 handle,
                 eager=eager,
@@ -3915,6 +4088,11 @@ class _MFVariable:
         self._auto_mask = bool(mf._auto_mask)
         self._auto_scale = bool(mf._auto_scale)
         self._always_mask = bool(mf._always_mask)
+        self._auto_chartostring = bool(mf._auto_chartostring)
+
+    @property
+    def chartostring(self) -> bool:
+        return self._auto_chartostring
 
     def set_auto_mask(self, value: bool) -> None:
         self._auto_mask = bool(value)
@@ -3929,6 +4107,9 @@ class _MFVariable:
 
     def set_always_mask(self, value: bool) -> None:
         self._always_mask = bool(value)
+
+    def set_auto_chartostring(self, value: bool) -> None:
+        self._auto_chartostring = bool(value)
 
     def ncattrs(self) -> list[str]:
         return list(self._attrs.keys())
@@ -3975,16 +4156,27 @@ class _MFVariable:
                 raw = np.asarray(store.read_file_slice(self._master_file_idx, self.name, axes))
         if self._dtype_tag == "S1":
             raw = raw.view("S1")
-        if not self._auto_mask and not self._auto_scale:
-            return raw
-        return _apply_mask_and_scale(
-            raw,
-            self._dtype_tag,
-            self._attrs,
-            auto_mask=self._auto_mask,
-            auto_scale=self._auto_scale,
-            always_mask=self._always_mask,
+        result: Any = (
+            _apply_mask_and_scale(
+                raw,
+                self._dtype_tag,
+                self._attrs,
+                auto_mask=self._auto_mask,
+                auto_scale=self._auto_scale,
+                always_mask=self._always_mask,
+            )
+            if (self._auto_mask or self._auto_scale)
+            else raw
         )
+        if self._dtype_tag == "S1" and self._auto_chartostring:
+            return _maybe_decode_chartostring(
+                result,
+                key=key,
+                cur_shape=self.shape,
+                attrs=self._attrs,
+                auto_chartostring=self._auto_chartostring,
+            )
+        return result
 
     def _repr_extra(self) -> list[tuple[str, Any]]:
         extra: list[tuple[str, Any]] = []
@@ -4109,7 +4301,9 @@ class MFDataset(_AttrObject):
     """``netCDF4.MFDataset`` backed by parallel Rust ``MfNcStore`` scanning."""
 
     _RESERVED_NAMES = frozenset({"dimensions", "variables", "data_model"})
-    _INTERNAL_ATTRS = frozenset({"_store", "_attrs", "_format", "_auto_mask", "_auto_scale", "_always_mask"})
+    _INTERNAL_ATTRS = frozenset(
+        {"_store", "_attrs", "_format", "_auto_mask", "_auto_scale", "_always_mask", "_auto_chartostring"}
+    )
 
     def __init__(
         self,
@@ -4236,6 +4430,7 @@ class MFDataset(_AttrObject):
             object.__setattr__(self, "_auto_mask", True)
             object.__setattr__(self, "_auto_scale", True)
             object.__setattr__(self, "_always_mask", False)
+            object.__setattr__(self, "_auto_chartostring", True)
             dims: dict[str, Dimension] = {}
             for dname, dsize, is_unlim in master_meta[2]:
                 sz = total_len if dname == eff_aggdim else int(dsize)
@@ -4311,6 +4506,17 @@ class MFDataset(_AttrObject):
         object.__setattr__(self, "_always_mask", flag)
         for v in self.variables.values():
             v.set_always_mask(flag)
+
+    def set_auto_chartostring(self, value: bool) -> None:
+        flag = bool(value)
+        object.__setattr__(self, "_auto_chartostring", flag)
+        for v in self.variables.values():
+            v.set_auto_chartostring(flag)
+
+    def get_variables_by_attributes(self, **kwargs: Any) -> list[_MFVariable]:
+        if self._store is None:
+            raise RuntimeError("MFDataset is closed")
+        return _filter_variables_by_attributes(self.variables.values(), kwargs)
 
     def _resolve_var_key(self, key: object) -> str | None:
         if not isinstance(key, str):
