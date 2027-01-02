@@ -1231,7 +1231,12 @@ def test_xarray_vectorized_and_mfdataset_complex_decoding(tmp_path: pathlib.Path
         assert raw_static[0]["i"] == pytest.approx(float(static_c64[0].imag))
 
     # 3. netcdfrust.open_mfdataset exposes complex64/complex128 BackendArray.dtype and preserves across pickle.
-    with netcdfrust.open_mfdataset(paths, concat_dim="y", combine="nested") as ds_mf:
+    with netcdfrust.open_mfdataset(
+        paths,
+        concat_dim="y",
+        combine="nested",
+        data_vars="minimal",
+    ) as ds_mf:
         assert ds_mf["c64"].dtype == np.dtype(np.complex64)
         assert ds_mf["c128"].dtype == np.dtype(np.complex128)
         assert ds_mf["c_static"].dtype == np.dtype(np.complex64)
@@ -1252,10 +1257,18 @@ def test_xarray_vectorized_and_mfdataset_complex_decoding(tmp_path: pathlib.Path
             static_c64,
         )
 
+    # Default data_vars="all" fallback path also preserves complex64/complex128 dtypes.
+    with netcdfrust.open_mfdataset(paths, concat_dim="y", combine="nested") as ds_mf_all:
+        assert ds_mf_all["c64"].dtype == np.dtype(np.complex64)
+        assert ds_mf_all["c_static"].dtype == np.dtype(np.complex64)
+        np.testing.assert_array_equal(ds_mf_all["c64"].values, expected_c64)
+        np.testing.assert_array_equal(ds_mf_all["c_static"].values, np.broadcast_to(static_c64, (3, 3)))
+
     with netcdfrust.open_mfdataset(
         paths,
         concat_dim="y",
         combine="nested",
+        data_vars="minimal",
         auto_complex=False,
     ) as ds_mf_raw:
         assert ds_mf_raw["c64"].dtype == np.dtype(object)
