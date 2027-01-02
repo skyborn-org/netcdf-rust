@@ -432,7 +432,7 @@ def test_command_spec_format_display_uses_posix_paths(monkeypatch: pytest.Monkey
     [
         ("docs/tokens.css", True, "docs"),
         ("docs/index.html", True, "docs"),
-        ("tools/check_contrast.py", True, "L1"),
+        ("tools/check_contrast.py", True, "docs"),
         ("tools/check_wcag_contrast.py", True, "L1"),
         ("src/netcdfrust/dataset.py", True, "L1"),
         ("src/netcdfrust/compat.py", True, "L1"),
