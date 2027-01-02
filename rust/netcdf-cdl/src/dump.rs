@@ -2,18 +2,18 @@
 
 use std::io::Write;
 
-use netcdf_core::{NcAttrValue, NcDimension, NcFormat, NcGroup, NcType, NcVariable};
+use netcdf_core::{NcAttrMeta, NcAttrValue, NcDimension, NcFormat, NcGroup, NcType, NcVariable};
 use netcdf_reader::NcFile;
 
 #[cfg(feature = "netcdf4")]
 use crate::format_value::format_nc_value_cdl;
 use crate::format_value::{
-    default_fill_i128, for_each_variable_batch, format_attr_value_cdl, format_cdl_attr_type_prefix,
-    format_cdl_char_bytes, format_cdl_ident, format_cdl_string, format_f32_cdl, format_f64_cdl,
-    format_index_comment, format_int_value, include_group, include_variable, include_variable_data,
-    join_path, special_var_attrs, split_char_rows, subtree_matches_group_filter,
-    try_decode_cf_time_strings, value_is_fill_f32, value_is_fill_f64, value_is_fill_i128,
-    TypeRegistry, VariableBatch,
+    default_fill_i128, enum_attr_from_meta, for_each_variable_batch, format_attr_value_cdl,
+    format_cdl_attr_type_prefix, format_cdl_char_bytes, format_cdl_ident, format_cdl_string,
+    format_f32_cdl, format_f64_cdl, format_index_comment, format_int_value, include_group,
+    include_variable, include_variable_data, join_path, special_var_attrs, split_char_rows,
+    subtree_matches_group_filter, try_decode_cf_time_strings, value_is_fill_f32, value_is_fill_f64,
+    value_is_fill_i128, TypeRegistry, VariableBatch,
 };
 use crate::{format_kind_name, Result};
 
@@ -120,6 +120,20 @@ fn dump_group_cdl(
     let mut type_registry = TypeRegistry::default();
     if emit_this_group {
         type_registry.collect_from_group(group);
+        for attr in &group.attributes {
+            let meta = lookup_group_attr_meta(file, group_path, &attr.name);
+            register_attr_enum_meta_type(&mut type_registry, attr, meta.as_ref());
+        }
+        for var in &group.variables {
+            let var_path = join_path(group_path, &var.name);
+            for attr in &var.attributes {
+                let meta = file
+                    .variable_attribute_meta(&var_path, &attr.name)
+                    .ok()
+                    .flatten();
+                register_attr_enum_meta_type(&mut type_registry, attr, meta.as_ref());
+            }
+        }
         write_types_section(&type_registry, &indent, &inner_indent, out)?;
         write_dimensions_section(&group.dimensions, &indent, &inner_indent, out)?;
 
@@ -150,8 +164,16 @@ fn dump_group_cdl(
                     format_cdl_ident(&var.name)
                 )?;
                 for attr in &var.attributes {
-                    let formatted = format_var_attr_cdl(file, &var_path, attr, options.precision);
-                    let prefix = format_cdl_attr_type_prefix(&attr.value, &type_registry);
+                    let meta = file
+                        .variable_attribute_meta(&var_path, &attr.name)
+                        .ok()
+                        .flatten();
+                    let (prefix, formatted) = format_attr_cdl_entry(
+                        attr,
+                        meta.as_ref(),
+                        &type_registry,
+                        options.precision,
+                    );
                     writeln!(
                         out,
                         "{inner_indent}\t{prefix}{}:{} = {formatted} ;",
@@ -184,8 +206,9 @@ fn dump_group_cdl(
                 writeln!(out, "{indent}// group attributes:")?;
             }
             for attr in &group.attributes {
-                let formatted = format_group_attr_cdl(file, group_path, attr, options.precision);
-                let prefix = format_cdl_attr_type_prefix(&attr.value, &type_registry);
+                let meta = lookup_group_attr_meta(file, group_path, &attr.name);
+                let (prefix, formatted) =
+                    format_attr_cdl_entry(attr, meta.as_ref(), &type_registry, options.precision);
                 writeln!(
                     out,
                     "{inner_indent}\t{prefix}:{} = {formatted} ;",
@@ -233,41 +256,43 @@ fn dump_group_cdl(
     Ok(())
 }
 
-fn format_group_attr_cdl(
-    file: &NcFile,
-    group_path: &str,
-    attr: &netcdf_core::NcAttribute,
-    precision: Option<(usize, usize)>,
-) -> String {
-    if matches!(attr.value, NcAttrValue::Chars(_)) {
-        let meta = if group_path.is_empty() {
-            file.global_attribute_meta(&attr.name)
-        } else {
-            file.group_attribute_meta(group_path, &attr.name)
-        };
-        if let Ok(Some(meta)) = meta {
-            if let Some(raw) = meta.raw_bytes.as_deref() {
-                return format_cdl_char_bytes(raw);
-            }
-        }
+fn lookup_group_attr_meta(file: &NcFile, group_path: &str, name: &str) -> Option<NcAttrMeta> {
+    if group_path.is_empty() {
+        file.global_attribute_meta(name).ok().flatten()
+    } else {
+        file.group_attribute_meta(group_path, name).ok().flatten()
     }
-    format_attr_value_cdl(&attr.value, precision)
 }
 
-fn format_var_attr_cdl(
-    file: &NcFile,
-    var_path: &str,
+fn register_attr_enum_meta_type(
+    registry: &mut TypeRegistry,
     attr: &netcdf_core::NcAttribute,
-    precision: Option<(usize, usize)>,
-) -> String {
-    if matches!(attr.value, NcAttrValue::Chars(_)) {
-        if let Ok(Some(meta)) = file.variable_attribute_meta(var_path, &attr.name) {
-            if let Some(raw) = meta.raw_bytes.as_deref() {
-                return format_cdl_char_bytes(raw);
-            }
+    meta: Option<&NcAttrMeta>,
+) {
+    if !matches!(attr.value, NcAttrValue::UserDefined { .. }) {
+        if let Some(rt @ NcType::Enum { .. }) = meta.and_then(|m| m.raw_type.as_ref()) {
+            registry.register_type(rt, &attr.name);
         }
     }
-    format_attr_value_cdl(&attr.value, precision)
+}
+
+fn format_attr_cdl_entry(
+    attr: &netcdf_core::NcAttribute,
+    meta: Option<&NcAttrMeta>,
+    registry: &TypeRegistry,
+    precision: Option<(usize, usize)>,
+) -> (String, String) {
+    if matches!(attr.value, NcAttrValue::Chars(_)) {
+        if let Some(raw) = meta.and_then(|m| m.raw_bytes.as_deref()) {
+            return (String::new(), format_cdl_char_bytes(raw));
+        }
+    }
+    let enum_override = enum_attr_from_meta(&attr.value, meta.and_then(|m| m.raw_type.as_ref()));
+    let value_ref = enum_override.as_ref().unwrap_or(&attr.value);
+    (
+        format_cdl_attr_type_prefix(value_ref, registry),
+        format_attr_value_cdl(value_ref, precision),
+    )
 }
 
 fn write_types_section(

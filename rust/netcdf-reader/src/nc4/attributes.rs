@@ -601,11 +601,17 @@ fn convert_attribute_value_with_meta(
             }
         }
         Datatype::Enum { base, .. } => {
+            let enum_type = hdf5_to_nc_type(&attr.datatype).ok();
             let integers = hdf5_reader::Attribute {
                 datatype: (**base).clone(),
                 ..attr.clone()
             };
-            convert_attribute_value_with_meta(&integers, metadata_mode, source)
+            let mut converted =
+                convert_attribute_value_with_meta(&integers, metadata_mode, source)?;
+            if let (Some((_, ref mut meta)), Some(enum_ty)) = (&mut converted, enum_type) {
+                meta.raw_type = Some(enum_ty);
+            }
+            Ok(converted)
         }
         datatype if hdf5_to_nc_type(datatype).is_ok() => {
             let dtype = hdf5_to_nc_type(datatype)?;

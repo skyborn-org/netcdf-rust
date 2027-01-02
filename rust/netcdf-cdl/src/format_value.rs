@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use netcdf_core::{
-    checked_shape_elements, NcAttrValue, NcDimension, NcEnumMember, NcGroup, NcIntegerValue,
-    NcSliceInfo, NcSliceInfoElem, NcType, NcValue, NcVariable, NC_FILL_BYTE, NC_FILL_CHAR,
-    NC_FILL_DOUBLE, NC_FILL_FLOAT, NC_FILL_INT, NC_FILL_INT64, NC_FILL_SHORT, NC_FILL_UBYTE,
-    NC_FILL_UINT, NC_FILL_UINT64, NC_FILL_USHORT,
+    checked_shape_elements, NcAttrValue, NcDimension, NcEnumMember, NcEnumValue, NcGroup,
+    NcIntegerValue, NcSliceInfo, NcSliceInfoElem, NcType, NcValue, NcVariable, NC_FILL_BYTE,
+    NC_FILL_CHAR, NC_FILL_DOUBLE, NC_FILL_FLOAT, NC_FILL_INT, NC_FILL_INT64, NC_FILL_SHORT,
+    NC_FILL_UBYTE, NC_FILL_UINT, NC_FILL_UINT64, NC_FILL_USHORT,
 };
 use netcdf_reader::{NcByteOrder, NcFile, NcStorageLayout, NcVariableStorageInfo};
 
@@ -655,6 +655,38 @@ pub(crate) fn format_cdl_attr_type_prefix(value: &NcAttrValue, registry: &TypeRe
         }
         _ => String::new(),
     }
+}
+
+/// Reconstruct an enum [`NcAttrValue::UserDefined`] from its integer representation and `raw_type`.
+pub(crate) fn enum_attr_from_meta(
+    value: &NcAttrValue,
+    raw_type: Option<&NcType>,
+) -> Option<NcAttrValue> {
+    let Some(dtype @ NcType::Enum { members, .. }) = raw_type else {
+        return None;
+    };
+    let int_values: Vec<NcIntegerValue> = match value {
+        NcAttrValue::Bytes(v) => v.iter().copied().map(NcIntegerValue::I8).collect(),
+        NcAttrValue::UBytes(v) => v.iter().copied().map(NcIntegerValue::U8).collect(),
+        NcAttrValue::Shorts(v) => v.iter().copied().map(NcIntegerValue::I16).collect(),
+        NcAttrValue::UShorts(v) => v.iter().copied().map(NcIntegerValue::U16).collect(),
+        NcAttrValue::Ints(v) => v.iter().copied().map(NcIntegerValue::I32).collect(),
+        NcAttrValue::UInts(v) => v.iter().copied().map(NcIntegerValue::U32).collect(),
+        NcAttrValue::Int64s(v) => v.iter().copied().map(NcIntegerValue::I64).collect(),
+        NcAttrValue::UInt64s(v) => v.iter().copied().map(NcIntegerValue::U64).collect(),
+        _ => return None,
+    };
+    let values = int_values
+        .into_iter()
+        .map(|iv| {
+            let member = enum_member_name(members, iv).map(str::to_string);
+            NcValue::Enum(NcEnumValue { value: iv, member })
+        })
+        .collect();
+    Some(NcAttrValue::UserDefined {
+        dtype: dtype.clone(),
+        values,
+    })
 }
 
 /// Format an [`NcAttrValue`] as a JSON value literal.

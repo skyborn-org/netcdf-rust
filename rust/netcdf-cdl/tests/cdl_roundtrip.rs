@@ -1802,7 +1802,7 @@ fn cdl_dump_and_compile_preserves_string_and_user_defined_attributes() {
 
     let mut b = NcFileBuilder::new();
     let x = b.add_dimension("x", 2).unwrap();
-    let v = b.add_variable::<i32>("data", &[x]).unwrap();
+    let v = b.add_variable::<i32>("vals", &[x]).unwrap();
     b.write_variable_native(v, &[10_i32, 20]).unwrap();
     b.add_attribute("title", NcAttrValue::Strings(vec!["hello".into()]))
         .unwrap();
@@ -1854,17 +1854,17 @@ fn cdl_dump_and_compile_preserves_string_and_user_defined_attributes() {
 
     assert!(dumped.contains("\tstring :title = \"hello\" ;"), "{dumped}");
     assert!(
-        dumped.contains("\tstring data:note = \"vnote\" ;"),
+        dumped.contains("\tstring vals:note = \"vnote\" ;"),
         "{dumped}"
     );
-    assert!(dumped.contains("\tdata:units = \"K\" ;"), "{dumped}");
-    assert!(dumped.contains("mode_enum :mode = ON ;"), "{dumped}");
+    assert!(dumped.contains("\tvals:units = \"K\" ;"), "{dumped}");
+    assert!(dumped.contains("code_enum :mode = ON ;"), "{dumped}");
     assert!(dumped.contains("sig_opaque :sig = 0XDEADBE ;"), "{dumped}");
     assert!(
         dumped.contains("meta_t :meta = {{{42, ON}, {7, OFF}}} ;"),
         "{dumped}"
     );
-    assert!(dumped.contains("mode_enum data:vmode = ON ;"), "{dumped}");
+    assert!(dumped.contains("code_enum vals:vmode = ON ;"), "{dumped}");
 
     let (_, recompiled_bytes) = compile_cdl_to_bytes(&dumped, Some(NcWriteFormat::Nc4)).unwrap();
     let rt = NcFile::from_bytes(&recompiled_bytes).unwrap();
@@ -1874,7 +1874,7 @@ fn cdl_dump_and_compile_preserves_string_and_user_defined_attributes() {
         NcAttrValue::Strings(vec!["hello".into()])
     );
     assert_eq!(
-        root.variable("data")
+        root.variable("vals")
             .unwrap()
             .attribute("units")
             .unwrap()
@@ -1882,17 +1882,21 @@ fn cdl_dump_and_compile_preserves_string_and_user_defined_attributes() {
         NcAttrValue::Chars("K".into())
     );
     assert_eq!(
-        root.variable("data")
+        root.variable("vals")
             .unwrap()
             .attribute("note")
             .unwrap()
             .value,
         NcAttrValue::Strings(vec!["vnote".into()])
     );
-    assert!(matches!(
-        &root.attribute("mode").unwrap().value,
-        NcAttrValue::UserDefined { values, .. } if values == &[enum_val.clone()]
-    ));
+    assert_eq!(
+        root.attribute("mode").unwrap().value,
+        NcAttrValue::Bytes(vec![1])
+    );
+    assert_eq!(
+        rt.global_attribute_meta("mode").unwrap().unwrap().raw_type,
+        Some(enum_ty.clone())
+    );
     assert!(matches!(
         &root.attribute("sig").unwrap().value,
         NcAttrValue::UserDefined { values, .. } if values == &[opaque_val]
@@ -1901,8 +1905,23 @@ fn cdl_dump_and_compile_preserves_string_and_user_defined_attributes() {
         &root.attribute("meta").unwrap().value,
         NcAttrValue::UserDefined { values, .. } if values == &[compound_val]
     ));
-    assert!(matches!(
-        &root.variable("data").unwrap().attribute("vmode").unwrap().value,
-        NcAttrValue::UserDefined { values, .. } if values == &[enum_val]
-    ));
+    assert_eq!(
+        root.variable("vals")
+            .unwrap()
+            .attribute("vmode")
+            .unwrap()
+            .value,
+        NcAttrValue::Bytes(vec![1])
+    );
+    assert_eq!(
+        rt.variable_attribute_meta("vals", "vmode")
+            .unwrap()
+            .unwrap()
+            .raw_type,
+        Some(enum_ty)
+    );
+    assert_eq!(
+        dump_to_string(&rt, &DumpOptions::default()).unwrap(),
+        dumped
+    );
 }
