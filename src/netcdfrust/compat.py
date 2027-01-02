@@ -3510,7 +3510,8 @@ class Dataset(Group):
             if model in {"NETCDF4", "NETCDF4_CLASSIC"}:
                 object.__setattr__(self, "_handle", None)
                 del handle
-                object.__setattr__(self, "_editor", Nc4Editor.open(path_str, swmr=swmr))
+                editor = Nc4Editor.open(path_str, swmr=True) if swmr else Nc4Editor.open(path_str)
+                object.__setattr__(self, "_editor", editor)
             else:
                 # Stage Classic variables in memory until classic in-place rewrite lands.
                 self._stage_existing_variables(handle)
@@ -3531,11 +3532,12 @@ class Dataset(Group):
                 if mode == "a":
                     object.__setattr__(self, "_dirty", True)
             else:
-                object.__setattr__(
-                    self,
-                    "_editor",
-                    Nc4Editor.create(path_str, format=fmt_norm, clobber=eff_clobber, swmr=swmr),
+                editor = (
+                    Nc4Editor.create(path_str, format=fmt_norm, clobber=eff_clobber, swmr=True)
+                    if swmr
+                    else Nc4Editor.create(path_str, format=fmt_norm, clobber=eff_clobber)
                 )
+                object.__setattr__(self, "_editor", editor)
 
     def _stage_existing_variables(self, handle: NcFileHandle) -> None:
         def _load(grp: Group) -> None:
@@ -3548,6 +3550,11 @@ class Dataset(Group):
                 _load(child)
 
         _load(self)
+
+    def _reopen_editor(self) -> Any:
+        if self._swmr:
+            return Nc4Editor.open(self._filename, swmr=True)
+        return Nc4Editor.open(self._filename)
 
     def _with_read_handle(self, reader: Any) -> Any:
         if self._editor is None:
@@ -3578,7 +3585,7 @@ class Dataset(Group):
         finally:
             del handle
             try:
-                object.__setattr__(self, "_editor", Nc4Editor.open(self._filename, swmr=self._swmr))
+                object.__setattr__(self, "_editor", self._reopen_editor())
             except Exception:
                 object.__setattr__(self, "_closed", True)
                 if orig_exc is None:
@@ -3682,7 +3689,7 @@ class Dataset(Group):
                     raise
                 finally:
                     try:
-                        object.__setattr__(self, "_editor", Nc4Editor.open(self._filename, swmr=self._swmr))
+                        object.__setattr__(self, "_editor", self._reopen_editor())
                     except Exception:
                         object.__setattr__(self, "_closed", True)
                         if orig_exc is None:
@@ -3767,7 +3774,7 @@ class Dataset(Group):
         if self._editor is not None:
             self._apply_pending_history()
             self._editor.close()
-            object.__setattr__(self, "_editor", Nc4Editor.open(self._filename, swmr=self._swmr))
+            object.__setattr__(self, "_editor", self._reopen_editor())
             object.__setattr__(self, "_dirty", False)
             return
         self._write_spec()
