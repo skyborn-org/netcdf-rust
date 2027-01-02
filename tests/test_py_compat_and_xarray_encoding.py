@@ -1684,3 +1684,80 @@ def test_compat_auto_chartostring_toggle_and_s1_roundtrip_parity(tmp_path: pathl
         v_mf.set_auto_chartostring(True)
         assert v_mf.chartostring is True
         np.testing.assert_array_equal(v_mf[1], "b0")
+
+
+def test_compat_chartostring_edge_cases_and_partial_s1_writes(tmp_path: pathlib.Path) -> None:
+    # 1. Zero-width and empty-shape chartostring conversion must not raise ValueError.
+    empty_2d = netcdfrust.chartostring(np.empty((0, 0), dtype="S1"))
+    assert empty_2d.shape == (0,)
+    assert empty_2d.dtype.kind == "U"
+
+    zero_width_rows = netcdfrust.chartostring(np.empty((3, 0), dtype="S1"))
+    np.testing.assert_array_equal(zero_width_rows, np.array(["", "", ""], dtype="U1"))
+
+    empty_masked = netcdfrust.chartostring(np.ma.masked_array(np.empty((0, 0), dtype="S1"), mask=False))
+    assert empty_masked.shape == (0,)
+
+    zero_width_masked = netcdfrust.chartostring(
+        np.ma.masked_array(np.empty((3, 0), dtype="S1"), mask=np.zeros((3, 0), dtype=bool))
+    )
+    assert not np.ma.isMaskedArray(zero_width_masked)
+    np.testing.assert_array_equal(zero_width_masked, np.array(["", "", ""], dtype="U1"))
+
+    # 2. Unlimited trailing char dim grows across subsequent longer writes; fixed dim rejects overflow.
+    p_edges = tmp_path / "chartostr_edges.nc"
+    with netcdfrust.Dataset(p_edges, "w", format="NETCDF4") as ds:
+        ds.createDimension("t", None)
+        ds.createDimension("n", 3)
+        ds.createDimension("ustr", None)
+        ds.createDimension("fstr", 4)
+
+        vu = ds.createVariable("unlim_grow", "S1", ("t", "ustr"))
+        vu._Encoding = "utf-8"
+        vu[0] = "abc"
+        vu[1] = "abcdefgh"
+        vu[2] = "xy"
+
+        # Python list/tuple of str writes match stringtochar semantics.
+        vl = ds.createVariable("list_labels", "S1", ("n", "fstr"))
+        vl._Encoding = "utf-8"
+        vl[:] = ["hi", "ok", "z"]
+        vl[:] = ("one", "two", "four")
+
+        # Partial and scalar trailing-axis writes do not crash or misbroadcast.
+        vl[0, 0] = "X"
+        vl[1, 0:2] = "AB"
+        vl[2, 0:2] = ["C", "D"]
+        vl[:, 3] = ["1", "2", "3"]
+
+        # Fixed trailing char dim rejects multi-byte UTF-8 or wider strings instead of silently truncating.
+        with pytest.raises(ValueError, match="exceeds fixed dimension size"):
+            vl[0] = "café"
+        with pytest.raises(ValueError, match="exceeds fixed dimension size"):
+            vl[0] = "12345"
+
+    with netcdfrust.Dataset(p_edges, "r") as ds:
+        np.testing.assert_array_equal(ds["unlim_grow"][:], np.array(["abc", "abcdefgh", "xy"], dtype="U"))
+        assert ds["list_labels"].shape == (3, 4)
+        np.testing.assert_array_equal(ds["list_labels"][:], np.array(["Xne1", "ABo2", "CDu3"], dtype="U"))
+
+        # Reversed and reordered full-length trailing-axis slices must stay raw S1 (not decoded).
+        rev = ds["list_labels"][:, ::-1]
+        assert rev.dtype == np.dtype("S1")
+        assert rev.shape == (3, 4)
+        np.testing.assert_array_equal(rev[0], np.array([b"1", b"e", b"n", b"X"], dtype="S1"))
+
+        fancy = ds["list_labels"][:, [3, 2, 1, 0]]
+        assert fancy.dtype == np.dtype("S1")
+        assert fancy.shape == (3, 4)
+
+    # 3. In-place (r+) partial S1 writes and unlimited trailing char growth.
+    with netcdfrust.Dataset(p_edges, "r+") as ds:
+        ds["list_labels"][0, 0:2] = "YZ"
+        ds["unlim_grow"][3] = "0123456789"
+        with pytest.raises(ValueError, match="exceeds fixed dimension size"):
+            ds["list_labels"][0] = "café"
+
+    with netcdfrust.Dataset(p_edges, "r") as ds:
+        assert str(ds["list_labels"][0]) == "YZe1"
+        assert str(ds["unlim_grow"][3]) == "0123456789"

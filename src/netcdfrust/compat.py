@@ -10,6 +10,7 @@ import datetime as _dt
 import errno
 import glob as _glob
 import importlib
+import math
 import os
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
@@ -233,9 +234,11 @@ def chartostring(b: Any, encoding: str = "utf-8") -> Any:
         return arr.item().rstrip(b"\x00").decode(encoding)
     width = arr.shape[-1]
     out_shape = arr.shape[:-1]
-    flat = np.ascontiguousarray(arr).reshape(-1, width)
+    flat = np.ascontiguousarray(arr).reshape(math.prod(out_shape), width)
     row_mask = (
-        np.all(char_mask, axis=-1) if (char_mask is not None and char_mask.shape == arr.shape) else None
+        (np.all(char_mask, axis=-1) if width > 0 else np.zeros(out_shape, dtype=bool))
+        if (char_mask is not None and char_mask.shape == arr.shape)
+        else None
     )
     if row_mask is not None:
         flat_mask = np.ascontiguousarray(row_mask).reshape(-1)
@@ -1004,6 +1007,20 @@ def _decode_encoding_attr(attrs: Mapping[str, Any]) -> str | None:
     return str(raw_enc)
 
 
+def _is_full_trailing_slice(elem: Any, dim_len: int, *, is_unlimited: bool) -> bool:
+    if not isinstance(elem, slice):
+        return False
+    step = 1 if elem.step is None else int(elem.step)
+    if step != 1:
+        return False
+    if is_unlimited:
+        if elem.stop is None:
+            return elem.start is None or int(elem.start) == 0
+        return dim_len > 0 and (elem.start is None or int(elem.start) == 0) and int(elem.stop) == dim_len
+    start, stop, step_i = elem.indices(dim_len)
+    return step_i == 1 and start == 0 and stop == dim_len
+
+
 def _maybe_decode_chartostring(
     result: Any,
     *,
@@ -1017,11 +1034,13 @@ def _maybe_decode_chartostring(
     encoding = _decode_encoding_attr(attrs)
     if encoding is None:
         return result
-    _normalized, bool_full, scalar_axes = _parse_indexing_key(key, cur_shape)
+    normalized, bool_full, scalar_axes = _parse_indexing_key(key, cur_shape)
     if bool_full is not None:
         return result
     last_ax = len(cur_shape) - 1
     if last_ax in scalar_axes:
+        return result
+    if not _is_full_trailing_slice(normalized[last_ax], cur_shape[last_ax], is_unlimited=False):
         return result
     res_shape = np.shape(result)
     if len(res_shape) == 0 or res_shape[-1] != cur_shape[-1]:
@@ -1030,12 +1049,29 @@ def _maybe_decode_chartostring(
 
 
 def _align_encoded_chars(chars: np.ndarray, target_width: int, *, last_dim_unlimited: bool) -> np.ndarray:
-    if target_width == 0 and last_dim_unlimited:
+    width = chars.shape[-1]
+    if width == target_width:
         return chars
+    if width > target_width:
+        if last_dim_unlimited:
+            return chars
+        raise ValueError(
+            f"encoded character payload width {width} exceeds fixed dimension size {target_width}"
+        )
     out = np.zeros((*chars.shape[:-1], target_width), dtype="S1")
-    take = min(chars.shape[-1], target_width)
-    if take > 0:
-        out[..., :take] = chars[..., :take]
+    if width > 0:
+        out[..., :width] = chars
+    return out
+
+
+def _encode_unicode_elementwise_s1(arr: np.ndarray, encoding: str) -> np.ndarray:
+    """Encode an array of single-character Unicode strings into ``S1`` elements."""
+    out = np.empty(arr.shape, dtype="S1")
+    for idx, item in np.ndenumerate(arr):
+        encoded = str(item).encode(encoding)
+        if len(encoded) > 1:
+            raise ValueError(f"encoded character {item!r} ({len(encoded)} bytes) exceeds single S1 element")
+        out[idx] = encoded
     return out
 
 
@@ -1979,43 +2015,124 @@ class Variable(_AttrObject):
         packed = self._pack_for_write(arr, is_unsigned_attr=is_unsigned_attr)
         return packed.item() if arr.ndim == 0 else packed
 
-    def _encode_s1_unicode_value(self, value: Any, encoding: str) -> Any | None:
+    def _apply_s1_unicode_mask(
+        self,
+        out: np.ndarray,
+        value: np.ma.MaskedArray[Any, Any],
+        data: np.ndarray,
+    ) -> np.ndarray:
+        if not self._auto_mask:
+            return out
+        mask = np.ma.getmaskarray(value)
+        fill_s1 = _normalize_s1_fill(self._effective_fill_value())
+        fill_byte = fill_s1 if fill_s1 is not None else np.bytes_(b"\x00")
+        if data.ndim == 0:
+            if bool(mask.item()):
+                out[...] = fill_byte
+        elif bool(np.any(mask)):
+            out[mask, ...] = fill_byte
+        return out
+
+    def _encode_s1_unicode_value(
+        self,
+        value: Any,
+        encoding: str,
+        *,
+        key: Any,
+        cur_shape: tuple[int, ...],
+    ) -> Any | None:
         if self.ndim == 0:
             return None
-        target_width = self.shape[-1]
-        last_dim_unlim = self._group._lookup_dimension(self.dimensions[-1]).isunlimited()
-        if isinstance(value, str):
-            chars = stringtochar(np.asarray(value, dtype=f"U{max(1, len(value))}"), encoding=encoding)
-            return _align_encoded_chars(chars, target_width, last_dim_unlimited=last_dim_unlim)
-        if np.ma.isMaskedArray(value):
+        unlim_axes = {
+            ax for ax, dn in enumerate(self.dimensions) if self._group._lookup_dimension(dn).isunlimited()
+        }
+        normalized, bool_full, scalar_axes = _parse_indexing_key(key, cur_shape, unlimited_axes=unlim_axes)
+        last_ax = self.ndim - 1
+        last_dim_unlim = last_ax in unlim_axes
+        target_width = cur_shape[last_ax]
+        is_full_last = (
+            bool_full is None
+            and last_ax not in scalar_axes
+            and _is_full_trailing_slice(normalized[last_ax], target_width, is_unlimited=last_dim_unlim)
+        )
+        target_prefix_ndim = len([ax for ax in range(last_ax) if ax not in set(scalar_axes)])
+
+        is_masked = np.ma.isMaskedArray(value)
+        arr: np.ndarray | None
+        if is_masked:
             if value is np.ma.masked:
                 return None
-            data = np.asarray(value.data)
-            if data.dtype.kind != "U":
+            arr = np.asarray(value.data)
+            if arr.dtype.kind != "U":
                 return None
-            chars = stringtochar(data, encoding=encoding)
-            out = _align_encoded_chars(chars, target_width, last_dim_unlimited=last_dim_unlim)
-            if self._auto_mask:
-                mask = np.ma.getmaskarray(value)
-                fill_s1 = _normalize_s1_fill(self._effective_fill_value())
-                fill_byte = fill_s1 if fill_s1 is not None else np.bytes_(b"\x00")
-                if data.ndim == 0:
-                    if bool(mask.item()):
-                        out[...] = fill_byte
-                elif bool(np.any(mask)):
-                    out[mask, ...] = fill_byte
-            return out
-        if isinstance(value, np.ndarray) and value.dtype.kind == "U":
-            chars = stringtochar(value, encoding=encoding)
-            return _align_encoded_chars(chars, target_width, last_dim_unlimited=last_dim_unlim)
-        return None
+        elif isinstance(value, str):
+            arr = None
+        elif isinstance(value, np.ndarray):
+            if value.dtype.kind != "U":
+                return None
+            arr = value
+        elif isinstance(value, (list, tuple)):
+            try:
+                arr = np.asarray(value)
+            except ValueError:
+                return None
+            if arr.dtype.kind != "U":
+                return None
+        else:
+            return None
 
-    def _prepare_write_value(self, value: Any) -> Any:
+        if isinstance(value, str):
+            if is_full_last:
+                chars = stringtochar(np.asarray(value, dtype=f"U{max(1, len(value))}"), encoding=encoding)
+                return _align_encoded_chars(chars, target_width, last_dim_unlimited=last_dim_unlim)
+            encoded = value.encode(encoding)
+            if bool_full is not None or last_ax in scalar_axes:
+                if len(encoded) > 1:
+                    raise ValueError(
+                        f"encoded character {value!r} ({len(encoded)} bytes) exceeds single S1 element"
+                    )
+                return np.asarray(encoded, dtype="S1")
+            return np.frombuffer(encoded, dtype="S1").copy()
+
+        assert arr is not None
+        if is_full_last and arr.ndim <= target_prefix_ndim:
+            chars = stringtochar(arr, encoding=encoding)
+            out = _align_encoded_chars(chars, target_width, last_dim_unlimited=last_dim_unlim)
+            return self._apply_s1_unicode_mask(out, value, arr) if is_masked else out
+
+        if bool_full is None and last_ax not in scalar_axes and arr.ndim <= target_prefix_ndim:
+            elem = normalized[last_ax]
+            chars = stringtochar(arr, encoding=encoding)
+            if isinstance(elem, slice):
+                allow_unlim = (
+                    last_dim_unlim and elem.stop is None and (elem.step is None or int(elem.step) > 0)
+                )
+                idxs, _step = _resolve_write_slice_range(
+                    elem,
+                    target_width,
+                    is_unlimited=last_dim_unlim,
+                    val_len=chars.shape[-1] if allow_unlim else None,
+                )
+                slice_width = len(idxs)
+            else:
+                allow_unlim = False
+                slice_width = int(np.asarray(elem).size)
+            out = _align_encoded_chars(chars, slice_width, last_dim_unlimited=allow_unlim)
+            return self._apply_s1_unicode_mask(out, value, arr) if is_masked else out
+
+        out = _encode_unicode_elementwise_s1(arr, encoding)
+        return self._apply_s1_unicode_mask(out, value, arr) if is_masked else out
+
+    def _prepare_write_value(
+        self, value: Any, *, key: Any = slice(None), cur_shape: tuple[int, ...] = ()
+    ) -> Any:
         attrs = self._attr_store()
         if self._dtype_tag == "S1" and self._auto_chartostring:
             encoding = _decode_encoding_attr(attrs)
             if encoding is not None:
-                encoded = self._encode_s1_unicode_value(value, encoding)
+                encoded = self._encode_s1_unicode_value(
+                    value, encoding, key=key, cur_shape=cur_shape or self.shape
+                )
                 if encoded is not None:
                     return encoded
         spec = (self._write_spec or {}).get("dtype_spec", self._dtype_tag)
@@ -2116,7 +2233,7 @@ class Variable(_AttrObject):
     def __setitem__(self, key: Any, value: Any) -> None:
         root = self._require_writable_root()
         cur_shape = self.shape
-        value = self._prepare_write_value(value)
+        value = self._prepare_write_value(value, key=key, cur_shape=cur_shape)
         if root._editor is not None:
             self._write_inplace(root._editor, key, value, cur_shape)
             root._dirty = True
