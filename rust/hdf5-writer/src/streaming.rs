@@ -1173,13 +1173,14 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                 "new dataset shape rank must match declared rank".into(),
             ));
         }
+        let has_max_shape = state.def.max_shape.is_some();
         for (dim, (&new_dim, &old_dim)) in new_shape.iter().zip(&state.current_shape).enumerate() {
             let max_dim = state
                 .def
                 .max_shape
                 .as_ref()
                 .map_or(state.def.shape[dim], |m| m[dim]);
-            if max_dim != UNLIMITED && new_dim != old_dim {
+            if !has_max_shape && new_dim != old_dim {
                 return Err(Error::InvalidDefinition(format!(
                     "dataset '{}' fixed dimension {dim} cannot change from {old_dim} to {new_dim}",
                     state.def.name
@@ -1824,7 +1825,7 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
                     let valid_dim = if max_dim == UNLIMITED {
                         chunk_shape[d]
                     } else {
-                        base_shape[d].saturating_sub(c_base).min(chunk_shape[d])
+                        max_dim.saturating_sub(c_base).min(chunk_shape[d])
                     };
                     if d_off != 0 || count != valid_dim {
                         covers_all = false;
@@ -1978,11 +1979,12 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
 
         let state = self.dataset_mut(id)?;
         for d in 0..rank {
-            if state
+            let max_dim = state
                 .def
                 .max_shape
                 .as_ref()
-                .is_some_and(|m| m[d] == UNLIMITED)
+                .map_or(state.def.shape[d], |m| m[d]);
+            if (max_dim == UNLIMITED || slab_end[d] <= max_dim)
                 && slab_end[d] > state.current_shape[d]
             {
                 state.current_shape[d] = slab_end[d];
@@ -2222,16 +2224,19 @@ impl<W: Write + Seek> StreamingHdf5Writer<W> {
         if grow_shape {
             if let Some(chunk_shape) = &state.chunk_shape {
                 for (d, (&coord, &chunk_dim)) in coords.iter().zip(chunk_shape).enumerate() {
-                    if state
+                    let max_dim = state
                         .def
                         .max_shape
                         .as_ref()
-                        .is_some_and(|m| m[d] == UNLIMITED)
-                    {
-                        let end = checked_mul_u64(coord + 1, chunk_dim, "unlimited chunk extent")?;
-                        if end > state.current_shape[d] {
-                            state.current_shape[d] = end;
-                        }
+                        .map_or(state.def.shape[d], |m| m[d]);
+                    let end = checked_mul_u64(coord + 1, chunk_dim, "chunk extent")?;
+                    let capped_end = if max_dim == UNLIMITED {
+                        end
+                    } else {
+                        end.min(max_dim)
+                    };
+                    if capped_end > state.current_shape[d] {
+                        state.current_shape[d] = capped_end;
                     }
                 }
             }
@@ -2319,7 +2324,7 @@ fn validate_chunk_coords(
     for (d, (&coord, &chunk_dim)) in coords.iter().zip(chunk_shape).enumerate() {
         let max_dim = max_shape.map_or(base_shape[d], |m| m[d]);
         if max_dim != UNLIMITED {
-            let max_chunks = base_shape[d].div_ceil(chunk_dim);
+            let max_chunks = max_dim.div_ceil(chunk_dim);
             if coord >= max_chunks {
                 return Err(Error::InvalidDefinition(format!(
                     "dataset '{name}' chunk coordinate {coord} out of bounds for dim {d} ({max_chunks} chunks)"
@@ -2346,7 +2351,7 @@ fn valid_chunk_elements(
                 cd
             } else {
                 let start = checked_mul_u64(coord, cd, "chunk start")?;
-                base_shape[d].saturating_sub(start).min(cd)
+                max_dim.saturating_sub(start).min(cd)
             };
             checked_mul_u64(acc, valid_dim, "valid chunk element count")
         })
@@ -2646,4 +2651,72 @@ fn object_target_addresses_from_names(
         targets.insert(name.to_string(), addr);
     }
     targets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn finite_max_shape_growth_across_slab_partial_chunk_and_set_shape() {
+        let def = StreamingDatasetDef::typed::<f64>("grid", vec![4, 8])
+            .chunked(vec![4, 8])
+            .max_shape(vec![16, 8]);
+        let mut writer = StreamingHdf5Writer::create(
+            Cursor::new(Vec::new()),
+            vec![def],
+            vec![],
+            vec![],
+            WriteOptions::default(),
+        )
+        .unwrap();
+        let id = writer.dataset_id("grid").unwrap();
+
+        // Write initial [0..4, 0..8] and grow with partial writes into [4..8, 0..8].
+        let slab0: Vec<f64> = (0..32).map(|i| i as f64).collect();
+        let slab0_bytes: Vec<u8> = slab0.iter().flat_map(|v| v.to_le_bytes()).collect();
+        writer
+            .write_slab(id, &[0, 0], &[4, 8], &slab0_bytes)
+            .unwrap();
+
+        // Partial chunk write into rows 4..6 (must NOT flush prematurely as complete!).
+        let slab1a: Vec<f64> = (32..48).map(|i| i as f64).collect();
+        let slab1a_bytes: Vec<u8> = slab1a.iter().flat_map(|v| v.to_le_bytes()).collect();
+        writer
+            .write_slab(id, &[4, 0], &[2, 8], &slab1a_bytes)
+            .unwrap();
+        assert_eq!(writer.current_shape(id).unwrap(), &[6, 8]);
+
+        // Remaining half of chunk (1, 0): rows 6..8.
+        let slab1b: Vec<f64> = (48..64).map(|i| i as f64).collect();
+        let slab1b_bytes: Vec<u8> = slab1b.iter().flat_map(|v| v.to_le_bytes()).collect();
+        writer
+            .write_slab(id, &[6, 0], &[2, 8], &slab1b_bytes)
+            .unwrap();
+        assert_eq!(writer.current_shape(id).unwrap(), &[8, 8]);
+
+        // Raw chunk write at coords (2, 0) within finite max_shape [16, 8] must validate and grow.
+        let chunk2: Vec<f64> = (64..96).map(|i| i as f64).collect();
+        let chunk2_bytes: Vec<u8> = chunk2.iter().flat_map(|v| v.to_le_bytes()).collect();
+        writer.write_chunk(id, &[2, 0], &chunk2_bytes).unwrap();
+        assert_eq!(writer.current_shape(id).unwrap(), &[12, 8]);
+
+        // Exceeding finite max_shape fails cleanly.
+        assert!(writer.set_dataset_shape(id, &[17, 8]).is_err());
+        assert!(writer.write_chunk(id, &[4, 0], &chunk2_bytes).is_err());
+
+        // Valid set_dataset_shape within finite max_shape succeeds.
+        writer.set_dataset_shape(id, &[10, 8]).unwrap();
+        assert_eq!(writer.current_shape(id).unwrap(), &[10, 8]);
+        writer.set_dataset_shape(id, &[12, 8]).unwrap();
+
+        let bytes = writer.finish().unwrap().into_inner();
+        let h5 = hdf5_reader::Hdf5File::from_bytes(&bytes).unwrap();
+        let ds = h5.dataset("/grid").unwrap();
+        assert_eq!(ds.shape(), &[12, 8]);
+        let got: Vec<f64> = ds.read_array::<f64>().unwrap().iter().copied().collect();
+        let expected: Vec<f64> = (0..96).map(|i| i as f64).collect();
+        assert_eq!(got, expected);
+    }
 }

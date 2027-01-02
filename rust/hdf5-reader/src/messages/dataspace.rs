@@ -31,6 +31,19 @@ pub fn parse(
     })
 }
 
+fn read_max_dims(cursor: &mut Cursor<'_>, rank: u8, length_size: u8) -> Result<Vec<u64>> {
+    let mut md = Vec::with_capacity(rank as usize);
+    for _ in 0..rank {
+        let val = cursor.read_length(length_size)?;
+        md.push(if Cursor::is_undefined_offset(val, length_size) {
+            UNLIMITED
+        } else {
+            val
+        });
+    }
+    Ok(md)
+}
+
 /// Version 1 dataspace message.
 fn parse_v1(cursor: &mut Cursor<'_>, length_size: u8) -> Result<DataspaceMessage> {
     let rank = cursor.read_u8()?;
@@ -55,11 +68,7 @@ fn parse_v1(cursor: &mut Cursor<'_>, length_size: u8) -> Result<DataspaceMessage
     }
 
     let max_dims = if has_max_dims {
-        let mut md = Vec::with_capacity(rank as usize);
-        for _ in 0..rank {
-            md.push(cursor.read_length(length_size)?);
-        }
-        Some(md)
+        Some(read_max_dims(cursor, rank, length_size)?)
     } else {
         None
     };
@@ -121,11 +130,7 @@ fn parse_v2(cursor: &mut Cursor<'_>, length_size: u8) -> Result<DataspaceMessage
     }
 
     let max_dims = if has_max_dims {
-        let mut md = Vec::with_capacity(rank as usize);
-        for _ in 0..rank {
-            md.push(cursor.read_length(length_size)?);
-        }
-        Some(md)
+        Some(read_max_dims(cursor, rank, length_size)?)
     } else {
         None
     };
@@ -291,6 +296,46 @@ mod tests {
             let data = v2_with_max(cur, max);
             let mut cursor = Cursor::new(&data);
             assert!(parse(&mut cursor, 8, 8, data.len()).is_ok());
+        }
+    }
+
+    #[test]
+    fn normalize_unlimited_sentinel_across_all_length_sizes() {
+        for length_size in [2u8, 4, 8] {
+            let write_len = |buf: &mut Vec<u8>, val: u64| match length_size {
+                2 => buf.extend_from_slice(&(val as u16).to_le_bytes()),
+                4 => buf.extend_from_slice(&(val as u32).to_le_bytes()),
+                8 => buf.extend_from_slice(&val.to_le_bytes()),
+                _ => unreachable!(),
+            };
+            let sentinel = match length_size {
+                2 => 0xFFFFu64,
+                4 => 0xFFFF_FFFFu64,
+                8 => u64::MAX,
+                _ => unreachable!(),
+            };
+
+            // v1 dataspace: rank=2, has max_dims, dims=[4, 6], max_dims=[4, UNLIMITED]
+            let mut v1 = vec![0x01, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00];
+            write_len(&mut v1, 4);
+            write_len(&mut v1, 6);
+            write_len(&mut v1, 4);
+            write_len(&mut v1, sentinel);
+            let mut cur1 = Cursor::new(&v1);
+            let msg1 = parse(&mut cur1, length_size, length_size, v1.len()).unwrap();
+            assert_eq!(msg1.dims, vec![4, 6]);
+            assert_eq!(msg1.max_dims.as_deref(), Some(&[4, UNLIMITED][..]));
+
+            // v2 dataspace: rank=2, has max_dims, type=Simple, dims=[4, 6], max_dims=[4, UNLIMITED]
+            let mut v2 = vec![0x02, 0x02, 0x01, 0x01];
+            write_len(&mut v2, 4);
+            write_len(&mut v2, 6);
+            write_len(&mut v2, 4);
+            write_len(&mut v2, sentinel);
+            let mut cur2 = Cursor::new(&v2);
+            let msg2 = parse(&mut cur2, length_size, length_size, v2.len()).unwrap();
+            assert_eq!(msg2.dims, vec![4, 6]);
+            assert_eq!(msg2.max_dims.as_deref(), Some(&[4, UNLIMITED][..]));
         }
     }
 }

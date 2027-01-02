@@ -82,6 +82,8 @@ pub struct OnionWriter {
     page_aligned: bool,
     origin_eof: u64,
     committed_eof: u64,
+    /// Upper byte bound of committed/origin content still logically valid before uncommitted truncation.
+    committed_valid_eof: u64,
     logical_eof: u64,
     position: u64,
     /// Cumulative committed `(logical_page -> phys_addr)` map for latest revision.
@@ -161,6 +163,7 @@ impl OnionWriter {
             page_aligned: options.page_aligned,
             origin_eof,
             committed_eof: origin_eof,
+            committed_valid_eof: origin_eof,
             logical_eof: origin_eof,
             position: 0,
             committed_pages: BTreeMap::new(),
@@ -238,6 +241,7 @@ impl OnionWriter {
             page_aligned,
             origin_eof,
             committed_eof,
+            committed_valid_eof: committed_eof,
             logical_eof: committed_eof,
             position: 0,
             committed_pages,
@@ -273,21 +277,51 @@ impl OnionWriter {
 
     /// True if there are uncommitted page writes or EOF changes.
     pub fn is_dirty(&self) -> bool {
-        !self.dirty_pages.is_empty() || self.logical_eof != self.committed_eof
+        !self.dirty_pages.is_empty()
+            || self.logical_eof != self.committed_eof
+            || self.committed_valid_eof != self.committed_eof
     }
 
     /// Adjust the logical EOF of the uncommitted revision without modifying the origin file.
     pub fn set_len(&mut self, new_len: u64) {
+        let prev_valid_eof = self.committed_valid_eof;
         self.logical_eof = new_len;
+        self.committed_valid_eof = self.committed_valid_eof.min(new_len);
         let page_size_u64 = u64::from(self.page_size);
         let max_keep_page = new_len.div_ceil(page_size_u64);
         self.dirty_pages.retain(|&p, _| p < max_keep_page);
+
+        let tail = usize::try_from(new_len % page_size_u64).unwrap_or(0);
+        if tail != 0 {
+            let boundary_page = new_len / page_size_u64;
+            if let Some(dirty) = self.dirty_pages.get_mut(&boundary_page) {
+                if tail < dirty.len() {
+                    dirty[tail..].fill(0);
+                }
+            } else if new_len < prev_valid_eof {
+                let boundary_base = boundary_page.saturating_mul(page_size_u64);
+                if self.committed_pages.contains_key(&boundary_page)
+                    || boundary_base < self.origin_eof
+                {
+                    if let Ok(page_size_usize) = usize::try_from(self.page_size) {
+                        let mut page_buf = vec![0u8; page_size_usize];
+                        if self
+                            .read_committed_page(boundary_page, &mut page_buf)
+                            .is_ok()
+                        {
+                            self.dirty_pages.insert(boundary_page, page_buf);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Discard uncommitted page writes and restore the logical EOF to the last committed revision.
     pub fn discard(&mut self) {
         self.dirty_pages.clear();
         self.logical_eof = self.committed_eof;
+        self.committed_valid_eof = self.committed_eof;
         self.position = 0;
     }
 
@@ -299,6 +333,7 @@ impl OnionWriter {
     ) -> Result<R> {
         let saved_dirty = self.dirty_pages.clone();
         let saved_eof = self.logical_eof;
+        let saved_valid_eof = self.committed_valid_eof;
         let saved_pos = self.position;
         self.position = 0;
         match f(self) {
@@ -306,6 +341,7 @@ impl OnionWriter {
             Err(err) => {
                 self.dirty_pages = saved_dirty;
                 self.logical_eof = saved_eof;
+                self.committed_valid_eof = saved_valid_eof;
                 self.position = saved_pos;
                 Err(err)
             }
@@ -379,8 +415,34 @@ impl OnionWriter {
 
         let mut next_offset =
             align_offset(self.next_write_offset, self.page_size, self.page_aligned)?;
-        let mut next_page_map = self.committed_pages.clone();
         let page_size_u64 = u64::from(self.page_size);
+        let max_keep_page = self.logical_eof.div_ceil(page_size_u64);
+        let mut next_page_map = self.committed_pages.clone();
+        next_page_map.retain(|&logical_page, _| logical_page < max_keep_page);
+
+        // If truncation occurred and was followed by extending `logical_eof`, ensure any
+        // previously backed pages in `committed_valid_eof..logical_eof` are explicitly
+        // zeroed so stale committed or origin bytes cannot resurface on disk.
+        if self.committed_valid_eof < self.logical_eof {
+            let page_size_usize = usize::try_from(self.page_size)
+                .map_err(|_| Error::InvalidDefinition("onion page size exceeds usize".into()))?;
+            let start_page = self.committed_valid_eof / page_size_u64;
+            let max_backing_page = self
+                .origin_eof
+                .div_ceil(page_size_u64)
+                .max(next_page_map.keys().next_back().map_or(0, |&p| p + 1));
+            for logical_page in start_page..max_keep_page.min(max_backing_page) {
+                if self.dirty_pages.contains_key(&logical_page) {
+                    continue;
+                }
+                let page_base = logical_page.saturating_mul(page_size_u64);
+                if next_page_map.contains_key(&logical_page) || page_base < self.origin_eof {
+                    let mut page_buf = vec![0u8; page_size_usize];
+                    self.read_committed_page(logical_page, &mut page_buf)?;
+                    self.dirty_pages.insert(logical_page, page_buf);
+                }
+            }
+        }
 
         // Stage 1: append dirty pages strictly at EOF without overwriting committed pages.
         for (&logical_page, buf) in &self.dirty_pages {
@@ -449,6 +511,7 @@ impl OnionWriter {
         self.dirty_pages.clear();
         self.record_locs = next_locs;
         self.committed_eof = self.logical_eof;
+        self.committed_valid_eof = self.logical_eof;
         self.history_addr = summary_addr;
         self.history_size = summary_size;
         self.next_write_offset = next_offset;
@@ -493,27 +556,39 @@ impl OnionWriter {
     fn read_committed_page(&mut self, logical_page: u64, dst: &mut [u8]) -> io::Result<()> {
         let page_size = usize::try_from(self.page_size)
             .map_err(|_| io::Error::other("onion page size exceeds usize"))?;
+        let take = dst.len().min(page_size);
         if let Some(dirty) = self.dirty_pages.get(&logical_page) {
-            let take = dst.len().min(dirty.len());
-            dst[..take].copy_from_slice(&dirty[..take]);
-            if take < dst.len() {
-                dst[take..].fill(0);
+            let copy_len = take.min(dirty.len());
+            dst[..copy_len].copy_from_slice(&dirty[..copy_len]);
+            if copy_len < dst.len() {
+                dst[copy_len..].fill(0);
             }
             return Ok(());
         }
         let page_base = logical_page
             .checked_mul(u64::from(self.page_size))
             .ok_or_else(|| io::Error::other("onion logical page offset overflow"))?;
-        if let Some(&phys_addr) = self.committed_pages.get(&logical_page) {
-            self.onion.seek(SeekFrom::Start(phys_addr))?;
-            self.onion.read_exact(dst)?;
+        let valid_bytes = if page_base < self.committed_valid_eof {
+            usize::try_from(self.committed_valid_eof - page_base)
+                .unwrap_or(take)
+                .min(take)
+        } else {
+            0
+        };
+        dst.fill(0);
+        if valid_bytes == 0 {
             return Ok(());
         }
-        let take = dst.len().min(page_size);
-        dst[..take].fill(0);
+        if let Some(&phys_addr) = self.committed_pages.get(&logical_page) {
+            self.onion.seek(SeekFrom::Start(phys_addr))?;
+            self.onion.read_exact(&mut dst[..valid_bytes])?;
+            return Ok(());
+        }
         if page_base < self.origin_eof {
             let avail = self.origin_eof.saturating_sub(page_base);
-            let copy_len = usize::try_from(avail).unwrap_or(take).min(take);
+            let copy_len = usize::try_from(avail)
+                .unwrap_or(valid_bytes)
+                .min(valid_bytes);
             self.read_origin_exact(page_base, &mut dst[..copy_len])?;
         }
         Ok(())
@@ -984,4 +1059,80 @@ fn format_utc_timestamp_16(now: SystemTime) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
     format!("{year:04}{m:02}{d:02}T{hour:02}{min:02}{sec:02}Z")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_len_and_commit_do_not_resurrect_truncated_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin_path = dir.path().join("origin.h5");
+        let onion_path = dir.path().join("origin.h5.onion");
+        std::fs::write(&origin_path, vec![0xAAu8; 8192]).unwrap();
+
+        let mut writer = OnionWriter::create_with_paths(
+            &origin_path,
+            &onion_path,
+            OnionWriterOptions::default(),
+        )
+        .unwrap();
+
+        // Revision 1: overwrite page 1 with 0xBB and commit.
+        writer.seek(SeekFrom::Start(4096)).unwrap();
+        writer.write_all(&[0xBBu8; 4096]).unwrap();
+        writer
+            .commit_with_timestamp("20270102T000001Z", "rev1")
+            .unwrap();
+
+        // Revision 2: page-aligned truncate to 4096 and commit, then extend at 4096.
+        writer.set_len(4096);
+        writer
+            .commit_with_timestamp("20270102T000002Z", "rev2")
+            .unwrap();
+        writer.seek(SeekFrom::Start(4096)).unwrap();
+        writer.write_all(&[0xCCu8; 4]).unwrap();
+        writer.set_len(4112);
+
+        let mut tail = [0xFFu8; 12];
+        writer.seek(SeekFrom::Start(4100)).unwrap();
+        writer.read_exact(&mut tail).unwrap();
+        assert_eq!(tail, [0u8; 12]);
+
+        // Non-page-aligned truncation: write 0xBB across page 1, truncate to 4100, commit,
+        // then extend at 4200 and verify bytes 4100..4200 and 4204..4220 are zeroed.
+        writer.seek(SeekFrom::Start(4096)).unwrap();
+        writer.write_all(&[0xBBu8; 4096]).unwrap();
+        writer
+            .commit_with_timestamp("20270102T000003Z", "rev3")
+            .unwrap();
+
+        writer.set_len(4100);
+        writer
+            .commit_with_timestamp("20270102T000004Z", "rev4")
+            .unwrap();
+
+        writer.seek(SeekFrom::Start(4200)).unwrap();
+        writer.write_all(&[0xDDu8; 4]).unwrap();
+        writer
+            .commit_with_timestamp("20270102T000005Z", "rev5")
+            .unwrap();
+
+        let mut page1_head = [0u8; 4];
+        writer.seek(SeekFrom::Start(4096)).unwrap();
+        writer.read_exact(&mut page1_head).unwrap();
+        assert_eq!(page1_head, [0xBBu8; 4]);
+
+        let mut gap = [0xFFu8; 100];
+        writer.seek(SeekFrom::Start(4100)).unwrap();
+        writer.read_exact(&mut gap).unwrap();
+        assert_eq!(gap, [0u8; 100]);
+
+        writer.set_len(4300);
+        let mut post_tail = [0xFFu8; 16];
+        writer.seek(SeekFrom::Start(4204)).unwrap();
+        writer.read_exact(&mut post_tail).unwrap();
+        assert_eq!(post_tail, [0u8; 16]);
+    }
 }
