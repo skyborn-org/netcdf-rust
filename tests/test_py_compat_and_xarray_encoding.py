@@ -1872,3 +1872,45 @@ def test_netcdf4_enum_roundtrip_and_validation(tmp_path: pathlib.Path) -> None:
     for fmt in ("NETCDF4_CLASSIC", "NETCDF3_CLASSIC", "NETCDF3_64BIT", "NETCDF3_64BIT_DATA"):
         with pytest.raises(ValueError, match="NETCDF4"):
             netcdfrust.to_netcdf(ds, tmp_path / f"reject_{fmt.lower()}.nc", format=fmt)
+
+    # 7. Streaming append_dim preserves committed enum type and values across Dask chunks.
+    p_stream_app = tmp_path / "enum_stream_append.nc"
+    ds_init = xr.Dataset(
+        {"flag": (("t", "x"), np.array([[0, 1], [-1, 1]], dtype=np.int8))},
+        coords={"t": np.array([0, 1], dtype=np.int64)},
+    ).chunk({"t": 1, "x": 2})
+    ds_init["flag"].encoding["dtype"] = enum_dt
+    ds_init["flag"].encoding["_FillValue"] = np.int8(-1)
+    netcdfrust.to_netcdf(ds_init, p_stream_app, unlimited_dims=("t",))
+
+    ds_more = xr.Dataset(
+        {"flag": (("t", "x"), np.array([[1, -1], [0, 0]], dtype=np.int8))},
+        coords={"t": np.array([2, 3], dtype=np.int64)},
+    ).chunk({"t": 1, "x": 2})
+    ds_more["flag"].encoding["dtype"] = enum_dt
+    ds_more["flag"].encoding["_FillValue"] = np.int8(-1)
+    netcdfrust.to_netcdf(ds_more, p_stream_app, mode="a", append_dim="t")
+
+    with h5py.File(p_stream_app, "r") as h5f:
+        assert h5py.h5o.get_info(h5f["quality"].id).rc == 1
+    with netCDF4.Dataset(p_stream_app, "r") as nc:
+        assert nc.variables["flag"].datatype.name == "quality"
+        assert nc.variables["flag"].shape == (4, 2)
+    with xr.open_dataset(p_stream_app, engine="netcdf-rust", mask_and_scale=False) as d_app:
+        assert d_app["flag"].encoding["dtype"].metadata == {"enum": enum_dict, "enum_name": "quality"}
+        np.testing.assert_array_equal(
+            d_app["flag"].values,
+            np.array([[0, 1], [-1, 1], [1, -1], [0, 0]], dtype=np.int8),
+        )
+
+    # 8. Streaming append into an existing NETCDF4_CLASSIC file rejects enum dtypes.
+    p_nc4_classic = tmp_path / "base_nc4_classic.nc"
+    netcdfrust.to_netcdf(
+        xr.Dataset({"base": ("x", np.arange(4, dtype=np.float32))}),
+        p_nc4_classic,
+        format="NETCDF4_CLASSIC",
+    )
+    ds_stream_enum = xr.Dataset({"flag_new": ("x", np.array([0, 1, 0, 1], dtype=np.int8))}).chunk({"x": 2})
+    ds_stream_enum["flag_new"].encoding["dtype"] = enum_dt
+    with pytest.raises(ValueError, match="NETCDF4_CLASSIC"):
+        netcdfrust.to_netcdf(ds_stream_enum, p_nc4_classic, mode="a")

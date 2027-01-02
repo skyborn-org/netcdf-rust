@@ -571,7 +571,7 @@ def _resolve_enum_udt(
         if cbase == base_tag and cmembers == members:
             matched_name = cname
             break
-    base_dt = dtype_from_tag(base_tag)
+    base_dt = resolve_dtype_from_tag(base_tag)
     meta: dict[str, Any] = {"enum": members}
     if matched_name is not None:
         meta["enum_name"] = matched_name

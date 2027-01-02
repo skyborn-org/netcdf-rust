@@ -3939,8 +3939,16 @@ def _execute_streaming_append(
         max_mem_bytes=max_mem_bytes,
         np_mod=np,
     )
-    if any(item["dtype"] == "string" for item in prepared):
-        _validate_existing_append_target(path_str, group=group, norm_group=norm_group, has_nc_string=True)
+    has_nc_string = any(item["dtype"] == "string" for item in prepared)
+    has_nc_enum = any(_is_enum_dtype_spec(item["dtype"]) for item in prepared)
+    if has_nc_string or has_nc_enum:
+        _validate_existing_append_target(
+            path_str,
+            group=group,
+            norm_group=norm_group,
+            has_nc_string=has_nc_string,
+            has_nc_enum=has_nc_enum,
+        )
     region_bounds = _normalize_region(region)
     windows = 0
     appended_count = 0
@@ -4022,7 +4030,7 @@ def _execute_streaming_append(
             pos = 0
             while pos < total_len:
                 cnt = min(step, total_len - pos)
-                entries: list[tuple[str, str, Any]] = []
+                entries: list[tuple[str, Any, Any]] = []
                 keep_refs: list[Any] = []
                 for item in non_str_items:
                     ax = item["dims"].index(dim_key)
@@ -4039,7 +4047,8 @@ def _execute_streaming_append(
                         fixed_s1_strlen=item["fixed_s1_strlen"],
                     )
                     keep_refs.append(arr_ref)
-                    entries.append((_qualify_path(norm_group, item["name"]), out_tag, payload))
+                    dtype_spec = item["dtype"] if _is_enum_dtype_spec(item["dtype"]) else out_tag
+                    entries.append((_qualify_path(norm_group, item["name"]), dtype_spec, payload))
                 if entries:
                     editor.append_along_dim(qdim, cnt, entries)
                     windows += len(entries)
