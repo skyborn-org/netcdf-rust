@@ -9,8 +9,6 @@ use crate::io_util::{
 };
 use crate::store::{ByteRange, ZarrStore};
 use serde_json::{json, Value};
-#[cfg(feature = "rayon")]
-use std::sync::Mutex;
 
 const EMPTY_ENTRY: u64 = u64::MAX;
 const INDEX_PAIR_BYTES: usize = 16;
@@ -552,72 +550,40 @@ impl ShardingConfig {
         let mut payload = Vec::new();
         let mut raw_index = vec![0u8; index_bytes];
 
-        let parallelize_inner = {
-            #[cfg(feature = "rayon")]
-            {
-                allow_parallel
-                    && n_chunks >= MIN_PARALLEL_INNER_ENCODES
-                    && netcdf_planner::should_parallelize(n_chunks, MIN_PARALLEL_INNER_ENCODES)
-            }
-            #[cfg(not(feature = "rayon"))]
-            {
-                let _ = allow_parallel;
-                false
+        let encode_slot = |slot: Option<Vec<u8>>| -> Result<Option<Vec<u8>>> {
+            match slot {
+                Some(chunk_bytes) => encode_pipeline(
+                    chunk_bytes,
+                    &self.codecs,
+                    &inner_shape_usize,
+                    elem_size,
+                    registry,
+                )
+                .map(Some),
+                None => Ok(None),
             }
         };
 
-        if parallelize_inner {
-            #[cfg(feature = "rayon")]
-            {
-                let slots: Vec<Mutex<Option<Vec<u8>>>> =
-                    inner_chunks.into_iter().map(Mutex::new).collect();
-                let encoded_slots: Vec<Option<Vec<u8>>> =
-                    netcdf_parallel::par_try_map_indexed_safe(n_chunks, &|i| {
-                        let chunk_opt = slots
-                            .get(i)
-                            .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take());
-                        match chunk_opt {
-                            Some(chunk_bytes) => encode_pipeline(
-                                chunk_bytes,
-                                &self.codecs,
-                                &inner_shape_usize,
-                                elem_size,
-                                registry,
-                            )
-                            .map(Some),
-                            None => Ok(None),
-                        }
-                    })?;
-                for (i, encoded_opt) in encoded_slots.into_iter().enumerate() {
-                    append_encoded_shard_entry(
-                        i,
-                        encoded_opt.as_deref(),
-                        base_offset,
-                        &mut payload,
-                        &mut raw_index,
-                    )?;
-                }
-            }
+        let encoded_slots: Vec<Option<Vec<u8>>> = if allow_parallel {
+            crate::dataset::map_maybe_parallel(
+                inner_chunks,
+                MIN_PARALLEL_INNER_ENCODES,
+                encode_slot,
+            )?
         } else {
-            for (i, slot) in inner_chunks.into_iter().enumerate() {
-                let encoded_opt = match slot {
-                    Some(chunk_bytes) => Some(encode_pipeline(
-                        chunk_bytes,
-                        &self.codecs,
-                        &inner_shape_usize,
-                        elem_size,
-                        registry,
-                    )?),
-                    None => None,
-                };
-                append_encoded_shard_entry(
-                    i,
-                    encoded_opt.as_deref(),
-                    base_offset,
-                    &mut payload,
-                    &mut raw_index,
-                )?;
-            }
+            inner_chunks
+                .into_iter()
+                .map(encode_slot)
+                .collect::<Result<Vec<_>>>()?
+        };
+        for (i, encoded_opt) in encoded_slots.into_iter().enumerate() {
+            append_encoded_shard_entry(
+                i,
+                encoded_opt.as_deref(),
+                base_offset,
+                &mut payload,
+                &mut raw_index,
+            )?;
         }
 
         let encoded_index =

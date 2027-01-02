@@ -653,7 +653,7 @@ fn with_configured_threads_if<R: Send>(
     f()
 }
 
-fn should_parallelize_count(count: usize, min_items: usize) -> bool {
+pub(crate) fn should_parallelize_count(count: usize, min_items: usize) -> bool {
     #[cfg(feature = "rayon")]
     {
         count >= min_items && netcdf_planner::should_parallelize(count, min_items)
@@ -665,14 +665,15 @@ fn should_parallelize_count(count: usize, min_items: usize) -> bool {
     }
 }
 
-fn for_each_index_maybe_parallel<F>(len: usize, min_items: usize, f: F) -> Result<()>
-where
-    F: Fn(usize) -> Result<()> + Sync,
-{
+pub(crate) fn for_each_index_maybe_parallel(
+    len: usize,
+    min_items: usize,
+    f: &(dyn Fn(usize) -> Result<()> + Sync),
+) -> Result<()> {
     #[cfg(feature = "rayon")]
     {
         if should_parallelize_count(len, min_items) {
-            return netcdf_parallel::par_try_for_each_index(len, &f);
+            return netcdf_parallel::par_try_for_each_index(len, f);
         }
     }
     #[cfg(not(feature = "rayon"))]
@@ -683,7 +684,7 @@ where
     Ok(())
 }
 
-fn map_index_maybe_parallel<T, F>(len: usize, min_items: usize, f: F) -> Result<Vec<T>>
+pub(crate) fn map_index_maybe_parallel<T, F>(len: usize, min_items: usize, f: F) -> Result<Vec<T>>
 where
     T: Send,
     F: Fn(usize) -> Result<T> + Sync,
@@ -699,7 +700,7 @@ where
     (0..len).map(f).collect()
 }
 
-fn map_maybe_parallel<T, U, F>(items: Vec<T>, min_items: usize, f: F) -> Result<Vec<U>>
+pub(crate) fn map_maybe_parallel<T, U, F>(items: Vec<T>, min_items: usize, f: F) -> Result<Vec<U>>
 where
     T: Send,
     U: Send,
@@ -707,7 +708,7 @@ where
 {
     #[cfg(feature = "rayon")]
     {
-        if items.len() >= min_items && netcdf_planner::should_parallelize(items.len(), min_items) {
+        if should_parallelize_count(items.len(), min_items) {
             return netcdf_parallel::par_try_map_vec(items, &f, &|| {
                 Error::InvalidShape("parallel work slot already consumed".into())
             });
@@ -2086,7 +2087,7 @@ impl NczarrWriter {
         let may_parallelize = n_outer >= MIN_PARALLEL_UNSHARDED_CHUNKS;
 
         with_configured_threads_if(self.options.num_threads, may_parallelize, || {
-            for_each_index_maybe_parallel(n_outer, MIN_PARALLEL_UNSHARDED_CHUNKS, |flat| {
+            for_each_index_maybe_parallel(n_outer, MIN_PARALLEL_UNSHARDED_CHUNKS, &|flat| {
                 let coords_usize = unravel_index(flat, &outer_counts);
                 let coords: Vec<u64> = coords_usize.iter().map(|&c| c as u64).collect();
                 let key = meta.key_encoding.chunk_key(&meta.path, &coords);
@@ -2338,7 +2339,7 @@ impl NczarrWriter {
             };
 
             if parallelize_outer {
-                for_each_index_maybe_parallel(n_outer, outer_min, |flat| {
+                for_each_index_maybe_parallel(n_outer, outer_min, &|flat| {
                     encode_and_put(flat, false)
                 })
             } else {
