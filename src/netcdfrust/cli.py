@@ -387,9 +387,7 @@ def _add_ensemble_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("-o", "--output", required=True, help="Output NetCDF file path.")
     _add_vars_arg(parser)
     parser.add_argument("--no-coords", action="store_true", help="Do not copy coordinate variables.")
-    parser.add_argument(
-        "-k", "--kind", dest="output_format", default=None, help="Target output format kind."
-    )
+    parser.add_argument("-k", "--kind", dest="output_format", default=None, help="Target output format kind.")
     parser.add_argument("-d", "--deflate", type=int, default=None, help="Deflate compression level (0-9).")
     parser.add_argument("-s", "--shuffle", action="store_true", default=None, help="Enable shuffle filter.")
     parser.add_argument(
@@ -1163,9 +1161,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     repack_parser.add_argument("input", help="Input NetCDF file.")
     repack_parser.add_argument("-o", "--output", required=True, help="Output NetCDF file path.")
-    repack_parser.add_argument(
-        "-k", "--kind", dest="output_format", default=None, help="Target format kind."
-    )
+    repack_parser.add_argument("-k", "--kind", dest="output_format", default=None, help="Target format kind.")
     repack_parser.add_argument("-c", "--chunks", default=None, help="Comma-separated default chunk sizes.")
     repack_parser.add_argument(
         "-d", "--deflate", type=int, default=None, help="Deflate compression level (0-9)."

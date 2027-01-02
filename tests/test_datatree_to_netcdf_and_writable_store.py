@@ -368,15 +368,9 @@ def test_datatree_unlimited_dims_mapping_normalizes_strings_and_empty_entries(
     dt = xr.DataTree.from_dict(
         {
             "/": xr.Dataset({"base": ("base_dim", np.array([1.0, 2.0], dtype=np.float32))}),
-            "/str_node": xr.Dataset(
-                {"val": (("step", "s"), np.arange(6, dtype=np.float32).reshape(2, 3))}
-            ),
-            "/override_empty": xr.Dataset(
-                {"val": ("frame", np.array([3.0, 4.0], dtype=np.float32))}
-            ),
-            "/blank_str": xr.Dataset(
-                {"val": ("cycle", np.array([5.0, 6.0], dtype=np.float32))}
-            ),
+            "/str_node": xr.Dataset({"val": (("step", "s"), np.arange(6, dtype=np.float32).reshape(2, 3))}),
+            "/override_empty": xr.Dataset({"val": ("frame", np.array([3.0, 4.0], dtype=np.float32))}),
+            "/blank_str": xr.Dataset({"val": ("cycle", np.array([5.0, 6.0], dtype=np.float32))}),
         }
     )
 
@@ -432,17 +426,13 @@ def test_writable_store_get_variables_reflects_writes_before_close(
         cached_before_write = store.get_variables()["temp"]
 
         target[...] = updated
-        np.testing.assert_allclose(
-            store.get_variables()["temp"].values, updated, equal_nan=True
-        )
+        np.testing.assert_allclose(store.get_variables()["temp"].values, updated, equal_nan=True)
         np.testing.assert_allclose(cached_before_write.values, updated, equal_nan=True)
 
         target[1:2, :] = np.full((1, 4), 99.0, dtype=np.float32)
         expected = updated.copy()
         expected[1:2, :] = 99.0
-        np.testing.assert_allclose(
-            store.get_variables()["temp"].values, expected, equal_nan=True
-        )
+        np.testing.assert_allclose(store.get_variables()["temp"].values, expected, equal_nan=True)
 
         str_var = xr.Variable(("x",), np.array(["a", "b", "c", "d"], dtype=object))
         str_target, _ = store.prepare_variable("label", str_var)

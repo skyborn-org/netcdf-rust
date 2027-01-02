@@ -1375,14 +1375,10 @@ def _execute_datatree_to_netcdf(
         ds = node.to_dataset(inherit=write_inherited_coords) if hasattr(node, "to_dataset") else node.ds
         if isinstance(unlimited_dims, Mapping):
             raw_unlim = (
-                unlimited_dims[rel_gpath]
-                if rel_gpath in unlimited_dims
-                else unlimited_dims.get(full_gpath)
+                unlimited_dims[rel_gpath] if rel_gpath in unlimited_dims else unlimited_dims.get(full_gpath)
             )
             node_unlim = (
-                ({raw_unlim} if raw_unlim else set())
-                if isinstance(raw_unlim, str)
-                else set(raw_unlim or ())
+                ({raw_unlim} if raw_unlim else set()) if isinstance(raw_unlim, str) else set(raw_unlim or ())
             )
         elif isinstance(unlimited_dims, str):
             node_unlim = {unlimited_dims}
