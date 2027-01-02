@@ -417,7 +417,7 @@ def test_arrow_exported_buffers_aligned_across_empty_and_non_empty(tmp_path: pat
     with CompatDataset(src, "w", format="NETCDF4") as ds:
         ds.createDimension("empty", None)
         ds.createDimension("n", 4)
-        ds.createDimension("m", 3)
+        ds.createDimension("lat", 3)
 
         ds.createVariable("empty_f64", "f8", ("empty",))
         ds.createVariable("empty_f32", "f4", ("empty",))
@@ -435,9 +435,9 @@ def test_arrow_exported_buffers_aligned_across_empty_and_non_empty(tmp_path: pat
         v_str = ds.createVariable("vals_str", str, ("n",))
         v_str[:] = np.array(["a", "bb", "ccc", "dddd"], dtype=object)
 
-        v_lat = ds.createVariable("lat", "f8", ("m",))
+        v_lat = ds.createVariable("lat", "f8", ("lat",))
         v_lat[:] = np.array([0.0, 5.0, 1.0], dtype=np.float64)
-        v_grid = ds.createVariable("grid_f64", "f8", ("n", "m"))
+        v_grid = ds.createVariable("grid_f64", "f8", ("n", "lat"))
         v_grid[:] = np.arange(12, dtype=np.float64).reshape(4, 3)
 
     handle = NcFileHandle.open(str(src))
