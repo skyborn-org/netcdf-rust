@@ -527,3 +527,193 @@ def test_cli_validate_archival_is_lazily_imported() -> None:
     )
     assert help_res.returncode == 0, help_res.stderr
     assert "--archival" in help_res.stdout
+    std_line = next(
+        (line for line in help_res.stdout.splitlines() if "--standard-name-table" in line),
+        "",
+    )
+    assert "(archival mode)" not in std_line
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_flags"),
+    [
+        (["--check-bounds-values"], ["--check-bounds-values"]),
+        (["--no-acdd"], ["--no-acdd"]),
+        (["--acdd-required", "title"], ["--acdd-required"]),
+        (["--no-hdf5-structure"], ["--no-hdf5-structure"]),
+        (["--no-sanitized-metadata"], ["--no-sanitized-metadata"]),
+        (
+            ["--check-bounds-values", "--acdd-required", "title"],
+            ["--check-bounds-values", "--acdd-required"],
+        ),
+    ],
+)
+def test_cli_validate_rejects_archival_only_flags_without_archival(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    extra_args: list[str],
+    expected_flags: list[str],
+) -> None:
+    from netcdfrust.cli import main as cli_main
+
+    sample = tmp_path / "clean.nc"
+    ncr.to_netcdf(_build_archival_dataset(), str(sample), format="NETCDF3_CLASSIC")
+
+    rc = cli_main(["validate", str(sample), *extra_args])
+    assert rc != 0
+    captured = capsys.readouterr()
+    assert "--archival" in captured.err
+    for flag in expected_flags:
+        assert flag in captured.err
+
+    for json_flag in (["--json"], ["--format", "json"]):
+        rc_json = cli_main(["validate", str(sample), *extra_args, *json_flag])
+        assert rc_json != 0
+        captured_json = capsys.readouterr()
+        err_payload = _strict_json_loads(captured_json.err)
+        assert err_payload["error"]["type"] == "ValueError"
+        assert "--archival" in err_payload["error"]["message"]
+        for flag in expected_flags:
+            assert flag in err_payload["error"]["message"]
+
+
+def test_cli_validate_non_archival_forwards_standard_name_table(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from netcdfrust.cli import main as cli_main
+
+    nc_path = tmp_path / "custom_stdname.nc"
+    ds = _build_archival_dataset()
+    dims, data, attrs = ds["vars"]["tas"]
+    custom_attrs = dict(attrs)
+    custom_attrs["standard_name"] = "custom_surface_flux_demo"
+    ds["vars"]["tas"] = (dims, data, custom_attrs)
+    ncr.to_netcdf(ds, str(nc_path), format="NETCDF3_CLASSIC")
+
+    matching_xml = tmp_path / "matching_table.xml"
+    matching_xml.write_text(
+        "<standard_name_table>\n"
+        '  <entry id="time"><canonical_units>s</canonical_units></entry>\n'
+        '  <entry id="latitude"><canonical_units>degree_north</canonical_units></entry>\n'
+        '  <entry id="longitude"><canonical_units>degree_east</canonical_units></entry>\n'
+        '  <entry id="custom_surface_flux_demo"><canonical_units>K</canonical_units></entry>\n'
+        "</standard_name_table>\n",
+        encoding="utf-8",
+    )
+
+    rc_ok = cli_main(
+        [
+            "validate",
+            str(nc_path),
+            "--standard-name-table",
+            str(matching_xml),
+            "--json",
+        ]
+    )
+    assert rc_ok == 0
+    ok_payload = _strict_json_loads(capsys.readouterr().out)
+    assert set(ok_payload.keys()) == {"path", "ok", "integrity", "cf"}
+    assert ok_payload["ok"] is True
+    assert not any(
+        d["rule_id"] in {"CF-STDNAME-002", "CF-STDNAME-003"} for d in ok_payload["cf"]["diagnostics"]
+    )
+
+    mismatch_xml = tmp_path / "mismatch_table.xml"
+    mismatch_xml.write_text(
+        "<standard_name_table>\n"
+        '  <entry id="time"><canonical_units>s</canonical_units></entry>\n'
+        '  <entry id="latitude"><canonical_units>degree_north</canonical_units></entry>\n'
+        '  <entry id="longitude"><canonical_units>degree_east</canonical_units></entry>\n'
+        '  <entry id="custom_surface_flux_demo"><canonical_units>m</canonical_units></entry>\n'
+        "</standard_name_table>\n",
+        encoding="utf-8",
+    )
+
+    rc_bad = cli_main(
+        [
+            "validate",
+            str(nc_path),
+            "--standard-name-table",
+            str(mismatch_xml),
+            "--json",
+        ]
+    )
+    assert rc_bad == 1
+    bad_payload = _strict_json_loads(capsys.readouterr().out)
+    assert bad_payload["ok"] is False
+    assert any(d["rule_id"] == "CF-STDNAME-003" for d in bad_payload["cf"]["diagnostics"])
+
+
+def test_cli_validate_non_archival_sarif_merges_integrity_failures(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import netcdfrust._netcdfrust_rs as rs_mod
+    from netcdfrust.cli import main as cli_main
+
+    clean_nc4 = tmp_path / "clean_non_archival.nc"
+    ncr.to_netcdf(_build_archival_dataset(), str(clean_nc4), format="NETCDF4_CLASSIC")
+
+    trunc_nc4 = tmp_path / "trunc_non_archival.nc"
+    trunc_nc4.write_bytes(clean_nc4.read_bytes()[:-32])
+
+    rc_trunc = cli_main(["validate", str(trunc_nc4), "--format", "sarif"])
+    assert rc_trunc == 1
+    sarif_trunc = _strict_json_loads(capsys.readouterr().out)
+    assert sarif_trunc["version"] == "2.1.0"
+    run_trunc = sarif_trunc["runs"][0]
+    trunc_results = [r for r in run_trunc["results"] if r["ruleId"] == "STRUCT-INTEGRITY-001"]
+    assert len(trunc_results) >= 1
+    assert all(r["level"] == "error" for r in trunc_results)
+    trunc_rules = {r["id"]: r for r in run_trunc["tool"]["driver"]["rules"]}
+    assert "STRUCT-INTEGRITY-001" in trunc_rules
+    assert trunc_rules["STRUCT-INTEGRITY-001"]["defaultConfiguration"]["level"] == "error"
+
+    # Unreadable/invalid-magic file where lint_cf cannot open the file still emits valid SARIF.
+    bad_magic = tmp_path / "corrupt_magic.nc"
+    bad_magic.write_bytes(b"NOT_A_VALID_NETCDF_FILE_HEADER")
+
+    rc_bad = cli_main(["validate", str(bad_magic), "--format", "sarif"])
+    assert rc_bad == 1
+    sarif_bad = _strict_json_loads(capsys.readouterr().out)
+    assert sarif_bad["version"] == "2.1.0"
+    run_bad = sarif_bad["runs"][0]
+    bad_results = [r for r in run_bad["results"] if r["ruleId"] == "STRUCT-INTEGRITY-001"]
+    assert len(bad_results) >= 1
+    assert all(r["level"] == "error" for r in bad_results)
+    bad_rules = {r["id"]: r for r in run_bad["tool"]["driver"]["rules"]}
+    assert "STRUCT-INTEGRITY-001" in bad_rules
+
+    # Fallback STRUCT-INTEGRITY-001 result is emitted even when scan_rep contains no events.
+    monkeypatch.setattr(
+        rs_mod,
+        "scan_file",
+        lambda *_a, **_kw: {"exit_code": 1, "json": json.dumps({"events": []}), "text": ""},
+    )
+    rc_fallback = cli_main(["validate", str(clean_nc4), "--format", "sarif"])
+    assert rc_fallback == 1
+    fallback_sarif = _strict_json_loads(capsys.readouterr().out)
+    assert fallback_sarif["version"] == "2.1.0"
+    fb_run = fallback_sarif["runs"][0]
+    fb_results = [r for r in fb_run["results"] if r["ruleId"] == "STRUCT-INTEGRITY-001"]
+    assert len(fb_results) == 1
+    assert fb_results[0]["level"] == "error"
+    assert any(r["id"] == "STRUCT-INTEGRITY-001" for r in fb_run["tool"]["driver"]["rules"])
+
+    # Also verify non-archival validate preserves lazy imports (no cflint/numpy/xarray loaded).
+    lazy_code = (
+        "import sys\n"
+        "from netcdfrust.cli import main\n"
+        f"rc = main(['validate', {str(clean_nc4)!r}, '--format', 'sarif'])\n"
+        "assert rc == 0, rc\n"
+        "bad = [m for m in ('netcdfrust.cflint', 'numpy', 'xarray') if m in sys.modules]\n"
+        "assert not bad, bad\n"
+    )
+    lazy_res = subprocess.run(
+        [sys.executable, "-B", "-c", lazy_code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert lazy_res.returncode == 0, lazy_res.stderr

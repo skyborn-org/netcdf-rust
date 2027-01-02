@@ -991,7 +991,7 @@ def _build_parser() -> argparse.ArgumentParser:
     val_parser.add_argument(
         "--standard-name-table",
         default=None,
-        help="Path to an offline CF Standard Name Table XML file (archival mode).",
+        help="Path to an offline CF Standard Name Table XML file.",
     )
     val_parser.add_argument(
         "--no-verify-decompress", action="store_true", help="Skip decompression verification."
@@ -2095,6 +2095,130 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+_ARCHIVAL_ONLY_VALIDATE_FLAGS: tuple[tuple[str, str, bool], ...] = (
+    ("check_bounds_values", "--check-bounds-values", False),
+    ("no_acdd", "--no-acdd", False),
+    ("acdd_required", "--acdd-required", True),
+    ("no_hdf5_structure", "--no-hdf5-structure", False),
+    ("no_sanitized_metadata", "--no-sanitized-metadata", False),
+)
+
+
+def _unsupported_non_archival_flags(args: argparse.Namespace) -> list[str]:
+    found: list[str] = []
+    for attr, flag, is_value_flag in _ARCHIVAL_ONLY_VALIDATE_FLAGS:
+        val = getattr(args, attr, None if is_value_flag else False)
+        if (val is not None) if is_value_flag else bool(val):
+            found.append(flag)
+    return found
+
+
+def _make_integrity_sarif_result(path: str, message: str, variable: str | None = None) -> dict[str, Any]:
+    fqn = f"/{variable}" if variable else "/"
+    return {
+        "ruleId": "STRUCT-INTEGRITY-001",
+        "level": "error",
+        "message": {"text": message},
+        "locations": [
+            {
+                "physicalLocation": {"artifactLocation": {"uri": path}},
+                "logicalLocations": [
+                    {
+                        "name": variable or "/",
+                        "fullyQualifiedName": fqn,
+                        "kind": "variable" if variable else "group",
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def _merge_scan_integrity_into_sarif(
+    sarif_text: str | None,
+    path: str,
+    scan_rep: dict[str, Any],
+    *,
+    cf_error: Exception | None = None,
+) -> str:
+    if sarif_text is not None:
+        sarif: dict[str, Any] = json.loads(sarif_text)
+    else:
+        sarif = {
+            "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+            "version": "2.1.0",
+            "runs": [
+                {
+                    "tool": {
+                        "driver": {
+                            "name": "netcdf-rust-cf-lint",
+                            "informationUri": "https://github.com/skyborn-org/netcdf-rust",
+                            "rules": [],
+                        }
+                    },
+                    "results": [],
+                }
+            ],
+        }
+
+    integrity_results: list[dict[str, Any]] = []
+    raw_json = scan_rep.get("json")
+    if isinstance(raw_json, str):
+        try:
+            integrity = json.loads(raw_json)
+        except ValueError:
+            integrity = {}
+    else:
+        integrity = {}
+
+    events = integrity.get("events") if isinstance(integrity, dict) else None
+    if isinstance(events, list):
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            var = ev.get("variable")
+            var_name = str(var) if var is not None else None
+            msg = str(ev.get("message") or "file integrity check failed")
+            integrity_results.append(_make_integrity_sarif_result(path, msg, var_name))
+
+    if not integrity_results:
+        fallback_msg = (
+            f"file integrity check failed: {cf_error}"
+            if cf_error is not None
+            else "file integrity check failed"
+        )
+        integrity_results.append(_make_integrity_sarif_result(path, fallback_msg))
+
+    runs = sarif.setdefault("runs", [])
+    if not runs:
+        runs.append(
+            {
+                "tool": {
+                    "driver": {
+                        "name": "netcdf-rust-cf-lint",
+                        "informationUri": "https://github.com/skyborn-org/netcdf-rust",
+                        "rules": [],
+                    }
+                },
+                "results": [],
+            }
+        )
+    run = runs[0]
+    driver = run.setdefault("tool", {}).setdefault("driver", {})
+    rules = driver.setdefault("rules", [])
+    if not any(isinstance(r, dict) and r.get("id") == "STRUCT-INTEGRITY-001" for r in rules):
+        rules.append(
+            {
+                "id": "STRUCT-INTEGRITY-001",
+                "defaultConfiguration": {"level": "error"},
+                "shortDescription": {"text": integrity_results[0]["message"]["text"]},
+            }
+        )
+    existing_results = run.setdefault("results", [])
+    run["results"] = [*integrity_results, *existing_results]
+    return json.dumps(sarif, allow_nan=False)
+
+
 def _cmd_validate(args: argparse.Namespace) -> int:
     sec = _security_from_args(args)
     if getattr(args, "archival", False):
@@ -2128,18 +2252,40 @@ def _cmd_validate(args: argparse.Namespace) -> int:
             _emit_output(report.to_text(), args.output, end="")
         return int(report.exit_code)
 
+    unsupported_flags = _unsupported_non_archival_flags(args)
+    if unsupported_flags:
+        flag_list = ", ".join(unsupported_flags)
+        verb = "requires" if len(unsupported_flags) == 1 else "require"
+        return _handle_cli_error(
+            args,
+            ValueError(f"{flag_list} {verb} --archival; re-run `netcdf-rust validate` with --archival"),
+            exit_code=2,
+            preserve_exit_code=True,
+        )
+
     from ._netcdfrust_rs import lint_cf, scan_file
 
     scan_rep = scan_file(args.path, verify_decompress=not args.no_verify_decompress, security=sec)
-    cf_rep = lint_cf(
-        args.path,
-        cf_version=args.cf_version,
-        strict=args.strict,
-        check_coord_monotonic=args.check_coord_monotonic,
-        security=sec,
-    )
     scan_code = int(scan_rep["exit_code"])
-    cf_code = int(cf_rep.exit_code(args.strict))
+    cf_rep: Any = None
+    cf_error: Exception | None = None
+    try:
+        cf_rep = lint_cf(
+            args.path,
+            cf_version=args.cf_version,
+            strict=args.strict,
+            check_coord_monotonic=args.check_coord_monotonic,
+            standard_name_table_xml=getattr(args, "standard_name_table", None),
+            security=sec,
+        )
+    except BrokenPipeError:
+        raise
+    except Exception as exc:
+        if scan_code == 0:
+            raise
+        cf_error = exc
+
+    cf_code = int(cf_rep.exit_code(args.strict)) if cf_rep is not None else 1
     combined_code = 0 if (scan_code == 0 and cf_code == 0) else 1
 
     if args.json or args.format == "json":
@@ -2147,13 +2293,23 @@ def _cmd_validate(args: argparse.Namespace) -> int:
             "path": args.path,
             "ok": combined_code == 0,
             "integrity": json.loads(scan_rep["json"]),
-            "cf": json.loads(cf_rep.to_json()),
+            "cf": json.loads(cf_rep.to_json()) if cf_rep is not None else None,
         }
         _emit_output(json.dumps(payload, indent=2), args.output)
     elif args.format == "sarif":
-        _emit_output(cf_rep.to_sarif(), args.output)
+        if scan_code != 0:
+            sarif_out = _merge_scan_integrity_into_sarif(
+                cf_rep.to_sarif() if cf_rep is not None else None,
+                args.path,
+                scan_rep,
+                cf_error=cf_error,
+            )
+        else:
+            sarif_out = cf_rep.to_sarif()
+        _emit_output(sarif_out, args.output)
     else:
-        text = scan_rep["text"] + cf_rep.to_text()
+        cf_text = cf_rep.to_text() if cf_rep is not None else f"CF check skipped: {cf_error}\n"
+        text = scan_rep["text"] + cf_text
         _emit_output(text, args.output, end="")
     return combined_code
 
