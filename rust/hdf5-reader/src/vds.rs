@@ -1320,7 +1320,7 @@ mod tests {
                 source_selection: VirtualSelection::All,
                 virtual_selection: VirtualSelection::Hyperslab {
                     start: vec![0, 0],
-                    stride: vec![1, 1],
+                    stride: vec![1, 2],
                     count: vec![1, UNLIMITED],
                     block: vec![1, 2],
                 },
@@ -1341,7 +1341,7 @@ mod tests {
                 source_selection: VirtualSelection::All,
                 virtual_selection: VirtualSelection::Hyperslab {
                     start: vec![0],
-                    stride: vec![1],
+                    stride: vec![2],
                     count: vec![UNLIMITED],
                     block: vec![2],
                 },
