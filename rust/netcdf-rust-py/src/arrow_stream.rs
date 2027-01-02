@@ -1435,206 +1435,103 @@ fn read_dsg_sample_window(
     last_s: usize,
     nan_as_null: bool,
 ) -> Result<OwnedArrowArray, String> {
-    match spec.layout {
+    let read_sel = |sel: &NcSliceInfo| {
+        read_variable_arrow_slice(
+            file,
+            &spec.full_path,
+            &spec.var,
+            sel,
+            &spec.coding,
+            nan_as_null,
+        )
+    };
+    let element_len = match spec.layout {
         DsgSampleLayout::Ragged1D => {
             let end_s = last_s
                 .checked_add(1)
                 .ok_or_else(|| "DSG slice end overflow".to_string())?;
-            let sel = slice_1d_or_char(&spec.var, first_s, end_s)?;
-            read_variable_arrow_slice(
-                file,
-                &spec.full_path,
-                &spec.var,
-                &sel,
-                &spec.coding,
-                nan_as_null,
-            )
+            return read_sel(&slice_1d_or_char(&spec.var, first_s, end_s)?);
         }
-        DsgSampleLayout::OrthogonalElement1D { element_len } => {
-            if element_len == 0 {
-                return Err("DSG orthogonal element dimension has zero length".into());
-            }
-            let row_s = first_s / element_len;
-            let col_s = first_s % element_len;
-            let row_e = last_s / element_len;
-            let col_e = last_s % element_len;
-            if row_s == row_e {
-                let sel = slice_1d_or_char(&spec.var, col_s, col_e + 1)?;
-                return read_variable_arrow_slice(
-                    file,
-                    &spec.full_path,
-                    &spec.var,
-                    &sel,
-                    &spec.coding,
-                    nan_as_null,
-                );
-            }
-            if row_e == row_s + 1 && col_e + 1 < col_s {
-                let tail_sel = slice_1d_or_char(&spec.var, col_s, element_len)?;
-                let head_sel = slice_1d_or_char(&spec.var, 0, col_e + 1)?;
-                let tail = read_variable_arrow_slice(
-                    file,
-                    &spec.full_path,
-                    &spec.var,
-                    &tail_sel,
-                    &spec.coding,
-                    nan_as_null,
-                )?;
-                let head = read_variable_arrow_slice(
-                    file,
-                    &spec.full_path,
-                    &spec.var,
-                    &head_sel,
-                    &spec.coding,
-                    nan_as_null,
-                )?;
-                return concat_owned_arrays(&[tail, head]);
-            }
-            let full_sel = slice_1d_or_char(&spec.var, 0, element_len)?;
-            let full_col = read_variable_arrow_slice(
-                file,
-                &spec.full_path,
-                &spec.var,
-                &full_sel,
-                &spec.coding,
-                nan_as_null,
-            )?;
-            let gather: Vec<u32> = (first_s..=last_s)
-                .map(|s| {
-                    u32::try_from(s % element_len)
-                        .map_err(|_| "DSG element index overflows u32".to_string())
-                })
-                .collect::<Result<_, _>>()?;
-            take_owned_array(&full_col, &gather)
-        }
-        DsgSampleLayout::OrthogonalInstElem2D { element_len } => {
-            if element_len == 0 {
-                return Err("DSG orthogonal element dimension has zero length".into());
-            }
-            let row_s = first_s / element_len;
-            let col_s = first_s % element_len;
-            let row_e = last_s / element_len;
-            let col_e = last_s % element_len;
-            if row_s == row_e {
-                let sel = slice_2d(row_s, row_s + 1, col_s, col_e + 1)?;
-                return read_variable_arrow_slice(
-                    file,
-                    &spec.full_path,
-                    &spec.var,
-                    &sel,
-                    &spec.coding,
-                    nan_as_null,
-                );
-            }
-            let mut parts = Vec::with_capacity(3);
-            let mid_start = if col_s > 0 {
-                let sel = slice_2d(row_s, row_s + 1, col_s, element_len)?;
-                parts.push(read_variable_arrow_slice(
-                    file,
-                    &spec.full_path,
-                    &spec.var,
-                    &sel,
-                    &spec.coding,
-                    nan_as_null,
-                )?);
-                row_s + 1
-            } else {
-                row_s
-            };
-            let (mid_end, has_tail) = if col_e + 1 < element_len {
-                (row_e, true)
-            } else {
-                (row_e + 1, false)
-            };
-            if mid_start < mid_end {
-                let sel = slice_2d(mid_start, mid_end, 0, element_len)?;
-                parts.push(read_variable_arrow_slice(
-                    file,
-                    &spec.full_path,
-                    &spec.var,
-                    &sel,
-                    &spec.coding,
-                    nan_as_null,
-                )?);
-            }
-            if has_tail {
-                let sel = slice_2d(row_e, row_e + 1, 0, col_e + 1)?;
-                parts.push(read_variable_arrow_slice(
-                    file,
-                    &spec.full_path,
-                    &spec.var,
-                    &sel,
-                    &spec.coding,
-                    nan_as_null,
-                )?);
-            }
-            concat_owned_arrays(&parts)
-        }
-        DsgSampleLayout::OrthogonalElemInst2D { element_len } => {
-            if element_len == 0 {
-                return Err("DSG orthogonal element dimension has zero length".into());
-            }
-            let row_s = first_s / element_len;
-            let col_s = first_s % element_len;
-            let row_e = last_s / element_len;
-            let col_e = last_s % element_len;
-            if row_s == row_e {
-                let sel = slice_2d(col_s, col_e + 1, row_s, row_s + 1)?;
-                return read_variable_arrow_slice(
-                    file,
-                    &spec.full_path,
-                    &spec.var,
-                    &sel,
-                    &spec.coding,
-                    nan_as_null,
-                );
-            }
-            if row_e == row_s + 1 && col_e + 1 < col_s {
-                let tail_sel = slice_2d(col_s, element_len, row_s, row_s + 1)?;
-                let head_sel = slice_2d(0, col_e + 1, row_e, row_e + 1)?;
-                let tail = read_variable_arrow_slice(
-                    file,
-                    &spec.full_path,
-                    &spec.var,
-                    &tail_sel,
-                    &spec.coding,
-                    nan_as_null,
-                )?;
-                let head = read_variable_arrow_slice(
-                    file,
-                    &spec.full_path,
-                    &spec.var,
-                    &head_sel,
-                    &spec.coding,
-                    nan_as_null,
-                )?;
-                return concat_owned_arrays(&[tail, head]);
-            }
-            let n_rows = row_e - row_s + 1;
-            let sel = slice_2d(0, element_len, row_s, row_e + 1)?;
-            let slab = read_variable_arrow_slice(
-                file,
-                &spec.full_path,
-                &spec.var,
-                &sel,
-                &spec.coding,
-                nan_as_null,
-            )?;
-            let gather: Vec<u32> = (first_s..=last_s)
-                .map(|s| {
-                    let row_rel = (s / element_len) - row_s;
-                    let col = s % element_len;
-                    let idx = col
-                        .checked_mul(n_rows)
-                        .and_then(|v| v.checked_add(row_rel))
-                        .ok_or_else(|| "DSG transposed slab index overflow".to_string())?;
-                    u32::try_from(idx)
-                        .map_err(|_| "DSG transposed slab index overflows u32".to_string())
-                })
-                .collect::<Result<_, _>>()?;
-            take_owned_array(&slab, &gather)
-        }
+        DsgSampleLayout::OrthogonalElement1D { element_len }
+        | DsgSampleLayout::OrthogonalInstElem2D { element_len }
+        | DsgSampleLayout::OrthogonalElemInst2D { element_len } => element_len,
+    };
+    if element_len == 0 {
+        return Err("DSG orthogonal element dimension has zero length".into());
     }
+    let (row_s, col_s, row_e, col_e) = (
+        first_s / element_len,
+        first_s % element_len,
+        last_s / element_len,
+        last_s % element_len,
+    );
+
+    if !matches!(spec.layout, DsgSampleLayout::OrthogonalInstElem2D { .. }) {
+        let is_transposed = matches!(spec.layout, DsgSampleLayout::OrthogonalElemInst2D { .. });
+        let col_slice = |row: usize, c_start: usize, c_end: usize| {
+            if is_transposed {
+                slice_2d(c_start, c_end, row, row + 1)
+            } else {
+                slice_1d_or_char(&spec.var, c_start, c_end)
+            }
+        };
+        if row_s == row_e {
+            return read_sel(&col_slice(row_s, col_s, col_e + 1)?);
+        }
+        if row_e == row_s + 1 && col_e + 1 < col_s {
+            let tail = read_sel(&col_slice(row_s, col_s, element_len)?)?;
+            let head = read_sel(&col_slice(row_e, 0, col_e + 1)?)?;
+            return concat_owned_arrays(&[tail, head]);
+        }
+        let (slab_sel, n_rows) = if is_transposed {
+            (
+                slice_2d(0, element_len, row_s, row_e + 1)?,
+                row_e - row_s + 1,
+            )
+        } else {
+            (slice_1d_or_char(&spec.var, 0, element_len)?, 1)
+        };
+        let slab = read_sel(&slab_sel)?;
+        let gather: Vec<u32> = (first_s..=last_s)
+            .map(|s| {
+                let col = s % element_len;
+                let row_rel = if is_transposed {
+                    (s / element_len) - row_s
+                } else {
+                    0
+                };
+                let idx = col
+                    .checked_mul(n_rows)
+                    .and_then(|v| v.checked_add(row_rel))
+                    .ok_or_else(|| "DSG slab gather index overflow".to_string())?;
+                u32::try_from(idx).map_err(|_| "DSG element index overflows u32".to_string())
+            })
+            .collect::<Result<_, _>>()?;
+        return take_owned_array(&slab, &gather);
+    }
+
+    if row_s == row_e {
+        return read_sel(&slice_2d(row_s, row_s + 1, col_s, col_e + 1)?);
+    }
+    let mut parts = Vec::with_capacity(3);
+    let mid_start = if col_s > 0 {
+        parts.push(read_sel(&slice_2d(row_s, row_s + 1, col_s, element_len)?)?);
+        row_s + 1
+    } else {
+        row_s
+    };
+    let (mid_end, has_tail) = if col_e + 1 < element_len {
+        (row_e, true)
+    } else {
+        (row_e + 1, false)
+    };
+    if mid_start < mid_end {
+        parts.push(read_sel(&slice_2d(mid_start, mid_end, 0, element_len)?)?);
+    }
+    if has_tail {
+        parts.push(read_sel(&slice_2d(row_e, row_e + 1, 0, col_e + 1)?)?);
+    }
+    concat_owned_arrays(&parts)
 }
 
 fn next_contiguous_sample_window(
@@ -2240,7 +2137,7 @@ fn build_dsg_producer(
             element_dim,
             element_len,
         } => {
-            let _total_samples = instance_len
+            instance_len
                 .checked_mul(*element_len)
                 .ok_or_else(|| "DSG orthogonal sample count overflows usize".to_string())?;
             (
