@@ -1005,7 +1005,16 @@ def _write_datatree_append_mode(
             grp = nc if full_gpath == "/" else nc.createGroup(full_gpath)
             ds = node.to_dataset(inherit=write_inherited_coords) if hasattr(node, "to_dataset") else node.ds
             if isinstance(unlimited_dims, Mapping):
-                node_unlim = set(unlimited_dims.get(rel_gpath) or unlimited_dims.get(full_gpath) or ())
+                raw_unlim = (
+                    unlimited_dims[rel_gpath]
+                    if rel_gpath in unlimited_dims
+                    else unlimited_dims.get(full_gpath)
+                )
+                node_unlim = (
+                    ({raw_unlim} if raw_unlim else set())
+                    if isinstance(raw_unlim, str)
+                    else set(raw_unlim or ())
+                )
             elif isinstance(unlimited_dims, str):
                 node_unlim = {unlimited_dims}
             else:
@@ -1369,7 +1378,12 @@ def _execute_datatree_to_netcdf(
         local_dims = defined_dims.setdefault(full_gpath, {})
         ds = node.to_dataset(inherit=write_inherited_coords) if hasattr(node, "to_dataset") else node.ds
         if isinstance(unlimited_dims, Mapping):
-            node_unlim = set(unlimited_dims.get(rel_gpath) or unlimited_dims.get(full_gpath) or ())
+            raw_unlim = (
+                unlimited_dims[rel_gpath] if rel_gpath in unlimited_dims else unlimited_dims.get(full_gpath)
+            )
+            node_unlim = (
+                ({raw_unlim} if raw_unlim else set()) if isinstance(raw_unlim, str) else set(raw_unlim or ())
+            )
         elif isinstance(unlimited_dims, str):
             node_unlim = {unlimited_dims}
         else:

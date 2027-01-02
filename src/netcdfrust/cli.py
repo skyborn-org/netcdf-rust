@@ -36,8 +36,22 @@ def _wants_json_output(args: argparse.Namespace) -> bool:
     return bool(getattr(args, "json", False) or getattr(args, "format", None) == "json")
 
 
-def _handle_cli_error(args: argparse.Namespace, exc: Exception, *, exit_code: int = 2) -> int:
+def _emit_json_error(exc: Exception) -> None:
+    payload = {"error": {"type": type(exc).__name__, "message": str(exc)}}
+    print(json.dumps(payload), file=sys.stderr)
+
+
+def _handle_cli_error(
+    args: argparse.Namespace,
+    exc: Exception,
+    *,
+    exit_code: int = 2,
+    preserve_exit_code: bool = False,
+) -> int:
     if _wants_json_output(args):
+        if preserve_exit_code:
+            _emit_json_error(exc)
+            return exit_code
         raise exc
     print(f"error: {exc}", file=sys.stderr)
     return exit_code
@@ -387,7 +401,7 @@ def _add_ensemble_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("-o", "--output", required=True, help="Output NetCDF file path.")
     _add_vars_arg(parser)
     parser.add_argument("--no-coords", action="store_true", help="Do not copy coordinate variables.")
-    parser.add_argument("-k", "--kind", dest="format", default=None, help="Target output format kind.")
+    parser.add_argument("-k", "--kind", dest="output_format", default=None, help="Target output format kind.")
     parser.add_argument("-d", "--deflate", type=int, default=None, help="Deflate compression level (0-9).")
     parser.add_argument("-s", "--shuffle", action="store_true", default=None, help="Enable shuffle filter.")
     parser.add_argument(
@@ -758,7 +772,12 @@ def _add_catalog_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]
     q.add_argument("db", help="Explicit SQLite catalog database path.")
     _add_vars_arg(q, help="Comma-separated variable names to require.", legacy_repeatable_var=True)
     q.add_argument("--standard-name", default=None, help="Require CF standard_name.")
-    q.add_argument("--format", default=None, help="Filter by NetCDF format (e.g. NETCDF4, CLASSIC).")
+    q.add_argument(
+        "--format",
+        dest="nc_format",
+        default=None,
+        help="Filter by NetCDF format (e.g. NETCDF4, CLASSIC).",
+    )
     q.add_argument(
         "--attr",
         action="append",
@@ -848,7 +867,7 @@ def _run_catalog(args: argparse.Namespace) -> int:
                 res = cat.query(
                     variables=_resolve_vars_arg(args),
                     standard_name=args.standard_name,
-                    format=args.format,
+                    format=args.nc_format,
                     attrs=attr_map or None,
                     time_start=args.time_start,
                     time_end=args.time_end,
@@ -1134,7 +1153,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     gen_parser.add_argument("input", help="Path to input CDL file, or '-' for stdin.")
     gen_parser.add_argument(
-        "-k", "--kind", dest="format", default=None, help="Output format kind (classic, cdf5, netCDF-4, ...)."
+        "-k",
+        "--kind",
+        dest="output_format",
+        default=None,
+        help="Output format kind (classic, cdf5, netCDF-4, ...).",
     )
     gen_parser.add_argument("-o", "--output", dest="output", default=None, help="Output NetCDF file path.")
     gen_parser.add_argument("--json", action="store_true", help="Emit JSON report.")
@@ -1152,7 +1175,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     repack_parser.add_argument("input", help="Input NetCDF file.")
     repack_parser.add_argument("-o", "--output", required=True, help="Output NetCDF file path.")
-    repack_parser.add_argument("-k", "--kind", dest="format", default=None, help="Target format kind.")
+    repack_parser.add_argument("-k", "--kind", dest="output_format", default=None, help="Target format kind.")
     repack_parser.add_argument("-c", "--chunks", default=None, help="Comma-separated default chunk sizes.")
     repack_parser.add_argument(
         "-d", "--deflate", type=int, default=None, help="Deflate compression level (0-9)."
@@ -1290,7 +1313,7 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     rch_p.add_argument("-d", "--deflate", type=int, default=None, help="Deflate compression level (0-9).")
     rch_p.add_argument("-s", "--shuffle", action="store_true", help="Enable shuffle filter.")
     rch_p.add_argument("--fletcher32", action="store_true", help="Enable Fletcher-32 filter.")
-    rch_p.add_argument("-k", "--kind", dest="format", default=None, help="Target format kind.")
+    rch_p.add_argument("-k", "--kind", dest="output_format", default=None, help="Target format kind.")
     rch_p.add_argument("--no-history", action="store_true", help="Do not append a CF-1.12 history entry.")
     rch_p.add_argument("--dry-run", action="store_true", help="Print stage plan without writing.")
     rch_p.add_argument("--json", action="store_true", help="Emit JSON report.")
@@ -1721,7 +1744,7 @@ def _cmd_ops(args: argparse.Namespace) -> int:
             deflate_level=args.deflate,
             shuffle=args.shuffle,
             fletcher32=args.fletcher32,
-            format=args.format,
+            format=args.output_format,
             append_history=append_hist,
             history_entry=hist_entry,
             dry_run=args.dry_run,
@@ -2766,8 +2789,12 @@ def _cmd_dump(args: argparse.Namespace) -> int:
 
     mode_flags = sum([bool(args.kind), bool(args.ncml), bool(args.json)])
     if mode_flags > 1:
-        print("error: -k, -x, and --json are mutually exclusive", file=sys.stderr)
-        return 2
+        return _handle_cli_error(
+            args,
+            ValueError("-k, -x, and --json are mutually exclusive"),
+            exit_code=2,
+            preserve_exit_code=True,
+        )
     if _is_virtual_target(args.path):
         return _dump_virtual_dataset(args)
     output_format = "kind" if args.kind else "ncml" if args.ncml else "json" if args.json else "cdl"
@@ -2833,7 +2860,7 @@ def _cmd_gen(args: argparse.Namespace) -> int:
         default_output = str(in_path.with_suffix(".nc"))
 
     out_path = args.output if args.output is not None else default_output
-    written_fmt = compile_cdl(cdl_text, out_path, format=args.format)
+    written_fmt = compile_cdl(cdl_text, out_path, format=args.output_format)
     if getattr(args, "json", False):
         _emit_output(
             json.dumps(
@@ -2860,7 +2887,7 @@ def main(argv: list[str] | None = None) -> int:
         args._cli_history_entry = _build_cli_history_entry(args.command, eff_argv[1:])
     else:
         args._cli_history_entry = None
-    wants_json = bool(getattr(args, "json", False) or getattr(args, "format", None) == "json")
+    wants_json = _wants_json_output(args)
     try:
         if args.command == "info":
             return _cmd_info(args)
@@ -2896,7 +2923,7 @@ def main(argv: list[str] | None = None) -> int:
             rep = repack_netcdf(
                 args.input,
                 args.output,
-                format=args.format,
+                format=args.output_format,
                 default_chunks=_parse_chunk_spec(args.chunks),
                 deflate_level=args.deflate,
                 shuffle=args.shuffle,
@@ -2946,7 +2973,7 @@ def main(argv: list[str] | None = None) -> int:
                 "max_mem_bytes": max_mem,
                 "auto_stream": args.auto_stream,
                 "offline_storage_policy": args.offline_policy,
-                "format": args.format,
+                "format": args.output_format,
                 "deflate_level": args.deflate,
                 "shuffle": args.shuffle,
                 "fletcher32": args.fletcher32,
@@ -2982,8 +3009,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except Exception as exc:
         if wants_json:
-            payload = {"error": {"type": type(exc).__name__, "message": str(exc)}}
-            print(json.dumps(payload), file=sys.stderr)
+            _emit_json_error(exc)
         else:
             print(f"error: {exc}", file=sys.stderr)
         return 1

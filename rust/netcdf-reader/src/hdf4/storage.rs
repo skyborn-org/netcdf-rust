@@ -338,6 +338,13 @@ fn for_each_range_window<F>(
 where
     F: FnMut(usize, &[u8]) -> Result<()>,
 {
+    if storage.is_zero_copy() {
+        for (idx, &(offset, len)) in ranges.iter().enumerate() {
+            let buf = storage.read_range(offset, len)?;
+            on_item(idx, buf.as_ref())?;
+        }
+        return Ok(());
+    }
     let mut start = 0usize;
     while start < ranges.len() {
         let mut end = start;
@@ -2110,6 +2117,7 @@ mod tests {
 
     struct CountingStorage {
         inner: BytesStorage,
+        zero_copy: bool,
         read_range_calls: AtomicUsize,
         read_range_into_calls: AtomicUsize,
         read_ranges_into_calls: AtomicUsize,
@@ -2118,8 +2126,13 @@ mod tests {
 
     impl CountingStorage {
         fn new(bytes: Vec<u8>) -> Self {
+            Self::with_zero_copy(bytes, false)
+        }
+
+        fn with_zero_copy(bytes: Vec<u8>, zero_copy: bool) -> Self {
             Self {
                 inner: BytesStorage::new(bytes),
+                zero_copy,
                 read_range_calls: AtomicUsize::new(0),
                 read_range_into_calls: AtomicUsize::new(0),
                 read_ranges_into_calls: AtomicUsize::new(0),
@@ -2131,6 +2144,10 @@ mod tests {
     impl Storage for CountingStorage {
         fn len(&self) -> u64 {
             self.inner.len()
+        }
+
+        fn is_zero_copy(&self) -> bool {
+            self.zero_copy
         }
 
         fn read_range(&self, offset: u64, len: usize) -> hdf5_reader::error::Result<StorageBuffer> {
@@ -2533,5 +2550,41 @@ mod tests {
         let err2 = scatter_strided_blocks(&src_ok, &mut dst_short, &plans, &[1], &[1], 4)
             .expect_err("short destination buffer must error");
         assert!(matches!(err2, Error::InvalidData(_)));
+    }
+
+    #[test]
+    fn for_each_range_window_uses_direct_zero_copy_reads_and_matches_windowed_output() {
+        let data: Vec<u8> = (0u8..64).collect();
+        let ranges = [(0u64, 8usize), (12, 10), (30, 6), (48, 12)];
+
+        let zc = CountingStorage::with_zero_copy(data.clone(), true);
+        let mut zc_items = Vec::new();
+        for_each_range_window(&zc, &ranges, 16, "hdf4 zero-copy test", |idx, bytes| {
+            zc_items.push((idx, bytes.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(zc.read_range_calls.load(Ordering::Relaxed), ranges.len());
+        assert_eq!(zc.read_ranges_into_calls.load(Ordering::Relaxed), 0);
+
+        let buffered = CountingStorage::new(data);
+        let mut buf_items = Vec::new();
+        for_each_range_window(
+            &buffered,
+            &ranges,
+            16,
+            "hdf4 windowed test",
+            |idx, bytes| {
+                buf_items.push((idx, bytes.to_vec()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(zc_items, buf_items);
+        assert!(buffered.read_ranges_into_calls.load(Ordering::Relaxed) >= 1);
+
+        let err = for_each_range_window(&zc, &[(60, 8)], 16, "hdf4 oob test", |_, _| Ok(()))
+            .expect_err("out-of-bounds zero-copy read must error");
+        assert!(matches!(err, Error::Hdf5(_)));
     }
 }
