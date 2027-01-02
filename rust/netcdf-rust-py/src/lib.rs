@@ -267,6 +267,14 @@ pub(crate) fn read_strings_py<'py>(
     array_to_object_py(py, &arr, |s| Ok(s.into_pyobject(py)?.into_any().unbind()))
 }
 
+pub(crate) fn complex_kind_tag(dtype: &NcType) -> Option<&'static str> {
+    match complex_compound_kind(dtype) {
+        Some(ComplexKind::C64) => Some("c64"),
+        Some(ComplexKind::C128) => Some("c128"),
+        None => None,
+    }
+}
+
 /// Build a structured Python metadata descriptor for non-primitive `NcType` variants.
 ///
 /// Returns `Ok(None)` for all primitive numeric and `Char` types so numeric variables
@@ -324,12 +332,7 @@ pub(crate) fn udt_info_to_py<'py>(py: Python<'py>, dtype: &NcType) -> PyResult<O
                 Some(descr) => d.set_item("numpy_descr", descr)?,
                 None => d.set_item("numpy_descr", py.None())?,
             }
-            let ckind = match complex_compound_kind(dtype) {
-                Some(ComplexKind::C64) => Some("c64"),
-                Some(ComplexKind::C128) => Some("c128"),
-                None => None,
-            };
-            d.set_item("complex_kind", ckind)?;
+            d.set_item("complex_kind", complex_kind_tag(dtype))?;
             Ok(Some(d.into_any().unbind()))
         }
         NcType::VLen { base } => {

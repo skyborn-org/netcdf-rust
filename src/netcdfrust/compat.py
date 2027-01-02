@@ -42,6 +42,7 @@ from .dataset import (
     normalize_phony_dims,
     open_handle,
     read_var_slice,
+    resolve_dtype_from_tag,
 )
 
 Dimension = NetcdfDimension
@@ -1982,31 +1983,34 @@ class Variable(_AttrObject):
                 cur_staged_shape,
                 unlimited_axes=unlim_axes,
             )
-            if bool_full is None:
+            if bool_full is not None:
+                if not bool(np.any(bool_full)):
+                    return
+            else:
                 new_shape = list(cur_staged_shape)
                 non_scalar_axes = [ax for ax in range(self.ndim) if ax not in set(scalar_axes)]
                 resolved_elems = list(normalized)
                 for ax, elem in enumerate(normalized):
-                    if ax not in unlim_axes:
-                        continue
+                    is_unlim = ax in unlim_axes
                     if isinstance(elem, int):
-                        if elem >= new_shape[ax]:
+                        if is_unlim and elem >= new_shape[ax]:
                             new_shape[ax] = elem + 1
                     elif isinstance(elem, slice):
                         idxs, step = _resolve_write_slice_range(
                             elem,
                             cur_staged_shape[ax],
-                            is_unlimited=True,
+                            is_unlimited=is_unlim,
                             val_len=_axis_val_len(ax, non_scalar_axes, val_shape),
                         )
-                        if step > 0:
-                            if len(idxs) > 0:
-                                req_end = idxs[-1] + 1
-                                if req_end > new_shape[ax]:
-                                    new_shape[ax] = req_end
-                                resolved_elems[ax] = slice(idxs[0], idxs[-1] + 1, step)
-                            else:
-                                resolved_elems[ax] = slice(0, 0, step)
+                        if len(idxs) == 0:
+                            return
+                        if is_unlim and step > 0:
+                            req_end = idxs[-1] + 1
+                            if req_end > new_shape[ax]:
+                                new_shape[ax] = req_end
+                            resolved_elems[ax] = slice(idxs[0], idxs[-1] + 1, step)
+                    elif isinstance(elem, np.ndarray) and elem.size == 0:
+                        return
                 if tuple(new_shape) != cur_staged_shape:
                     resized = self._init_staged_buffer(tuple(new_shape))
                     old_slices = tuple(slice(0, s) for s in cur_staged_shape)
@@ -3922,13 +3926,20 @@ class _MFVariable:
         concat_axis: int | None,
         file_lengths: tuple[int, ...],
         master_file_idx: int = 0,
+        *,
+        complex_kind: str | None = None,
+        decode_complex: bool = True,
     ) -> None:
         self._mf = mf
         self.name = name
         self.dimensions = dimensions
         self.shape = shape
         self._dtype_tag = dtype_tag
-        self.dtype = dtype_from_tag(dtype_tag)
+        self.dtype = resolve_dtype_from_tag(
+            dtype_tag,
+            complex_kind=complex_kind,
+            decode_complex=decode_complex,
+        )
         self._attrs = attrs
         self._concat_axis = concat_axis
         self._file_lengths = file_lengths
@@ -4293,6 +4304,7 @@ class MFDataset(_AttrObject):
                 sz = total_len if dname == eff_aggdim else int(dsize)
                 dims[dname] = Dimension(dname, sz, is_unlimited=bool(is_unlim), owner=self)
             object.__setattr__(self, "dimensions", dims)
+            complex_kinds = store.complex_variable_kinds() if hasattr(store, "complex_variable_kinds") else {}
             variables: dict[str, _MFVariable] = {}
             for vname, vdims, vshape, vdtype, vattrs, *_extra in master_meta[3]:
                 if vname in excluded:
@@ -4314,6 +4326,8 @@ class MFDataset(_AttrObject):
                     caxis,
                     file_lengths,
                     master_file_idx=master_idx,
+                    complex_kind=complex_kinds.get(vname),
+                    decode_complex=self._decode_complex,
                 )
             object.__setattr__(self, "variables", variables)
         except BaseException:

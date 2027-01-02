@@ -828,6 +828,12 @@ def test_compat_unlimited_slice_growth_parity_across_backends(tmp_path: Path) ->
             m[0, :] = [1.0, 2.0]
             m[::2, 1] = np.array([10.0, 20.0], dtype=np.float32)
             m[..., 0] = np.array([3.0, 4.0, 5.0], dtype=np.float32)
+            # Multi-axis empty writes (empty slice, empty reverse slice, empty fancy index) must not grow k.
+            m[0:5, 1:1] = np.empty((5, 0), dtype=np.float32)
+            m[0:5, 1:8:-1] = np.empty((5, 0), dtype=np.float32)
+            m[0:5, []] = np.empty((5, 0), dtype=np.float32)
+            assert m.shape == (3, 2)
+            assert len(ds.dimensions["k"]) == 3
 
             snap = (
                 np.asarray(v[:], dtype=np.float32),

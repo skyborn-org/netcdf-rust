@@ -34,12 +34,12 @@ from .dataset import (
     _resolve_mf_open_kwargs,
     _resolve_open_options_with_limits,
     _validate_optional_non_negative_int,
-    dtype_from_tag,
     encode_vlen_strings_as_bytes,
     normalize_basic_key,
     normalize_phony_dims,
     read_var_slice,
     read_var_vectorized,
+    resolve_dtype_from_tag,
 )
 
 
@@ -518,11 +518,11 @@ def _resolve_backend_dtype(
     complex_kind: str | None = None,
     decode_complex: bool = True,
 ) -> np.dtype[Any]:
-    if decode_complex and complex_kind == "c64":
-        return np.dtype(np.complex64)
-    if decode_complex and complex_kind == "c128":
-        return np.dtype(np.complex128)
-    return dtype_from_tag(dtype_tag)
+    return resolve_dtype_from_tag(
+        dtype_tag,
+        complex_kind=complex_kind,
+        decode_complex=decode_complex,
+    )
 
 
 def _lazy_store(
@@ -2656,6 +2656,8 @@ class MfNcBackendArray(BackendArray):
         shape: tuple[int, ...],
         dtype_tag: str,
         *,
+        complex_kind: str | None = None,
+        decode_complex: bool = True,
         open_kwargs: dict[str, Any] | None = None,
     ) -> None:
         self._store = store
@@ -2664,7 +2666,13 @@ class MfNcBackendArray(BackendArray):
         self.file_lengths = file_lengths
         self.shape = shape
         self.dtype_tag = dtype_tag
-        self.dtype = dtype_from_tag(dtype_tag)
+        self._complex_kind = complex_kind
+        self._decode_complex = bool(decode_complex)
+        self.dtype = resolve_dtype_from_tag(
+            dtype_tag,
+            complex_kind=complex_kind,
+            decode_complex=self._decode_complex,
+        )
         self._open_kwargs = dict(open_kwargs) if open_kwargs is not None else {}
 
     def __getstate__(self) -> dict[str, Any]:
@@ -2677,6 +2685,8 @@ class MfNcBackendArray(BackendArray):
             "file_lengths": self.file_lengths,
             "shape": self.shape,
             "dtype_tag": self.dtype_tag,
+            "complex_kind": self._complex_kind,
+            "decode_complex": self._decode_complex,
         }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -2693,7 +2703,13 @@ class MfNcBackendArray(BackendArray):
         self.file_lengths = state["file_lengths"]
         self.shape = state["shape"]
         self.dtype_tag = state["dtype_tag"]
-        self.dtype = dtype_from_tag(state["dtype_tag"])
+        self._complex_kind = state.get("complex_kind")
+        self._decode_complex = bool(state.get("decode_complex", True))
+        self.dtype = resolve_dtype_from_tag(
+            state["dtype_tag"],
+            complex_kind=self._complex_kind,
+            decode_complex=self._decode_complex,
+        )
 
     def __getitem__(self, key: xr.core.indexing.ExplicitIndexer) -> np.ndarray:
         if isinstance(key, (xr.core.indexing.BasicIndexer, xr.core.indexing.OuterIndexer)):
@@ -2715,6 +2731,7 @@ class MfNcBackendArray(BackendArray):
                 self.concat_axis,
                 list(self.file_lengths),
                 axes,
+                decode_complex=self._decode_complex,
             )
         )
         if self.dtype_tag == "S1":
@@ -2826,6 +2843,8 @@ class MfNcFileBackendArray(BackendArray):
         shape: tuple[int, ...],
         dtype_tag: str,
         *,
+        complex_kind: str | None = None,
+        decode_complex: bool = True,
         open_kwargs: dict[str, Any] | None = None,
     ) -> None:
         self._store = store
@@ -2833,7 +2852,13 @@ class MfNcFileBackendArray(BackendArray):
         self.var_name = var_name
         self.shape = shape
         self.dtype_tag = dtype_tag
-        self.dtype = dtype_from_tag(dtype_tag)
+        self._complex_kind = complex_kind
+        self._decode_complex = bool(decode_complex)
+        self.dtype = resolve_dtype_from_tag(
+            dtype_tag,
+            complex_kind=complex_kind,
+            decode_complex=self._decode_complex,
+        )
         self._open_kwargs = dict(open_kwargs) if open_kwargs is not None else {}
 
     def __getstate__(self) -> dict[str, Any]:
@@ -2845,6 +2870,8 @@ class MfNcFileBackendArray(BackendArray):
             "var_name": self.var_name,
             "shape": self.shape,
             "dtype_tag": self.dtype_tag,
+            "complex_kind": self._complex_kind,
+            "decode_complex": self._decode_complex,
         }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -2860,7 +2887,13 @@ class MfNcFileBackendArray(BackendArray):
         self.var_name = state["var_name"]
         self.shape = state["shape"]
         self.dtype_tag = state["dtype_tag"]
-        self.dtype = dtype_from_tag(state["dtype_tag"])
+        self._complex_kind = state.get("complex_kind")
+        self._decode_complex = bool(state.get("decode_complex", True))
+        self.dtype = resolve_dtype_from_tag(
+            state["dtype_tag"],
+            complex_kind=self._complex_kind,
+            decode_complex=self._decode_complex,
+        )
 
     def __getitem__(self, key: xr.core.indexing.ExplicitIndexer) -> np.ndarray:
         if isinstance(key, (xr.core.indexing.BasicIndexer, xr.core.indexing.OuterIndexer)):
@@ -2876,7 +2909,14 @@ class MfNcFileBackendArray(BackendArray):
         from .dataset import encode_outer_axes
 
         axes = encode_outer_axes(key, self.shape)
-        out = np.asarray(self._store.read_file_slice(self.file_idx, self.var_name, axes))
+        out = np.asarray(
+            self._store.read_file_slice(
+                self.file_idx,
+                self.var_name,
+                axes,
+                decode_complex=self._decode_complex,
+            )
+        )
         if self.dtype_tag == "S1":
             out = out.view("S1")
         return out
@@ -3008,8 +3048,11 @@ def open_mfdataset(
     security: Any = None,
     config: Any = None,
     storage_options: Mapping[str, Any] | None = None,
+    auto_complex: bool | None = None,
 ) -> xr.Dataset:
     """Open multiple local or remote NetCDF files via single-pass Rust scanning and ``PlannedSession``."""
+    _validate_h5netcdf_kwargs(True, None, auto_complex)
+    eff_decode_complex = True if auto_complex is None else auto_complex
     from ._mf_combine import (
         apply_fast_path_attrs,
         apply_mf_chunks,
@@ -3057,6 +3100,7 @@ def open_mfdataset(
     )
     try:
         metas = store.metadata()
+        complex_kinds = store.complex_variable_kinds() if hasattr(store, "complex_variable_kinds") else {}
 
         # Determine whether the single-axis Rust MfNcBackendArray fast path applies.
         single_concat_dim: str | None = None
@@ -3134,6 +3178,8 @@ def open_mfdataset(
                 join=join,
                 combine_attrs=combine_attrs,
                 attrs_file=attrs_file,
+                complex_kinds=complex_kinds,
+                decode_complex=eff_decode_complex,
             )
 
         if combine == "by_coords":
@@ -3188,6 +3234,8 @@ def open_mfdataset(
                     tuple(file_lengths),
                     virtual_shape,
                     vdtype,
+                    complex_kind=complex_kinds.get(vname),
+                    decode_complex=eff_decode_complex,
                     open_kwargs=open_kwargs,
                 )
                 data: Any = xr.core.indexing.LazilyIndexedArray(backend_arr)
@@ -3230,6 +3278,8 @@ def open_mfdataset(
                     vname,
                     shape_t,
                     vdtype,
+                    complex_kind=complex_kinds.get(vname),
+                    decode_complex=eff_decode_complex,
                     open_kwargs=open_kwargs,
                 )
                 inv_data: Any = xr.core.indexing.LazilyIndexedArray(file_arr)

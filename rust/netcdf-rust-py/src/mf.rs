@@ -37,11 +37,24 @@ use crate::indexing::{
 };
 use crate::planner::{multifile_plan_to_dict, policy_from_py_opt, PlannedSession};
 use crate::{
-    apply_cache_preemption, attrs_to_py_dict, bytes_to_numpy_array, dims_to_py_list,
-    empty_object_array_py, empty_udt_array_py, format_str, group_by_path, make_open_options,
-    nc_err_to_py, parse_storage_mode, qualify_var_path, storage_mode_str, validate_num_threads,
-    validate_preemption, var_to_py_tuple, ManifestSummary,
+    apply_cache_preemption, attrs_to_py_dict, bytes_to_numpy_array, complex_kind_tag,
+    dims_to_py_list, empty_object_array_py, empty_udt_array_py, format_str, group_by_path,
+    make_open_options, nc_err_to_py, parse_storage_mode, qualify_var_path, storage_mode_str,
+    validate_num_threads, validate_preemption, var_to_py_tuple, ManifestSummary,
 };
+
+fn complex_kinds_py_dict<'py>(
+    py: Python<'py>,
+    vars: &[NcVariable],
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    for v in vars {
+        if let Some(tag) = complex_kind_tag(&v.dtype) {
+            d.set_item(&v.name, tag)?;
+        }
+    }
+    Ok(d)
+}
 
 struct FileMetadata {
     format: NcFormat,
@@ -2591,6 +2604,17 @@ impl MfNcStore {
         Ok(PyList::new(py, out)?.unbind())
     }
 
+    /// Return a map of complex compound variable names to `"c64"` / `"c128"` tags
+    /// from the already-scanned store metadata (zero extra file I/O).
+    #[pyo3(signature = ())]
+    fn complex_variable_kinds<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
+        let guard = lock_unpoisoned(&self.state);
+        if let Some(first) = guard.metas.first() {
+            return Ok(complex_kinds_py_dict(py, &first.variables)?.unbind());
+        }
+        Ok(PyDict::new(py).unbind())
+    }
+
     /// Return single-pass `chunk_manifest` summaries collected per file without payload reads.
     fn chunk_manifests<'py>(&self, py: Python<'py>) -> PyResult<Py<PyList>> {
         let guard = lock_unpoisoned(&self.state);
@@ -2603,6 +2627,17 @@ impl MfNcStore {
             out.push(d);
         }
         Ok(PyList::new(py, out)?.unbind())
+    }
+
+    /// Return a map of complex compound variable names to `"c64"` / `"c128"` tags
+    /// from the already-scanned store metadata (zero extra file I/O).
+    #[pyo3(signature = ())]
+    fn complex_variable_kinds<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
+        let guard = lock_unpoisoned(&self.state);
+        if let Some(first) = guard.metas.first() {
+            return Ok(complex_kinds_py_dict(py, &first.variables)?.unbind());
+        }
+        Ok(PyDict::new(py).unbind())
     }
 
     /// Return active planner decisions and runtime multi-file telemetry.
@@ -2659,6 +2694,17 @@ impl MfNcStore {
             out.push(PyList::new(py, file_times)?);
         }
         Ok(PyList::new(py, out)?.unbind())
+    }
+
+    /// Return a map of complex compound variable names to `"c64"` / `"c128"` tags
+    /// from the already-scanned store metadata (zero extra file I/O).
+    #[pyo3(signature = ())]
+    fn complex_variable_kinds<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
+        let guard = lock_unpoisoned(&self.state);
+        if let Some(first) = guard.metas.first() {
+            return Ok(complex_kinds_py_dict(py, &first.variables)?.unbind());
+        }
+        Ok(PyDict::new(py).unbind())
     }
 
     /// Read an outer/basic slice of a variable from a single file index via
@@ -2907,14 +2953,21 @@ impl MfNcStore {
         let groups_dict = PyDict::new(py);
         let presence_dict = PyDict::new(py);
         let missing_dict = PyDict::new(py);
+        let complex_kinds_dict = PyDict::new(py);
         let group_paths_list = PyList::empty(py);
         for gpath in &all_groups {
             group_paths_list.append(gpath)?;
             let meta_list = PyList::empty(py);
             let pres_list = PyList::empty(py);
             let miss_list = PyList::empty(py);
+            let mut recorded_complex = false;
             for (f_idx, (path, tree)) in scanned.iter().enumerate() {
                 if let Some(meta) = tree.get(gpath) {
+                    if !recorded_complex {
+                        complex_kinds_dict
+                            .set_item(gpath, complex_kinds_py_dict(py, &meta.variables)?)?;
+                        recorded_complex = true;
+                    }
                     let dims = dims_to_py_list(py, &meta.dimensions)?;
                     let vars_vec: Vec<Bound<'py, PyTuple>> = meta
                         .variables
@@ -2952,6 +3005,7 @@ impl MfNcStore {
         out.set_item("groups", groups_dict)?;
         out.set_item("presence", presence_dict)?;
         out.set_item("missing_groups", missing_dict)?;
+        out.set_item("complex_kinds", complex_kinds_dict)?;
         out.set_item("policy", policy)?;
         out.set_item("num_files", scanned.len())?;
         Ok(out.unbind())
