@@ -892,3 +892,232 @@ def test_h5netcdf_legacyapi_subclass_hierarchy_and_mixed_workflows(tmp_path: pat
         np.testing.assert_array_equal(ds["temp"][:], np.array([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=np.float32))
         np.testing.assert_array_equal(ds["flag"][:], np.array([True, False, True, False], dtype=bool))
         np.testing.assert_array_equal(ds["child/gval"][:], np.arange(4, dtype=np.int32))
+
+
+def test_legacyapi_endian_and_quantization_forwarding(tmp_path: pathlib.Path) -> None:
+    from netcdfrust import compat
+
+    legacy = compat_h5netcdf.legacyapi
+    path = tmp_path / "legacy_endian_quantize.nc"
+    values = np.linspace(0.123456, 9.876543, 8, dtype=np.float32)
+    with legacy.Dataset(path, "w") as ds:
+        ds.createDimension("x", 8)
+        v_big = ds.createVariable("v_big", "f4", ("x",), endian="big")
+        v_big[:] = values
+        v_sig = ds.createVariable(
+            "v_sig",
+            "f4",
+            ("x",),
+            endian="big",
+            significant_digits=3,
+            quantize_mode="BitGroom",
+        )
+        v_sig[:] = values
+        v_lsd = ds.createVariable("v_lsd", "f4", ("x",), least_significant_digit=2)
+        v_lsd[:] = values
+        v_nested = ds.createVariable(
+            "nested/v_sub",
+            "f4",
+            ("x",),
+            endian="big",
+            significant_digits=4,
+            quantize_mode="BitGroom",
+        )
+        v_nested[:] = values
+        with pytest.raises(ValueError, match="endian"):
+            ds.createVariable("v_bad", "f4", ("x",), endian="middle")
+
+    with compat.Dataset(path, "r") as ds:
+        assert ds.variables["v_big"].endian() == "big"
+        np.testing.assert_array_equal(ds.variables["v_big"][:], values)
+
+        assert ds.variables["v_sig"].endian() == "big"
+        assert ds.variables["v_sig"].quantization() == (3, "BitGroom")
+        assert np.allclose(ds.variables["v_sig"][:], values, rtol=1e-2)
+        assert not np.array_equal(ds.variables["v_sig"][:], values)
+
+        assert ds.variables["v_lsd"].quantization() == (2, "BitGroom")
+
+        v_sub = ds.groups["nested"].variables["v_sub"]
+        assert v_sub.endian() == "big"
+        assert v_sub.quantization() == (4, "BitGroom")
+
+
+def test_h5netcdf_contiguous_and_chunks_false_forwarding(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from netcdfrust import compat
+
+    legacy = compat_h5netcdf.legacyapi
+    recorded: dict[str, dict[str, object]] = {}
+    orig_create = compat.Group._create_variable
+
+    def spy_create(self, varname, datatype, dimensions=(), **kwargs):
+        recorded[varname] = dict(kwargs)
+        return orig_create(self, varname, datatype, dimensions, **kwargs)
+
+    monkeypatch.setattr(compat.Group, "_create_variable", spy_create)
+
+    path = tmp_path / "contiguous_forwarding.nc"
+    with legacy.Dataset(path, "w") as ds:
+        ds.createDimension("x", 8)
+        ds.create_variable("vc_false", ("x",), dtype="f4", chunks=False, data=np.arange(8, dtype=np.float32))
+        ds.create_variable("vc_none", ("x",), dtype="f4", chunks=None, data=np.arange(8, dtype=np.float32))
+        v_leg = ds.createVariable("vc_legacy", "f4", ("x",), contiguous=True)
+        v_leg[:] = np.arange(8, dtype=np.float32)
+
+    assert recorded["vc_false"]["contiguous"] is True
+    assert recorded["vc_none"]["contiguous"] is False
+    assert recorded["vc_legacy"]["contiguous"] is True
+
+    with compat.Dataset(path, "r") as ds:
+        assert ds.variables["vc_false"].chunking() == "contiguous"
+        assert ds.variables["vc_legacy"].chunking() == "contiguous"
+
+
+def test_legacyapi_fillvalue_setattr_and_delattr_roundtrip(tmp_path: pathlib.Path) -> None:
+    legacy = compat_h5netcdf.legacyapi
+    path = tmp_path / "fillvalue_attrs.nc"
+
+    with legacy.Dataset(path, "w") as ds:
+        ds.createDimension("x", 4)
+        v = ds.createVariable("temp", "f4", ("x",))
+        v._FillValue = np.float32(-999.0)
+        assert "_FillValue" not in v.__dict__
+        assert v.attrs["_FillValue"] == np.float32(-999.0)
+        assert v._FillValue == np.float32(-999.0)
+        v[:] = np.array([1.0, 2.0, -999.0, 4.0], dtype=np.float32)
+
+    with legacy.Dataset(path, "r") as ds:
+        v = ds.variables["temp"]
+        assert "_FillValue" in v.attrs
+        assert v._FillValue == np.float32(-999.0)
+
+    with legacy.Dataset(path, "r+") as ds:
+        v = ds.variables["temp"]
+        del v._FillValue
+        assert "_FillValue" not in v.attrs
+        with pytest.raises(AttributeError):
+            del v._FillValue
+
+    with legacy.Dataset(path, "r") as ds:
+        assert "_FillValue" not in ds.variables["temp"].attrs
+        assert not hasattr(ds.variables["temp"], "_FillValue")
+
+
+def test_legacyapi_compression_opts_and_lzf_no_default_complevel(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from netcdfrust import compat
+
+    legacy = compat_h5netcdf.legacyapi
+    recorded: dict[str, dict[str, object]] = {}
+    orig_create = compat.Group._create_variable
+
+    def spy_create(self, varname, datatype, dimensions=(), **kwargs):
+        recorded[varname] = dict(kwargs)
+        return orig_create(self, varname, datatype, dimensions, **kwargs)
+
+    monkeypatch.setattr(compat.Group, "_create_variable", spy_create)
+
+    path = tmp_path / "legacy_compression.nc"
+    data = np.linspace(0.0, 1.0, 16, dtype=np.float32)
+    with legacy.Dataset(path, "w") as ds:
+        ds.createDimension("x", 16)
+        v_gzip = ds.createVariable("v_gzip", "f4", ("x",), compression="gzip", compression_opts=9)
+        v_gzip[:] = data
+        v_override = ds.createVariable("v_override", "f4", ("x",), zlib=True, complevel=2, compression_opts=7)
+        v_override[:] = data
+        v_lzf = ds.createVariable("v_lzf", "f4", ("x",), compression="lzf")
+        v_lzf[:] = data
+        v_none = ds.createVariable("v_none", "f4", ("x",), zlib=True, compression="none")
+        v_none[:] = data
+        with pytest.raises(TypeError, match="unexpected keyword argument"):
+            ds.createVariable("v_bad", "f4", ("x",), unknown_opt=1)
+        with pytest.raises(compat_h5netcdf.CompatibilityError):
+            ds.createVariable("v_so", "f4", ("x",), scaleoffset=2)
+
+    assert recorded["v_gzip"]["zlib"] is True
+    assert recorded["v_gzip"]["complevel"] == 9
+    assert recorded["v_override"]["complevel"] == 7
+    assert recorded["v_lzf"]["compression"] == "lzf"
+    assert recorded["v_lzf"]["complevel"] is None
+    assert recorded["v_none"]["zlib"] is False
+
+    with legacy.Dataset(path, "r") as ds:
+        assert ds["v_gzip"].compression == "gzip"
+        assert ds["v_gzip"].compression_opts == 9
+        assert ds["v_override"].compression_opts == 7
+        np.testing.assert_array_equal(ds["v_gzip"][:], data)
+        np.testing.assert_array_equal(ds["v_lzf"][:], data)
+        np.testing.assert_array_equal(ds["v_none"][:], data)
+
+
+def test_h5netcdf_userblock_and_hdf5_kwarg_forwarding(tmp_path: pathlib.Path) -> None:
+    sig = b"\x89HDF\r\n\x1a\n"
+    ub_path = tmp_path / "with_userblock.nc"
+    with compat_h5netcdf.File(
+        ub_path,
+        "w",
+        userblock_size=512,
+        rdcc_w0=0.25,
+        locking=False,
+    ) as f:
+        assert f._ds._chunk_cache_preemption == 0.25
+        assert f._ds._file_locking == "none"
+        assert f._ds._userblock_size == 512
+        f.dimensions = {"x": 4}
+        f.create_variable("vals", ("x",), data=np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32))
+
+    raw = ub_path.read_bytes()
+    assert raw[:8] != sig
+    assert raw[512:520] == sig
+
+    with compat_h5netcdf.File(ub_path, "r", userblock_size=512, rdcc_w0=0.5, locking="shared") as r:
+        assert r._ds._chunk_cache_preemption == 0.5
+        assert r._ds._file_locking == "shared"
+        np.testing.assert_array_equal(r["vals"][:], np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32))
+
+    with compat_h5netcdf.File(ub_path, "r+", userblock_size=512) as rw:
+        rw["vals"][0] = 9.0
+
+    assert ub_path.read_bytes()[512:520] == sig
+    with compat_h5netcdf.File(ub_path, "r") as r:
+        assert float(r["vals"][0]) == 9.0
+
+    with pytest.raises(ValueError, match="userblock_size"):
+        compat_h5netcdf.File(ub_path, "r", userblock_size=0)
+    with pytest.raises(ValueError, match="userblock_size"):
+        compat_h5netcdf.File(ub_path, "r", userblock_size=1024)
+    with pytest.raises(ValueError, match="power of 2"):
+        compat_h5netcdf.File(tmp_path / "bad_ub.nc", "w", userblock_size=100)
+    with pytest.raises(TypeError, match="userblock_size"):
+        compat_h5netcdf.File(tmp_path / "bad_ub_bool.nc", "w", userblock_size=True)
+    with pytest.raises(ValueError, match="rdcc_w0"):
+        compat_h5netcdf.File(ub_path, "r", rdcc_w0=float("nan"))
+    with pytest.raises(ValueError, match="locking"):
+        compat_h5netcdf.File(ub_path, "r", locking="bogus")
+    with pytest.raises(ValueError, match="SWMR"):
+        compat_h5netcdf.File(tmp_path / "swmr_ub.nc", "w", swmr=True, userblock_size=512)
+    with pytest.raises(ValueError, match="SWMR"):
+        compat_h5netcdf.File(tmp_path / "swmr_core.nc", "w", swmr=True, driver="core", backing_store=False)
+
+    legacy = compat_h5netcdf.legacyapi
+    ub_leg = tmp_path / "legacy_userblock.nc"
+    with legacy.Dataset(ub_leg, "w", userblock_size=1024) as ds:
+        ds.createDimension("x", 4)
+    assert ub_leg.read_bytes()[1024:1032] == sig
+
+    swmr_path = tmp_path / "swmr_rw.nc"
+    with compat_h5netcdf.File(swmr_path, "w", swmr=True) as f:
+        assert f._ds._swmr is True
+        assert f._ds._file_locking == "none"
+        assert f._ds._consistency_policy == "ignore"
+        f.dimensions = {"t": None, "x": 2}
+        v = f.create_variable("series", ("t", "x"), dtype="f4", chunks=(1, 2))
+        f.resize_dimension("t", 1)
+        v[0, :] = [1.0, 2.0]
+    with compat_h5netcdf.File(swmr_path, "r", swmr=True) as r:
+        assert r._ds._file_locking == "none"
+        assert r._ds._consistency_policy == "ignore"
+        np.testing.assert_array_equal(r["series"][:], np.array([[1.0, 2.0]], dtype=np.float32))

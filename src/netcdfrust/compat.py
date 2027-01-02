@@ -2838,7 +2838,7 @@ class Group(_AttrObject):
             "quantize_digits": int(eff_digits) if eff_digits is not None else None,
             "quantize_mode": quantize_mode,
             "compression": eff_extra_comp,
-            "complevel": int(complevel) if eff_extra_comp is not None else None,
+            "complevel": int(complevel) if eff_extra_comp is not None and complevel is not None else None,
             "blosc_shuffle": eff_blosc_shuffle,
             "blocksize": int(blocksize) if blocksize is not None else None,
             "endian": eff_byte_order,
@@ -3353,6 +3353,11 @@ class Dataset(Group):
             "_filter_registry",
             "_chunk_cache_bytes",
             "_chunk_cache_slots",
+            "_chunk_cache_preemption",
+            "_file_locking",
+            "_consistency_policy",
+            "_swmr",
+            "_userblock_size",
             "_lossy_metadata",
             "_security",
             "_append_history_entry",
@@ -3382,6 +3387,11 @@ class Dataset(Group):
         filter_registry: Any = None,
         chunk_cache_bytes: int = 64 * 1024 * 1024,
         chunk_cache_slots: int = 521,
+        chunk_cache_preemption: float | None = None,
+        file_locking: str | None = None,
+        consistency_policy: str | None = None,
+        swmr: bool = False,
+        userblock_size: int | None = None,
         lossy_metadata: bool = False,
         security: Any = None,
         append_history: bool | str | None = None,
@@ -3394,6 +3404,24 @@ class Dataset(Group):
         if fmt_norm is None:
             raise ValueError(f"unsupported NetCDF format {format!r}")
         path_str = os.fspath(filename) if isinstance(filename, (str, os.PathLike)) else ""
+        if not isinstance(swmr, bool):
+            raise TypeError(f"swmr must be a bool, got {type(swmr).__name__}")
+        eff_userblock = 0
+        if userblock_size is not None:
+            from .compat_h5py import _validate_userblock_size
+
+            eff_userblock = _validate_userblock_size(userblock_size)
+        if swmr and diskless and mode != "r":
+            raise ValueError("SWMR write mode requires a filesystem-backed file")
+        if (
+            swmr
+            and eff_userblock > 0
+            and mode in {"w", "x", "a"}
+            and not (path_str and os.path.exists(path_str))
+        ):
+            raise ValueError("SWMR write mode with userblock_size > 0 is not supported at creation time")
+        eff_locking = "none" if swmr else file_locking
+        eff_consistency = "ignore" if swmr else consistency_policy
         append_history_entry: str | None = None
         if mode in {"w", "x"}:
             from .write import _resolve_append_history
@@ -3411,6 +3439,11 @@ class Dataset(Group):
                 "_filter_registry": filter_registry,
                 "_chunk_cache_bytes": chunk_cache_bytes,
                 "_chunk_cache_slots": chunk_cache_slots,
+                "_chunk_cache_preemption": chunk_cache_preemption,
+                "_file_locking": eff_locking,
+                "_consistency_policy": eff_consistency,
+                "_swmr": swmr,
+                "_userblock_size": eff_userblock,
                 "_lossy_metadata": lossy_metadata,
                 "_security": security,
                 "_append_history_entry": append_history_entry,
@@ -3430,6 +3463,9 @@ class Dataset(Group):
                 src,
                 chunk_cache_bytes=chunk_cache_bytes,
                 chunk_cache_slots=chunk_cache_slots,
+                chunk_cache_preemption=chunk_cache_preemption,
+                file_locking=eff_locking,
+                consistency_policy=eff_consistency,
                 lossy_metadata=lossy_metadata,
                 phony_dims=self._phony_dims,
                 filter_registry=filter_registry,
@@ -3456,6 +3492,9 @@ class Dataset(Group):
                 path_str,
                 chunk_cache_bytes=chunk_cache_bytes,
                 chunk_cache_slots=chunk_cache_slots,
+                chunk_cache_preemption=chunk_cache_preemption,
+                file_locking=eff_locking,
+                consistency_policy=eff_consistency,
                 lossy_metadata=lossy_metadata,
                 phony_dims=self._phony_dims,
                 filter_registry=filter_registry,
@@ -3472,7 +3511,7 @@ class Dataset(Group):
             if model in {"NETCDF4", "NETCDF4_CLASSIC"}:
                 object.__setattr__(self, "_handle", None)
                 del handle
-                object.__setattr__(self, "_editor", Nc4Editor.open(path_str))
+                object.__setattr__(self, "_editor", Nc4Editor.open(path_str, swmr=swmr))
             else:
                 # Stage Classic variables in memory until classic in-place rewrite lands.
                 self._stage_existing_variables(handle)
@@ -3489,11 +3528,15 @@ class Dataset(Group):
                 if parent:
                     os.makedirs(parent, exist_ok=True)
             eff_clobber = bool(clobber) if mode == "w" else False
-            object.__setattr__(
-                self,
-                "_editor",
-                Nc4Editor.create(path_str, format=fmt_norm, clobber=eff_clobber),
-            )
+            if eff_userblock > 0:
+                if mode == "a":
+                    object.__setattr__(self, "_dirty", True)
+            else:
+                object.__setattr__(
+                    self,
+                    "_editor",
+                    Nc4Editor.create(path_str, format=fmt_norm, clobber=eff_clobber, swmr=swmr),
+                )
 
     def _stage_existing_variables(self, handle: NcFileHandle) -> None:
         def _load(grp: Group) -> None:
@@ -3519,6 +3562,9 @@ class Dataset(Group):
                 self._filename,
                 chunk_cache_bytes=self._chunk_cache_bytes,
                 chunk_cache_slots=self._chunk_cache_slots,
+                chunk_cache_preemption=self._chunk_cache_preemption,
+                file_locking=self._file_locking,
+                consistency_policy=self._consistency_policy,
                 lossy_metadata=self._lossy_metadata,
                 phony_dims=self._phony_dims,
                 filter_registry=self._filter_registry,
@@ -3533,7 +3579,7 @@ class Dataset(Group):
         finally:
             del handle
             try:
-                object.__setattr__(self, "_editor", Nc4Editor.open(self._filename))
+                object.__setattr__(self, "_editor", Nc4Editor.open(self._filename, swmr=self._swmr))
             except Exception:
                 object.__setattr__(self, "_closed", True)
                 if orig_exc is None:
@@ -3637,7 +3683,7 @@ class Dataset(Group):
                     raise
                 finally:
                     try:
-                        object.__setattr__(self, "_editor", Nc4Editor.open(self._filename))
+                        object.__setattr__(self, "_editor", Nc4Editor.open(self._filename, swmr=self._swmr))
                     except Exception:
                         object.__setattr__(self, "_closed", True)
                         if orig_exc is None:
@@ -3692,7 +3738,7 @@ class Dataset(Group):
         vars_out: list[dict[str, Any]] = []
         groups_out: list[str] = []
         self._collect_spec(dims_out, attrs_out, vars_out, groups_out)
-        return {
+        spec: dict[str, Any] = {
             "format": self._format,
             "fill_mode": "no_fill" if self._fill_mode == NC_NOFILL else "fill",
             "dims": dims_out,
@@ -3700,6 +3746,9 @@ class Dataset(Group):
             "vars": vars_out,
             "groups": groups_out,
         }
+        if self._userblock_size > 0:
+            spec["userblock_size"] = self._userblock_size
+        return spec
 
     def _write_spec(self) -> bytes | None:
         spec = self._build_write_spec()
@@ -3719,7 +3768,7 @@ class Dataset(Group):
         if self._editor is not None:
             self._apply_pending_history()
             self._editor.close()
-            object.__setattr__(self, "_editor", Nc4Editor.open(self._filename))
+            object.__setattr__(self, "_editor", Nc4Editor.open(self._filename, swmr=self._swmr))
             object.__setattr__(self, "_dirty", False)
             return
         self._write_spec()
