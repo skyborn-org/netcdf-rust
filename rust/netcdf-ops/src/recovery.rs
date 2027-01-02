@@ -3750,7 +3750,10 @@ mod tests {
                     &RecoveryOptions::default(),
                 )
                 .unwrap();
-                assert_eq!(rep.intact_chunks_copied_raw, expected_chunks);
+                assert_eq!(
+                    rep.intact_chunks_copied_raw,
+                    u64::try_from(expected_chunks).unwrap()
+                );
 
                 let rec_nc = netcdf_reader::NcFile::open(&rec_path).unwrap();
                 assert_eq!(
