@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import pathlib
 import pickle
 import shutil
@@ -19,6 +20,40 @@ def _fixture(subdir: str, name: str) -> pathlib.Path:
     if not path.exists():
         pytest.skip(f"fixture {subdir}/{name} not found")
     return path
+
+
+def test_entrypoint_open_dataset_parameters_parity() -> None:
+    from netcdfrust.xarray_plugin import NetcdfRustBackendEntrypoint, NetcdfRustDataStore
+
+    decode_params = tuple(
+        name
+        for name, param in inspect.signature(NetcdfRustBackendEntrypoint._decode_store).parameters.items()
+        if param.kind == inspect.Parameter.KEYWORD_ONLY
+    )
+    store_params = tuple(
+        name
+        for name, param in inspect.signature(NetcdfRustDataStore.__init__).parameters.items()
+        if param.kind == inspect.Parameter.KEYWORD_ONLY
+    )
+    expected = ("filename_or_obj", *decode_params, *store_params)
+    actual = NetcdfRustBackendEntrypoint.open_dataset_parameters
+
+    assert len(actual) == len(set(actual)), "open_dataset_parameters must not contain duplicate names"
+    assert actual == expected
+
+
+def test_entrypoint_rejects_unknown_store_kwarg() -> None:
+    from netcdfrust.xarray_plugin import NetcdfRustBackendEntrypoint
+
+    entrypoint = NetcdfRustBackendEntrypoint()
+    missing_path = "/nonexistent/should_not_be_opened.nc"
+
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        entrypoint.open_dataset(missing_path, nonexistent_option=True)
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        entrypoint.open_groups_as_dict(missing_path, nonexistent_option=True)
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        entrypoint.open_datatree(missing_path, nonexistent_option=True)
 
 
 def test_datastore_pickle_roundtrip() -> None:
