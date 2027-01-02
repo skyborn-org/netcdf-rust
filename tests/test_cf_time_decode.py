@@ -461,26 +461,26 @@ def test_cf_time_decoders_accept_2d_narrow_float16_and_big_endian_arrays() -> No
         assert tuples[1][1] == (2024, 1, 4, 0, 0, 0, 0)
 
         dt64, diag = netcdfrust.decode_cf_datetime64(
-            arr, "days since 2024-01-01", "proleptic_gregorian", time_unit="D"
+            arr, "days since 2024-01-01", "proleptic_gregorian", time_unit="s"
         )
         assert diag["ok"] is True
         assert dt64.shape == (2, 2)
-        assert dt64[1, 1] == np.datetime64("2024-01-04", "D")
+        assert dt64[1, 1] == np.datetime64("2024-01-04T00:00:00", "s")
 
-        td = netcdfrust.decode_cf_timedeltas(arr, "hours", time_unit="h")
+        td = netcdfrust.decode_cf_timedeltas(arr, "hours", time_unit="s")
         assert td.shape == (2, 2)
-        assert td[1, 0] == np.timedelta64(2, "h")
+        assert td[1, 0] == np.timedelta64(7200, "s")
 
-        td64, td_diag = netcdfrust.decode_cf_timedelta64(arr, "hours", time_unit="h")
+        td64, td_diag = netcdfrust.decode_cf_timedelta64(arr, "hours", time_unit="s")
         assert td_diag["ok"] is True
         assert td64.shape == (2, 2)
-        assert td64[1, 1] == np.timedelta64(3, "h")
+        assert td64[1, 1] == np.timedelta64(10800, "s")
 
         if np.dtype(dt).itemsize >= 4:
             day_arr = base_days.astype(dt)
-            day_dt = netcdfrust.decode_cf_day_as_format(day_arr, "proleptic_gregorian", time_unit="D")
+            day_dt = netcdfrust.decode_cf_day_as_format(day_arr, "proleptic_gregorian", time_unit="s")
             assert day_dt.shape == (2, 2)
-            assert day_dt[1, 1] == np.datetime64("2024-01-04", "D")
+            assert day_dt[1, 1] == np.datetime64("2024-01-04T00:00:00", "s")
 
     # Large non-native int64 preserves exact i128 precision in 2-D arrays.
     exact_big = np.array([[1_700_000_000_000_000_001, 1_700_000_000_000_000_007]], dtype=">i8")

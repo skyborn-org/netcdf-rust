@@ -275,24 +275,23 @@ def test_open_mfdatatree_dask_fusion_skips_object_vars_with_parity(tmp_path: Pat
         for i in range(3):
             samples[i] = np.arange(i + 1, dtype=np.int32)
 
-    dt_fused = ncr.open_mfdatatree([src], chunks={"t": 1}, dask_fusion=True)
-    dt_plain = ncr.open_mfdatatree([src], chunks={"t": 1}, dask_fusion=False)
+    for open_kw in ({"chunks": 2}, {"group_filter": ["/PRODUCT"], "chunks": {"t": 1}}):
+        dt_fused = ncr.open_mfdatatree([src], dask_fusion=True, **open_kw)
+        dt_plain = ncr.open_mfdatatree([src], dask_fusion=False, **open_kw)
 
-    fused_ds = dt_fused["PRODUCT"].to_dataset()
-    plain_ds = dt_plain["PRODUCT"].to_dataset()
+        fused_ds = dt_fused["PRODUCT"].to_dataset()
+        plain_ds = dt_plain["PRODUCT"].to_dataset()
 
-    np.testing.assert_allclose(fused_ds["radiance"].compute().values, plain_ds["radiance"].compute().values)
-    assert (
-        list(fused_ds["label"].compute().values)
-        == list(plain_ds["label"].compute().values)
-        == [
-            "alpha",
-            "beta",
-            "gamma",
-        ]
-    )
-    got_samples = fused_ds["samples"].compute().values
-    exp_samples = plain_ds["samples"].compute().values
-    assert len(got_samples) == len(exp_samples) == 3
-    for a, b in zip(got_samples, exp_samples, strict=True):
-        np.testing.assert_array_equal(a, b)
+        np.testing.assert_allclose(
+            fused_ds["radiance"].compute().values, plain_ds["radiance"].compute().values
+        )
+        assert (
+            list(fused_ds["label"].compute().values)
+            == list(plain_ds["label"].compute().values)
+            == ["alpha", "beta", "gamma"]
+        )
+        got_samples = fused_ds["samples"].compute().values
+        exp_samples = plain_ds["samples"].compute().values
+        assert len(got_samples) == len(exp_samples) == 3
+        for a, b in zip(got_samples, exp_samples, strict=True):
+            np.testing.assert_array_equal(a, b)
