@@ -1444,9 +1444,7 @@ def _add_nc4_editor_variable(
     auto_chunk: bool = False,
 ) -> None:
     chunks = storage.get("chunksizes") if "chunksizes" in storage else storage.get("chunks")
-    explicit_contiguous = (
-        bool(storage.get("contiguous", False)) or storage.get("layout") == "contiguous"
-    )
+    explicit_contiguous = bool(storage.get("contiguous", False)) or storage.get("layout") == "contiguous"
     if (
         chunks is None
         and raw_le_bytes is None
