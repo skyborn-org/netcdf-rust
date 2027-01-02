@@ -802,3 +802,196 @@ def test_remote_zarr_v3_sharding_put_and_range_roundtrip() -> None:
         assert any("%20" in k and "%23" in k for k in srv.objects), list(srv.objects)
         hs = NczarrDatasetHandle.open_uri(special_uri, storage_options=s3_opts)
         np.testing.assert_array_equal(hs.read_variable("grp space/val#1"), expected_special)
+
+
+def _has_memory_cached_array(data: Any) -> bool:
+    import xarray as xr
+
+    if hasattr(data, "__dask_graph__"):
+        return any(
+            isinstance(v, xr.core.indexing.MemoryCachedArray) or "MemoryCachedArray" in repr(v)
+            for v in data.__dask_graph__().values()
+        )
+    cur = data
+    for _ in range(8):
+        if isinstance(cur, xr.core.indexing.MemoryCachedArray):
+            return True
+        nxt = getattr(cur, "array", None)
+        if nxt is None or nxt is cur:
+            break
+        cur = nxt
+    return False
+
+
+def _write_cf_test_nc4_part(path: pathlib.Path, day_offset: int) -> None:
+    ds = ncr.compat.Dataset(path, "w")
+    try:
+        for grp in (ds, ds.createGroup("sub")):
+            grp.createDimension("time", 2)
+            grp.createDimension("x", 3)
+            grp.createDimension("strlen", 2)
+
+            v_time = grp.createVariable("time", "f8", ("time",))
+            v_time.setncattr("units", "days since 2024-01-01")
+            v_time[:] = np.array([day_offset, day_offset + 1], dtype=np.float64)
+
+            v_x = grp.createVariable("x", "f8", ("x",))
+            v_x[:] = np.array([10.0, 20.0, 30.0], dtype=np.float64)
+
+            v_lead = grp.createVariable("lead", "i4", ("time",))
+            v_lead.setncattr("units", "hours")
+            v_lead[:] = np.array([6 + day_offset, 12 + day_offset], dtype=np.int32)
+
+            v_aux = grp.createVariable("aux_coord", "f8", ("time",))
+            v_aux[:] = np.array([100.0 + day_offset, 101.0 + day_offset], dtype=np.float64)
+
+            v_temp = grp.createVariable("temp", "i2", ("time", "x"), fill_value=np.int16(-9999))
+            v_temp.set_auto_maskandscale(False)
+            v_temp.setncattr("scale_factor", 0.1)
+            v_temp.setncattr("add_offset", 200.0)
+            v_temp.setncattr("coordinates", "aux_coord")
+            raw_vals = np.array(
+                [[100 + day_offset, 110 + day_offset, -9999], [120 + day_offset, 130 + day_offset, 140]],
+                dtype=np.int16,
+            )
+            v_temp[:] = raw_vals
+
+            v_label = grp.createVariable("label", "S1", ("time", "strlen"))
+            v_label[:] = np.array([[b"a", b"b"], [b"c", b"d"]], dtype="S1")
+    finally:
+        ds.close()
+
+
+def test_decode_cf_and_cache_across_mf_and_hierarchical_readers(tmp_path: pathlib.Path) -> None:
+    import xarray as xr
+
+    p0 = tmp_path / "cf_part0.nc"
+    p1 = tmp_path / "cf_part1.nc"
+    _write_cf_test_nc4_part(p0, day_offset=0)
+    _write_cf_test_nc4_part(p1, day_offset=2)
+    paths = [p0, p1]
+
+    def _assert_decoded_cf(ds: xr.Dataset, *, expect_cached: bool | None) -> None:
+        assert np.issubdtype(ds["time"].dtype, np.datetime64)
+        assert np.issubdtype(ds["lead"].dtype, np.timedelta64)
+        assert "aux_coord" in ds.coords
+        assert ds["label"].dims == ("time",)
+        assert np.issubdtype(ds["temp"].dtype, np.floating)
+        vals = ds["temp"].to_numpy()
+        assert np.isnan(vals[0, 2])
+        np.testing.assert_allclose(vals[0, 0], 210.0, atol=1e-6)
+        if expect_cached is True:
+            assert isinstance(ds["temp"].variable._data, xr.core.indexing.MemoryCachedArray)
+        elif expect_cached is False:
+            assert not _has_memory_cached_array(ds["temp"].variable._data)
+
+    def _assert_raw_cf(ds: xr.Dataset, *, expect_cached: bool | None) -> None:
+        assert not np.issubdtype(ds["time"].dtype, np.datetime64)
+        assert not np.issubdtype(ds["lead"].dtype, np.timedelta64)
+        assert "aux_coord" in ds.data_vars
+        assert "aux_coord" not in ds.coords
+        assert ds["label"].dims == ("time", "strlen")
+        assert ds["temp"].dtype == np.dtype("int16")
+        assert ds["temp"].attrs["scale_factor"] == pytest.approx(0.1)
+        vals = ds["temp"].to_numpy()
+        assert vals[0, 2] == -9999
+        assert vals[0, 0] == 100
+        if expect_cached is True:
+            assert isinstance(ds["temp"].variable._data, xr.core.indexing.MemoryCachedArray)
+        elif expect_cached is False:
+            assert not _has_memory_cached_array(ds["temp"].variable._data)
+
+    # 1. open_mfdataset fast path (decode_cf=False/True, cache=False/True)
+    with ncr.open_mfdataset(paths, decode_cf=False, decode_timedelta=True, cache=False) as ds_raw:
+        _assert_raw_cf(ds_raw, expect_cached=False)
+
+    with ncr.open_mfdataset(paths, decode_cf=True, decode_timedelta=True, cache=True) as ds_cached:
+        assert isinstance(ds_cached["temp"].variable._data, xr.core.indexing.MemoryCachedArray)
+        assert not isinstance(
+            ds_cached["temp"].variable._data.array,
+            xr.core.indexing.NumpyIndexingAdapter,
+        )
+        _assert_decoded_cf(ds_cached, expect_cached=True)
+
+    # 2. open_mfdataset fallback path (combine_via_xarray_fallback via preprocess)
+    with ncr.open_mfdataset(
+        paths, preprocess=lambda d: d, decode_cf=False, decode_timedelta=True, cache=False
+    ) as ds_fb_raw:
+        _assert_raw_cf(ds_fb_raw, expect_cached=False)
+
+    with ncr.open_mfdataset(
+        paths, preprocess=lambda d: d, decode_cf=True, decode_timedelta=True, cache=True
+    ) as ds_fb_cf:
+        _assert_decoded_cf(ds_fb_cf, expect_cached=None)
+
+    # 3. PlannedSession.open_mfdataset inherits decode_cf and cache automatically
+    with ncr.PlannedSession() as sess:
+        with sess.open_mfdataset(paths, decode_cf=False, decode_timedelta=True, cache=False) as ds_sess_raw:
+            _assert_raw_cf(ds_sess_raw, expect_cached=False)
+        with sess.open_mfdataset(paths, decode_cf=True, decode_timedelta=True, cache=True) as ds_sess_cached:
+            _assert_decoded_cf(ds_sess_cached, expect_cached=True)
+
+    # 4. open_groups_as_dict and open_datatree
+    groups_raw = ncr.open_groups_as_dict(p0, decode_cf=False, decode_timedelta=True, cache=False)
+    try:
+        _assert_raw_cf(groups_raw["/"], expect_cached=False)
+        _assert_raw_cf(groups_raw["/sub"], expect_cached=False)
+    finally:
+        for ds in groups_raw.values():
+            ds.close()
+
+    groups_cached = ncr.open_groups_as_dict(p0, decode_cf=True, decode_timedelta=True, cache=True)
+    try:
+        _assert_decoded_cf(groups_cached["/"], expect_cached=True)
+        _assert_decoded_cf(groups_cached["/sub"], expect_cached=True)
+    finally:
+        for ds in groups_cached.values():
+            ds.close()
+
+    with ncr.open_datatree(p0, decode_cf=False, decode_timedelta=True, cache=False) as dt_raw:
+        _assert_raw_cf(dt_raw.dataset, expect_cached=False)
+        _assert_raw_cf(dt_raw["sub"].dataset, expect_cached=False)
+
+    with ncr.open_datatree(p0, decode_cf=True, decode_timedelta=True, cache=True) as dt_cached:
+        _assert_decoded_cf(dt_cached.dataset, expect_cached=True)
+        _assert_decoded_cf(dt_cached["sub"].dataset, expect_cached=True)
+
+    # 5. open_mfdatatree (unchunked + dask_fusion with decode_cf=False)
+    with ncr.open_mfdatatree(paths, decode_cf=False, decode_timedelta=True, cache=False) as mfdt_raw:
+        _assert_raw_cf(mfdt_raw.dataset, expect_cached=False)
+        _assert_raw_cf(mfdt_raw["sub"].dataset, expect_cached=False)
+
+    with ncr.open_mfdatatree(paths, decode_cf=True, decode_timedelta=True, cache=True) as mfdt_cached:
+        _assert_decoded_cf(mfdt_cached.dataset, expect_cached=True)
+        _assert_decoded_cf(mfdt_cached["sub"].dataset, expect_cached=True)
+
+    # 6. Chunks disable MemoryCachedArray even when cache=True, and dask_fusion honors decode_cf=False
+    pytest.importorskip("dask")
+    for cache_opt in (None, True):
+        with ncr.open_mfdataset(paths, chunks={"time": 2}, cache=cache_opt) as ds_chunked:
+            assert ds_chunked["temp"].chunks is not None
+            assert not _has_memory_cached_array(ds_chunked["temp"].variable._data)
+        with ncr.open_mfdatatree(paths, chunks={"time": 2}, cache=cache_opt) as dt_chunked:
+            assert dt_chunked["sub"].dataset["temp"].chunks is not None
+            assert not _has_memory_cached_array(dt_chunked["sub"].dataset["temp"].variable._data)
+
+    with ncr.open_mfdatatree(
+        [p0],
+        chunks={"time": 1},
+        dask_fusion=True,
+        decode_cf=False,
+        cache=True,
+    ) as dt_fused_raw:
+        sub_ds = dt_fused_raw["sub"].dataset
+        assert sub_ds["label"].dims == ("time", "strlen")
+        assert sub_ds["temp"].chunks is not None
+        assert not _has_memory_cached_array(sub_ds["temp"].variable._data)
+        assert sub_ds["temp"].dtype == np.dtype("int16")
+
+    # 7. Remote HTTP multi-file fixture with decode_cf and cache
+    with _MultiObjectHttpServer({"cf0.nc": p0.read_bytes(), "cf1.nc": p1.read_bytes()}) as srv:
+        urls = [f"{srv.endpoint}/cf0.nc", f"{srv.endpoint}/cf1.nc"]
+        with ncr.open_mfdataset(urls, decode_cf=False, decode_timedelta=True, cache=False) as ds_rem_raw:
+            _assert_raw_cf(ds_rem_raw, expect_cached=False)
+        with ncr.open_mfdataset(urls, decode_cf=True, decode_timedelta=True, cache=True) as ds_rem_cached:
+            _assert_decoded_cf(ds_rem_cached, expect_cached=True)
