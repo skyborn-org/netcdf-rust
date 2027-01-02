@@ -512,9 +512,14 @@ def test_cf_time_decoders_accept_2d_narrow_float16_and_big_endian_arrays() -> No
         assert f_td_diag["ok"] is True
         assert f_td64[1, 1] == np.timedelta64(12600, "s")
 
-        f_day = np.array([[20240101.5, 20240102.0]], dtype=">f8" if dt == ">f8" else dt)
-        day_out = netcdfrust.decode_cf_day_as_format(f_day, "proleptic_gregorian")
-        assert len(day_out) == 1 and len(day_out[0]) == 2
+        if np.dtype(dt).itemsize == 2:
+            f_day = np.array([[10104.0, 10112.0]], dtype=dt)
+            day_out = netcdfrust.decode_cf_day_as_format(f_day, "proleptic_gregorian")
+            assert day_out == [[(1, 1, 4, 0, 0, 0, 0), (1, 1, 12, 0, 0, 0, 0)]]
+        else:
+            f_day = np.array([[20240101.5, 20240102.0]], dtype=dt)
+            day_out = netcdfrust.decode_cf_day_as_format(f_day, "proleptic_gregorian")
+            assert len(day_out) == 1 and len(day_out[0]) == 2
 
     with pytest.raises(ValueError, match="boolean"):
         netcdfrust.decode_cf_times(np.array([[True, False]]), "days since 2024-01-01")
