@@ -797,3 +797,57 @@ def test_compat_opaque_and_none_staging_encoding() -> None:
         np.dtype(object),
         fill_value=9,
     ) == [1, 9]
+
+
+def test_compat_unlimited_slice_growth_parity_across_backends(tmp_path: Path) -> None:
+    cases: list[tuple[str, dict[str, Any]]] = [
+        ("classic.nc", {"format": "NETCDF3_CLASSIC"}),
+        ("diskless.nc", {"format": "NETCDF4", "diskless": True, "persist": False}),
+        ("nc4_disk.nc", {"format": "NETCDF4"}),
+    ]
+    results: list[tuple[np.ndarray, np.ndarray, np.ndarray, int]] = []
+    for fname, open_kw in cases:
+        p = tmp_path / fname
+        with compat.Dataset(p, "w", **open_kw) as ds:
+            ds.createDimension("t", None)
+            ds.createDimension("u", None)
+            ds.createDimension("k", None)
+            ds.createDimension("x", 2)
+
+            v = ds.createVariable("v", "f4", ("t",), fill_value=-999.0)
+            v[::2] = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+
+            w = ds.createVariable("w", "f4", ("u",), fill_value=-999.0)
+            w[:] = np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float32)
+            w[-2:] = np.array([100.0, 200.0, 300.0], dtype=np.float32)
+            w[1:8:-1] = []
+            assert len(w) == 5
+            w[-2::2] = np.array([500.0, 600.0], dtype=np.float32)
+
+            m = ds.createVariable("m", "f4", ("k", "x"), fill_value=-999.0)
+            m[0, :] = [1.0, 2.0]
+            m[::2, 1] = np.array([10.0, 20.0], dtype=np.float32)
+            m[..., 0] = np.array([3.0, 4.0, 5.0], dtype=np.float32)
+
+            snap = (
+                np.asarray(v[:], dtype=np.float32),
+                np.asarray(w[:], dtype=np.float32),
+                np.asarray(m[:], dtype=np.float32),
+                len(ds.dimensions["u"]),
+            )
+            results.append(snap)
+
+        if not open_kw.get("diskless", False):
+            with compat.Dataset(p, "r") as rds:
+                np.testing.assert_array_equal(np.asarray(rds.variables["v"][:], dtype=np.float32), snap[0])
+                np.testing.assert_array_equal(np.asarray(rds.variables["w"][:], dtype=np.float32), snap[1])
+                np.testing.assert_array_equal(np.asarray(rds.variables["m"][:], dtype=np.float32), snap[2])
+
+    exp_v = np.array([1.0, -999.0, 2.0, -999.0, 3.0], dtype=np.float32)
+    exp_w = np.array([10.0, 20.0, 100.0, 500.0, 300.0, 600.0], dtype=np.float32)
+    exp_m = np.array([[3.0, 10.0], [4.0, -999.0], [5.0, 20.0]], dtype=np.float32)
+    for got_v, got_w, got_m, u_len in results:
+        np.testing.assert_array_equal(got_v, exp_v)
+        np.testing.assert_array_equal(got_w, exp_w)
+        np.testing.assert_array_equal(got_m, exp_m)
+        assert u_len == 6

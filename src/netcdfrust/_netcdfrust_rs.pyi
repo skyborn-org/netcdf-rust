@@ -648,6 +648,9 @@ class NcFileHandle:
         axes: list[tuple[Any, ...]],
         vec_shape: list[int],
         group_path: str | None = None,
+        decode_complex: bool = True,
+        compound_mode: str = "dict",
+        enum_mode: str = "object",
     ) -> Any: ...
     def cf_coordinate_axes(
         self,
@@ -945,6 +948,7 @@ class MfNcStore:
         file_idx: int,
         name: str,
         axes: list[tuple[Any, ...]],
+        decode_complex: bool = True,
     ) -> Any: ...
     def read_concat_slice(
         self,
@@ -952,6 +956,7 @@ class MfNcStore:
         concat_axis: int,
         file_lengths: list[int],
         axes: list[tuple[Any, ...]],
+        decode_complex: bool = True,
     ) -> Any: ...
     def peak_open_file_count(self) -> int: ...
     def discover_tree_metadata(
@@ -965,6 +970,7 @@ class MfNcStore:
         group_path: str | None,
         name: str,
         axes: list[tuple[Any, ...]],
+        decode_complex: bool = True,
     ) -> Any: ...
     def read_group_concat_slice(
         self,
@@ -974,6 +980,7 @@ class MfNcStore:
         concat_axis: int,
         file_lengths: list[int],
         axes: list[tuple[Any, ...]],
+        decode_complex: bool = True,
     ) -> Any: ...
     def read_batch_chunks(
         self,

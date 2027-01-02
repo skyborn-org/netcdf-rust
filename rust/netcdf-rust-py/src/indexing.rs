@@ -1278,14 +1278,31 @@ pub(crate) fn read_vectorized_char<'py>(
     Ok(arr.into_pyarray(py).into_any().unbind())
 }
 
-pub(crate) fn read_outer_object<'py>(
+fn udt_option_values_to_py<'py>(
     py: Python<'py>,
-    target: VarReadTarget<'_>,
     dtype: &NcType,
-    axes: &[AxisSelection],
+    values: &ArrayD<Option<NcValue>>,
     out_shape: &[usize],
+    decode_complex: bool,
+    compound_mode: &str,
+    enum_mode: &str,
 ) -> PyResult<Py<PyAny>> {
-    read_outer_object_with_modes(py, target, dtype, axes, out_shape, false, "dict", "object")
+    let mut refs = Vec::with_capacity(values.len());
+    for item in values.iter() {
+        let inner = item
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("missing user-defined slice element"))?;
+        refs.push(inner);
+    }
+    udt_values_slice_to_py(
+        py,
+        dtype,
+        &refs,
+        out_shape,
+        decode_complex,
+        compound_mode,
+        enum_mode,
+    )
 }
 
 #[expect(
@@ -1371,17 +1388,10 @@ pub(crate) fn read_outer_object_with_modes<'py>(
                 io_cap,
                 &reader,
             )?;
-            let mut refs = Vec::with_capacity(values.len());
-            for item in values.iter() {
-                let inner = item
-                    .as_ref()
-                    .ok_or_else(|| PyRuntimeError::new_err("missing user-defined slice element"))?;
-                refs.push(inner);
-            }
-            udt_values_slice_to_py(
+            udt_option_values_to_py(
                 py,
                 dtype,
-                &refs,
+                &values,
                 out_shape,
                 decode_complex,
                 compound_mode,
@@ -1391,14 +1401,29 @@ pub(crate) fn read_outer_object_with_modes<'py>(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards vectorized selection target together with complex, compound, and enum decode modes"
+)]
 pub(crate) fn read_vectorized_object<'py>(
     py: Python<'py>,
     target: VarReadTarget<'_>,
     dtype: &NcType,
     plan: &VectorizedPlan,
+    decode_complex: bool,
+    compound_mode: &str,
+    enum_mode: &str,
 ) -> PyResult<Py<PyAny>> {
+    validate_udt_modes(compound_mode, enum_mode)?;
     if plan.out_shape.contains(&0) {
-        return empty_object_array_py(py, &plan.out_shape);
+        return empty_udt_array_py(
+            py,
+            dtype,
+            &plan.out_shape,
+            decode_complex,
+            compound_mode,
+            enum_mode,
+        );
     }
     let file_cloned = Arc::clone(target.file);
     let full_path = target.full_path;
@@ -1431,12 +1456,15 @@ pub(crate) fn read_vectorized_object<'py>(
                 io_cap,
                 &reader,
             )?;
-            array_to_object_py(py, &values, |v| match v {
-                Some(inner) => typed_value_to_py(py, inner, dtype),
-                None => Err(PyRuntimeError::new_err(
-                    "missing user-defined slice element",
-                )),
-            })
+            udt_option_values_to_py(
+                py,
+                dtype,
+                &values,
+                &plan.out_shape,
+                decode_complex,
+                compound_mode,
+                enum_mode,
+            )
         }
     }
 }

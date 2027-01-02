@@ -3543,7 +3543,11 @@ impl NcFileHandle {
         }
     }
 
-    #[pyo3(signature = (name, axes, vec_shape, group_path=None))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors read_outer complex, compound, and enum decode options"
+    )]
+    #[pyo3(signature = (name, axes, vec_shape, group_path=None, decode_complex=true, compound_mode="dict", enum_mode="object"))]
     fn read_vectorized<'py>(
         &self,
         py: Python<'py>,
@@ -3551,6 +3555,9 @@ impl NcFileHandle {
         axes: Vec<Bound<'py, PyAny>>,
         vec_shape: Vec<usize>,
         group_path: Option<&str>,
+        decode_complex: bool,
+        compound_mode: &str,
+        enum_mode: &str,
     ) -> PyResult<Py<PyAny>> {
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
         let (shape, dtype, chunk_shape) =
@@ -3588,7 +3595,15 @@ impl NcFileHandle {
             | NcType::Compound { .. }
             | NcType::Opaque { .. }
             | NcType::Array { .. }
-            | NcType::VLen { .. } => indexing::read_vectorized_object(py, target, &dtype, &plan),
+            | NcType::VLen { .. } => indexing::read_vectorized_object(
+                py,
+                target,
+                &dtype,
+                &plan,
+                decode_complex,
+                compound_mode,
+                enum_mode,
+            ),
         }
     }
 

@@ -803,11 +803,7 @@ class NetcdfRustBackendArray(BackendArray):
                     decode_complex=self.datastore._decode_complex,
                 )
             )
-        if (
-            isinstance(key, xr.core.indexing.VectorizedIndexer)
-            and hasattr(handle, "read_vectorized")
-            and (self.datastore._decode_complex or self._complex_kind is None)
-        ):
+        if isinstance(key, xr.core.indexing.VectorizedIndexer) and hasattr(handle, "read_vectorized"):
             return self._postprocess(
                 read_var_vectorized(
                     handle,
@@ -816,6 +812,7 @@ class NetcdfRustBackendArray(BackendArray):
                     self.dtype_tag,
                     key.tuple,
                     group_path=self.group_path,
+                    decode_complex=self.datastore._decode_complex,
                 )
             )
         return xr.core.indexing.explicit_indexing_adapter(

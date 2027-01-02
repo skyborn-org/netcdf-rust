@@ -839,6 +839,46 @@ def _parse_indexing_key(
     return normalized, None, scalar_axes
 
 
+def _axis_val_len(
+    ax: int,
+    non_scalar_axes: list[int],
+    val_shape: tuple[int, ...],
+) -> int | None:
+    if not val_shape:
+        return None
+    pos = non_scalar_axes.index(ax)
+    val_ax = pos - (len(non_scalar_axes) - len(val_shape))
+    if 0 <= val_ax < len(val_shape):
+        return int(val_shape[val_ax])
+    return None
+
+
+def _resolve_write_slice_range(
+    elem: slice,
+    dim_len: int,
+    *,
+    is_unlimited: bool,
+    val_len: int | None,
+) -> tuple[range, int]:
+    """Resolve slice indices and step for variable writes, handling unlimited growth."""
+    step = 1 if elem.step is None else int(elem.step)
+    if step == 0:
+        raise ValueError("slice step cannot be zero")
+    if step > 0 and is_unlimited and (elem.stop is None or int(elem.stop) >= 0):
+        raw_start = 0 if elem.start is None else int(elem.start)
+        start = max(0, raw_start + dim_len) if raw_start < 0 else raw_start
+        if elem.stop is None:
+            stop = dim_len
+            if val_len is not None:
+                req = start + (val_len - 1) * step + 1 if val_len > 0 else start
+                stop = max(stop, req)
+        else:
+            stop = int(elem.stop)
+        return range(start, stop, step), step
+    start, stop, step = elem.indices(dim_len)
+    return range(start, stop, step), step
+
+
 def _preferred_scaled_dtype(raw_dtype: np.dtype[Any], attrs: Mapping[str, Any]) -> np.dtype[Any]:
     scale_raw = attrs.get("scale_factor")
     offset_raw = attrs.get("add_offset")
@@ -1931,54 +1971,53 @@ class Variable(_AttrObject):
         spec = (self._write_spec or {}).get("dtype_spec", self._dtype_tag)
         is_compound = isinstance(spec, dict) and spec.get("kind") == "compound"
         val_shape = self._value_shape(value, spec)
-        key_tup = key if isinstance(key, tuple) else (key,)
-        # Expand Ellipsis so unlimited-dimension growth also applies to `var[..., i]`.
+        staged_key_input: Any = key
         if self.ndim > 0:
-            expanded_key: list[Any] = []
-            ellipsis_seen = False
-            for elem in key_tup:
-                if elem is Ellipsis:
-                    if ellipsis_seen:
-                        raise IndexError("an index can only have a single ellipsis ('...')")
-                    ellipsis_seen = True
-                    fill_n = self.ndim - sum(1 for x in key_tup if x is not Ellipsis)
-                    if fill_n < 0:
-                        raise IndexError("too many indices for array")
-                    expanded_key.extend([slice(None)] * fill_n)
-                else:
-                    expanded_key.append(elem)
-            if len(expanded_key) <= self.ndim:
-                padded_key = tuple(expanded_key) + (slice(None),) * (self.ndim - len(expanded_key))
-                new_shape = list(self._staged_data.shape)
-                non_int_axes = [i for i, e in enumerate(padded_key) if _extract_scalar_int_index(e) is None]
-                for ax, elem in enumerate(padded_key):
-                    dim = self._group._lookup_dimension(self.dimensions[ax])
-                    if not dim.isunlimited():
+            cur_staged_shape = self._staged_data.shape
+            unlim_axes = {
+                ax for ax, dn in enumerate(self.dimensions) if self._group._lookup_dimension(dn).isunlimited()
+            }
+            normalized, bool_full, scalar_axes = _parse_indexing_key(
+                key,
+                cur_staged_shape,
+                unlimited_axes=unlim_axes,
+            )
+            if bool_full is None:
+                new_shape = list(cur_staged_shape)
+                non_scalar_axes = [ax for ax in range(self.ndim) if ax not in set(scalar_axes)]
+                resolved_elems = list(normalized)
+                for ax, elem in enumerate(normalized):
+                    if ax not in unlim_axes:
                         continue
-                    if isinstance(elem, slice):
-                        if elem.stop is not None and elem.stop > new_shape[ax]:
-                            new_shape[ax] = int(elem.stop)
-                        elif elem.stop is None and len(val_shape) > 0:
-                            pos = non_int_axes.index(ax)
-                            val_ax = pos - (len(non_int_axes) - len(val_shape))
-                            if 0 <= val_ax < len(val_shape):
-                                req = int(elem.start or 0) + int(val_shape[val_ax])
-                                if req > new_shape[ax]:
-                                    new_shape[ax] = req
-                    else:
-                        scalar_raw = _extract_scalar_int_index(elem)
-                        if scalar_raw is not None and scalar_raw >= new_shape[ax]:
-                            new_shape[ax] = scalar_raw + 1
-                if tuple(new_shape) != self._staged_data.shape:
+                    if isinstance(elem, int):
+                        if elem >= new_shape[ax]:
+                            new_shape[ax] = elem + 1
+                    elif isinstance(elem, slice):
+                        idxs, step = _resolve_write_slice_range(
+                            elem,
+                            cur_staged_shape[ax],
+                            is_unlimited=True,
+                            val_len=_axis_val_len(ax, non_scalar_axes, val_shape),
+                        )
+                        if step > 0:
+                            if len(idxs) > 0:
+                                req_end = idxs[-1] + 1
+                                if req_end > new_shape[ax]:
+                                    new_shape[ax] = req_end
+                                resolved_elems[ax] = slice(idxs[0], idxs[-1] + 1, step)
+                            else:
+                                resolved_elems[ax] = slice(0, 0, step)
+                if tuple(new_shape) != cur_staged_shape:
                     resized = self._init_staged_buffer(tuple(new_shape))
-                    old_slices = tuple(slice(0, s) for s in self._staged_data.shape)
+                    old_slices = tuple(slice(0, s) for s in cur_staged_shape)
                     resized[old_slices] = self._staged_data
                     object.__setattr__(self, "_staged_data", resized)
                     for ax, size in enumerate(new_shape):
                         dim = self._group._lookup_dimension(self.dimensions[ax])
                         if size > dim.size:
                             self._sync_sibling_staged_for_dim(dim, size)
-        staged_key, is_fancy_copy = self._staged_index(key, self._staged_data.shape)
+                    staged_key_input = tuple(resolved_elems)
+        staged_key, is_fancy_copy = self._staged_index(staged_key_input, self._staged_data.shape)
         if is_compound and isinstance(value, Mapping):
             if is_fancy_copy:
                 cur_slot = self._staged_data[staged_key].copy()
@@ -2288,30 +2327,12 @@ class Variable(_AttrObject):
                 slab_shape.append(1)
                 local_elems.append(0)
             elif isinstance(elem, slice):
-                step = 1 if elem.step is None else int(elem.step)
-                if step == 0:
-                    raise ValueError("slice step cannot be zero")
-                if step > 0 and dim.isunlimited() and (elem.stop is None or int(elem.stop) >= 0):
-                    raw_start = 0 if elem.start is None else int(elem.start)
-                    start = max(0, raw_start + dim_len) if raw_start < 0 else raw_start
-                    if elem.stop is None:
-                        stop = dim_len
-                        if len(val_shape) > 0:
-                            pos = non_scalar_axes.index(ax)
-                            val_ax = pos - (len(non_scalar_axes) - len(val_shape))
-                            if 0 <= val_ax < len(val_shape):
-                                req = (
-                                    start + (int(val_shape[val_ax]) - 1) * step + 1
-                                    if step > 1
-                                    else start + int(val_shape[val_ax])
-                                )
-                                stop = max(stop, req)
-                    else:
-                        stop = int(elem.stop)
-                    idxs = range(start, stop, step)
-                else:
-                    start, stop, step = elem.indices(dim_len)
-                    idxs = range(start, stop, step)
+                idxs, step = _resolve_write_slice_range(
+                    elem,
+                    dim_len,
+                    is_unlimited=dim.isunlimited(),
+                    val_len=_axis_val_len(ax, non_scalar_axes, val_shape),
+                )
                 if len(idxs) == 0:
                     return
                 if step == 1:
@@ -3956,23 +3977,50 @@ class _MFVariable:
         if store is None:
             raise RuntimeError("MFDataset is closed")
         normalized, bool_full, _scalar = _parse_indexing_key(key, self.shape)
+        decode_complex = self._mf._decode_complex
         if bool_full is not None:
             full_axes = encode_outer_axes(tuple([slice(None)] * len(self.shape)), self.shape)
             if self._concat_axis is not None:
                 raw = np.asarray(
-                    store.read_concat_slice(self.name, self._concat_axis, list(self._file_lengths), full_axes)
+                    store.read_concat_slice(
+                        self.name,
+                        self._concat_axis,
+                        list(self._file_lengths),
+                        full_axes,
+                        decode_complex=decode_complex,
+                    )
                 )
             else:
-                raw = np.asarray(store.read_file_slice(self._master_file_idx, self.name, full_axes))
+                raw = np.asarray(
+                    store.read_file_slice(
+                        self._master_file_idx,
+                        self.name,
+                        full_axes,
+                        decode_complex=decode_complex,
+                    )
+                )
             raw = raw[bool_full]
         else:
             axes = encode_outer_axes(tuple(normalized), self.shape)
             if self._concat_axis is not None:
                 raw = np.asarray(
-                    store.read_concat_slice(self.name, self._concat_axis, list(self._file_lengths), axes)
+                    store.read_concat_slice(
+                        self.name,
+                        self._concat_axis,
+                        list(self._file_lengths),
+                        axes,
+                        decode_complex=decode_complex,
+                    )
                 )
             else:
-                raw = np.asarray(store.read_file_slice(self._master_file_idx, self.name, axes))
+                raw = np.asarray(
+                    store.read_file_slice(
+                        self._master_file_idx,
+                        self.name,
+                        axes,
+                        decode_complex=decode_complex,
+                    )
+                )
         if self._dtype_tag == "S1":
             raw = raw.view("S1")
         if not self._auto_mask and not self._auto_scale:
@@ -4109,7 +4157,9 @@ class MFDataset(_AttrObject):
     """``netCDF4.MFDataset`` backed by parallel Rust ``MfNcStore`` scanning."""
 
     _RESERVED_NAMES = frozenset({"dimensions", "variables", "data_model"})
-    _INTERNAL_ATTRS = frozenset({"_store", "_attrs", "_format", "_auto_mask", "_auto_scale", "_always_mask"})
+    _INTERNAL_ATTRS = frozenset(
+        {"_store", "_attrs", "_format", "_auto_mask", "_auto_scale", "_always_mask", "_decode_complex"}
+    )
 
     def __init__(
         self,
@@ -4119,6 +4169,7 @@ class MFDataset(_AttrObject):
         exclude: Iterable[str] = (),
         master_file: str | os.PathLike[str] | None = None,
         *,
+        decode_complex: bool = True,
         chunk_cache_bytes: int = DEFAULT_CHUNK_CACHE_BYTES,
         chunk_cache_slots: int = 521,
         lossy_metadata: bool = False,
@@ -4236,6 +4287,7 @@ class MFDataset(_AttrObject):
             object.__setattr__(self, "_auto_mask", True)
             object.__setattr__(self, "_auto_scale", True)
             object.__setattr__(self, "_always_mask", False)
+            object.__setattr__(self, "_decode_complex", bool(decode_complex))
             dims: dict[str, Dimension] = {}
             for dname, dsize, is_unlim in master_meta[2]:
                 sz = total_len if dname == eff_aggdim else int(dsize)
