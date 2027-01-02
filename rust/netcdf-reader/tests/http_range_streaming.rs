@@ -12,9 +12,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use netcdf_reader::{
-    block_on, AsyncBlockCacheStorage, BoundedJoin, BoxFuture, CoalescePolicy, DynAsyncStorage,
-    Error, HttpRangeConfig, HttpRangeStorage, NcFile, NcOpenOptions, NcType, RangeRequestStorage,
-    RetryPolicy, Storage, StorageBuffer,
+    block_on, AsyncBlockCacheStorage, AsyncToSyncStorage, BoundedJoin, BoxFuture, CoalescePolicy,
+    DynAsyncStorage, Error, HttpRangeConfig, HttpRangeStorage, NcFile, NcOpenOptions, NcType,
+    RangeRequestStorage, RetryPolicy, Storage, StorageBuffer,
 };
 
 #[derive(Default)]
@@ -32,7 +32,17 @@ struct ServerStats {
     head_count: AtomicUsize,
     get_count: AtomicUsize,
     bytes_sent: AtomicUsize,
+    in_flight: AtomicUsize,
+    peak_in_flight: AtomicUsize,
     ranges_seen: Mutex<Vec<(u64, u64)>>,
+}
+
+struct InFlightGuard<'a>(&'a AtomicUsize);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 struct MockRangeServer {
@@ -52,6 +62,8 @@ impl MockRangeServer {
             head_count: AtomicUsize::new(0),
             get_count: AtomicUsize::new(0),
             bytes_sent: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
+            peak_in_flight: AtomicUsize::new(0),
             ranges_seen: Mutex::new(Vec::new()),
         });
         let payload = Arc::new(payload);
@@ -161,6 +173,14 @@ fn handle_conn(
             status,
             guard.rtt_delay,
         )
+    };
+
+    let _in_flight_guard = if method == "GET" {
+        let cur = stats.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        stats.peak_in_flight.fetch_max(cur, Ordering::SeqCst);
+        Some(InFlightGuard(&stats.in_flight))
+    } else {
+        None
     };
 
     if !rtt_delay.is_zero() {
@@ -523,5 +543,107 @@ fn concurrent_range_fetch_beats_serial_under_simulated_50ms_rtt() {
     assert!(
         conc_ms * 2.0 < serial_ms,
         "expected >=2x speedup under 50ms RTT: serial={serial_ms:.1}ms concurrent={conc_ms:.1}ms"
+    );
+}
+
+#[test]
+fn async_to_sync_and_open_http_async_fetch_multi_ranges_concurrently_under_rtt() {
+    // 1. Direct AsyncToSyncStorage over HttpRangeStorage with 8 non-contiguous ranges at 50ms RTT.
+    let data: Vec<u8> = (0..(16 * 1024)).map(|i| (i % 251) as u8).collect();
+    let srv_raw = MockRangeServer::start(
+        data.clone(),
+        ServerBehavior {
+            rtt_delay: Duration::from_millis(50),
+            ..ServerBehavior::default()
+        },
+    );
+    let raw_cfg = HttpRangeConfig {
+        coalesce: CoalescePolicy {
+            max_gap_bytes: 0,
+            max_coalesced_bytes: 1024,
+            max_concurrency: 8,
+        },
+        ..HttpRangeConfig::default()
+    };
+    let http: DynAsyncStorage =
+        Arc::new(HttpRangeStorage::open(&srv_raw.url("/async_sync_rtt.nc"), raw_cfg).unwrap());
+    let adapter = AsyncToSyncStorage::new(http);
+    let mut bufs = vec![[0u8; 64]; 8];
+    let mut ops: Vec<(u64, &mut [u8])> = bufs
+        .iter_mut()
+        .enumerate()
+        .map(|(i, dst)| ((i as u64) * 2048, dst.as_mut_slice()))
+        .collect();
+    let t0 = Instant::now();
+    adapter.read_ranges_into(&mut ops).unwrap();
+    let adapter_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    for (i, buf) in bufs.iter().enumerate() {
+        let off = i * 2048;
+        assert_eq!(buf.as_slice(), &data[off..off + 64]);
+    }
+    let raw_peak = srv_raw.stats.peak_in_flight.load(Ordering::SeqCst);
+    eprintln!(
+        "ASYNC_TO_SYNC_RTT50 elapsed_ms={adapter_ms:.1} gets={} peak_in_flight={raw_peak}",
+        srv_raw.stats.get_count.load(Ordering::SeqCst)
+    );
+    assert!(
+        raw_peak >= 2,
+        "expected concurrent HTTP GETs through AsyncToSyncStorage::read_ranges_into, got peak_in_flight={raw_peak}"
+    );
+    assert!(
+        adapter_ms < 250.0,
+        "expected 8 non-contiguous ranges at 50ms RTT to complete well below 400ms serial waterfall, got {adapter_ms:.1}ms"
+    );
+
+    // 2. End-to-end NcFile::open_http_async over a chunked NetCDF-4 fixture under 50ms RTT.
+    let path = fixture_path("testdata/netcdf4/nc4_compressed.nc");
+    let bytes = std::fs::read(&path).unwrap();
+    let srv_nc4 = MockRangeServer::start(
+        bytes,
+        ServerBehavior {
+            rtt_delay: Duration::from_millis(50),
+            ..ServerBehavior::default()
+        },
+    );
+    let nc4_cfg = HttpRangeConfig {
+        block_size: 512,
+        max_blocks: 256,
+        coalesce: CoalescePolicy {
+            max_gap_bytes: 0,
+            max_coalesced_bytes: 512,
+            max_concurrency: 8,
+        },
+        ..HttpRangeConfig::default()
+    };
+    let local = NcFile::open(&path).unwrap();
+    let remote_async = block_on(NcFile::open_http_async(
+        srv_nc4.url("/nc4_compressed.nc"),
+        nc4_cfg,
+        NcOpenOptions::default(),
+    ))
+    .unwrap();
+
+    srv_nc4.stats.peak_in_flight.store(0, Ordering::SeqCst);
+    let gets_before = srv_nc4.stats.get_count.load(Ordering::SeqCst);
+    let t_read = Instant::now();
+    assert_file_bit_exact(&local, &remote_async);
+    let read_ms = t_read.elapsed().as_secs_f64() * 1000.0;
+    let gets_during = srv_nc4.stats.get_count.load(Ordering::SeqCst) - gets_before;
+    let nc4_peak = srv_nc4.stats.peak_in_flight.load(Ordering::SeqCst);
+    let serial_lower_bound_ms = (gets_during as f64) * 50.0;
+    eprintln!(
+        "OPEN_HTTP_ASYNC_NC4 read_ms={read_ms:.1} gets={gets_during} serial_bound_ms={serial_lower_bound_ms:.1} peak_in_flight={nc4_peak}"
+    );
+    assert!(
+        gets_during >= 2,
+        "expected multiple HTTP GETs when reading chunked NetCDF-4 fixture, got {gets_during}"
+    );
+    assert!(
+        nc4_peak >= 2,
+        "expected concurrent HTTP GETs for NcFile::open_http_async, got peak_in_flight={nc4_peak}"
+    );
+    assert!(
+        read_ms < serial_lower_bound_ms * 0.75,
+        "expected NcFile::open_http_async read ({read_ms:.1}ms) to beat serial RTT bound ({serial_lower_bound_ms:.1}ms)"
     );
 }
