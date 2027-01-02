@@ -1284,6 +1284,8 @@ def _stream_datatree_to_netcdf(
                     fill_value_le=v["fill_le"],
                     attrs=v["attr_tuples"],
                     default_chunks_shape=v["shape"],
+                    stream_source=v["payload"],
+                    max_mem_bytes=max_mem_bytes,
                 )
                 _emit_dt_var_slabs(
                     v,

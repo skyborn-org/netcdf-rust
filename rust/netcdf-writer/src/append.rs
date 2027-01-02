@@ -1309,7 +1309,14 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         } else {
             None
         };
-        let is_contiguous = !has_unlimited && !has_filters && spec.chunk_shape.is_none();
+        let defer_chunked = raw_le_bytes.is_none()
+            && !has_unlimited
+            && !has_filters
+            && spec.chunk_shape.is_none()
+            && !shape.is_empty()
+            && !shape.contains(&0);
+        let is_contiguous =
+            !has_unlimited && !has_filters && spec.chunk_shape.is_none() && !defer_chunked;
         let ordered_raw = if raw_le_bytes.is_some() || (is_contiguous && !shape.contains(&0)) {
             let expected = require_usize(
                 checked_mul_u64(
@@ -1388,13 +1395,15 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         let dim_name_refs: Vec<&str> = resolved_dims.iter().map(String::as_str).collect();
         let chunk_shape = match &spec.chunk_shape {
             Some(cs) => Some(cs.clone()),
-            None if has_unlimited || has_filters => Some(chunking::choose_chunk_shape(
-                &shape,
-                &is_unlim_flags,
-                &dim_name_refs,
-                elem_size,
-                &ChunkingConfig::default(),
-            )?),
+            None if has_unlimited || has_filters || defer_chunked => {
+                Some(chunking::choose_chunk_shape(
+                    &shape,
+                    &is_unlim_flags,
+                    &dim_name_refs,
+                    elem_size,
+                    &ChunkingConfig::default(),
+                )?)
+            }
             None => None,
         };
         if let Some(cs) = chunk_shape {

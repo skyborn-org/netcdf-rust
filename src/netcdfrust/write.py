@@ -1389,6 +1389,49 @@ def _encode_scalar_fill_le(
     return fill_arr.tobytes() if fill_arr.size == 1 else None
 
 
+def _resolve_streaming_editor_chunks(
+    dtype_spec: Any,
+    default_chunks_shape: Sequence[int],
+    stream_source: Any,
+    max_mem_bytes: int | None,
+) -> list[int] | None:
+    from .budget import active_max_mem
+
+    eff_budget = active_max_mem(max_mem_bytes)
+    if eff_budget is None:
+        return None
+    shape_tuple = tuple(int(s) for s in default_chunks_shape)
+    if not shape_tuple or any(s <= 0 for s in shape_tuple):
+        return None
+    src_shape = getattr(stream_source, "shape", None)
+    if not isinstance(src_shape, tuple):
+        return None
+    src_chunks = getattr(stream_source, "chunks", None)
+    if dtype_spec == "S1" and len(src_shape) + 1 == len(shape_tuple):
+        strlen = shape_tuple[-1]
+        first_box = next(
+            _iter_dask_slab_boxes(shape_tuple[:-1], src_chunks, max(1, strlen), eff_budget),
+            None,
+        )
+        if first_box is None:
+            return None
+        return [max(1, int(s)) for s in first_box[1]] + [strlen]
+    if len(src_shape) != len(shape_tuple):
+        return None
+    if dtype_spec == "string" or isinstance(dtype_spec, Mapping):
+        elem_sz = 16
+    else:
+        src_dt = getattr(stream_source, "dtype", None)
+        elem_sz = max(1, int(getattr(src_dt, "itemsize", 8)))
+    first_box = next(
+        _iter_dask_slab_boxes(shape_tuple, src_chunks, elem_sz, eff_budget),
+        None,
+    )
+    if first_box is None:
+        return None
+    return [max(1, int(s)) for s in first_box[1]]
+
+
 def _add_nc4_editor_variable(
     editor: Any,
     name: str,
@@ -1400,9 +1443,17 @@ def _add_nc4_editor_variable(
     fill_value_le: bytes | None = None,
     attrs: Sequence[Any] | None = None,
     default_chunks_shape: Sequence[int] | None = None,
+    stream_source: Any = None,
+    max_mem_bytes: int | None = None,
 ) -> None:
     chunks = storage.get("chunksizes") if "chunksizes" in storage else storage.get("chunks")
-    _ = default_chunks_shape
+    if chunks is None and raw_le_bytes is None and default_chunks_shape and stream_source is not None:
+        chunks = _resolve_streaming_editor_chunks(
+            dtype_spec,
+            default_chunks_shape,
+            stream_source,
+            max_mem_bytes,
+        )
     qcfg = storage.get("quantize")
     q_digits = qcfg["precision"] if isinstance(qcfg, Mapping) else storage.get("quantize_digits")
     q_mode = qcfg["mode"] if isinstance(qcfg, Mapping) else storage.get("quantize_mode")
@@ -3055,6 +3106,8 @@ def _stream_into_nc4_editor_from_base(
                     fill_value_le=enc["fill_value_le"],
                     attrs=attrs_t,
                     default_chunks_shape=item["shape"],
+                    stream_source=item["data_obj"],
+                    max_mem_bytes=max_mem_bytes,
                 )
 
                 def _emit_ed(
@@ -3783,6 +3836,8 @@ def _execute_streaming_append(
                     fill_value_le=enc["fill_value_le"],
                     attrs=attrs_t,
                     default_chunks_shape=item["shape"],
+                    stream_source=item["data_obj"],
+                    max_mem_bytes=max_mem_bytes,
                 )
 
                 def _emit_new(

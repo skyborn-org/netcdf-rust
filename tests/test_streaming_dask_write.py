@@ -781,3 +781,84 @@ def test_writable_store_fixed_bytes_and_classic_strings(tmp_path: pathlib.Path) 
             )
     finally:
         store_bad.close()
+
+
+def test_uncompressed_fixed_dim_streaming_editor_stays_chunked_and_matches_monolithic(
+    tmp_path: pathlib.Path,
+) -> None:
+    import math
+
+    rng = np.random.default_rng(17)
+    arr = rng.standard_normal((256, 256)).astype(np.float64)
+    arr[0, 0] = np.nan
+    arr[129, 73] = np.nan
+    labels = np.array(["alpha", "beta"], dtype=object)
+
+    ds_mono = xr.Dataset(
+        {
+            "field": (("y", "x"), arr),
+            "label": (("s",), labels),
+        }
+    )
+    ds_stream = xr.Dataset(
+        {
+            "field": (("y", "x"), da.from_array(arr, chunks=(32, 256))),
+            "label": (("s",), labels),
+        }
+    )
+    max_mem = 128 * 1024
+
+    mono_path = tmp_path / "mono_uncompressed.nc"
+    ncr.to_netcdf(ds_mono, mono_path, format="NETCDF4")
+    with netCDF4.Dataset(mono_path, "r") as nc_ref:
+        nc_ref.set_auto_mask(False)
+        ref_field = np.asarray(nc_ref.variables["field"][:], dtype=np.float64)
+        ref_labels = list(nc_ref.variables["label"][:])
+
+    # 1. Mixed vlen-string + uncompressed fixed-dim streaming Dask write.
+    mixed_path = tmp_path / "mixed_uncompressed.nc"
+    ncr.to_netcdf(ds_stream, mixed_path, format="NETCDF4", max_mem_bytes=max_mem)
+
+    # 2. Append-mode new uncompressed fixed-dim streaming Dask variable.
+    append_path = tmp_path / "append_uncompressed.nc"
+    ncr.to_netcdf(
+        xr.Dataset({"label": (("s",), labels)}),
+        append_path,
+        format="NETCDF4",
+    )
+    ncr.to_netcdf(
+        xr.Dataset({"field": (("y", "x"), da.from_array(arr, chunks=(32, 256)))}),
+        append_path,
+        mode="a",
+        format="NETCDF4",
+        max_mem_bytes=max_mem,
+    )
+
+    # 3. Mixed DataTree (vlen-string + uncompressed fixed-dim streaming Dask variable).
+    dt_path = tmp_path / "datatree_uncompressed.nc"
+    dt = xr.DataTree(dataset=ds_stream)
+    datatree_to_netcdf(dt, dt_path, format="NETCDF4", max_mem_bytes=max_mem)
+
+    for path in (mixed_path, append_path, dt_path):
+        with ncr.open(path) as handle:
+            cs = handle["field"].chunk_shape
+            assert cs is not None, f"expected chunked storage in {path.name}"
+            assert math.prod(cs) * arr.itemsize <= max_mem
+            assert math.prod(cs) < arr.size
+        with netCDF4.Dataset(path, "r") as nc:
+            nc.set_auto_mask(False)
+            assert nc.variables["field"].chunking() != "contiguous"
+            got_field = np.asarray(nc.variables["field"][:], dtype=np.float64)
+            assert np.array_equal(got_field, ref_field, equal_nan=True)
+            assert list(nc.variables["label"][:]) == ref_labels
+
+    # Default auto-chunking with max_mem_bytes=None still avoids contiguous eager allocation.
+    default_path = tmp_path / "mixed_uncompressed_default_chunk.nc"
+    ncr.to_netcdf(ds_stream, default_path, format="NETCDF4")
+    with ncr.open(default_path) as handle:
+        assert handle["field"].chunk_shape is not None
+    with netCDF4.Dataset(default_path, "r") as nc:
+        nc.set_auto_mask(False)
+        assert nc.variables["field"].chunking() != "contiguous"
+        got_default = np.asarray(nc.variables["field"][:], dtype=np.float64)
+        assert np.array_equal(got_default, ref_field, equal_nan=True)
