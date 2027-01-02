@@ -252,3 +252,47 @@ def test_open_mfdataset_by_coords_non_cf_time_and_mfdatatree_s1_fusion(tmp_path:
             for x in dt["c"].compute().values
         ]
         assert got_vals == ["abc", "def", "ghi", "jkl"]
+
+
+def test_open_mfdatatree_dask_fusion_skips_object_vars_with_parity(tmp_path: Path) -> None:
+    pytest.importorskip("xarray")
+    pytest.importorskip("dask")
+    netCDF4 = pytest.importorskip("netCDF4")
+
+    src = tmp_path / "fusion_obj.nc"
+    with netCDF4.Dataset(src, "w", format="NETCDF4") as ds:
+        prod = ds.createGroup("PRODUCT")
+        prod.createDimension("t", 3)
+        prod.createDimension("x", 4)
+        rad = prod.createVariable("radiance", "f4", ("t", "x"), chunksizes=(1, 2))
+        rad[:] = np.arange(12, dtype=np.float32).reshape(3, 4)
+
+        labels = prod.createVariable("label", str, ("t",))
+        labels[:] = np.array(["alpha", "beta", "gamma"], dtype=object)
+
+        vlen_t = prod.createVLType(np.int32, "vl_i4")
+        samples = prod.createVariable("samples", vlen_t, ("t",))
+        for i in range(3):
+            samples[i] = np.arange(i + 1, dtype=np.int32)
+
+    dt_fused = ncr.open_mfdatatree([src], chunks={"t": 1}, dask_fusion=True)
+    dt_plain = ncr.open_mfdatatree([src], chunks={"t": 1}, dask_fusion=False)
+
+    fused_ds = dt_fused["PRODUCT"].to_dataset()
+    plain_ds = dt_plain["PRODUCT"].to_dataset()
+
+    np.testing.assert_allclose(fused_ds["radiance"].compute().values, plain_ds["radiance"].compute().values)
+    assert (
+        list(fused_ds["label"].compute().values)
+        == list(plain_ds["label"].compute().values)
+        == [
+            "alpha",
+            "beta",
+            "gamma",
+        ]
+    )
+    got_samples = fused_ds["samples"].compute().values
+    exp_samples = plain_ds["samples"].compute().values
+    assert len(got_samples) == len(exp_samples) == 3
+    for a, b in zip(got_samples, exp_samples, strict=True):
+        np.testing.assert_array_equal(a, b)

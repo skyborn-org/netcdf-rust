@@ -2033,6 +2033,7 @@ async def open_async(
             open_nczarr,
             source,
             config=cfg,
+            storage_options=storage_options,
             max_chunk_bytes=max_chunk_bytes,
             max_metadata_cache_bytes=max_metadata_cache_bytes,
             max_archive_bytes=max_archive_bytes,

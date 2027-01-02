@@ -14,7 +14,7 @@ use netcdf_reader::cf::{
     CfTimeVariable, EpochDecodeOutcome, EpochFallback, EpochTimeUnitRequest,
 };
 use netcdf_reader::NcFile;
-use numpy::{PyArray1, PyReadonlyArrayDyn};
+use numpy::{PyArray1, PyReadonlyArrayDyn, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
@@ -245,59 +245,83 @@ impl OwnedTimeInput {
     }
 }
 
+fn extract_native_time_array<'py>(values: &Bound<'py, PyAny>) -> Option<TimeInput<'py>> {
+    if let Ok(arr) = values.extract::<PyReadonlyArrayDyn<'py, f64>>() {
+        let shape = arr.as_array().shape().to_vec();
+        return Some(TimeInput::F64Slice(arr, shape));
+    }
+    if let Ok(arr) = values.extract::<PyReadonlyArrayDyn<'py, f32>>() {
+        let view = arr.as_array();
+        let shape = view.shape().to_vec();
+        return Some(TimeInput::F64Vec(
+            view.iter().map(|&v| f64::from(v)).collect(),
+            shape,
+        ));
+    }
+    macro_rules! try_extract_int_arr {
+        ($($ty:ty),+ $(,)?) => {
+            $(
+                if let Ok(arr) = values.extract::<PyReadonlyArrayDyn<'py, $ty>>() {
+                    let view = arr.as_array();
+                    let shape = view.shape().to_vec();
+                    return Some(TimeInput::IntVec(
+                        view.iter().map(|&v| i128::from(v)).collect(),
+                        shape,
+                    ));
+                }
+            )+
+        };
+    }
+    try_extract_int_arr!(i64, u64, i32, u32, i16, u16, i8, u8);
+    None
+}
+
+fn owned_time_input(input: TimeInput<'_>) -> TimeInput<'static> {
+    match input {
+        TimeInput::F64Slice(arr, shape) => {
+            let owned: Vec<f64> = arr.as_array().iter().copied().collect();
+            TimeInput::F64Vec(owned, shape)
+        }
+        TimeInput::F64Vec(vec, shape) => TimeInput::F64Vec(vec, shape),
+        TimeInput::IntVec(vec, shape) => TimeInput::IntVec(vec, shape),
+    }
+}
+
 fn extract_time_input_inner<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     allow_asarray: bool,
 ) -> PyResult<TimeInput<'py>> {
-    if let Ok(arr) = values.extract::<PyReadonlyArrayDyn<'py, f64>>() {
-        let shape = arr.as_array().shape().to_vec();
-        return Ok(TimeInput::F64Slice(arr, shape));
-    }
-    if let Ok(arr) = values.extract::<PyReadonlyArrayDyn<'py, i64>>() {
-        let view = arr.as_array();
-        let shape = view.shape().to_vec();
-        return Ok(TimeInput::IntVec(
-            view.iter().map(|&v| i128::from(v)).collect(),
-            shape,
-        ));
-    }
-    if let Ok(arr) = values.extract::<PyReadonlyArrayDyn<'py, u64>>() {
-        let view = arr.as_array();
-        let shape = view.shape().to_vec();
-        return Ok(TimeInput::IntVec(
-            view.iter().map(|&v| i128::from(v)).collect(),
-            shape,
-        ));
-    }
-    if let Ok(arr) = values.extract::<PyReadonlyArrayDyn<'py, i32>>() {
-        let view = arr.as_array();
-        let shape = view.shape().to_vec();
-        return Ok(TimeInput::IntVec(
-            view.iter().map(|&v| i128::from(v)).collect(),
-            shape,
-        ));
-    }
-    if let Ok(arr) = values.extract::<PyReadonlyArrayDyn<'py, u32>>() {
-        let view = arr.as_array();
-        let shape = view.shape().to_vec();
-        return Ok(TimeInput::IntVec(
-            view.iter().map(|&v| i128::from(v)).collect(),
-            shape,
-        ));
-    }
-    if let Ok(arr) = values.extract::<PyReadonlyArrayDyn<'py, f32>>() {
-        let view = arr.as_array();
-        let shape = view.shape().to_vec();
-        return Ok(TimeInput::F64Vec(
-            view.iter().map(|&v| f64::from(v)).collect(),
-            shape,
-        ));
+    if let Some(native) = extract_native_time_array(values) {
+        return Ok(native);
     }
     if values.is_instance_of::<PyBool>() {
         return Err(PyValueError::new_err(
             "boolean values are not valid CF time offsets",
         ));
+    }
+    if let Ok(untyped) = values.cast::<PyUntypedArray>() {
+        let descr = untyped.dtype();
+        let kind: char = descr.getattr("kind")?.extract()?;
+        let itemsize: usize = descr.getattr("itemsize")?.extract()?;
+        if kind == 'b' {
+            return Err(PyValueError::new_err(
+                "boolean values are not valid CF time offsets",
+            ));
+        }
+        let target_dtype = match (kind, itemsize) {
+            ('i', 1..=8) => Some("=i8"),
+            ('u', 1..=8) => Some("=u8"),
+            ('f', 2 | 4 | 8) => Some("=f8"),
+            _ => None,
+        };
+        if let Some(dt) = target_dtype {
+            let np = py.import("numpy")?;
+            let native_arr = np.call_method1("asarray", (values, dt))?;
+            if let Some(parsed) = extract_native_time_array(&native_arr) {
+                return Ok(owned_time_input(parsed));
+            }
+        }
     }
     if let Ok(v) = values.extract::<i128>() {
         return Ok(TimeInput::IntVec(vec![v], Vec::new()));
@@ -316,14 +340,9 @@ fn extract_time_input_inner<'py>(
     if allow_asarray {
         let np = py.import("numpy")?;
         let arr_obj = np.call_method1("asarray", (values,))?;
-        return match extract_time_input_inner(py, &arr_obj, false)? {
-            TimeInput::F64Slice(arr, shape) => {
-                let owned: Vec<f64> = arr.as_array().iter().copied().collect();
-                Ok(TimeInput::F64Vec(owned, shape))
-            }
-            TimeInput::F64Vec(vec, shape) => Ok(TimeInput::F64Vec(vec, shape)),
-            TimeInput::IntVec(vec, shape) => Ok(TimeInput::IntVec(vec, shape)),
-        };
+        return Ok(owned_time_input(extract_time_input_inner(
+            py, &arr_obj, false,
+        )?));
     }
     Err(PyValueError::new_err(format!(
         "unsupported CF time values: {values}"
