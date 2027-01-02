@@ -707,17 +707,25 @@ pub fn scan_catalog(inputs: &[PathBuf], options: &CatalogOptions) -> Result<Cata
                 if threads <= 1 || files.len() <= 1 {
                     files.iter().map(|p| scan_one_file(p, options)).collect()
                 } else {
-                    let pool = crate::parallel::build_pool(threads)?;
-                    crate::parallel::par_try_map_in_pool(Some(&pool), files.len(), &|idx| {
-                        scan_one_file(&files[idx], options)
-                    })
+                    let pool = netcdf_parallel::build_pool(threads).map_err(|e| {
+                        Error::InvalidData(format!("failed to build rayon pool: {e}"))
+                    })?;
+                    netcdf_parallel::par_try_map_in_pool(
+                        Some(&pool),
+                        files.len(),
+                        &|idx| scan_one_file(&files[idx], options),
+                        &|| Error::InvalidData("thread pool task did not execute".into()),
+                    )
                 }
             } else if files.len() <= 1 {
                 files.iter().map(|p| scan_one_file(p, options)).collect()
             } else {
-                crate::parallel::par_try_map_in_pool(None, files.len(), &|idx| {
-                    scan_one_file(&files[idx], options)
-                })
+                netcdf_parallel::par_try_map_in_pool(
+                    None,
+                    files.len(),
+                    &|idx| scan_one_file(&files[idx], options),
+                    &|| Error::InvalidData("thread pool task did not execute".into()),
+                )
             }
         }
         #[cfg(not(feature = "rayon"))]

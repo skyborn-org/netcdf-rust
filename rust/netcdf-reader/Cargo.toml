@@ -21,8 +21,8 @@ netcdf-planner = { workspace = true, optional = true }
 ndarray = { workspace = true }
 thiserror = { workspace = true }
 memmap2 = { workspace = true }
-hdf5-reader = { path = "../hdf5-reader", optional = true }
-rayon = { version = "1", optional = true }
+hdf5-reader = { path = "../hdf5-reader", default-features = false, features = ["lz4"], optional = true }
+netcdf-parallel = { path = "../netcdf-parallel", default-features = false, optional = true }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
 netcdf-nczarr = { path = "../netcdf-nczarr", default-features = false, optional = true }
 netcdf-dap = { path = "../netcdf-dap", optional = true }
@@ -31,6 +31,7 @@ netcdf-dap = { path = "../netcdf-dap", optional = true }
 libc = "0.2"
 
 [dev-dependencies]
+rayon = "1"
 tempfile = "3"
 proptest = { version = "1", default-features = false, features = ["std"] }
 peak_alloc = "0.3"
@@ -41,7 +42,12 @@ netcdf4 = ["dep:hdf5-reader"]
 hdf4 = ["dep:hdf5-reader", "dep:flate2"]
 # Parallel reads for the classic backend do not require the HDF5 stack; when
 # `netcdf4` is also enabled, forward `rayon` to `hdf5-reader` as well.
-rayon = ["dep:rayon", "hdf5-reader?/rayon"]
+rayon = [
+    "dep:netcdf-parallel",
+    "netcdf-parallel/rayon",
+    "netcdf-parallel/unsafe-slots",
+    "hdf5-reader?/rayon",
+]
 archive = ["netcdf4", "dep:netcdf-nczarr", "dep:flate2"]
 remote = ["netcdf4", "dep:netcdf-dap"]
 planner = ["dep:netcdf-planner", "hdf5-reader?/planner"]
