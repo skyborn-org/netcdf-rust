@@ -1478,7 +1478,7 @@ fn free_c_udt_allocations(dtype: &NcType, bytes: &mut [u8]) {
                         if let Some(byte_len) = vl
                             .len
                             .checked_mul(elem_c)
-                            .filter(|&n| n <= isize::MAX as usize)
+                            .filter(|&n| isize::try_from(n).is_ok())
                         {
                             // SAFETY: `vl.p` points to `byte_len` bytes allocated by `alloc_vlen_buf`.
                             let inner = unsafe {
