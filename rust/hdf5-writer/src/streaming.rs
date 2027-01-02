@@ -360,8 +360,71 @@ impl StreamingHdf5Writer<File> {
         options: WriteOptions,
         locking: Option<FileLockingMode>,
     ) -> Result<Self> {
-        let (file, guards) = io_guard::open_writer_for_overwrite(path.as_ref(), locking)?;
-        Self::create_with_guards(
+        Self::create_path_with_mode(
+            path.as_ref(),
+            datasets,
+            root_attributes,
+            group_attributes,
+            options,
+            locking,
+            false,
+        )
+    }
+
+    /// Create a new HDF5 file at `path` exclusively (`create_new(true)`),
+    /// failing with [`std::io::ErrorKind::AlreadyExists`] if `path` exists.
+    pub fn create_path_exclusive(
+        path: impl AsRef<Path>,
+        datasets: Vec<StreamingDatasetDef>,
+        root_attributes: Vec<AttributeBuilder>,
+        group_attributes: Vec<GroupAttributeBuilder>,
+        options: WriteOptions,
+    ) -> Result<Self> {
+        Self::create_path_exclusive_with_locking(
+            path,
+            datasets,
+            root_attributes,
+            group_attributes,
+            options,
+            None,
+        )
+    }
+
+    /// Same as [`Self::create_path_exclusive`] with an explicit advisory write-locking mode.
+    pub fn create_path_exclusive_with_locking(
+        path: impl AsRef<Path>,
+        datasets: Vec<StreamingDatasetDef>,
+        root_attributes: Vec<AttributeBuilder>,
+        group_attributes: Vec<GroupAttributeBuilder>,
+        options: WriteOptions,
+        locking: Option<FileLockingMode>,
+    ) -> Result<Self> {
+        Self::create_path_with_mode(
+            path.as_ref(),
+            datasets,
+            root_attributes,
+            group_attributes,
+            options,
+            locking,
+            true,
+        )
+    }
+
+    fn create_path_with_mode(
+        path: &Path,
+        datasets: Vec<StreamingDatasetDef>,
+        root_attributes: Vec<AttributeBuilder>,
+        group_attributes: Vec<GroupAttributeBuilder>,
+        options: WriteOptions,
+        locking: Option<FileLockingMode>,
+        exclusive: bool,
+    ) -> Result<Self> {
+        let (file, guards) = if exclusive {
+            io_guard::open_writer_for_exclusive_create(path, locking)?
+        } else {
+            io_guard::open_writer_for_overwrite(path, locking)?
+        };
+        let res = Self::create_with_guards(
             file,
             datasets,
             root_attributes,
@@ -369,7 +432,11 @@ impl StreamingHdf5Writer<File> {
             Vec::new(),
             options,
             Some(guards),
-        )
+        );
+        if res.is_err() && exclusive {
+            let _ = std::fs::remove_file(path);
+        }
+        res
     }
 }
 

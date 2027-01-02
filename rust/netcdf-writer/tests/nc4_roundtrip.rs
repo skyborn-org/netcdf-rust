@@ -2862,3 +2862,71 @@ fn nc4_appender_commits_shared_enum_and_preserves_fill_value() {
     let raw1 = nc.read_variable_raw_bytes("flag1").unwrap();
     assert_eq!(raw1, vec![0_u8, 1, 0xFF, 1]);
 }
+
+#[test]
+fn writer_exclusive_paths_reject_existing_without_clobbering() {
+    use netcdf_writer::{StreamingNcSchema, StreamingNetcdfWriter};
+
+    let dir = tempfile::tempdir().unwrap();
+
+    for atomic in [false, true] {
+        let existing = dir.path().join(format!("builder_existing_{atomic}.nc"));
+        std::fs::write(&existing, b"keep-builder").unwrap();
+
+        let mut b = NcFileBuilder::new();
+        let x = b.add_dimension("x", 2).unwrap();
+        let v = b.add_variable::<i32>("v", &[x]).unwrap();
+        b.write_variable_native(v, &[10_i32, 20]).unwrap();
+
+        let err = b
+            .write_path_exclusive(&existing, nc4_options(), atomic)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            netcdf_writer::Error::Io(ref io_err)
+                if io_err.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep-builder");
+
+        let fresh = dir.path().join(format!("builder_fresh_{atomic}.nc"));
+        b.write_path_exclusive(&fresh, nc4_options(), atomic)
+            .unwrap();
+        let nc = NcFile::open(&fresh).unwrap();
+        assert_eq!(
+            nc.read_variable::<i32>("v").unwrap().as_slice().unwrap(),
+            &[10, 20]
+        );
+    }
+
+    let stream_existing = dir.path().join("stream_existing.nc");
+    std::fs::write(&stream_existing, b"keep-stream").unwrap();
+    let mut schema = StreamingNcSchema::new();
+    let x = schema.add_dimension("x", 2).unwrap();
+    let v = schema.add_variable::<i32>("v", &[x]).unwrap();
+
+    let stream_err = match StreamingNetcdfWriter::create_path_exclusive(
+        &stream_existing,
+        schema.clone(),
+        nc4_options(),
+    ) {
+        Ok(_) => panic!("expected AlreadyExists error"),
+        Err(e) => e,
+    };
+    assert!(matches!(
+        stream_err,
+        netcdf_writer::Error::Guard(netcdf_writer::GuardError::Io(ref io_err))
+            if io_err.kind() == std::io::ErrorKind::AlreadyExists
+    ));
+    assert_eq!(std::fs::read(&stream_existing).unwrap(), b"keep-stream");
+
+    let stream_fresh = dir.path().join("stream_fresh.nc");
+    let mut sw =
+        StreamingNetcdfWriter::create_path_exclusive(&stream_fresh, schema, nc4_options()).unwrap();
+    sw.write_slab(v, &[0], &[2], &[30_i32, 40]).unwrap();
+    sw.finish().unwrap();
+    let s_nc = NcFile::open(&stream_fresh).unwrap();
+    assert_eq!(
+        s_nc.read_variable::<i32>("v").unwrap().as_slice().unwrap(),
+        &[30, 40]
+    );
+}

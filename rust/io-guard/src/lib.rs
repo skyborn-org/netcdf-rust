@@ -50,15 +50,15 @@ pub use locking::{
 pub use path::{
     display_clean_path, is_windows_extended_prefix_utf16, is_windows_transient_lock_code,
     is_windows_transient_lock_error, normalize_open_path, normalize_windows_path_utf16,
-    open_options_for_path, open_readonly_shared, replace_file_with_retry,
-    replace_file_with_retry_fn, strip_windows_extended_prefix_str, AtomicReplacePolicy,
-    WINDOWS_EXTENDED_PATH_THRESHOLD_UTF16, WINDOWS_FILE_SHARE_ALL,
+    open_options_for_path, open_readonly_shared, publish_exclusive_temp_file,
+    replace_file_with_retry, replace_file_with_retry_fn, strip_windows_extended_prefix_str,
+    AtomicReplacePolicy, WINDOWS_EXTENDED_PATH_THRESHOLD_UTF16, WINDOWS_FILE_SHARE_ALL,
 };
 pub use reader::{guard_mmap_file, FileOpenPolicy, MmapGuards, PositionalReader};
 pub use registry::{
     file_id_from_file, global_registry, guard_writer_file, open_write_without_truncate,
-    open_writer_for_append, open_writer_for_overwrite, AccessMode, FileAccessLease,
-    FileAccessRegistry, FileId, WriterGuards,
+    open_writer_for_append, open_writer_for_exclusive_create, open_writer_for_overwrite,
+    AccessMode, FileAccessLease, FileAccessRegistry, FileId, WriterGuards,
 };
 pub use retry::{
     is_eagain_error, is_eintr_error, is_estale_error, open_file_with_retry,

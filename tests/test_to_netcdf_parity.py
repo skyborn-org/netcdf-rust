@@ -1387,3 +1387,131 @@ def test_subgroup_append_2d_nc_string_shape_and_dtype_validation_parity(tmp_path
         assert xr_grp.sizes["k"] == 2
         np.testing.assert_allclose(xr_grp["num"].values, expected_num, rtol=0, atol=0)
         assert xr_grp["s_tk"].values.tolist() == expected_s
+
+
+def test_mode_x_non_atomic_avoids_placeholder_reopen_and_preserves_existing_across_writers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    xr = pytest.importorskip("xarray")
+    da = pytest.importorskip("dask.array")
+    from netcdfrust import compat_h5py
+    from netcdfrust.xarray_plugin import open_writable_store
+
+    opened_excl_paths: list[str] = []
+    orig_os_open = os.open
+
+    def _spy_os_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if flags & os.O_EXCL:
+            opened_excl_paths.append(os.fspath(path))
+        return orig_os_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _spy_os_open)
+
+    sentinel = b"existing-sentinel-bytes"
+    ds_plain = xr.Dataset({"v": ("x", np.arange(4, dtype=np.float32))})
+    ds_stream = xr.Dataset({"v": ("x", da.from_array(np.arange(4, dtype=np.float32), chunks=(2,)))})
+    ds_mixed_stream = xr.Dataset(
+        {
+            "v": ("x", da.from_array(np.arange(4, dtype=np.float32), chunks=(2,))),
+            "s": ("x", np.array(["a", "b", "c", "d"], dtype=object)),
+        }
+    )
+    dt_plain = xr.DataTree.from_dict({"/": ds_plain})
+    dt_stream = xr.DataTree.from_dict({"/": ds_stream})
+    dt_mixed = xr.DataTree.from_dict({"/": ds_mixed_stream})
+    cdl_path = tmp_path / "sample.cdl"
+    cdl_path.write_text("netcdf sample { dimensions: x = 2; variables: int v(x); data: v = 7, 8; }\n")
+
+    def _write_compat_classic(p: Path) -> None:
+        with ncr.Dataset(p, "x", format="NETCDF3_CLASSIC") as ds:
+            ds.createDimension("x", 2)
+            v = ds.createVariable("v", "i4", ("x",))
+            v[:] = [1, 2]
+
+    def _write_compat_h5py(p: Path) -> None:
+        with compat_h5py.File(p, "x") as hf:
+            hf.create_dataset("v", data=np.array([1, 2], dtype=np.int32))
+
+    def _write_writable_store(p: Path) -> None:
+        store = open_writable_store(p, mode="x", format="NETCDF4")
+        try:
+            ds_plain.dump_to_store(store)
+        finally:
+            store.close()
+
+    cases: list[tuple[str, Any]] = [
+        ("to_netcdf_plain", lambda p: ncr.to_netcdf(ds_plain, p, mode="x", atomic=False)),
+        ("to_netcdf_group", lambda p: ncr.to_netcdf(ds_plain, p, mode="x", group="/g", atomic=False)),
+        ("to_netcdf_stream", lambda p: ncr.to_netcdf(ds_stream, p, mode="x", atomic=False)),
+        ("to_netcdf_stream_mixed", lambda p: ncr.to_netcdf(ds_mixed_stream, p, mode="x", atomic=False)),
+        ("datatree_plain", lambda p: ncr.datatree_to_netcdf(dt_plain, p, mode="x", atomic=False)),
+        ("datatree_stream", lambda p: ncr.datatree_to_netcdf(dt_stream, p, mode="x", atomic=False)),
+        ("datatree_mixed", lambda p: ncr.datatree_to_netcdf(dt_mixed, p, mode="x", atomic=False)),
+        ("writable_store", _write_writable_store),
+        ("compat_classic", _write_compat_classic),
+        (
+            "compat_fromcdl",
+            lambda p: ncr.Dataset.fromcdl(cdl_path, p, mode="x", format="NETCDF3_CLASSIC").close(),
+        ),
+        ("compat_h5py", _write_compat_h5py),
+    ]
+
+    for label, writer_fn in cases:
+        fresh = tmp_path / f"{label}_fresh.nc"
+        writer_fn(fresh)
+        assert fresh.exists(), label
+
+        existing = tmp_path / f"{label}_existing.nc"
+        existing.write_bytes(sentinel)
+        with pytest.raises(FileExistsError):
+            writer_fn(existing)
+        assert existing.read_bytes() == sentinel, label
+
+    # Verify zero Python os.open(..., O_EXCL) placeholder calls occurred.
+    assert opened_excl_paths == []
+
+    # Simulate a TOCTOU race where the target appears after Python os.path.exists checks.
+    orig_exists = os.path.exists
+    for label, writer_fn in cases:
+        raced = tmp_path / f"{label}_raced.nc"
+        raced.write_bytes(sentinel)
+        monkeypatch.setattr(
+            os.path,
+            "exists",
+            lambda p, _target=str(raced), _orig=orig_exists: False if os.fspath(p) == _target else _orig(p),
+        )
+        try:
+            with pytest.raises(FileExistsError):
+                writer_fn(raced)
+        finally:
+            monkeypatch.setattr(os.path, "exists", orig_exists)
+        assert raced.read_bytes() == sentinel, f"raced {label} overwrote existing file"
+
+    # Direct Rust write_netcdf_dataset(mode='x', atomic=False) raises FileExistsError (not RuntimeError).
+    from netcdfrust._netcdfrust_rs import write_netcdf_dataset
+
+    direct_existing = tmp_path / "direct_write_dataset_existing.nc"
+    direct_existing.write_bytes(sentinel)
+    raw_payload = np.arange(4, dtype=np.float32).tobytes()
+    with pytest.raises(FileExistsError):
+        write_netcdf_dataset(
+            str(direct_existing),
+            [("x", 4)],
+            [{"name": "v", "dims": ["x"], "dtype": "f4", "shape": [4], "data": raw_payload}],
+            mode="x",
+            atomic=False,
+        )
+    assert direct_existing.read_bytes() == sentinel
+
+    # Mixed Nc4Editor streaming path with mode='x', atomic=True preserves existing files.
+    mixed_atomic_target = tmp_path / "mixed_atomic.nc"
+    ncr.to_netcdf(ds_mixed_stream, mixed_atomic_target, mode="x", atomic=True)
+    assert mixed_atomic_target.exists()
+    mixed_existing = tmp_path / "mixed_atomic_existing.nc"
+    mixed_existing.write_bytes(sentinel)
+    with pytest.raises(FileExistsError):
+        ncr.to_netcdf(ds_mixed_stream, mixed_existing, mode="x", atomic=True)
+    assert mixed_existing.read_bytes() == sentinel

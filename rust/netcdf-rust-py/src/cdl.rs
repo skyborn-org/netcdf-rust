@@ -4,20 +4,21 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 
 use netcdf_cdl::{
-    compile_cdl_to_bytes, compile_cdl_to_file, dump_file_to_path_with_options,
-    dump_file_to_string_with_options, dump_nc_file, dump_to_string, format_kind_name,
-    parse_format_kind, CdlError, DumpFormat, DumpOptions, IndexStyle,
+    compile_cdl_to_bytes, compile_cdl_to_file, compile_cdl_to_file_exclusive,
+    dump_file_to_path_with_options, dump_file_to_string_with_options, dump_nc_file, dump_to_string,
+    format_kind_name, parse_format_kind, CdlError, DumpFormat, DumpOptions, IndexStyle,
 };
 use netcdf_reader::NcFile;
-use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
+use crate::exceptions::io_err_to_py;
 use crate::ffi_detach::detach_scoped;
 
 fn cdl_err_to_py(err: CdlError) -> PyErr {
     match &err {
-        CdlError::Io(_) => PyIOError::new_err(err.to_string()),
+        CdlError::Io(io_err) => io_err_to_py(io_err, err.to_string()),
         CdlError::Syntax { .. } | CdlError::Semantic { .. } | CdlError::InvalidOption(_) => {
             PyValueError::new_err(err.to_string())
         }
@@ -172,12 +173,13 @@ fn dump_cdl(
 }
 
 #[pyfunction]
-#[pyo3(signature = (cdl, output_path=None, *, format=None))]
+#[pyo3(signature = (cdl, output_path=None, *, format=None, exclusive=false))]
 fn compile_cdl<'py>(
     py: Python<'py>,
     cdl: &str,
     output_path: Option<&str>,
     format: Option<&str>,
+    exclusive: bool,
 ) -> PyResult<Py<PyAny>> {
     let fmt = format
         .map(parse_format_kind)
@@ -187,7 +189,11 @@ fn compile_cdl<'py>(
     if let Some(out) = output_path {
         let out_owned = out.to_string();
         let written = detach_scoped(py, None, move || {
-            compile_cdl_to_file(&cdl_owned, &out_owned, fmt)
+            if exclusive {
+                compile_cdl_to_file_exclusive(&cdl_owned, &out_owned, fmt)
+            } else {
+                compile_cdl_to_file(&cdl_owned, &out_owned, fmt)
+            }
         })
         .map_err(cdl_err_to_py)?;
         Ok(format_kind_name(written)

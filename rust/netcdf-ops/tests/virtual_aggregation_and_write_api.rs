@@ -618,3 +618,65 @@ fn region_update_extended_big_endian_honors_deflate_profile() {
         sizes[0]
     );
 }
+
+#[test]
+fn write_dataset_exclusive_non_atomic_rejects_existing_on_streaming_and_sink_paths() {
+    use netcdf_ops::{OpsError, VarEncodingOptions};
+
+    let dir = tempfile::tempdir().unwrap();
+    let dims = vec![("x".to_string(), 4u64)];
+    let data = f32_bytes(&[1.0, 2.0, 3.0, 4.0]);
+
+    for (label, custom_comp) in [("default_stream", None), ("custom_sink", Some("zstd"))] {
+        let existing = dir.path().join(format!("existing_{label}.nc"));
+        std::fs::write(&existing, b"preserve-sentinel").unwrap();
+
+        let mut opts = WriteDatasetOptions::default();
+        opts.mode = WriteDatasetMode::Exclusive;
+        opts.atomic = false;
+        if let Some(comp) = custom_comp {
+            opts.var_encodings.insert(
+                "v".to_string(),
+                VarEncodingOptions {
+                    compression: Some(comp.to_string()),
+                    ..Default::default()
+                },
+            );
+        }
+        let var = WriteVarInput {
+            name: "v".to_string(),
+            dim_names: vec!["x".to_string()],
+            dtype: NcType::Float,
+            shape: vec![4],
+            data_le: data.clone(),
+            chunk_shape: custom_comp.map(|_| vec![4]),
+            deflate_level: None,
+            shuffle: false,
+            fletcher32: false,
+            fill_value_le: None,
+            attributes: Vec::new(),
+            packing: None,
+        };
+        let err = write_dataset(&existing, &dims, std::slice::from_ref(&var), &opts).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OpsError::Io(ref io_err)
+                    | OpsError::Writer(netcdf_writer::Error::Guard(netcdf_writer::GuardError::Io(
+                        ref io_err
+                    )))
+                    if io_err.kind() == std::io::ErrorKind::AlreadyExists
+            ),
+            "{label}: expected AlreadyExists, got {err:?}"
+        );
+        assert_eq!(std::fs::read(&existing).unwrap(), b"preserve-sentinel");
+
+        let fresh = dir.path().join(format!("fresh_{label}.nc"));
+        write_dataset(&fresh, &dims, &[var], &opts).unwrap();
+        let nc = NcFile::open(&fresh).unwrap();
+        assert_eq!(
+            nc.read_variable::<f32>("v").unwrap().as_slice().unwrap(),
+            &[1.0, 2.0, 3.0, 4.0]
+        );
+    }
+}

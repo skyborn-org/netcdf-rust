@@ -1925,3 +1925,29 @@ fn cdl_dump_and_compile_preserves_string_and_user_defined_attributes() {
         dumped
     );
 }
+
+#[test]
+fn compile_cdl_to_file_exclusive_rejects_existing_without_clobbering() {
+    use netcdf_cdl::compile_cdl_to_file_exclusive;
+
+    let dir = tempfile::tempdir().unwrap();
+    let existing = dir.path().join("existing.nc");
+    std::fs::write(&existing, b"keep-cdl-target").unwrap();
+
+    let cdl = "netcdf excl { dimensions: x = 2; variables: int v(x); data: v = 1, 2; }";
+    let err =
+        compile_cdl_to_file_exclusive(cdl, &existing, Some(NcWriteFormat::Classic)).unwrap_err();
+    assert!(matches!(
+        err,
+        CdlError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::AlreadyExists
+    ));
+    assert_eq!(std::fs::read(&existing).unwrap(), b"keep-cdl-target");
+
+    let fresh = dir.path().join("fresh.nc");
+    compile_cdl_to_file_exclusive(cdl, &fresh, Some(NcWriteFormat::Classic)).unwrap();
+    let nc = NcFile::open(&fresh).unwrap();
+    assert_eq!(
+        nc.read_variable::<i32>("v").unwrap().as_slice().unwrap(),
+        &[1, 2]
+    );
+}

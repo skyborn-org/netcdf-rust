@@ -255,6 +255,30 @@ pub fn open_writer_for_overwrite(
     Ok((file, guards))
 }
 
+/// Create a new file exclusively (`O_CREAT | O_EXCL` / `create_new(true)`)
+/// and acquire an exclusive [`AccessMode::Write`] lease and optional advisory
+/// lock. Fails with [`std::io::ErrorKind::AlreadyExists`] if `path` exists,
+/// leaving existing contents untouched.
+pub fn open_writer_for_exclusive_create(
+    path: &Path,
+    explicit_locking: Option<FileLockingMode>,
+) -> Result<(File, WriterGuards)> {
+    let (normalized, mut opts) = open_options_for_path(path);
+    let file = opts
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(normalized)?;
+    match guard_writer_file(&file, Some(path), explicit_locking) {
+        Ok(guards) => Ok((file, guards)),
+        Err(err) => {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            Err(err)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,5 +369,28 @@ mod tests {
         let err = open_write_without_truncate(&path).unwrap_err();
         assert!(matches!(err, GuardError::ConcurrentAccess { .. }));
         assert_eq!(std::fs::read(&path).unwrap(), b"precious");
+    }
+
+    #[test]
+    fn open_writer_for_exclusive_create_rejects_existing_without_truncating() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing.nc");
+        std::fs::write(&existing, b"original-bytes").unwrap();
+        let err = match open_writer_for_exclusive_create(&existing, None) {
+            Ok(_) => panic!("expected AlreadyExists error"),
+            Err(e) => e,
+        };
+        assert!(matches!(
+            err,
+            GuardError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original-bytes");
+
+        let fresh = dir.path().join("fresh.nc");
+        let (mut file, _guards) = open_writer_for_exclusive_create(&fresh, None).unwrap();
+        use std::io::Write as _;
+        file.write_all(b"created").unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"created");
     }
 }

@@ -451,8 +451,46 @@ impl StreamingNetcdfWriter<File> {
         options: NcWriteOptions,
         locking: Option<FileLockingMode>,
     ) -> Result<Self> {
-        let (file, guards) = io_guard::open_writer_for_overwrite(path.as_ref(), locking)?;
-        Self::create_with_guards(file, schema, options, Some(guards))
+        Self::create_path_with_mode(path.as_ref(), schema, options, locking, false)
+    }
+
+    /// Create a new NetCDF file at `path` exclusively (`create_new(true)`),
+    /// failing with [`std::io::ErrorKind::AlreadyExists`] if `path` exists.
+    pub fn create_path_exclusive(
+        path: impl AsRef<Path>,
+        schema: StreamingNcSchema,
+        options: NcWriteOptions,
+    ) -> Result<Self> {
+        Self::create_path_exclusive_with_locking(path, schema, options, None)
+    }
+
+    /// Same as [`Self::create_path_exclusive`] with an explicit advisory write-locking mode.
+    pub fn create_path_exclusive_with_locking(
+        path: impl AsRef<Path>,
+        schema: StreamingNcSchema,
+        options: NcWriteOptions,
+        locking: Option<FileLockingMode>,
+    ) -> Result<Self> {
+        Self::create_path_with_mode(path.as_ref(), schema, options, locking, true)
+    }
+
+    fn create_path_with_mode(
+        path: &Path,
+        schema: StreamingNcSchema,
+        options: NcWriteOptions,
+        locking: Option<FileLockingMode>,
+        exclusive: bool,
+    ) -> Result<Self> {
+        let (file, guards) = if exclusive {
+            io_guard::open_writer_for_exclusive_create(path, locking)?
+        } else {
+            io_guard::open_writer_for_overwrite(path, locking)?
+        };
+        let res = Self::create_with_guards(file, schema, options, Some(guards));
+        if res.is_err() && exclusive {
+            let _ = std::fs::remove_file(path);
+        }
+        res
     }
 }
 

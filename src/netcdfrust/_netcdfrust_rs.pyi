@@ -152,6 +152,7 @@ class StreamingNcWriter:
         profile: str | None = None,
         verify_on_close: bool | None = None,
         atomic: bool = True,
+        exclusive: bool = False,
     ) -> StreamingNcWriter: ...
     def write_slab_bytes(
         self,
@@ -859,6 +860,7 @@ def compile_cdl(
     output_path: None = None,
     *,
     format: str | None = None,
+    exclusive: bool = False,
 ) -> bytes: ...
 @overload
 def compile_cdl(
@@ -866,6 +868,7 @@ def compile_cdl(
     output_path: str,
     *,
     format: str | None = None,
+    exclusive: bool = False,
 ) -> str: ...
 
 class MfNcStore:
