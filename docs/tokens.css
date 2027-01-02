@@ -15,6 +15,7 @@
   --faint: rgba(15, 23, 42, 0.64);
   --line: rgba(15, 23, 42, 0.16);
   --line-strong: rgba(15, 23, 42, 0.38);
+  --line-control: rgba(15, 23, 42, 0.48);
   --accent: #2563eb;
   --accent-ink: #1d4ed8;
   --app: #1e40af;
@@ -62,6 +63,7 @@
   --faint: rgba(226, 232, 240, 0.60);
   --line: rgba(148, 163, 184, 0.18);
   --line-strong: rgba(148, 163, 184, 0.42);
+  --line-control: rgba(148, 163, 184, 0.58);
   --accent: #3b82f6;
   --accent-ink: #60a5fa;
   --app: #2563eb;
@@ -114,6 +116,7 @@
   --faint: #333333;
   --line: #000000;
   --line-strong: #000000;
+  --line-control: #000000;
   --accent: #003d99;
   --accent-ink: #003d99;
   --app: #003d6b;
@@ -160,6 +163,7 @@
   --faint: #d4d4d8;
   --line: #ffffff;
   --line-strong: #ffffff;
+  --line-control: #ffffff;
   --accent: #93c5fd;
   --accent-ink: #93c5fd;
   --app: #7dd3fc;
@@ -208,6 +212,7 @@
     --faint: #333333;
     --line: #000000;
     --line-strong: #000000;
+    --line-control: #000000;
     --accent: #003d99;
     --accent-ink: #003d99;
     --app: #003d6b;
@@ -254,6 +259,7 @@
     --faint: #d4d4d8;
     --line: #ffffff;
     --line-strong: #ffffff;
+    --line-control: #ffffff;
     --accent: #93c5fd;
     --accent-ink: #93c5fd;
     --app: #7dd3fc;
