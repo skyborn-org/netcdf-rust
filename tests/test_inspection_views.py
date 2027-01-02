@@ -217,3 +217,182 @@ def test_repr_html_contrast_tokens_and_scroll_wrapper() -> None:
         "<th scope='col'>shape</th><th scope='col'>dtype</th>"
         "</tr></thead>"
     ) in html_out
+
+
+def test_repr_summary_helpers_and_format_bytes() -> None:
+    from netcdfrust import _repr
+
+    assert _repr.format_bytes(0) == "0 B"
+    assert _repr.format_bytes(512) == "512 B"
+    assert _repr.format_bytes(2048) == "2.00 KiB"
+    assert _repr.format_bytes(3 * 1024 * 1024) == "3.00 MiB"
+    assert _repr.format_value_list([]) == "(none)"
+    assert "... (+2 more)" in _repr.format_value_list([f"v{i}" for i in range(14)])
+
+    xss = "<script>alert('x')</script>"
+    rows = [(f"k{i}", xss if i == 0 else i) for i in range(15)]
+    text = _repr.render_summary_text(
+        "netcdfrust.Summary",
+        subtitle=xss,
+        badges=["b1"],
+        fields=[("size", _repr.format_bytes(4096)), ("note", xss)],
+        table=("Items (15)", ("k", "v"), rows, 15),
+    )
+    html_out = _repr.render_summary_html(
+        "netcdfrust.Summary",
+        subtitle=xss,
+        badges=["b1"],
+        fields=[("size", _repr.format_bytes(4096)), ("note", xss)],
+        table=("Items (15)", ("k", "v"), rows, 15),
+    )
+    assert "4.00 KiB" in text
+    assert "... (3 more)" in text
+    assert "ncr-card" in html_out
+    assert "ncr-kv" in html_out
+    assert "<script>" not in html_out
+    assert "&lt;script&gt;alert(&#x27;x&#x27;)&lt;/script&gt;" in html_out
+    assert "... (3 more)" in html_out
+    assert "(empty)" in _repr.render_summary_html("netcdfrust.Empty")
+
+
+def test_compat_h5netcdf_repr_html_escaping_and_closed(tmp_path: Path) -> None:
+    from netcdfrust import compat_h5netcdf as h5nc
+
+    nc_path = tmp_path / "h5nc_sample.nc"
+    _write_sample_nc4(nc_path)
+
+    f = h5nc.File(nc_path, "r")
+    f_text = repr(f)
+    f_html = f._repr_html_()
+    assert "netcdfrust.compat_h5netcdf.File" in f_text
+    assert "var_0(time, lat)" in f_text
+    assert "time=2 (unlimited)" in f_text
+    assert "ncr-card" in f_html
+    assert "<script>" not in f_html
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in f_html
+
+    grp = f.groups["sub<grp>"]
+    assert "netcdfrust.compat_h5netcdf.Group" in repr(grp)
+    g_html = grp._repr_html_()
+    assert "ncr-card" in g_html
+    assert "<b>group</b>" not in g_html
+    assert "&lt;b&gt;group&lt;/b&gt;" in g_html
+
+    var = f.variables["var_0"]
+    assert "netcdfrust.compat_h5netcdf.Variable" in repr(var)
+    assert "units: K" in repr(var)
+    assert "ncr-card" in var._repr_html_()
+
+    dim = f.dimensions["time"]
+    assert "netcdfrust.compat_h5netcdf.Dimension" in repr(dim)
+    assert "unlimited" in repr(dim)
+    assert "ncr-card" in dim._repr_html_()
+
+    dims = f.dimensions
+    assert "netcdfrust.compat_h5netcdf.Dimensions" in repr(dims)
+    assert "2 dims" in repr(dims)
+    assert "ncr-card" in dims._repr_html_()
+
+    attrs = f.attrs
+    assert "netcdfrust.compat_h5netcdf.Attributes" in repr(attrs)
+    a_html = attrs._repr_html_()
+    assert "ncr-card" in a_html
+    assert "<script>" not in a_html
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in a_html
+
+    var_attrs = var.attrs
+    assert "units" in repr(var_attrs)
+    assert "ncr-card" in var_attrs._repr_html_()
+
+    # Empty attributes / dimensions on a fresh group
+    empty_path = tmp_path / "h5nc_empty.nc"
+    with h5nc.File(empty_path, "w") as ef:
+        assert "(empty)" in repr(ef.attrs)
+        assert "(empty)" in ef.attrs._repr_html_()
+        assert "(empty)" in repr(ef.dimensions)
+        assert "(empty)" in ef.dimensions._repr_html_()
+
+    f.close()
+    for obj in (f, grp, var, dim, dims, attrs, var_attrs):
+        closed_text = repr(obj)
+        closed_html = obj._repr_html_()
+        assert "CLOSED" in closed_text
+        assert "CLOSED" in closed_html
+        assert "ncr-badge-closed" in closed_html
+        assert "var_0(time, lat)" not in closed_text
+        assert "units: K" not in closed_text
+
+
+def test_compat_h5netcdf_legacyapi_repr_html_and_closed(tmp_path: Path) -> None:
+    from netcdfrust.compat_h5netcdf import legacyapi
+
+    nc_path = tmp_path / "legacy_sample.nc"
+    _write_sample_nc4(nc_path)
+
+    ds = legacyapi.Dataset(nc_path, "r")
+    assert "netcdfrust.compat_h5netcdf.legacyapi.Dataset" in repr(ds)
+    assert "ncr-card" in ds._repr_html_()
+    assert "<script>" not in ds._repr_html_()
+
+    grp = ds.groups["sub<grp>"]
+    assert "netcdfrust.compat_h5netcdf.legacyapi.Group" in repr(grp)
+    assert "ncr-card" in grp._repr_html_()
+
+    var = ds.variables["var_0"]
+    assert "netcdfrust.compat_h5netcdf.legacyapi.Variable" in repr(var)
+    assert "ncr-card" in var._repr_html_()
+
+    dim = ds.dimensions["lat"]
+    assert "netcdfrust.compat_h5netcdf.legacyapi.Dimension" in repr(dim)
+    assert "ncr-card" in dim._repr_html_()
+
+    ds.close()
+    for obj in (ds, grp, var, dim):
+        assert "CLOSED" in repr(obj)
+        assert "CLOSED" in obj._repr_html_()
+        assert "ncr-badge-closed" in obj._repr_html_()
+
+
+def test_netcdf_catalog_repr_html_escaping_and_closed(tmp_path: Path) -> None:
+    from netcdfrust import NetcdfCatalog
+
+    # Empty in-memory catalog
+    empty_cat = NetcdfCatalog(":memory:")
+    assert "netcdfrust.NetcdfCatalog" in repr(empty_cat)
+    assert "0 files" in repr(empty_cat)
+    assert "ncr-card" in empty_cat._repr_html_()
+    empty_cat.close()
+    assert "CLOSED" in repr(empty_cat)
+    assert "ncr-badge-closed" in empty_cat._repr_html_()
+
+    # Populated catalog with HTML-special path
+    nc_path = tmp_path / "cat_data.nc"
+    with compat.Dataset(nc_path, "w", format="NETCDF4") as ds:
+        ds.createDimension("lat", 2)
+        ds.createDimension("lon", 3)
+        lat = ds.createVariable("lat", "f4", ("lat",))
+        lon = ds.createVariable("lon", "f4", ("lon",))
+        temp = ds.createVariable("temp<xss>", "f4", ("lat", "lon"))
+        lat[:] = np.array([10.0, 20.0], dtype=np.float32)
+        lon[:] = np.array([100.0, 110.0, 120.0], dtype=np.float32)
+        temp[:] = np.zeros((2, 3), dtype=np.float32)
+
+    db_path = tmp_path / "cat_<img src=x>.sqlite"
+    cat = NetcdfCatalog(db_path)
+    cat.build([str(nc_path)])
+    text = repr(cat)
+    html_out = cat._repr_html_()
+    assert "netcdfrust.NetcdfCatalog" in text
+    assert "1 files" in text
+    assert "NETCDF4=1" in text
+    assert "temp<xss>" in text
+    assert "ncr-card" in html_out
+    assert "<img src=x>" not in html_out
+    assert "&lt;img src=x&gt;" in html_out
+    assert "temp&lt;xss&gt;" in html_out
+
+    cat.close()
+    assert "CLOSED" in repr(cat)
+    closed_html = cat._repr_html_()
+    assert "CLOSED" in closed_html
+    assert "ncr-badge-closed" in closed_html

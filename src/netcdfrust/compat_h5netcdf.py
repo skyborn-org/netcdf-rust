@@ -213,6 +213,8 @@ def _is_complex_attr_value(value: Any) -> bool:
 class Attributes(MutableMapping[str, Any]):
     """Mutable mapping view over attributes on a ``File``, ``Group``, or ``Variable``."""
 
+    _repr_title: str = "netcdfrust.compat_h5netcdf.Attributes"
+
     def __init__(self, target: _compat.Group | _compat.Variable, root: File) -> None:
         self._target = target
         self._root = root
@@ -318,13 +320,51 @@ class Attributes(MutableMapping[str, Any]):
     def __contains__(self, key: object) -> bool:
         return isinstance(key, str) and key in self._all_keys()
 
+    def _repr_target_label(self) -> str:
+        if isinstance(self._target, _compat.Variable):
+            return self._target._full_path()
+        return str(self._target.path)
+
+    def _repr_parts(self) -> tuple[str, list[tuple[str, Any]]]:
+        label = self._repr_target_label()
+        rows = [(k, self[k]) for k in self._all_keys()]
+        return label, rows
+
     def __repr__(self) -> str:
-        items = ", ".join(f"{k!r}: {self[k]!r}" for k in self)
-        return f"<netcdfrust.compat_h5netcdf.Attributes {{{items}}}>"
+        from ._repr import render_closed_text, render_summary_text
+
+        label = self._repr_target_label()
+        if not self._root.isopen:
+            return render_closed_text(self._repr_title, label)
+        _, rows = self._repr_parts()
+        return render_summary_text(
+            self._repr_title,
+            subtitle=label,
+            badges=[f"{len(rows)} attrs"],
+            table=(f"Attributes ({len(rows)})", ("attribute", "value"), rows, len(rows)),
+            empty_note="(empty)",
+        )
+
+    def _repr_html_(self) -> str:
+        from ._repr import render_closed_html, render_summary_html
+
+        label = self._repr_target_label()
+        if not self._root.isopen:
+            return render_closed_html(self._repr_title, label)
+        _, rows = self._repr_parts()
+        return render_summary_html(
+            self._repr_title,
+            subtitle=label,
+            badges=[f"{len(rows)} attrs"],
+            table=(f"Attributes ({len(rows)})", ("attribute", "value"), rows, len(rows)),
+            empty_note="(empty)",
+        )
 
 
 class Dimension:
     """``h5netcdf.Dimension`` wrapper over a pure-Rust NetCDF dimension."""
+
+    _repr_title: str = "netcdfrust.compat_h5netcdf.Dimension"
 
     def __init__(self, parent: Group, dim: _compat.Dimension) -> None:
         self._parent = parent
@@ -347,13 +387,37 @@ class Dimension:
     def __len__(self) -> int:
         return int(self._dim.size)
 
+    def _repr_fields(self) -> tuple[list[str], list[tuple[str, Any]]]:
+        is_unlim = self.isunlimited()
+        badges = ["unlimited"] if is_unlim else []
+        fields: list[tuple[str, Any]] = [
+            ("size", self.size),
+            ("unlimited", is_unlim),
+            ("group", self._parent.name),
+        ]
+        return badges, fields
+
     def __repr__(self) -> str:
-        unlim = " (unlimited)" if self.isunlimited() else ""
-        return f"<netcdfrust.compat_h5netcdf.Dimension {self.name!r}: size {self.size}{unlim}>"
+        from ._repr import render_closed_text, render_summary_text
+
+        if not self._parent._root.isopen:
+            return render_closed_text(self._repr_title, self.name)
+        badges, fields = self._repr_fields()
+        return render_summary_text(self._repr_title, subtitle=self.name, badges=badges, fields=fields)
+
+    def _repr_html_(self) -> str:
+        from ._repr import render_closed_html, render_summary_html
+
+        if not self._parent._root.isopen:
+            return render_closed_html(self._repr_title, self.name)
+        badges, fields = self._repr_fields()
+        return render_summary_html(self._repr_title, subtitle=self.name, badges=badges, fields=fields)
 
 
 class Dimensions(MutableMapping[str, Dimension]):
     """Mutable mapping of ``Dimension`` objects belonging to a ``Group``."""
+
+    _repr_title: str = "netcdfrust.compat_h5netcdf.Dimensions"
 
     def __init__(self, group: Group) -> None:
         self._group = group
@@ -393,13 +457,45 @@ class Dimensions(MutableMapping[str, Dimension]):
     def __contains__(self, key: object) -> bool:
         return isinstance(key, str) and key in self._group._group.dimensions
 
+    def _repr_rows(self) -> list[tuple[str, int, str]]:
+        return [
+            (k, int(dim.size), "yes" if dim.isunlimited() else "no")
+            for k, dim in self._group._group.dimensions.items()
+        ]
+
     def __repr__(self) -> str:
-        parts = [f"{k!r}: {self[k].size}" for k in self]
-        return f"<netcdfrust.compat_h5netcdf.Dimensions {{{', '.join(parts)}}}>"
+        from ._repr import render_closed_text, render_summary_text
+
+        if not self._group._root.isopen:
+            return render_closed_text(self._repr_title, self._group.name)
+        rows = self._repr_rows()
+        return render_summary_text(
+            self._repr_title,
+            subtitle=self._group.name,
+            badges=[f"{len(rows)} dims"],
+            table=(f"Dimensions ({len(rows)})", ("name", "size", "unlimited"), rows, len(rows)),
+            empty_note="(empty)",
+        )
+
+    def _repr_html_(self) -> str:
+        from ._repr import render_closed_html, render_summary_html
+
+        if not self._group._root.isopen:
+            return render_closed_html(self._repr_title, self._group.name)
+        rows = self._repr_rows()
+        return render_summary_html(
+            self._repr_title,
+            subtitle=self._group.name,
+            badges=[f"{len(rows)} dims"],
+            table=(f"Dimensions ({len(rows)})", ("name", "size", "unlimited"), rows, len(rows)),
+            empty_note="(empty)",
+        )
 
 
 class Variable:
     """``h5netcdf.Variable`` wrapper over a pure-Rust NetCDF-4 variable."""
+
+    _repr_title: str = "netcdfrust.compat_h5netcdf.Variable"
 
     def __init__(self, parent: Group, var: _compat.Variable) -> None:
         self._parent = parent
@@ -539,9 +635,31 @@ class Variable:
         return arr
 
     def __repr__(self) -> str:
-        return (
-            f"<netcdfrust.compat_h5netcdf.Variable {self.name!r}: "
-            f"dimensions {self.dimensions}, shape {self.shape}, dtype {self.dtype}>"
+        from ._repr import render_closed_text, render_variable_text
+
+        if not self._parent._root.isopen:
+            return render_closed_text(self._repr_title, self.name)
+        return render_variable_text(
+            self._repr_title,
+            self.name,
+            dims=self.dimensions,
+            shape=self.shape,
+            dtype=str(self.dtype),
+            attrs=dict(self.attrs),
+        )
+
+    def _repr_html_(self) -> str:
+        from ._repr import render_closed_html, render_variable_html
+
+        if not self._parent._root.isopen:
+            return render_closed_html(self._repr_title, self.name)
+        return render_variable_html(
+            self._repr_title,
+            self.name,
+            dims=self.dimensions,
+            shape=self.shape,
+            dtype=str(self.dtype),
+            attrs=dict(self.attrs),
         )
 
 
@@ -605,6 +723,7 @@ def _normalize_create_var_dtype(
 class Group(Mapping[str, Any]):
     """``h5netcdf.Group`` wrapper over a pure-Rust NetCDF-4 group."""
 
+    _repr_title: str = "netcdfrust.compat_h5netcdf.Group"
     _group_cls: type[Group]
     _variable_cls: type[Variable] = Variable
     _dimension_cls: type[Dimension] = Dimension
@@ -936,11 +1055,50 @@ class Group(Mapping[str, Any]):
         except KeyError:
             return False
 
+    def _schema_parts(
+        self,
+    ) -> tuple[
+        list[tuple[str, int, bool]],
+        list[tuple[str, tuple[str, ...], tuple[int, ...], str]],
+        list[str],
+        dict[str, Any],
+    ]:
+        dims = [
+            (name, int(dim.size), bool(dim.isunlimited())) for name, dim in self._group.dimensions.items()
+        ]
+        variables = [
+            (name, var.dimensions, var.shape, str(var.dtype)) for name, var in self.variables.items()
+        ]
+        return dims, variables, list(self._group.groups.keys()), dict(self.attrs)
+
     def __repr__(self) -> str:
-        dims = ", ".join(f"{k}: {v.size}" for k, v in self.dimensions.items())
-        return (
-            f"<netcdfrust.compat_h5netcdf.Group {self.name!r} "
-            f"({len(self.groups)} groups, {len(self.variables)} variables, dims={{{dims}}})>"
+        from ._repr import render_closed_text, render_schema_text
+
+        if not self._root.isopen:
+            return render_closed_text(self._repr_title, self.name)
+        dims, variables, groups, attrs = self._schema_parts()
+        return render_schema_text(
+            self._repr_title,
+            subtitle=self.name,
+            dims=dims,
+            variables=variables,
+            groups=groups,
+            attrs=attrs,
+        )
+
+    def _repr_html_(self) -> str:
+        from ._repr import render_closed_html, render_schema_html
+
+        if not self._root.isopen:
+            return render_closed_html(self._repr_title, self.name)
+        dims, variables, groups, attrs = self._schema_parts()
+        return render_schema_html(
+            self._repr_title,
+            subtitle=self.name,
+            dims=dims,
+            variables=variables,
+            groups=groups,
+            attrs=attrs,
         )
 
 
@@ -1060,6 +1218,8 @@ class File(Group):
     compatibility hints because the underlying editor does not enforce them on write.
     """
 
+    _repr_title: str = "netcdfrust.compat_h5netcdf.File"
+
     def __init__(
         self,
         path: Any,
@@ -1171,8 +1331,38 @@ class File(Group):
         self.close()
 
     def __repr__(self) -> str:
-        status = "open" if self.isopen else "closed"
-        return f"<netcdfrust.compat_h5netcdf.File {self.filename!r} (mode={self._mode!r}, {status})>"
+        from ._repr import display_source_name, render_closed_text, render_schema_text
+
+        label = display_source_name(self.filename) or self.filename
+        if not self.isopen:
+            return render_closed_text(self._repr_title, label)
+        dims, variables, groups, attrs = self._schema_parts()
+        return render_schema_text(
+            self._repr_title,
+            subtitle=label,
+            badges=[self.data_model, f"mode={self._mode}"],
+            dims=dims,
+            variables=variables,
+            groups=groups,
+            attrs=attrs,
+        )
+
+    def _repr_html_(self) -> str:
+        from ._repr import display_source_name, render_closed_html, render_schema_html
+
+        label = display_source_name(self.filename) or self.filename
+        if not self.isopen:
+            return render_closed_html(self._repr_title, label)
+        dims, variables, groups, attrs = self._schema_parts()
+        return render_schema_html(
+            self._repr_title,
+            subtitle=label,
+            badges=[self.data_model, f"mode={self._mode}"],
+            dims=dims,
+            variables=variables,
+            groups=groups,
+            attrs=attrs,
+        )
 
 
 class HasAttributesMixin:
@@ -1237,14 +1427,19 @@ class HasAttributesMixin:
 class _LegacyDimension(Dimension):
     """``h5netcdf.legacyapi.Dimension`` subclassing ``compat_h5netcdf.Dimension``."""
 
+    _repr_title: str = "netcdfrust.compat_h5netcdf.legacyapi.Dimension"
+
 
 class _LegacyVariable(Variable, HasAttributesMixin):
     """``h5netcdf.legacyapi.Variable`` subclassing ``compat_h5netcdf.Variable``."""
+
+    _repr_title: str = "netcdfrust.compat_h5netcdf.legacyapi.Variable"
 
 
 class _LegacyGroup(Group, HasAttributesMixin):
     """``h5netcdf.legacyapi.Group`` subclassing ``compat_h5netcdf.Group``."""
 
+    _repr_title: str = "netcdfrust.compat_h5netcdf.legacyapi.Group"
     _group_cls: type[Group]
     _variable_cls: type[Variable] = _LegacyVariable
     _dimension_cls: type[Dimension] = _LegacyDimension
@@ -1345,6 +1540,8 @@ _LegacyGroup._group_cls = _LegacyGroup
 
 class _LegacyDataset(File, _LegacyGroup):
     """``h5netcdf.legacyapi.Dataset`` subclassing ``compat_h5netcdf.File`` and ``legacyapi.Group``."""
+
+    _repr_title: str = "netcdfrust.compat_h5netcdf.legacyapi.Dataset"
 
     def __init__(
         self,
