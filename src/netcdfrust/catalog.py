@@ -974,6 +974,58 @@ class NetcdfCatalog:
             },
         }
 
+    def _repr_summary(self) -> tuple[str | None, list[str], list[tuple[str, Any]], bool]:
+        from ._repr import display_source_name, format_bytes, format_value_list
+
+        label = ":memory:" if self._db_path == ":memory:" else display_source_name(self._db_path)
+        if getattr(self, "_conn", None) is None:
+            return label, [], [], True
+        try:
+            st = self.info()
+        except sqlite3.ProgrammingError:
+            return label, [], [], True
+
+        badges = [f"{st['file_count']} files", format_bytes(st["total_bytes"])]
+        if self._readonly:
+            badges.append("readonly")
+
+        fields: list[tuple[str, Any]] = [
+            ("db_path", st["db_path"]),
+            ("files", st["file_count"]),
+            ("total_size", format_bytes(st["total_bytes"])),
+        ]
+        if st["formats"]:
+            fields.append(("formats", ", ".join(f"{fmt}={cnt}" for fmt, cnt in st["formats"].items())))
+        if st["variables"]:
+            fields.append(("variables", format_value_list(st["variables"])))
+        if st["time_start"] is not None or st["time_end"] is not None:
+            fields.append(("time_extent", f"{st['time_start']} .. {st['time_end']}"))
+        bbox = st["bbox"]
+        if any(bbox[k] is not None for k in ("lat_min", "lat_max", "lon_min", "lon_max")):
+            fields.append(
+                (
+                    "bbox",
+                    f"lat=[{bbox['lat_min']}, {bbox['lat_max']}], lon=[{bbox['lon_min']}, {bbox['lon_max']}]",
+                )
+            )
+        return label, badges, fields, False
+
+    def __repr__(self) -> str:
+        from ._repr import render_closed_text, render_summary_text
+
+        label, badges, fields, is_closed = self._repr_summary()
+        if is_closed:
+            return render_closed_text("netcdfrust.NetcdfCatalog", label)
+        return render_summary_text("netcdfrust.NetcdfCatalog", subtitle=label, badges=badges, fields=fields)
+
+    def _repr_html_(self) -> str:
+        from ._repr import render_closed_html, render_summary_html
+
+        label, badges, fields, is_closed = self._repr_summary()
+        if is_closed:
+            return render_closed_html("netcdfrust.NetcdfCatalog", label)
+        return render_summary_html("netcdfrust.NetcdfCatalog", subtitle=label, badges=badges, fields=fields)
+
     def to_mfdataset(
         self,
         query_kwargs: Mapping[str, Any] | None = None,

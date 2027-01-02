@@ -75,6 +75,21 @@ _STYLE = """<style>
 .ncr-body {
   padding: 8px 12px;
 }
+.ncr-kv {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 3px 14px;
+  margin: 0 0 6px 0;
+}
+.ncr-kv dt {
+  font-weight: 600;
+  color: var(--jp-ui-font-color2, var(--ncr-muted));
+}
+.ncr-kv dd {
+  margin: 0;
+  font-family: var(--jp-code-font-family, ui-monospace, SFMono-Regular, monospace);
+  word-break: break-word;
+}
 .ncr-section {
   margin-top: 6px;
 }
@@ -155,6 +170,26 @@ def display_source_name(path: str | None) -> str | None:
     clean = path.split("?", 1)[0].split("#", 1)[0]
     base = os.path.basename(clean.rstrip("/"))
     return base or clean
+
+
+def format_bytes(n_bytes: int) -> str:
+    """Format a byte count into a human-readable string."""
+    size = float(max(0, int(n_bytes)))
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if size < 1024.0 or unit == "TiB":
+            return f"{int(size)} B" if unit == "B" else f"{size:.2f} {unit}"
+        size /= 1024.0
+    return f"{n_bytes} B"
+
+
+def format_value_list(values: Sequence[Any], *, max_items: int = MAX_ITEMS) -> str:
+    """Format a bounded comma-separated summary of metadata values."""
+    if not values:
+        return "(none)"
+    shown = [str(v) for v in values[:max_items]]
+    if len(values) > max_items:
+        shown.append(f"... (+{len(values) - max_items} more)")
+    return ", ".join(shown)
 
 
 def _render_html_shell(
@@ -487,4 +522,75 @@ def render_h5_group_html(
         subtitle=subtitle,
         badges=all_badges,
         body_html="".join(sections),
+    )
+
+
+def render_summary_text(
+    title: str,
+    *,
+    subtitle: str | None = None,
+    badges: Sequence[str] = (),
+    fields: Sequence[tuple[str, Any]] = (),
+    table: tuple[str, Sequence[str], Sequence[Sequence[Any]], int] | None = None,
+    empty_note: str | None = None,
+    max_items: int = MAX_ITEMS,
+) -> str:
+    """Render a lightweight plain-text key-value and optional table summary."""
+    sub = f" {subtitle!r}" if subtitle else ""
+    badge_str = f" [{' | '.join(badges)}]" if badges else ""
+    lines = [f"<{title}{sub}{badge_str}>"]
+    if fields:
+        width = max(len(k) for k, _ in fields)
+        for key, val in fields:
+            lines.append(f"  {key:<{width}} : {format_attr_value(val)}")
+    if table is not None:
+        heading, _cols, rows, total = table
+        lines.append(f"  {heading}:")
+        if not rows:
+            lines.append(f"    {empty_note or '(empty)'}")
+        else:
+            shown = rows[:max_items]
+            for row in shown:
+                lines.append("    " + "  ".join(format_attr_value(cell) for cell in row))
+            if total > len(shown):
+                lines.append(f"    ... ({total - len(shown)} more)")
+    elif empty_note and not fields:
+        lines.append(f"  {empty_note}")
+    return "\n".join(lines)
+
+
+def render_summary_html(
+    title: str,
+    *,
+    subtitle: str | None = None,
+    badges: Sequence[str] = (),
+    fields: Sequence[tuple[str, Any]] = (),
+    table: tuple[str, Sequence[str], Sequence[Sequence[Any]], int] | None = None,
+    empty_note: str | None = None,
+    max_items: int = MAX_ITEMS,
+) -> str:
+    """Render a lightweight escaped HTML card for key-value metadata and optional tables."""
+    parts: list[str] = []
+    if fields:
+        kv_items = "".join(f"<dt>{esc(k)}</dt><dd>{esc(format_attr_value(v))}</dd>" for k, v in fields)
+        parts.append(f"<dl class='ncr-kv'>{kv_items}</dl>")
+    if table is not None:
+        heading, cols, rows, total = table
+        capped_rows = [tuple(format_attr_value(cell) for cell in row) for row in rows[:max_items]]
+        if not capped_rows and empty_note:
+            parts.append(
+                f"<details class='ncr-section' open><summary>{esc(heading)}</summary>"
+                f"<div class='ncr-muted'>{esc(empty_note)}</div></details>"
+            )
+        else:
+            parts.append(_render_html_table(heading, cols, capped_rows, total))
+    elif empty_note and not fields:
+        parts.append(f"<div class='ncr-muted'>{esc(empty_note)}</div>")
+    if not parts:
+        parts.append("<div class='ncr-muted'>(empty)</div>")
+    return _render_html_shell(
+        title,
+        subtitle=subtitle,
+        badges=[(b, False) for b in badges],
+        body_html="".join(parts),
     )
