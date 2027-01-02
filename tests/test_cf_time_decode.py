@@ -445,3 +445,81 @@ def test_time_decode_module_lazy_imports() -> None:
     )
     res = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
+
+
+def test_cf_time_decoders_accept_2d_narrow_float16_and_big_endian_arrays() -> None:
+    int_dtypes = ["i1", "u1", "i2", "u2", ">i2", ">u2", ">i4", ">u4", ">i8", ">u8"]
+    float_dtypes = ["f2", ">f2", ">f4", ">f8"]
+    base_ints = np.array([[0, 1], [2, 3]], dtype=np.int64)
+    base_floats = np.array([[0.0, 1.5], [2.0, 3.5]], dtype=np.float64)
+    base_days = np.array([[20240101, 20240102], [20240103, 20240104]], dtype=np.int32)
+
+    for dt in int_dtypes:
+        arr = base_ints.astype(dt)
+        tuples = netcdfrust.decode_cf_times(arr, "days since 2024-01-01", "proleptic_gregorian")
+        assert len(tuples) == 2 and len(tuples[0]) == 2
+        assert tuples[1][1] == (2024, 1, 4, 0, 0, 0, 0)
+
+        dt64, diag = netcdfrust.decode_cf_datetime64(
+            arr, "days since 2024-01-01", "proleptic_gregorian", time_unit="s"
+        )
+        assert diag["ok"] is True
+        assert dt64.shape == (2, 2)
+        assert dt64[1, 1] == np.datetime64("2024-01-04T00:00:00", "s")
+
+        td = netcdfrust.decode_cf_timedeltas(arr, "hours", time_unit="s")
+        assert td.shape == (2, 2)
+        assert td[1, 0] == np.timedelta64(7200, "s")
+
+        td64, td_diag = netcdfrust.decode_cf_timedelta64(arr, "hours", time_unit="s")
+        assert td_diag["ok"] is True
+        assert td64.shape == (2, 2)
+        assert td64[1, 1] == np.timedelta64(10800, "s")
+
+        if np.dtype(dt).itemsize >= 4:
+            day_arr = base_days.astype(dt)
+            day_dt = netcdfrust.decode_cf_day_as_format(day_arr, "proleptic_gregorian", time_unit="s")
+            assert day_dt.shape == (2, 2)
+            assert day_dt[1, 1] == np.datetime64("2024-01-04T00:00:00", "s")
+
+    # Large non-native int64 preserves exact i128 precision in 2-D arrays.
+    exact_big = np.array([[1_700_000_000_000_000_001, 1_700_000_000_000_000_007]], dtype=">i8")
+    ns_arr, ns_diag = netcdfrust.decode_cf_datetime64(
+        exact_big, "nanoseconds since 1970-01-01", "proleptic_gregorian", time_unit="ns"
+    )
+    assert ns_diag["ok"] is True
+    assert ns_arr.shape == (1, 2)
+    assert ns_arr.view(np.int64)[0, 0] == 1_700_000_000_000_000_001
+    assert ns_arr.view(np.int64)[0, 1] == 1_700_000_000_000_000_007
+
+    for dt in float_dtypes:
+        f_arr = base_floats.astype(dt)
+        f_tuples = netcdfrust.decode_cf_times(f_arr, "days since 2024-01-01", "proleptic_gregorian")
+        assert len(f_tuples) == 2 and f_tuples[0][1] == (2024, 1, 2, 12, 0, 0, 0)
+
+        f_dt64, f_diag = netcdfrust.decode_cf_datetime64(
+            f_arr, "days since 2024-01-01", "proleptic_gregorian", time_unit="s"
+        )
+        assert f_diag["ok"] is True
+        assert f_dt64.shape == (2, 2)
+        assert f_dt64[1, 1] == np.datetime64("2024-01-04T12:00:00", "s")
+
+        f_td = netcdfrust.decode_cf_timedeltas(f_arr, "hours", time_unit="s")
+        assert f_td.shape == (2, 2)
+        assert f_td[0, 1] == np.timedelta64(5400, "s")
+
+        f_td64, f_td_diag = netcdfrust.decode_cf_timedelta64(f_arr, "hours", time_unit="s")
+        assert f_td_diag["ok"] is True
+        assert f_td64[1, 1] == np.timedelta64(12600, "s")
+
+        if np.dtype(dt).itemsize == 2:
+            f_day = np.array([[10104.0, 10112.0]], dtype=dt)
+            day_out = netcdfrust.decode_cf_day_as_format(f_day, "proleptic_gregorian")
+            assert day_out == [[(1, 1, 4, 0, 0, 0, 0), (1, 1, 12, 0, 0, 0, 0)]]
+        else:
+            f_day = np.array([[20240101.5, 20240102.0]], dtype=dt)
+            day_out = netcdfrust.decode_cf_day_as_format(f_day, "proleptic_gregorian")
+            assert len(day_out) == 1 and len(day_out[0]) == 2
+
+    with pytest.raises(ValueError, match="boolean"):
+        netcdfrust.decode_cf_times(np.array([[True, False]]), "days since 2024-01-01")

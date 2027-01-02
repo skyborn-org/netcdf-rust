@@ -988,3 +988,39 @@ def test_fsspec_dict_cat_ranges_inline_fallback_and_obstore_ends_signature(
         expected,
     )
     assert ob_ends.multi_calls >= 1
+
+
+def test_open_async_forwards_storage_options_for_nczarr(monkeypatch: pytest.MonkeyPatch) -> None:
+    import netcdfrust.dataset as dataset_mod
+    import netcdfrust.remote as remote_mod
+
+    captured: dict[str, Any] = {}
+    sentinel_handle = object()
+    sentinel_dataset = object()
+
+    def fake_open_nczarr(uri: str, **kwargs: Any) -> object:
+        captured["uri"] = uri
+        captured.update(kwargs)
+        return sentinel_handle
+
+    def fake_from_handle(handle: Any, **kwargs: Any) -> object:
+        captured["wrapped_handle"] = handle
+        captured["wrapped_kwargs"] = kwargs
+        return sentinel_dataset
+
+    monkeypatch.setattr(remote_mod, "open_nczarr", fake_open_nczarr)
+    monkeypatch.setattr(dataset_mod.NetcdfDataset, "_from_handle", staticmethod(fake_from_handle))
+
+    opts = {"anon": True, "endpoint_url": "https://object.example.invalid"}
+    out = asyncio.run(
+        open_async(
+            "s3://bucket/store.zarr#mode=nczarr",
+            group="sub",
+            storage_options=opts,
+        )
+    )
+    assert out is sentinel_dataset
+    assert captured["uri"] == "s3://bucket/store.zarr#mode=nczarr"
+    assert captured["storage_options"] == opts
+    assert captured["wrapped_handle"] is sentinel_handle
+    assert captured["wrapped_kwargs"] == {"source_path": None, "group": "sub"}

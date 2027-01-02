@@ -702,7 +702,13 @@ def open_mfdatatree(
                     continue
                 v_complex_kind = group_complex.get(vname)
                 s_tuple = tuple(int(s) for s in vshape)
-                if dask_fusion and chunks is not None and len(file_indices) == 1 and vdims:
+                if (
+                    dask_fusion
+                    and vdtype != "object"
+                    and chunks is not None
+                    and len(file_indices) == 1
+                    and vdims
+                ):
                     grp_arg = None if gpath == "/" else gpath.lstrip("/")
                     c_tuple = _resolve_fusion_chunks(
                         vdims,
