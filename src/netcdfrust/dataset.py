@@ -1716,10 +1716,14 @@ def open_groups_as_dict(filename_or_obj: Any, **kwargs: Any) -> dict[str, Any]:
     """Open all NetCDF-4 groups in a file into a ``dict[str, xarray.Dataset]``."""
     import xarray as xr
 
-    if "engine" not in kwargs:
-        from .xarray_plugin import NetcdfRustBackendEntrypoint
+    from .xarray_plugin import NetcdfRustBackendEntrypoint
 
-        kwargs["engine"] = NetcdfRustBackendEntrypoint
+    kwargs = dict(kwargs)
+    engine = kwargs.setdefault("engine", NetcdfRustBackendEntrypoint)
+    if engine in ("netcdf-rust", NetcdfRustBackendEntrypoint) and "decode_cf" in kwargs:
+        bk = dict(kwargs.get("backend_kwargs") or {})
+        bk.setdefault("decode_cf", kwargs["decode_cf"])
+        kwargs["backend_kwargs"] = bk
     return xr.open_groups(filename_or_obj, **kwargs)
 
 

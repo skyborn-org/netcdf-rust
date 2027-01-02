@@ -192,9 +192,14 @@ def test_open_datatree_and_groups_xarray_options(tmp_path: pathlib.Path) -> None
             ds.close()
 
     groups_raw = netcdfrust.open_groups_as_dict(path, decode_cf=False, cache=True)
-    ref_raw = xr.open_groups(path, engine="netcdf4", decode_cf=False, cache=True)
+    # Upstream xarray.open_groups passes open_backend_dataset_parameters=(), which drops
+    # decode_cf=False for backends like netcdf4; pass mask_and_scale=False explicitly on
+    # the reference call so ref_raw reflects undecoded int16 data.
+    ref_raw = xr.open_groups(path, engine="netcdf4", decode_cf=False, mask_and_scale=False, cache=True)
     try:
         assert set(groups_raw) == set(ref_raw)
+        assert groups_raw["/"]["packed"].dtype == np.int16
+        assert groups_raw["/obs"]["temp"].dtype == np.int16
         for key in ref_raw:
             xr.testing.assert_identical(groups_raw[key], ref_raw[key])
     finally:
