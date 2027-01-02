@@ -5,6 +5,9 @@
 //! or C library dependencies.
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::fmt;
+use std::mem::MaybeUninit;
+use std::ops::Deref;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -316,108 +319,315 @@ fn build_arrow_schema(field: &ArrowField) -> Result<ArrowSchema, String> {
     })
 }
 
+#[repr(align(64))]
+#[derive(Clone, Copy)]
+struct Aligned64([u8; 64]);
+
+static EMPTY_ALIGNED_64: Aligned64 = Aligned64([0u8; 64]);
+
+/// 64-byte-aligned owned byte buffer for Arrow C Data Interface exports.
+///
+/// Empty buffers expose a 64-byte-aligned static sentinel rather than
+/// `NonNull::dangling()` (`0x1`) so typed consumers checking `align_of::<T>()`
+/// on zero-length arrays always observe an aligned, non-null pointer.
+#[derive(Clone)]
+pub(crate) struct AlignedArrowBuffer {
+    blocks: Box<[Aligned64]>,
+    byte_len: usize,
+}
+
+#[inline]
+fn write_uninit_slice(dst: &mut [MaybeUninit<u8>], src: &[u8]) {
+    debug_assert_eq!(dst.len(), src.len());
+    // SAFETY: `src` is an initialized `[u8]` of length `src.len()`, and `MaybeUninit<u8>`
+    // has identical size, alignment, and layout to `u8`.
+    let src_uninit =
+        unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<MaybeUninit<u8>>(), src.len()) };
+    dst.copy_from_slice(src_uninit);
+}
+
+/// Safe append-only writer for initializing `AlignedArrowBuffer` payloads in place.
+pub(crate) struct UninitByteWriter<'a> {
+    dst: &'a mut [MaybeUninit<u8>],
+    written: usize,
+}
+
+impl UninitByteWriter<'_> {
+    #[inline]
+    pub(crate) fn write_bytes(&mut self, src: &[u8]) -> Result<(), String> {
+        let end = self
+            .written
+            .checked_add(src.len())
+            .filter(|&e| e <= self.dst.len())
+            .ok_or_else(|| "Arrow buffer write exceeds allocated capacity".to_string())?;
+        write_uninit_slice(&mut self.dst[self.written..end], src);
+        self.written = end;
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn fill(&mut self, byte: u8) {
+        self.dst[self.written..].fill(MaybeUninit::new(byte));
+        self.written = self.dst.len();
+    }
+
+    #[inline]
+    pub(crate) fn written(&self) -> usize {
+        self.written
+    }
+}
+
+impl AlignedArrowBuffer {
+    pub(crate) fn empty() -> Self {
+        Self {
+            blocks: Box::new([]),
+            byte_len: 0,
+        }
+    }
+
+    /// Allocate a 64-byte-aligned buffer of `byte_len` bytes, invoking `init`
+    /// to initialize `0..byte_len` sequentially via [`UninitByteWriter`].
+    /// Verifies `writer.written() == byte_len` before exposing the buffer and
+    /// zeroes only the trailing padding bytes (`<= 63`) up to the 64-byte boundary.
+    pub(crate) fn try_init<F>(byte_len: usize, init: F) -> Result<Self, String>
+    where
+        F: FnOnce(&mut UninitByteWriter<'_>) -> Result<(), String>,
+    {
+        if byte_len == 0 {
+            return Ok(Self::empty());
+        }
+        let n_blocks = byte_len.div_ceil(64);
+        let mut blocks: Vec<MaybeUninit<Aligned64>> = Vec::new();
+        blocks
+            .try_reserve_exact(n_blocks)
+            .map_err(|_| "Arrow buffer allocation failed".to_string())?;
+        let total_bytes = n_blocks * 64;
+        // SAFETY: `try_reserve_exact(n_blocks)` allocated capacity for at least
+        // `n_blocks` `Aligned64` blocks (`total_bytes` bytes), and viewing spare
+        // capacity as `&mut [MaybeUninit<u8>]` requires no prior initialization.
+        let uninit_bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                blocks.as_mut_ptr().cast::<MaybeUninit<u8>>(),
+                total_bytes,
+            )
+        };
+        let written = {
+            let mut writer = UninitByteWriter {
+                dst: &mut uninit_bytes[..byte_len],
+                written: 0,
+            };
+            init(&mut writer)?;
+            writer.written()
+        };
+        if written != byte_len {
+            return Err(format!(
+                "Arrow buffer initialization incomplete: wrote {written} of {byte_len} bytes"
+            ));
+        }
+        for b in &mut uninit_bytes[byte_len..] {
+            b.write(0);
+        }
+        // SAFETY: `written == byte_len` proves `0..byte_len` was initialized via
+        // `UninitByteWriter`, and the loop initialized `byte_len..total_bytes`.
+        unsafe { blocks.set_len(n_blocks) };
+        let boxed_uninit: Box<[MaybeUninit<Aligned64>]> = blocks.into_boxed_slice();
+        let raw_ptr = Box::into_raw(boxed_uninit).cast::<Aligned64>();
+        let raw_slice = ptr::slice_from_raw_parts_mut(raw_ptr, n_blocks);
+        // SAFETY: `MaybeUninit<Aligned64>` is `#[repr(transparent)]` over `Aligned64`
+        // and all `n_blocks * 64` bytes are now initialized.
+        let initialized = unsafe { Box::from_raw(raw_slice) };
+        Ok(Self {
+            blocks: initialized,
+            byte_len,
+        })
+    }
+
+    pub(crate) fn from_slice(src: &[u8]) -> Result<Self, String> {
+        Self::try_init(src.len(), |w| w.write_bytes(src))
+    }
+
+    pub(crate) fn from_typed_vec<T: Copy>(mut values: Vec<T>) -> Result<Self, String> {
+        let elem_size = std::mem::size_of::<T>();
+        if elem_size == 0 || values.is_empty() {
+            return Ok(Self::empty());
+        }
+        let byte_len = values
+            .len()
+            .checked_mul(elem_size)
+            .ok_or_else(|| "Arrow buffer byte size overflow".to_string())?;
+        // SAFETY: `T: Copy` guarantees `byte_len` initialized bytes starting at `values.as_ptr()`.
+        let src = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), byte_len) };
+        let buf = Self::from_slice(src)?;
+        values.clear();
+        Ok(buf)
+    }
+
+    pub(crate) fn as_aligned_ptr(&self) -> *const u8 {
+        if self.byte_len == 0 {
+            EMPTY_ALIGNED_64.0.as_ptr()
+        } else {
+            self.blocks.as_ptr().cast::<u8>()
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        if self.byte_len == 0 {
+            return &[];
+        }
+        // SAFETY: `self.blocks` holds `self.byte_len.div_ceil(64) * 64 >= self.byte_len`
+        // initialized `u8` bytes.
+        unsafe { std::slice::from_raw_parts(self.blocks.as_ptr().cast::<u8>(), self.byte_len) }
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        if self.byte_len == 0 {
+            return &mut [];
+        }
+        // SAFETY: `self.blocks` holds `self.byte_len.div_ceil(64) * 64 >= self.byte_len`
+        // uniquely owned initialized `u8` bytes.
+        unsafe {
+            std::slice::from_raw_parts_mut(self.blocks.as_mut_ptr().cast::<u8>(), self.byte_len)
+        }
+    }
+}
+
+impl Deref for AlignedArrowBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl fmt::Debug for AlignedArrowBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
+
 /// Owned raw Arrow column payload ready for zero-copy export via `ArrowArray`.
 #[derive(Debug)]
 pub(crate) struct OwnedArrowArray {
     pub(crate) dtype: ArrowType,
     pub(crate) length: usize,
     pub(crate) null_count: usize,
-    /// Valid buffer byte slices (`None` represents an omitted validity bitmap).
-    pub(crate) buffers: Vec<Option<Box<[u8]>>>,
+    /// Valid 64-byte-aligned buffer payloads (`None` represents an omitted validity bitmap).
+    pub(crate) buffers: Vec<Option<AlignedArrowBuffer>>,
     pub(crate) children: Vec<OwnedArrowArray>,
     pub(crate) dictionary: Option<Box<OwnedArrowArray>>,
 }
 
 impl OwnedArrowArray {
+    pub(crate) fn primitive_from_buffer(
+        dtype: ArrowType,
+        length: usize,
+        data: AlignedArrowBuffer,
+        validity: Option<AlignedArrowBuffer>,
+        null_count: usize,
+    ) -> Self {
+        Self {
+            dtype,
+            length,
+            null_count,
+            buffers: vec![validity, Some(data)],
+            children: Vec::new(),
+            dictionary: None,
+        }
+    }
+
     pub(crate) fn primitive<T: Copy>(
         dtype: ArrowType,
         values: Vec<T>,
-        validity: Option<Vec<u8>>,
+        validity: Option<AlignedArrowBuffer>,
         null_count: usize,
     ) -> Result<Self, String> {
         let len = values.len();
-        let bytes = vec_into_raw_bytes(values)?;
-        Ok(Self {
-            dtype,
-            length: len,
-            null_count,
-            buffers: vec![validity.map(Vec::into_boxed_slice), Some(bytes)],
-            children: Vec::new(),
-            dictionary: None,
-        })
+        let bytes = AlignedArrowBuffer::from_typed_vec(values)?;
+        Ok(Self::primitive_from_buffer(
+            dtype, len, bytes, validity, null_count,
+        ))
     }
 
-    pub(crate) fn variable_width(
+    pub(crate) fn variable_width_buffers(
         dtype: ArrowType,
-        offsets: Vec<i32>,
-        data: Vec<u8>,
-        validity: Option<Vec<u8>>,
+        length: usize,
+        offsets: AlignedArrowBuffer,
+        data: AlignedArrowBuffer,
+        validity: Option<AlignedArrowBuffer>,
         null_count: usize,
-    ) -> Result<Self, String> {
-        let len = offsets.len().saturating_sub(1);
-        let offset_bytes = vec_into_raw_bytes(offsets)?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             dtype,
-            length: len,
+            length,
             null_count,
-            buffers: vec![
-                validity.map(Vec::into_boxed_slice),
-                Some(offset_bytes),
-                Some(data.into_boxed_slice()),
-            ],
+            buffers: vec![validity, Some(offsets), Some(data)],
             children: Vec::new(),
             dictionary: None,
-        })
+        }
     }
 
     pub(crate) fn utf8(
         items: &[String],
-        validity: Option<Vec<u8>>,
+        validity: Option<AlignedArrowBuffer>,
         null_count: usize,
     ) -> Result<Self, String> {
-        let mut offsets = Vec::with_capacity(items.len().saturating_add(1));
-        offsets.push(0i32);
-        let mut total_bytes = 0usize;
-        for s in items {
-            total_bytes = total_bytes
-                .checked_add(s.len())
-                .ok_or_else(|| "Arrow utf8 buffer size overflow".to_string())?;
-        }
-        let mut data = Vec::new();
-        data.try_reserve_exact(total_bytes)
-            .map_err(|_| "Arrow utf8 allocation failed".to_string())?;
-        for s in items {
-            data.extend_from_slice(s.as_bytes());
-            let off = i32::try_from(data.len())
-                .map_err(|_| "Arrow utf8 offset exceeds i32".to_string())?;
-            offsets.push(off);
-        }
-        Self::variable_width(ArrowType::Utf8, offsets, data, validity, null_count)
+        Self::variable_width_from_bytes(
+            ArrowType::Utf8,
+            items.iter().map(|s| s.as_bytes()),
+            items.len(),
+            validity,
+            null_count,
+        )
     }
 
     pub(crate) fn binary(
         items: &[Vec<u8>],
-        validity: Option<Vec<u8>>,
+        validity: Option<AlignedArrowBuffer>,
         null_count: usize,
     ) -> Result<Self, String> {
-        let mut offsets = Vec::with_capacity(items.len().saturating_add(1));
-        offsets.push(0i32);
+        Self::variable_width_from_bytes(
+            ArrowType::Binary,
+            items.iter().map(Vec::as_slice),
+            items.len(),
+            validity,
+            null_count,
+        )
+    }
+
+    fn variable_width_from_bytes<'a>(
+        dtype: ArrowType,
+        items: impl Iterator<Item = &'a [u8]> + Clone,
+        count: usize,
+        validity: Option<AlignedArrowBuffer>,
+        null_count: usize,
+    ) -> Result<Self, String> {
+        let label = dtype.label();
+        let off_bytes_len = count
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| format!("Arrow {label} offset buffer size overflow"))?;
         let mut total_bytes = 0usize;
-        for b in items {
-            total_bytes = total_bytes
-                .checked_add(b.len())
-                .ok_or_else(|| "Arrow binary buffer size overflow".to_string())?;
-        }
-        let mut data = Vec::new();
-        data.try_reserve_exact(total_bytes)
-            .map_err(|_| "Arrow binary allocation failed".to_string())?;
-        for b in items {
-            data.extend_from_slice(b);
-            let off = i32::try_from(data.len())
-                .map_err(|_| "Arrow binary offset exceeds i32".to_string())?;
-            offsets.push(off);
-        }
-        Self::variable_width(ArrowType::Binary, offsets, data, validity, null_count)
+        let offset_buf = AlignedArrowBuffer::try_init(off_bytes_len, |w| {
+            w.write_bytes(&0i32.to_le_bytes())?;
+            for bytes in items.clone() {
+                total_bytes = total_bytes
+                    .checked_add(bytes.len())
+                    .ok_or_else(|| format!("Arrow {label} buffer size overflow"))?;
+                let off = i32::try_from(total_bytes)
+                    .map_err(|_| format!("Arrow {label} offset exceeds i32"))?;
+                w.write_bytes(&off.to_le_bytes())?;
+            }
+            Ok(())
+        })?;
+        let data = AlignedArrowBuffer::try_init(total_bytes, |w| {
+            for bytes in items {
+                w.write_bytes(bytes)?;
+            }
+            Ok(())
+        })?;
+        Ok(Self::variable_width_buffers(
+            dtype, count, offset_buf, data, validity, null_count,
+        ))
     }
 
     pub(crate) fn dictionary(indices: OwnedArrowArray, dictionary: OwnedArrowArray) -> Self {
@@ -451,66 +661,52 @@ impl OwnedArrowArray {
     }
 }
 
-/// Copy a typed `Vec<T>` into an alignment-safe owned byte slice.
-fn vec_into_raw_bytes<T: Copy>(mut values: Vec<T>) -> Result<Box<[u8]>, String> {
-    let elem_size = std::mem::size_of::<T>();
-    if elem_size == 0 || values.is_empty() {
-        return Ok(Box::new([]));
-    }
-    let byte_len = values
-        .len()
-        .checked_mul(elem_size)
-        .ok_or_else(|| "Arrow buffer byte size overflow".to_string())?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(byte_len)
-        .map_err(|_| "Arrow buffer allocation failed".to_string())?;
-    // SAFETY: `T: Copy` has initialized bytes for `values.len() * size_of::<T>()`,
-    // and copying into a `Vec<u8>` guarantees alignment-safe ownership regardless of `T`.
-    let src = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), byte_len) };
-    out.extend_from_slice(src);
-    values.clear();
-    Ok(out.into_boxed_slice())
-}
-
-/// Build an LSB-first validity bitmap where `is_valid(i)` is `true` for non-null rows.
-/// Returns `(None, 0)` when all rows are valid.
+/// Build a 64-byte-aligned LSB-first validity bitmap where `is_valid(i)` is `true`
+/// for non-null rows. Returns `(None, 0)` when all rows are valid.
 pub(crate) fn build_validity_bitmap(
     len: usize,
     mut is_valid: impl FnMut(usize) -> bool,
-) -> (Option<Vec<u8>>, usize) {
-    let mut bitmap: Option<Vec<u8>> = None;
+) -> Result<(Option<AlignedArrowBuffer>, usize), String> {
+    let mut bitmap: Option<AlignedArrowBuffer> = None;
     let mut nulls = 0usize;
     for i in 0..len {
         if is_valid(i) {
             if let Some(ref mut bm) = bitmap {
-                bm[i / 8] |= 1u8 << (i % 8);
+                bm.as_mut_slice()[i / 8] |= 1u8 << (i % 8);
             }
         } else {
-            let bm = bitmap.get_or_insert_with(|| {
-                let mut v = vec![0xFFu8; len.div_ceil(8)];
-                let rem = len % 8;
-                if rem != 0 {
-                    if let Some(last) = v.last_mut() {
-                        *last = (1u8 << rem) - 1;
+            let bm = match bitmap {
+                Some(ref mut existing) => existing,
+                None => {
+                    let byte_len = len.div_ceil(8);
+                    let mut buf = AlignedArrowBuffer::try_init(byte_len, |w| {
+                        w.fill(0xFFu8);
+                        Ok(())
+                    })?;
+                    let rem = len % 8;
+                    if rem != 0 {
+                        if let Some(last) = buf.as_mut_slice().last_mut() {
+                            *last = (1u8 << rem) - 1;
+                        }
                     }
+                    bitmap.insert(buf)
                 }
-                v
-            });
-            bm[i / 8] &= !(1u8 << (i % 8));
+            };
+            bm.as_mut_slice()[i / 8] &= !(1u8 << (i % 8));
             nulls = nulls.saturating_add(1);
         }
     }
-    (bitmap, nulls)
+    Ok((bitmap, nulls))
 }
 
 struct ArrayPrivateData {
-    _buffers: Vec<Option<Box<[u8]>>>,
+    _buffers: Vec<Option<AlignedArrowBuffer>>,
     buffer_ptrs: Vec<*const c_void>,
     children_ptrs: Vec<*mut ArrowArray>,
     dictionary_ptr: *mut ArrowArray,
 }
 
-unsafe extern "C" fn release_arrow_array(arr: *mut ArrowArray) {
+pub(crate) unsafe extern "C" fn release_arrow_array(arr: *mut ArrowArray) {
     if arr.is_null() {
         return;
     }
@@ -554,7 +750,7 @@ unsafe extern "C" fn release_arrow_array(arr: *mut ArrowArray) {
     LIVE_ARROW_BUFFERS.fetch_sub(1, Ordering::Relaxed);
 }
 
-fn build_arrow_array(owned: OwnedArrowArray) -> Result<ArrowArray, String> {
+pub(crate) fn build_arrow_array(owned: OwnedArrowArray) -> Result<ArrowArray, String> {
     let length = i64::try_from(owned.length).map_err(|_| "Arrow length exceeds i64".to_string())?;
     let null_count =
         i64::try_from(owned.null_count).map_err(|_| "Arrow null_count exceeds i64".to_string())?;
@@ -566,7 +762,7 @@ fn build_arrow_array(owned: OwnedArrowArray) -> Result<ArrowArray, String> {
     let mut buffer_ptrs = Vec::with_capacity(owned.buffers.len());
     for opt_buf in &owned.buffers {
         let p = match opt_buf {
-            Some(slice) => slice.as_ptr().cast::<c_void>(),
+            Some(buf) => buf.as_aligned_ptr().cast::<c_void>(),
             None => ptr::null(),
         };
         buffer_ptrs.push(p);
@@ -998,4 +1194,86 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(arrow_live_buffer_count, m)?)?;
     m.add_function(wrap_pyfunction!(arrow_abi_info, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_exported_buffers_aligned<T>(owned: OwnedArrowArray, buffer_indices: &[usize]) {
+        let mut arr = build_arrow_array(owned).expect("build_arrow_array");
+        for &idx in buffer_indices {
+            assert!(
+                idx < usize::try_from(arr.n_buffers).unwrap(),
+                "missing buffer {idx}"
+            );
+            // SAFETY: `arr.buffers` points to `arr.n_buffers` entries owned by `arr`.
+            let ptr = unsafe { *arr.buffers.add(idx) };
+            assert!(!ptr.is_null(), "buffer {idx} should be non-null");
+            assert_eq!(
+                (ptr as usize) % std::mem::align_of::<T>(),
+                0,
+                "buffer {idx} pointer {ptr:p} misaligned for {}",
+                std::any::type_name::<T>()
+            );
+            assert_eq!(
+                (ptr as usize) % 64,
+                0,
+                "buffer {idx} pointer {ptr:p} not 64-byte aligned"
+            );
+        }
+        // SAFETY: `arr` was produced by `build_arrow_array` and is released once.
+        unsafe { release_arrow_array(&mut arr) };
+    }
+
+    #[test]
+    fn primitive_empty_and_non_empty_buffers_are_64_byte_aligned() {
+        assert_exported_buffers_aligned::<f64>(
+            OwnedArrowArray::primitive(ArrowType::Float64, Vec::<f64>::new(), None, 0).unwrap(),
+            &[1],
+        );
+        let (valid, nulls) = build_validity_bitmap(3, |i| i != 1).unwrap();
+        assert_eq!(nulls, 1);
+        assert_exported_buffers_aligned::<f64>(
+            OwnedArrowArray::primitive(
+                ArrowType::Float64,
+                vec![1.25f64, 2.5f64, 3.75f64],
+                valid,
+                nulls,
+            )
+            .unwrap(),
+            &[0, 1],
+        );
+        assert_exported_buffers_aligned::<f32>(
+            OwnedArrowArray::primitive(ArrowType::Float32, Vec::<f32>::new(), None, 0).unwrap(),
+            &[1],
+        );
+        assert_exported_buffers_aligned::<i64>(
+            OwnedArrowArray::primitive(ArrowType::Int64, vec![7i64, 11i64], None, 0).unwrap(),
+            &[1],
+        );
+        assert_exported_buffers_aligned::<i16>(
+            OwnedArrowArray::primitive(ArrowType::Int16, vec![3i16], None, 0).unwrap(),
+            &[1],
+        );
+    }
+
+    #[test]
+    fn variable_width_empty_and_non_empty_offsets_and_data_are_aligned() {
+        let empty_utf8 = OwnedArrowArray::utf8(&[], None, 0).unwrap();
+        assert_exported_buffers_aligned::<i32>(empty_utf8, &[1, 2]);
+
+        let non_empty_utf8 =
+            OwnedArrowArray::utf8(&["alpha".to_string(), "beta".to_string()], None, 0).unwrap();
+        assert_exported_buffers_aligned::<i32>(non_empty_utf8, &[1, 2]);
+
+        let empty_bin = OwnedArrowArray::binary(&[], None, 0).unwrap();
+        assert_exported_buffers_aligned::<i32>(empty_bin, &[1, 2]);
+    }
+
+    #[test]
+    fn try_init_rejects_incomplete_or_overflowing_writes() {
+        assert!(AlignedArrowBuffer::try_init(8, |w| w.write_bytes(&[1, 2, 3])).is_err());
+        assert!(AlignedArrowBuffer::try_init(4, |w| w.write_bytes(&[1, 2, 3, 4, 5])).is_err());
+    }
 }
