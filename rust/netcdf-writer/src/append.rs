@@ -674,6 +674,15 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
             );
         }
 
+        let mut scoped_dim_by_id: BTreeMap<String, BTreeMap<u32, String>> = BTreeMap::new();
+        for dim in dims.values() {
+            let grp = parent_group_path(&dim.name).unwrap_or("").to_string();
+            scoped_dim_by_id
+                .entry(grp)
+                .or_default()
+                .insert(dim.dim_id, dim.name.clone());
+        }
+
         let mut var_dims = BTreeMap::new();
         let mut var_h5_paths = BTreeMap::new();
         let mut max_extents: BTreeMap<String, u64> = BTreeMap::new();
@@ -695,12 +704,11 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
             if is_dimension_scale(&info) {
                 let mut dnames = vec![path.clone()];
                 if let Some(coords_attr) = info.attribute("_Netcdf4Coordinates") {
-                    let mut by_id: BTreeMap<u32, String> =
-                        dims.values().map(|d| (d.dim_id, d.name.clone())).collect();
+                    let group_path = parent_group_path(path);
                     let mut parsed = Vec::new();
                     for chunk in coords_attr.raw_data.chunks_exact(4) {
                         let id = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                        if let Some(n) = by_id.remove(&id) {
+                        if let Some(n) = resolve_coord_dim_id(group_path, id, &scoped_dim_by_id) {
                             parsed.push(n);
                         }
                     }
@@ -714,6 +722,11 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
                     }
                 }
                 var_dims.insert(logical_name.clone(), dnames);
+                var_h5_paths.insert(logical_name, path.clone());
+                continue;
+            }
+            if info.shape.is_empty() {
+                var_dims.insert(logical_name.clone(), Vec::new());
                 var_h5_paths.insert(logical_name, path.clone());
                 continue;
             }
@@ -2128,6 +2141,21 @@ fn strip_non_coord_prefix(path: &str) -> String {
         }
     }
     path.to_string()
+}
+
+fn resolve_coord_dim_id(
+    group_path: Option<&str>,
+    id: u32,
+    scoped_dim_by_id: &BTreeMap<String, BTreeMap<u32, String>>,
+) -> Option<String> {
+    let mut cur = group_path;
+    loop {
+        let key = cur.unwrap_or("");
+        if let Some(name) = scoped_dim_by_id.get(key).and_then(|m| m.get(&id)) {
+            return Some(name.clone());
+        }
+        cur = parent_group_path(cur?);
+    }
 }
 
 fn is_dimension_scale(info: &ExistingDatasetInfo) -> bool {

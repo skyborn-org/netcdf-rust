@@ -1157,3 +1157,173 @@ fn nc4_appender_reconciles_hidden_unlimited_scale_extent_and_appends() {
     assert_eq!(h5.dataset("/t").unwrap().shape(), &[4]);
     assert_eq!(h5.dataset("/grp/u").unwrap().shape(), &[3]);
 }
+
+#[test]
+fn nc4_appender_preserves_scalar_without_dimlist_and_resolves_scoped_coords() {
+    // Build an HDF5/NetCDF-4 file containing:
+    // - scalar dataset `s` with no `DIMENSION_LIST`
+    // - 2-D coordinate scale `c(x, x)` with repeated `_Netcdf4Coordinates = [0, 0]`
+    // - two groups `/g1` and `/g2` sharing `_Netcdf4Dimid = 0`, plus `/g1/sub/sc` referencing `/g1/x`
+    let mut h5b = Hdf5Builder::new();
+    h5b = h5b.dataset(H5DatasetBuilder::typed_data("s", vec![], &[42.5_f64]).unwrap());
+    h5b = h5b.dataset(
+        H5DatasetBuilder::typed_data("x", vec![3], &[0.0_f64, 1.0, 2.0])
+            .unwrap()
+            .attribute(H5AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
+            .attribute(H5AttributeBuilder::fixed_string(
+                "NAME",
+                "This is a netCDF dimension: x",
+            ))
+            .attribute(H5AttributeBuilder::scalar("_Netcdf4Dimid", 0_i32).unwrap()),
+    );
+    h5b = h5b.dataset(
+        H5DatasetBuilder::typed_data("c", vec![3, 3], &[0.0_f64; 9])
+            .unwrap()
+            .attribute(H5AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
+            .attribute(H5AttributeBuilder::fixed_string("NAME", "c"))
+            .attribute(H5AttributeBuilder::scalar("_Netcdf4Dimid", 1_i32).unwrap())
+            .attribute(H5AttributeBuilder::vector("_Netcdf4Coordinates", &[0_i32, 0]).unwrap()),
+    );
+
+    h5b = h5b.dataset(
+        H5DatasetBuilder::typed_data("g1/x", vec![2], &[1.0_f64, 2.0])
+            .unwrap()
+            .attribute(H5AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
+            .attribute(H5AttributeBuilder::fixed_string(
+                "NAME",
+                "This is a netCDF dimension: g1/x",
+            ))
+            .attribute(H5AttributeBuilder::scalar("_Netcdf4Dimid", 0_i32).unwrap()),
+    );
+    h5b = h5b.dataset(
+        H5DatasetBuilder::typed_data("g1/c", vec![2, 2], &[0.0_f64; 4])
+            .unwrap()
+            .attribute(H5AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
+            .attribute(H5AttributeBuilder::fixed_string("NAME", "c"))
+            .attribute(H5AttributeBuilder::scalar("_Netcdf4Dimid", 1_i32).unwrap())
+            .attribute(H5AttributeBuilder::vector("_Netcdf4Coordinates", &[0_i32, 0]).unwrap()),
+    );
+    h5b = h5b.dataset(
+        H5DatasetBuilder::typed_data("g1/sub/sc", vec![2, 2], &[0.0_f64; 4])
+            .unwrap()
+            .attribute(H5AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
+            .attribute(H5AttributeBuilder::fixed_string("NAME", "sc"))
+            .attribute(H5AttributeBuilder::scalar("_Netcdf4Dimid", 2_i32).unwrap())
+            .attribute(H5AttributeBuilder::vector("_Netcdf4Coordinates", &[0_i32, 0]).unwrap()),
+    );
+    h5b = h5b.dataset(
+        H5DatasetBuilder::typed_data("g1/local/x", vec![5], &[0.0_f64; 5])
+            .unwrap()
+            .attribute(H5AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
+            .attribute(H5AttributeBuilder::fixed_string(
+                "NAME",
+                "This is a netCDF dimension: g1/local/x",
+            ))
+            .attribute(H5AttributeBuilder::scalar("_Netcdf4Dimid", 0_i32).unwrap()),
+    );
+    h5b = h5b.dataset(
+        H5DatasetBuilder::typed_data("g1/local/c", vec![5, 5], &[0.0_f64; 25])
+            .unwrap()
+            .attribute(H5AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
+            .attribute(H5AttributeBuilder::fixed_string("NAME", "lc"))
+            .attribute(H5AttributeBuilder::scalar("_Netcdf4Dimid", 1_i32).unwrap())
+            .attribute(H5AttributeBuilder::vector("_Netcdf4Coordinates", &[0_i32, 0]).unwrap()),
+    );
+    h5b = h5b.dataset(
+        H5DatasetBuilder::typed_data("g2/y", vec![4], &[1.0_f64, 2.0, 3.0, 4.0])
+            .unwrap()
+            .attribute(H5AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
+            .attribute(H5AttributeBuilder::fixed_string(
+                "NAME",
+                "This is a netCDF dimension: g2/y",
+            ))
+            .attribute(H5AttributeBuilder::scalar("_Netcdf4Dimid", 0_i32).unwrap()),
+    );
+    h5b = h5b.dataset(
+        H5DatasetBuilder::typed_data("g2/d", vec![4, 4], &[0.0_f64; 16])
+            .unwrap()
+            .attribute(H5AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
+            .attribute(H5AttributeBuilder::fixed_string("NAME", "d"))
+            .attribute(H5AttributeBuilder::scalar("_Netcdf4Dimid", 1_i32).unwrap())
+            .attribute(H5AttributeBuilder::vector("_Netcdf4Coordinates", &[0_i32, 0]).unwrap()),
+    );
+
+    let bytes = Hdf5Writer::new(Cursor::new(Vec::new()), WriteOptions::default())
+        .finish(h5b.into_plan().unwrap())
+        .unwrap()
+        .into_inner();
+    let app = Nc4Appender::open_bytes(bytes).unwrap();
+    let vnames = app.variable_names();
+    assert!(
+        vnames.iter().any(|n| n == "s"),
+        "missing scalar s in {vnames:?}"
+    );
+    assert_eq!(app.variable_shape("s").unwrap(), Vec::<u64>::new());
+    assert_eq!(app.variable_dimensions("s").unwrap(), Vec::<String>::new());
+    assert_eq!(app.variable_dimensions("c").unwrap(), vec!["x", "x"]);
+    assert_eq!(
+        app.variable_dimensions("g1/c").unwrap(),
+        vec!["g1/x", "g1/x"]
+    );
+    assert_eq!(
+        app.variable_dimensions("g1/sub/sc").unwrap(),
+        vec!["g1/x", "g1/x"]
+    );
+    assert_eq!(
+        app.variable_dimensions("g1/local/c").unwrap(),
+        vec!["g1/local/x", "g1/local/x"]
+    );
+    assert_eq!(
+        app.variable_dimensions("g2/d").unwrap(),
+        vec!["g2/y", "g2/y"]
+    );
+}
+
+#[test]
+fn nc4_nested_vlen_strings_and_sequences_support_unlimited_dims_and_overwrite() {
+    let mut b = NcFileBuilder::new();
+    let n = b.add_unlimited_dimension("n").unwrap();
+
+    let vlen_str_ty = NcType::VLen {
+        base: Box::new(NcType::String),
+    };
+    let vs = b
+        .add_user_defined_variable("tags", &[n], vlen_str_ty)
+        .unwrap();
+    b.write_vlen_string_sequences(vs, &[vec!["initial"], vec!["stale"]])
+        .unwrap();
+    b.write_vlen_string_sequences(vs, &[vec!["a", "bb"], vec![], vec!["ccc"]])
+        .unwrap();
+
+    let vlen_nested_ty = NcType::VLen {
+        base: Box::new(NcType::VLen {
+            base: Box::new(NcType::Int),
+        }),
+    };
+    let vn = b
+        .add_user_defined_variable("nested_ints", &[n], vlen_nested_ty)
+        .unwrap();
+    b.write_vlen_nested_sequences(vn, vec![vec![1i32.to_le_bytes().to_vec()]])
+        .unwrap();
+    b.write_vlen_nested_sequences(
+        vn,
+        vec![
+            vec![
+                1i32.to_le_bytes().to_vec(),
+                [2i32, 3].into_iter().flat_map(i32::to_le_bytes).collect(),
+            ],
+            vec![],
+            vec![[9i32, 10, 11]
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect()],
+        ],
+    )
+    .unwrap();
+
+    let (_fmt, bytes) = b.to_vec(nc4_opts()).unwrap();
+    let reader = NcFile::from_bytes(&bytes).unwrap();
+    assert_eq!(reader.dimension("n").unwrap().size, 3);
+    assert_eq!(reader.variable("tags").unwrap().shape(), &[3]);
+    assert_eq!(reader.variable("nested_ints").unwrap().shape(), &[3]);
+}

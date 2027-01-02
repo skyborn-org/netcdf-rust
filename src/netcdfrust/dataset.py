@@ -113,6 +113,20 @@ def dtype_from_tag(tag: str) -> np.dtype[Any]:
     raise TypeError(f"Unsupported NetCDF variable dtype for array conversion: {tag!r}")
 
 
+def resolve_dtype_from_tag(
+    tag: str,
+    *,
+    complex_kind: str | None = None,
+    decode_complex: bool = True,
+) -> np.dtype[Any]:
+    """Resolve NumPy dtype from internal tag, honoring ``complex_kind`` when decoded."""
+    if decode_complex and complex_kind == "c64":
+        return np.dtype(np.complex64)
+    if decode_complex and complex_kind == "c128":
+        return np.dtype(np.complex128)
+    return dtype_from_tag(tag)
+
+
 def _resolve_open_options_with_limits(
     *,
     chunk_cache_bytes: int = DEFAULT_CHUNK_CACHE_BYTES,
@@ -889,14 +903,30 @@ def read_var_vectorized(
     dtype_tag: str,
     key: tuple[Any, ...],
     group_path: str | None = None,
+    *,
+    decode_complex: bool = True,
 ) -> np.ndarray:
     """Read a vectorized selection from ``NcFileHandle`` with Rust-native chunk bucketing."""
     if len(shape) == 0:
         _ = _expand_key_tuple(key, 0)
-        out = np.asarray(handle.read_variable(name, group_path=group_path))
+        out = np.asarray(
+            handle.read_variable(
+                name,
+                group_path=group_path,
+                decode_complex=decode_complex,
+            )
+        )
     else:
         axes, vec_shape = encode_vectorized_axes(key, shape)
-        out = np.asarray(handle.read_vectorized(name, axes, vec_shape, group_path=group_path))
+        out = np.asarray(
+            handle.read_vectorized(
+                name,
+                axes,
+                vec_shape,
+                group_path=group_path,
+                decode_complex=decode_complex,
+            )
+        )
 
     if dtype_tag == "S1":
         out = out.view("S1")

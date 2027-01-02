@@ -526,6 +526,26 @@ struct VariableDef {
     buffered_shape: Option<Vec<u64>>,
 }
 
+impl VariableDef {
+    fn clear_vlen_payloads(&mut self) {
+        self.vlen_values = None;
+        self.vlen_nested_strings = None;
+        self.vlen_nested_sequences = None;
+    }
+
+    fn reset_for_hdf5_vlen_write(&mut self) {
+        self.data.clear();
+        self.data_encoding = VariableDataEncoding::Hdf5Native;
+        self.string_values = None;
+        self.clear_vlen_payloads();
+        self.buffered_shape = None;
+    }
+}
+
+fn nested_row_count(len: usize, what: &str) -> Result<u64> {
+    u64::try_from(len).map_err(|_| Error::InvalidDefinition(format!("{what} exceeds u64 capacity")))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VariableDataEncoding {
     ClassicBigEndian,
@@ -1199,27 +1219,29 @@ impl NcFileBuilder {
         variable: VariableId,
         rows: &[Vec<S>],
     ) -> Result<()> {
-        let var = self.variable_mut(variable)?;
-        let NcType::VLen { base } = &var.dtype else {
-            return Err(Error::TypeMismatch {
-                expected: "VLen<String>".into(),
-                actual: format!("{:?}", var.dtype),
-            });
-        };
-        if base.as_ref() != &NcType::String {
-            return Err(Error::TypeMismatch {
-                expected: "VLen<String>".into(),
-                actual: format!("{:?}", var.dtype),
-            });
+        let row_count = nested_row_count(rows.len(), "vlen string sequence count")?;
+        {
+            let var = self.variable_mut(variable)?;
+            let NcType::VLen { base } = &var.dtype else {
+                return Err(Error::TypeMismatch {
+                    expected: "VLen<String>".into(),
+                    actual: format!("{:?}", var.dtype),
+                });
+            };
+            if base.as_ref() != &NcType::String {
+                return Err(Error::TypeMismatch {
+                    expected: "VLen<String>".into(),
+                    actual: format!("{:?}", var.dtype),
+                });
+            }
+            let mut owned = Vec::with_capacity(rows.len());
+            for row in rows {
+                owned.push(row.iter().map(|s| s.as_ref().to_string()).collect());
+            }
+            var.reset_for_hdf5_vlen_write();
+            var.vlen_nested_strings = Some(owned);
         }
-        let mut owned = Vec::with_capacity(rows.len());
-        for row in rows {
-            owned.push(row.iter().map(|s| s.as_ref().to_string()).collect());
-        }
-        var.vlen_nested_strings = Some(owned);
-        var.vlen_values = None;
-        var.buffered_shape = None;
-        Ok(())
+        self.update_unlimited_extents_from_element_count(variable, row_count)
     }
 
     /// Write nested `VLen<VLen<T>>` byte sequences into a NetCDF-4 variable.
@@ -1228,23 +1250,25 @@ impl NcFileBuilder {
         variable: VariableId,
         rows: Vec<Vec<Vec<u8>>>,
     ) -> Result<()> {
-        let var = self.variable_mut(variable)?;
-        let NcType::VLen { base } = &var.dtype else {
-            return Err(Error::TypeMismatch {
-                expected: "VLen<VLen<T>>".into(),
-                actual: format!("{:?}", var.dtype),
-            });
-        };
-        if !matches!(base.as_ref(), NcType::VLen { .. }) {
-            return Err(Error::TypeMismatch {
-                expected: "VLen<VLen<T>>".into(),
-                actual: format!("{:?}", var.dtype),
-            });
+        let row_count = nested_row_count(rows.len(), "vlen nested sequence count")?;
+        {
+            let var = self.variable_mut(variable)?;
+            let NcType::VLen { base } = &var.dtype else {
+                return Err(Error::TypeMismatch {
+                    expected: "VLen<VLen<T>>".into(),
+                    actual: format!("{:?}", var.dtype),
+                });
+            };
+            if !matches!(base.as_ref(), NcType::VLen { .. }) {
+                return Err(Error::TypeMismatch {
+                    expected: "VLen<VLen<T>>".into(),
+                    actual: format!("{:?}", var.dtype),
+                });
+            }
+            var.reset_for_hdf5_vlen_write();
+            var.vlen_nested_sequences = Some(rows);
         }
-        var.vlen_nested_sequences = Some(rows);
-        var.vlen_values = None;
-        var.buffered_shape = None;
-        Ok(())
+        self.update_unlimited_extents_from_element_count(variable, row_count)
     }
 
     /// Register an explicit HDF5 committed (named) datatype path (`H5Tcommit`).
@@ -1973,12 +1997,11 @@ impl NcFileBuilder {
                 }
                 sequences.push(value.to_vec());
             }
-            variable.data.clear();
-            variable.data_encoding = VariableDataEncoding::Hdf5Native;
-            variable.string_values = None;
+            variable.reset_for_hdf5_vlen_write();
             variable.vlen_values = Some(sequences);
         }
-        self.update_unlimited_extents_from_element_count(variable, values.len() as u64)
+        let row_count = nested_row_count(values.len(), "vlen sequence count")?;
+        self.update_unlimited_extents_from_element_count(variable, row_count)
     }
 
     pub fn write_vlen_variable<T: NcWriteType>(
@@ -2008,12 +2031,11 @@ impl NcFileBuilder {
                 T::write_slice_le(sequence.as_slice(), &mut bytes);
                 sequences.push(bytes);
             }
-            variable_def.data.clear();
-            variable_def.data_encoding = VariableDataEncoding::Hdf5Native;
-            variable_def.string_values = None;
+            variable_def.reset_for_hdf5_vlen_write();
             variable_def.vlen_values = Some(sequences);
         }
-        self.update_unlimited_extents_from_element_count(variable, values.len() as u64)
+        let row_count = nested_row_count(values.len(), "vlen sequence count")?;
+        self.update_unlimited_extents_from_element_count(variable, row_count)
     }
 
     pub fn write_vlen_variable_slice_bytes<S: AsRef<[u8]>>(
@@ -5153,11 +5175,21 @@ fn resolve_write_selection(
     })
 }
 
+fn vlen_buffer_len(variable: &VariableDef) -> usize {
+    if let Some(rows) = &variable.vlen_nested_strings {
+        return rows.len();
+    }
+    if let Some(rows) = &variable.vlen_nested_sequences {
+        return rows.len();
+    }
+    variable.vlen_values.as_ref().map_or(0, Vec::len)
+}
+
 /// Number of elements held by a variable's own buffer.
 fn variable_buffer_elements(variable: &VariableDef) -> Option<u64> {
     let count = match &variable.dtype {
         NcType::String => variable.string_values.as_ref().map_or(0, Vec::len),
-        NcType::VLen { .. } => variable.vlen_values.as_ref().map_or(0, Vec::len),
+        NcType::VLen { .. } => vlen_buffer_len(variable),
         dtype => {
             let elem_size = dtype.size().ok().filter(|size| *size > 0)?;
             variable.data.len() / elem_size
@@ -5259,7 +5291,7 @@ fn ensure_variable_byte_slice_buffer(
 
     variable.data_encoding = encoding;
     variable.string_values = None;
-    variable.vlen_values = None;
+    variable.clear_vlen_payloads();
     Ok(())
 }
 
@@ -5340,7 +5372,7 @@ fn ensure_variable_string_slice_buffer(
 
     variable.data.clear();
     variable.data_encoding = VariableDataEncoding::Hdf5Native;
-    variable.vlen_values = None;
+    variable.clear_vlen_payloads();
     Ok(())
 }
 
@@ -6113,10 +6145,7 @@ fn variable_has_data(variable: &VariableDef) -> bool {
             .string_values
             .as_ref()
             .is_some_and(|values| !values.is_empty()),
-        NcType::VLen { .. } => variable
-            .vlen_values
-            .as_ref()
-            .is_some_and(|values| !values.is_empty()),
+        NcType::VLen { .. } => vlen_buffer_len(variable) > 0,
         _ => !variable.data.is_empty(),
     }
 }
@@ -6136,7 +6165,7 @@ fn variable_payload_element_count(variable: &VariableDef) -> Result<(u64, u64, u
         ));
     }
     if matches!(&variable.dtype, NcType::VLen { .. }) {
-        let values = variable.vlen_values.as_ref().map_or(0usize, Vec::len);
+        let values = vlen_buffer_len(variable);
         return Ok((
             u64::try_from(values).map_err(|_| {
                 Error::InvalidDefinition(

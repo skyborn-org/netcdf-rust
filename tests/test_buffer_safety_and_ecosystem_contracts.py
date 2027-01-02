@@ -797,3 +797,66 @@ def test_compat_opaque_and_none_staging_encoding() -> None:
         np.dtype(object),
         fill_value=9,
     ) == [1, 9]
+
+
+def test_compat_unlimited_slice_growth_parity_across_backends(tmp_path: Path) -> None:
+    cases: list[tuple[str, dict[str, Any]]] = [
+        ("classic", {"format": "NETCDF3_CLASSIC"}),
+        ("diskless", {"format": "NETCDF4", "diskless": True, "persist": False}),
+        ("nc4_disk", {"format": "NETCDF4"}),
+    ]
+    results: list[tuple[np.ndarray, np.ndarray, np.ndarray, int, int]] = []
+    for tag, open_kw in cases:
+        p_v = tmp_path / f"{tag}_v.nc"
+        with compat.Dataset(p_v, "w", **open_kw) as ds:
+            ds.createDimension("t", None)
+            v = ds.createVariable("v", "f4", ("t",), fill_value=-999.0)
+            v[::2] = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+            got_v = np.asarray(v[:], dtype=np.float32)
+
+        p_w = tmp_path / f"{tag}_w.nc"
+        with compat.Dataset(p_w, "w", **open_kw) as ds:
+            ds.createDimension("t", None)
+            w = ds.createVariable("w", "f4", ("t",), fill_value=-999.0)
+            w[:] = np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float32)
+            w[-2:] = np.array([100.0, 200.0, 300.0], dtype=np.float32)
+            w[1:8:-1] = []
+            assert len(w) == 5
+            w[-2::2] = np.array([500.0, 600.0], dtype=np.float32)
+            got_w = np.asarray(w[:], dtype=np.float32)
+            t_w_len = len(ds.dimensions["t"])
+
+        p_m = tmp_path / f"{tag}_m.nc"
+        with compat.Dataset(p_m, "w", **open_kw) as ds:
+            ds.createDimension("t", None)
+            ds.createDimension("x", 2)
+            m = ds.createVariable("m", "f4", ("t", "x"), fill_value=-999.0)
+            m[0, :] = [1.0, 2.0]
+            m[::2, 1] = np.array([10.0, 20.0], dtype=np.float32)
+            m[..., 0] = np.array([3.0, 4.0, 5.0], dtype=np.float32)
+            # Multi-axis empty writes (empty slice, empty reverse slice, empty fancy index) must not grow t.
+            m[0:5, 1:1] = np.empty((5, 0), dtype=np.float32)
+            m[0:5, 1:8:-1] = np.empty((5, 0), dtype=np.float32)
+            m[0:5, []] = np.empty((5, 0), dtype=np.float32)
+            assert m.shape == (3, 2)
+            t_m_len = len(ds.dimensions["t"])
+            got_m = np.asarray(m[:], dtype=np.float32)
+
+        results.append((got_v, got_w, got_m, t_w_len, t_m_len))
+
+        if not open_kw.get("diskless", False):
+            for path, vname, expected in ((p_v, "v", got_v), (p_w, "w", got_w), (p_m, "m", got_m)):
+                with compat.Dataset(path, "r") as rds:
+                    np.testing.assert_array_equal(
+                        np.asarray(rds.variables[vname][:], dtype=np.float32), expected
+                    )
+
+    exp_v = np.array([1.0, -999.0, 2.0, -999.0, 3.0], dtype=np.float32)
+    exp_w = np.array([10.0, 20.0, 100.0, 500.0, 300.0, 600.0], dtype=np.float32)
+    exp_m = np.array([[3.0, 10.0], [4.0, -999.0], [5.0, 20.0]], dtype=np.float32)
+    for got_v, got_w, got_m, t_w_len, t_m_len in results:
+        np.testing.assert_array_equal(got_v, exp_v)
+        np.testing.assert_array_equal(got_w, exp_w)
+        np.testing.assert_array_equal(got_m, exp_m)
+        assert t_w_len == 6
+        assert t_m_len == 3
