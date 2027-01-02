@@ -9,7 +9,7 @@ import sys
 import threading
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -41,6 +41,120 @@ from .dataset import (
     read_var_slice,
     read_var_vectorized,
 )
+
+
+def _resolve_cf_decode_flags(
+    *,
+    decode_cf: bool | None = None,
+    mask_and_scale: bool = True,
+    decode_times: bool = True,
+    concat_characters: bool = True,
+    decode_coords: bool = True,
+    decode_timedelta: bool | None = None,
+) -> tuple[bool, bool, bool, bool, bool | None]:
+    if decode_cf is False:
+        return False, False, False, False, False
+    return (
+        mask_and_scale,
+        decode_times,
+        concat_characters,
+        decode_coords,
+        decode_timedelta,
+    )
+
+
+def _apply_memory_cache(ds: xr.Dataset) -> None:
+    for var in ds.variables.values():
+        data = var._data
+        if isinstance(
+            data,
+            (
+                xr.core.indexing.MemoryCachedArray,
+                xr.core.indexing.NumpyIndexingAdapter,
+                xr.core.indexing.PandasIndexingAdapter,
+                xr.core.indexing.PandasMultiIndexingAdapter,
+            ),
+        ):
+            continue
+        if isinstance(data, xr.core.indexing.ExplicitlyIndexed):
+            var.data = xr.core.indexing.MemoryCachedArray(data)
+
+
+def _decode_cf_and_cache(
+    vars_dict: Mapping[Any, xr.Variable],
+    attrs: MutableMapping[Any, Any],
+    *,
+    mask_and_scale: bool = True,
+    decode_times: bool = True,
+    concat_characters: bool = True,
+    decode_coords: bool = True,
+    drop_variables: str | Iterable[str] | None = None,
+    use_cftime: bool | None = None,
+    decode_timedelta: bool | None = None,
+    decode_cf: bool | None = None,
+    cache: bool | None = None,
+    chunked: bool = False,
+) -> xr.Dataset:
+    mask_and_scale, decode_times, concat_characters, decode_coords, decode_timedelta = (
+        _resolve_cf_decode_flags(
+            decode_cf=decode_cf,
+            mask_and_scale=mask_and_scale,
+            decode_times=decode_times,
+            concat_characters=concat_characters,
+            decode_coords=decode_coords,
+            decode_timedelta=decode_timedelta,
+        )
+    )
+    decoded_vars, decoded_attrs, coord_names = xr.conventions.decode_cf_variables(
+        vars_dict,
+        attrs,
+        mask_and_scale=mask_and_scale,
+        decode_times=decode_times,
+        concat_characters=concat_characters,
+        decode_coords=decode_coords,
+        drop_variables=drop_variables,
+        use_cftime=use_cftime,
+        decode_timedelta=decode_timedelta,
+    )
+    ds = xr.Dataset(decoded_vars, attrs=decoded_attrs)
+    ds = ds.set_coords(coord_names.intersection(decoded_vars))
+    if cache is True and not chunked:
+        _apply_memory_cache(ds)
+    return ds
+
+
+def _decode_store_to_dataset(
+    store: NetcdfRustDataStore,
+    *,
+    mask_and_scale: bool = True,
+    decode_times: bool = True,
+    concat_characters: bool = True,
+    decode_coords: bool = True,
+    drop_variables: str | Iterable[str] | None = None,
+    use_cftime: bool | None = None,
+    decode_timedelta: bool | None = None,
+    decode_cf: bool | None = None,
+    cache: bool | None = None,
+) -> xr.Dataset:
+    with xr.core.utils.close_on_error(store):
+        vars_dict, attrs = store.load_filtered(drop_variables=drop_variables)
+        encoding = store.get_encoding()
+        ds = _decode_cf_and_cache(
+            vars_dict,
+            attrs,
+            mask_and_scale=mask_and_scale,
+            decode_times=decode_times,
+            concat_characters=concat_characters,
+            decode_coords=decode_coords,
+            drop_variables=drop_variables,
+            use_cftime=use_cftime,
+            decode_timedelta=decode_timedelta,
+            decode_cf=decode_cf,
+            cache=cache,
+        )
+        ds.set_close(store.close)
+        ds.encoding = encoding
+    return ds
 
 
 def _has_hdf5_user_block_magic(total_len: int, read_at: Any) -> bool:
@@ -1859,25 +1973,16 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         use_cftime: bool | None,
         decode_timedelta: bool | None,
     ) -> xr.Dataset:
-        with xr.core.utils.close_on_error(store):
-            vars_dict, attrs = store.load_filtered(drop_variables=drop_variables)
-            encoding = store.get_encoding()
-            decoded_vars, decoded_attrs, coord_names = xr.conventions.decode_cf_variables(
-                vars_dict,
-                attrs,
-                mask_and_scale=mask_and_scale,
-                decode_times=decode_times,
-                concat_characters=concat_characters,
-                decode_coords=decode_coords,
-                drop_variables=drop_variables,
-                use_cftime=use_cftime,
-                decode_timedelta=decode_timedelta,
-            )
-            ds = xr.Dataset(decoded_vars, attrs=decoded_attrs)
-            ds = ds.set_coords(coord_names.intersection(decoded_vars))
-            ds.set_close(store.close)
-            ds.encoding = encoding
-        return ds
+        return _decode_store_to_dataset(
+            store,
+            mask_and_scale=mask_and_scale,
+            decode_times=decode_times,
+            concat_characters=concat_characters,
+            decode_coords=decode_coords,
+            drop_variables=drop_variables,
+            use_cftime=use_cftime,
+            decode_timedelta=decode_timedelta,
+        )
 
     def open_dataset(
         self,
@@ -1915,11 +2020,27 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         drop_variables: str | Iterable[str] | None = None,
         use_cftime: bool | None = None,
         decode_timedelta: bool | None = None,
+        decode_cf: bool | None = None,
+        cache: bool | None = None,
         group: str | None = None,
         **store_kwargs: Any,
     ) -> dict[str, xr.Dataset]:
         from xarray.core.treenode import NodePath
 
+        (
+            eff_mask_and_scale,
+            eff_decode_times,
+            eff_concat_characters,
+            eff_decode_coords,
+            eff_decode_timedelta,
+        ) = _resolve_cf_decode_flags(
+            decode_cf=decode_cf,
+            mask_and_scale=mask_and_scale,
+            decode_times=decode_times,
+            concat_characters=concat_characters,
+            decode_coords=decode_coords,
+            decode_timedelta=decode_timedelta,
+        )
         parent = NodePath("/") / NodePath(group) if group else NodePath("/")
         root_store = NetcdfRustDataStore(filename_or_obj, group=group, **store_kwargs)
         groups_dict: dict[str, xr.Dataset] = {}
@@ -1964,14 +2085,16 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
                 )
                 ds = self._decode_store(
                     group_store,
-                    mask_and_scale=mask_and_scale,
-                    decode_times=decode_times,
-                    concat_characters=concat_characters,
-                    decode_coords=decode_coords,
+                    mask_and_scale=eff_mask_and_scale,
+                    decode_times=eff_decode_times,
+                    concat_characters=eff_concat_characters,
+                    decode_coords=eff_decode_coords,
                     drop_variables=drop_variables,
                     use_cftime=use_cftime,
-                    decode_timedelta=decode_timedelta,
+                    decode_timedelta=eff_decode_timedelta,
                 )
+                if cache is True:
+                    _apply_memory_cache(ds)
                 key = str(NodePath(full_path).relative_to(parent)) if group else str(NodePath(full_path))
                 groups_dict[key] = ds
         except BaseException:
@@ -2985,6 +3108,8 @@ def open_mfdataset(
     drop_variables: str | Iterable[str] | None = None,
     use_cftime: bool | None = None,
     decode_timedelta: bool | None = None,
+    decode_cf: bool | None = None,
+    cache: bool | None = None,
     chunks: int | str | dict[str, Any] | None = None,
     parallel: bool = True,
     max_open_files: int | None = None,
@@ -3025,6 +3150,21 @@ def open_mfdataset(
 
     if combine not in ("by_coords", "nested"):
         raise ValueError(f"unsupported combine mode {combine!r}; expected 'by_coords' or 'nested'")
+
+    (
+        eff_mask_and_scale,
+        eff_decode_times,
+        eff_concat_characters,
+        eff_decode_coords,
+        eff_decode_timedelta,
+    ) = _resolve_cf_decode_flags(
+        decode_cf=decode_cf,
+        mask_and_scale=mask_and_scale,
+        decode_times=decode_times,
+        concat_characters=concat_characters,
+        decode_coords=decode_coords,
+        decode_timedelta=decode_timedelta,
+    )
 
     path_list, nested_index_tree = resolve_mf_paths_nested(paths, combine)
     open_kwargs, active_sess, active_budget, eff_max_mem = _resolve_mf_open_kwargs(
@@ -3104,7 +3244,7 @@ def open_mfdataset(
                     group_path=group,
                     data_vars=data_vars,
                     compat=compat,
-                    decode_coords=decode_coords,
+                    decode_coords=eff_decode_coords,
                     drop_variables=drop_variables,
                 ):
                     resolved_dim = candidate_dim
@@ -3129,6 +3269,8 @@ def open_mfdataset(
                 drop_variables=drop_variables,
                 use_cftime=use_cftime,
                 decode_timedelta=decode_timedelta,
+                decode_cf=decode_cf,
+                cache=cache,
                 chunks=chunks,
                 preprocess=preprocess,
                 data_vars=data_vars,
@@ -3246,19 +3388,20 @@ def open_mfdataset(
                         inv_encoding["preferred_chunks"] = dict(zip(vdims, inv_chunks, strict=True))
                 vars_dict[vname] = xr.Variable(vdims, inv_data, dict(vattrs), inv_encoding)
 
-        decoded_vars, decoded_attrs, coord_names = xr.conventions.decode_cf_variables(
+        ds = _decode_cf_and_cache(
             vars_dict,
             raw_attrs,
-            mask_and_scale=mask_and_scale,
-            decode_times=decode_times,
-            concat_characters=concat_characters,
-            decode_coords=decode_coords,
+            mask_and_scale=eff_mask_and_scale,
+            decode_times=eff_decode_times,
+            concat_characters=eff_concat_characters,
+            decode_coords=eff_decode_coords,
             drop_variables=drop_variables,
             use_cftime=use_cftime,
-            decode_timedelta=decode_timedelta,
+            decode_timedelta=eff_decode_timedelta,
+            decode_cf=decode_cf,
+            cache=cache,
+            chunked=(chunks is not None),
         )
-        ds = xr.Dataset(decoded_vars, attrs=decoded_attrs)
-        ds = ds.set_coords(coord_names.intersection(decoded_vars))
         apply_fast_path_attrs(
             ds,
             metas,
