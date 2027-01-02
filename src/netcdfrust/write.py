@@ -2364,6 +2364,11 @@ def _append_classic_dataset(
         }
 
 
+def _is_datatree_obj(obj: Any) -> bool:
+    """Return ``True`` if ``obj`` duck-types as an ``xarray.DataTree``."""
+    return hasattr(obj, "children") and hasattr(obj, "subtree")
+
+
 def _iter_dataset_sources(
     obj: Any,
 ) -> tuple[
@@ -2371,6 +2376,11 @@ def _iter_dataset_sources(
     dict[str, Any],
     list[tuple[str, tuple[str, ...], Any, dict[str, Any], Mapping[str, Any] | None]],
 ]:
+    if _is_datatree_obj(obj):
+        raise TypeError(
+            "DataTree objects cannot be serialized as a flat Dataset; "
+            "use to_netcdf() or datatree_to_netcdf() instead"
+        )
     dims_map: dict[str, int] = {}
     global_attrs: dict[str, Any] = {}
     entries: list[tuple[str, tuple[str, ...], Any, dict[str, Any], Mapping[str, Any] | None]] = []
@@ -4158,7 +4168,7 @@ def to_netcdf(
     format: str | None = None,
     group: str | None = None,
     encoding: Mapping[str, Mapping[str, Any]] | None = None,
-    unlimited_dims: Sequence[str] | None = None,
+    unlimited_dims: Sequence[str] | Mapping[str, Iterable[str]] | None = None,
     append_dim: str | None = None,
     region: Mapping[str, slice] | None = None,
     cloud_optimized: bool = False,
@@ -4169,10 +4179,13 @@ def to_netcdf(
     append_history: bool | str | None = None,
     profile: str | None = None,
     verify_on_close: bool | None = None,
+    write_inherited_coords: bool = False,
 ) -> Any:
     """Write or incrementally update a NetCDF file, binary stream, or in-memory bytes via the pure-Rust engine.
 
-    Supports exclusive creation (``mode="x"``), named NetCDF-4 subgroups
+    Supports hierarchical ``xarray.DataTree`` objects (delegating to
+    ``datatree_to_netcdf`` with ``write_inherited_coords`` and ``compute=False``),
+    exclusive creation (``mode="x"``), named NetCDF-4 subgroups
     (``group="/sub/path"``), in-memory ``bytes`` output (``path=None``),
     atomic temp-file writes (``atomic=True``), in-memory ``BytesIO`` targets
     with zero temporary disk writes, deferred ``dask.delayed.Delayed`` execution
@@ -4190,6 +4203,46 @@ def to_netcdf(
     mode_norm = mode.strip().lower()
     if mode_norm not in {"w", "write", "overwrite", "x", "a", "append"}:
         raise ValueError(f"unsupported write mode {mode!r}; expected 'w', 'x', or 'a'")
+    if _is_datatree_obj(obj):
+        flat_only_args: list[str] = []
+        if append_dim is not None:
+            flat_only_args.append("append_dim")
+        if region is not None:
+            flat_only_args.append("region")
+        if cloud_optimized:
+            flat_only_args.append("cloud_optimized")
+        if file_space_page_size is not None:
+            flat_only_args.append("file_space_page_size")
+        if profile is not None:
+            flat_only_args.append("profile")
+        if verify_on_close is not None:
+            flat_only_args.append("verify_on_close")
+        if flat_only_args:
+            joined = ", ".join(repr(arg) for arg in flat_only_args)
+            raise ValueError(
+                f"to_netcdf() does not support flat-only argument(s) {joined} for DataTree objects"
+            )
+        dt_mode = "w" if mode_norm in {"w", "write", "overwrite"} else ("x" if mode_norm == "x" else "a")
+        if path is None and dt_mode == "a":
+            raise ValueError("writing to in-memory bytes (path=None) requires mode='w' or 'x'")
+        if path is not None and _is_writable_stream(path) and dt_mode == "a":
+            raise ValueError("writing to a binary stream requires mode='w'")
+        from .mfdatatree import datatree_to_netcdf
+
+        return datatree_to_netcdf(
+            obj,
+            path,
+            mode=dt_mode,
+            format="NETCDF4" if format is None else format,
+            encoding=encoding,
+            unlimited_dims=unlimited_dims,
+            group=group,
+            max_mem_bytes=max_mem_bytes,
+            write_inherited_coords=write_inherited_coords,
+            compute=compute,
+        )
+    if write_inherited_coords:
+        raise ValueError("write_inherited_coords=True is only supported for DataTree objects")
     is_write = mode_norm in {"w", "write", "overwrite", "x"}
     if append_dim is not None and region is not None:
         raise ValueError("append_dim and region are mutually exclusive")

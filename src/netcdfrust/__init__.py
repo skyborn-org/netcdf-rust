@@ -137,7 +137,7 @@ if TYPE_CHECKING:
     )
     from .manifest import NetcdfRustParser, chunk_manifest, to_kerchunk_refs
     from .mfdataset import open_mfdataset
-    from .mfdatatree import open_mfdatatree
+    from .mfdatatree import datatree_to_netcdf, open_mfdatatree
     from .ops import (
         TraceIoReport,
         ensemble_diff,
@@ -232,6 +232,7 @@ _LAZY: dict[str, str] = {
     "concat_netcdf": "._netcdfrust_rs",
     "configure_shared_chunk_cache": ".budget",
     "convert_netcdf_kind": "._netcdfrust_rs",
+    "datatree_to_netcdf": ".mfdatatree",
     "date2index": ".compat",
     "date2num": ".compat",
     "decode_cf_datetime": ".time_decode",
@@ -433,6 +434,7 @@ __all__ = [
     "concat_netcdf",
     "configure_shared_chunk_cache",
     "convert_netcdf_kind",
+    "datatree_to_netcdf",
     "date2index",
     "date2num",
     "decode_cf_datetime",

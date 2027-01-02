@@ -6,6 +6,7 @@ functions so ``import netcdfrust`` stays lightweight.
 
 from __future__ import annotations
 
+import importlib
 import itertools
 import math
 import os
@@ -793,7 +794,7 @@ def _resolve_node_var_encoding(
     full_gpath: str,
     var_name: str,
     var_encoding: dict[str, Any],
-    user_encoding: dict[str, Any] | None,
+    user_encoding: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     merged = dict(var_encoding)
     if not user_encoding:
@@ -843,11 +844,11 @@ def _extract_storage_spec(var_name: str, merged_enc: dict[str, Any]) -> dict[str
     }
 
 
-def _dt_has_streaming_inputs(dt: Any) -> bool:
+def _dt_has_streaming_inputs(dt: Any, *, write_inherited_coords: bool = False) -> bool:
     from .write import _is_streaming_data_obj
 
     for node in dt.subtree:
-        ds = node.to_dataset(inherit=False) if hasattr(node, "to_dataset") else node.ds
+        ds = node.to_dataset(inherit=write_inherited_coords) if hasattr(node, "to_dataset") else node.ds
         for vname in (*ds.coords, *ds.data_vars):
             var = ds[vname].variable
             if _is_streaming_data_obj(var.data):
@@ -984,9 +985,10 @@ def _write_datatree_append_mode(
     path_str: str,
     *,
     group: str | None,
-    encoding: dict[str, Any] | None,
-    unlimited_dims: Iterable[str] | dict[str, Iterable[str]] | None,
+    encoding: Mapping[str, Any] | None,
+    unlimited_dims: Iterable[str] | Mapping[str, Iterable[str]] | None,
     max_mem_bytes: int | None,
+    write_inherited_coords: bool = False,
     np_mod: Any,
     xr_mod: Any,
 ) -> None:
@@ -1000,9 +1002,11 @@ def _write_datatree_append_mode(
                 f"{group.strip('/')}/{rel_gpath.strip('/')}" if group else rel_gpath
             )
             grp = nc if full_gpath == "/" else nc.createGroup(full_gpath)
-            ds = node.to_dataset(inherit=False) if hasattr(node, "to_dataset") else node.ds
-            if isinstance(unlimited_dims, dict):
+            ds = node.to_dataset(inherit=write_inherited_coords) if hasattr(node, "to_dataset") else node.ds
+            if isinstance(unlimited_dims, Mapping):
                 node_unlim = set(unlimited_dims.get(rel_gpath) or unlimited_dims.get(full_gpath) or ())
+            elif isinstance(unlimited_dims, str):
+                node_unlim = {unlimited_dims}
             else:
                 node_unlim = set(unlimited_dims or ())
             node_unlim.update(ds.encoding.get("unlimited_dims", ()))
@@ -1300,35 +1304,24 @@ def _stream_datatree_to_netcdf(
     return path_str
 
 
-def datatree_to_netcdf(
+def _execute_datatree_to_netcdf(
     dt: Any,
     path: str | os.PathLike[str] | Any | None = None,
     *,
     mode: str = "w",
     format: str = "NETCDF4",
-    encoding: dict[str, Any] | None = None,
-    unlimited_dims: Iterable[str] | dict[str, Iterable[str]] | None = None,
+    encoding: Mapping[str, Any] | None = None,
+    unlimited_dims: Iterable[str] | Mapping[str, Iterable[str]] | None = None,
     group: str | None = None,
     max_mem_bytes: int | None = None,
+    write_inherited_coords: bool = False,
 ) -> str | bytes | None:
-    """Write a hierarchical ``xarray.DataTree`` to a single multi-group NetCDF-4 file.
-
-    Preserves nested groups (including empty groups), ancestor-inherited shared
-    dimensions, group/variable attributes, CF time/mask/scale encoding, custom
-    compression filters, byte order, quantization, and ``_NCProperties``.
-    Supports filesystem paths, writable binary streams, and ``path=None``
-    (returning serialized ``bytes``). Bounded-memory slab streaming is used
-    automatically for Dask-backed variables via ``max_mem_bytes`` or
-    ``resource_budget``.
-    """
     import numpy as np  # noqa: TID251
     import xarray as xr  # noqa: TID251
 
     from .compat import _attr_value_and_tag, _qualify_path
     from .write import _build_compat_var_spec, _emit_compat_dataset_spec
 
-    if mode not in {"w", "x", "a"}:
-        raise ValueError(f"unsupported write mode {mode!r}; expected 'w', 'x', or 'a'")
     is_stream = (
         path is not None
         and not isinstance(path, (str, bytes, os.PathLike))
@@ -1345,12 +1338,15 @@ def datatree_to_netcdf(
             encoding=encoding,
             unlimited_dims=unlimited_dims,
             max_mem_bytes=max_mem_bytes,
+            write_inherited_coords=write_inherited_coords,
             np_mod=np,
             xr_mod=xr,
         )
         return path_str
 
-    use_streaming = path_str is not None and _dt_has_streaming_inputs(dt)
+    use_streaming = path_str is not None and _dt_has_streaming_inputs(
+        dt, write_inherited_coords=write_inherited_coords
+    )
 
     dims_out: list[tuple[str, int, bool]] = []
     attrs_out: list[tuple[str, str, str | None, Any]] = []
@@ -1367,9 +1363,11 @@ def datatree_to_netcdf(
         if full_gpath != "/":
             groups_out.append(full_gpath)
         local_dims = defined_dims.setdefault(full_gpath, {})
-        ds = node.to_dataset(inherit=False) if hasattr(node, "to_dataset") else node.ds
-        if isinstance(unlimited_dims, dict):
+        ds = node.to_dataset(inherit=write_inherited_coords) if hasattr(node, "to_dataset") else node.ds
+        if isinstance(unlimited_dims, Mapping):
             node_unlim = set(unlimited_dims.get(rel_gpath) or unlimited_dims.get(full_gpath) or ())
+        elif isinstance(unlimited_dims, str):
+            node_unlim = {unlimited_dims}
         else:
             node_unlim = set(unlimited_dims or ())
         node_unlim.update(ds.encoding.get("unlimited_dims", ()))
@@ -1519,6 +1517,59 @@ def datatree_to_netcdf(
     out = _emit_compat_dataset_spec(spec, path=path_str)
     assert isinstance(out, str)
     return out
+
+
+def datatree_to_netcdf(
+    dt: Any,
+    path: str | os.PathLike[str] | Any | None = None,
+    *,
+    mode: str = "w",
+    format: str = "NETCDF4",
+    encoding: Mapping[str, Any] | None = None,
+    unlimited_dims: Iterable[str] | Mapping[str, Iterable[str]] | None = None,
+    group: str | None = None,
+    max_mem_bytes: int | None = None,
+    write_inherited_coords: bool = False,
+    compute: bool = True,
+) -> Any:
+    """Write a hierarchical ``xarray.DataTree`` to a single multi-group NetCDF-4 file.
+
+    Preserves nested groups (including empty groups), ancestor-inherited shared
+    dimensions, group/variable attributes, CF time/mask/scale encoding, custom
+    compression filters, byte order, quantization, and ``_NCProperties``.
+    Supports filesystem paths, writable binary streams, ``path=None``
+    (returning serialized ``bytes``), optional replication of inherited
+    coordinates (``write_inherited_coords=True``), and deferred
+    ``dask.delayed.Delayed`` execution (``compute=False``). Bounded-memory slab
+    streaming is used automatically for Dask-backed variables via
+    ``max_mem_bytes`` or ``resource_budget``.
+    """
+    if mode not in {"w", "x", "a"}:
+        raise ValueError(f"unsupported write mode {mode!r}; expected 'w', 'x', or 'a'")
+    if not compute:
+        dask_mod = importlib.import_module("dask")
+        return dask_mod.delayed(_execute_datatree_to_netcdf)(
+            dt,
+            path,
+            mode=mode,
+            format=format,
+            encoding=encoding,
+            unlimited_dims=unlimited_dims,
+            group=group,
+            max_mem_bytes=max_mem_bytes,
+            write_inherited_coords=write_inherited_coords,
+        )
+    return _execute_datatree_to_netcdf(
+        dt,
+        path,
+        mode=mode,
+        format=format,
+        encoding=encoding,
+        unlimited_dims=unlimited_dims,
+        group=group,
+        max_mem_bytes=max_mem_bytes,
+        write_inherited_coords=write_inherited_coords,
+    )
 
 
 __all__ = [
