@@ -5,6 +5,7 @@
 //! `read_range` call using `netcdf_nczarr::codec::zstd::decompress`.
 
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use hdf5_reader::error as h5_error;
@@ -33,6 +34,15 @@ pub fn has_seekable_footer(tail: &[u8]) -> bool {
     let desc = tail[off + 4];
     let magic = u32::from_le_bytes([tail[off + 5], tail[off + 6], tail[off + 7], tail[off + 8]]);
     magic == SEEKABLE_FOOTER_MAGIC && (desc & 0x7f) == 0
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FrameCopySpan {
+    frame_idx: usize,
+    op_idx: usize,
+    dst_offset: usize,
+    src_offset: usize,
+    len: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -222,24 +232,20 @@ impl SeekableZstdStorage {
         })
     }
 
-    fn decode_frame(&self, frame_idx: usize) -> h5_error::Result<Arc<[u8]>> {
-        if let Ok(mut guard) = self.cache.lock() {
-            if let Some(hit) = guard.get(frame_idx) {
-                return Ok(hit);
-            }
-        }
+    fn decompress_and_verify_frame(
+        &self,
+        frame_idx: usize,
+        raw: &[u8],
+    ) -> h5_error::Result<Arc<[u8]>> {
         let frame = self
             .frames
             .get(frame_idx)
             .ok_or_else(|| h5_error::Error::InvalidData("Zstd frame index out of range".into()))?;
-        let comp_len = usize::try_from(frame.comp_size)
-            .map_err(|_| h5_error::Error::OffsetOutOfBounds(frame.comp_offset))?;
-        let raw = self.inner.read_range(frame.comp_offset, comp_len)?;
-        let decoded =
-            nczarr_zstd::decompress(raw.as_ref(), self.max_frame_bytes).map_err(|err| {
-                h5_error::Error::InvalidData(format!("Zstd frame decode failed: {err}"))
-            })?;
-        if decoded.len() as u64 != frame.decomp_size {
+        let decoded = nczarr_zstd::decompress(raw, self.max_frame_bytes).map_err(|err| {
+            h5_error::Error::InvalidData(format!("Zstd frame decode failed: {err}"))
+        })?;
+        let decoded_len = u64::try_from(decoded.len()).unwrap_or(u64::MAX);
+        if decoded_len != frame.decomp_size {
             return Err(h5_error::Error::InvalidData(format!(
                 "Zstd seekable frame {frame_idx} size mismatch: expected {}, got {}",
                 frame.decomp_size,
@@ -254,11 +260,33 @@ impl SeekableZstdStorage {
                 )));
             }
         }
-        let arc: Arc<[u8]> = Arc::from(decoded);
-        if let Ok(mut guard) = self.cache.lock() {
-            guard.insert(frame_idx, Arc::clone(&arc));
+        Ok(Arc::from(decoded))
+    }
+
+    fn scatter_copy(
+        frame_data: &[u8],
+        spans: &[FrameCopySpan],
+        ops: &mut [(u64, &mut [u8])],
+    ) -> h5_error::Result<()> {
+        for span in spans {
+            let (_, dst) = ops.get_mut(span.op_idx).ok_or_else(|| {
+                h5_error::Error::InvalidData("Zstd frame copy target index out of range".into())
+            })?;
+            let src_end = span.src_offset.checked_add(span.len).ok_or_else(|| {
+                h5_error::Error::InvalidData("Zstd frame copy source overflow".into())
+            })?;
+            let dst_end = span.dst_offset.checked_add(span.len).ok_or_else(|| {
+                h5_error::Error::InvalidData("Zstd frame copy dest overflow".into())
+            })?;
+            let src_slice = frame_data.get(span.src_offset..src_end).ok_or_else(|| {
+                h5_error::Error::InvalidData("Zstd frame copy source out of bounds".into())
+            })?;
+            let dst_slice = dst.get_mut(span.dst_offset..dst_end).ok_or_else(|| {
+                h5_error::Error::InvalidData("Zstd frame copy destination out of bounds".into())
+            })?;
+            dst_slice.copy_from_slice(src_slice);
         }
-        Ok(arc)
+        Ok(())
     }
 
     fn check_read_bounds(&self, offset: u64, len: usize) -> h5_error::Result<()> {
@@ -276,41 +304,164 @@ impl SeekableZstdStorage {
         Ok(())
     }
 
-    fn read_into_inner(&self, offset: u64, dst: &mut [u8]) -> h5_error::Result<()> {
-        self.check_read_bounds(offset, dst.len())?;
-        if dst.is_empty() {
+    fn read_ranges_inner(&self, ops: &mut [(u64, &mut [u8])]) -> h5_error::Result<()> {
+        for (offset, dst) in ops.iter() {
+            self.check_read_bounds(*offset, dst.len())?;
+        }
+        if ops.is_empty() {
             return Ok(());
         }
 
-        let mut frame_idx = self
-            .frames
-            .partition_point(|f| f.decomp_offset.saturating_add(f.decomp_size) <= offset);
-        let mut cursor = offset;
-        let mut written = 0usize;
-        while written < dst.len() {
-            let frame = self
-                .frames
-                .get(frame_idx)
-                .ok_or(h5_error::Error::UnexpectedEof {
-                    offset: cursor,
-                    needed: (dst.len() - written) as u64,
-                    available: 0,
-                })?;
-            if frame.decomp_size == 0 {
-                frame_idx += 1;
+        let mut spans: Vec<FrameCopySpan> = Vec::with_capacity(ops.len());
+        for (op_idx, (offset, dst)) in ops.iter().enumerate() {
+            if dst.is_empty() {
                 continue;
             }
-            let data = self.decode_frame(frame_idx)?;
-            let rel_start = usize::try_from(cursor.saturating_sub(frame.decomp_offset))
-                .map_err(|_| h5_error::Error::OffsetOutOfBounds(cursor))?;
-            let avail = data.len().saturating_sub(rel_start);
-            let take = (dst.len() - written).min(avail);
-            dst[written..written + take].copy_from_slice(&data[rel_start..rel_start + take]);
-            written += take;
-            cursor = cursor.saturating_add(take as u64);
-            frame_idx += 1;
+            let end = offset
+                .checked_add(
+                    u64::try_from(dst.len())
+                        .map_err(|_| h5_error::Error::OffsetOutOfBounds(*offset))?,
+                )
+                .ok_or(h5_error::Error::OffsetOutOfBounds(*offset))?;
+            let mut frame_idx = self
+                .frames
+                .partition_point(|f| f.decomp_offset.saturating_add(f.decomp_size) <= *offset);
+            let mut cursor = *offset;
+            let mut written = 0usize;
+            while written < dst.len() {
+                let frame = self
+                    .frames
+                    .get(frame_idx)
+                    .ok_or(h5_error::Error::UnexpectedEof {
+                        offset: cursor,
+                        needed: u64::try_from(dst.len() - written).unwrap_or(u64::MAX),
+                        available: 0,
+                    })?;
+                if frame.decomp_size == 0 {
+                    frame_idx += 1;
+                    continue;
+                }
+                let frame_end = frame.decomp_offset.saturating_add(frame.decomp_size);
+                let overlap_end = end.min(frame_end);
+                let rel_start = usize::try_from(cursor.saturating_sub(frame.decomp_offset))
+                    .map_err(|_| h5_error::Error::OffsetOutOfBounds(cursor))?;
+                let take = usize::try_from(overlap_end.saturating_sub(cursor))
+                    .map_err(|_| h5_error::Error::OffsetOutOfBounds(cursor))?;
+                if take == 0 {
+                    return Err(h5_error::Error::UnexpectedEof {
+                        offset: cursor,
+                        needed: u64::try_from(dst.len() - written).unwrap_or(u64::MAX),
+                        available: 0,
+                    });
+                }
+                spans.push(FrameCopySpan {
+                    frame_idx,
+                    op_idx,
+                    dst_offset: written,
+                    src_offset: rel_start,
+                    len: take,
+                });
+                written = written
+                    .checked_add(take)
+                    .ok_or(h5_error::Error::OffsetOutOfBounds(cursor))?;
+                cursor = overlap_end;
+                frame_idx += 1;
+            }
         }
+
+        if spans.is_empty() {
+            return Ok(());
+        }
+
+        spans.sort_by_key(|s| s.frame_idx);
+
+        let mut unique_frames: Vec<(usize, Range<usize>)> = Vec::new();
+        let mut group_start = 0usize;
+        while let Some(first) = spans.get(group_start) {
+            let fidx = first.frame_idx;
+            let mut group_end = group_start + 1;
+            while spans.get(group_end).is_some_and(|s| s.frame_idx == fidx) {
+                group_end += 1;
+            }
+            unique_frames.push((fidx, group_start..group_end));
+            group_start = group_end;
+        }
+
+        let mut cached_hits: Vec<(Arc<[u8]>, Range<usize>)> = Vec::new();
+        let mut missing_frames: Vec<(usize, Range<usize>)> = Vec::new();
+        if let Ok(mut guard) = self.cache.lock() {
+            for (frame_idx, span_range) in unique_frames {
+                if let Some(hit) = guard.get(frame_idx) {
+                    cached_hits.push((hit, span_range));
+                } else {
+                    missing_frames.push((frame_idx, span_range));
+                }
+            }
+        } else {
+            missing_frames = unique_frames;
+        }
+
+        for (data, span_range) in cached_hits {
+            let group = spans.get(span_range).ok_or_else(|| {
+                h5_error::Error::InvalidData("Zstd frame span range out of bounds".into())
+            })?;
+            Self::scatter_copy(&data, group, ops)?;
+        }
+
+        let mut cursor_idx = 0usize;
+        while cursor_idx < missing_frames.len() {
+            let mut window: Vec<(usize, Range<usize>, u64, Vec<u8>)> = Vec::new();
+            let mut window_bytes = 0usize;
+            while let Some((frame_idx, span_range)) = missing_frames.get(cursor_idx) {
+                let frame = self.frames.get(*frame_idx).ok_or_else(|| {
+                    h5_error::Error::InvalidData("Zstd frame index out of range".into())
+                })?;
+                let comp_len = usize::try_from(frame.comp_size)
+                    .map_err(|_| h5_error::Error::OffsetOutOfBounds(frame.comp_offset))?;
+                let frame_bytes =
+                    usize::try_from(frame.comp_size.max(frame.decomp_size)).unwrap_or(usize::MAX);
+                if !window.is_empty()
+                    && (window.len() >= MAX_CACHED_FRAMES
+                        || window_bytes.saturating_add(frame_bytes) > MAX_CACHED_BYTES)
+                {
+                    break;
+                }
+                window.push((
+                    *frame_idx,
+                    span_range.clone(),
+                    frame.comp_offset,
+                    vec![0u8; comp_len],
+                ));
+                window_bytes = window_bytes.saturating_add(frame_bytes);
+                cursor_idx += 1;
+            }
+
+            {
+                let mut fetch_ops: Vec<(u64, &mut [u8])> = window
+                    .iter_mut()
+                    .map(|(_, _, comp_offset, buf)| (*comp_offset, buf.as_mut_slice()))
+                    .collect();
+                self.inner.read_ranges_into(&mut fetch_ops)?;
+            }
+
+            for (frame_idx, span_range, _, raw) in window {
+                let decoded = self.decompress_and_verify_frame(frame_idx, &raw)?;
+                let group = spans.get(span_range).ok_or_else(|| {
+                    h5_error::Error::InvalidData("Zstd frame span range out of bounds".into())
+                })?;
+                Self::scatter_copy(&decoded, group, ops)?;
+                if let Ok(mut guard) = self.cache.lock() {
+                    guard.insert(frame_idx, decoded);
+                }
+            }
+        }
+
         Ok(())
+    }
+
+    fn read_into_inner(&self, offset: u64, dst: &mut [u8]) -> h5_error::Result<()> {
+        let mut single = [(offset, dst)];
+        self.read_ranges_inner(&mut single)
     }
 }
 
@@ -328,5 +479,9 @@ impl Storage for SeekableZstdStorage {
 
     fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> h5_error::Result<()> {
         self.read_into_inner(offset, dst)
+    }
+
+    fn read_ranges_into(&self, ops: &mut [(u64, &mut [u8])]) -> h5_error::Result<()> {
+        self.read_ranges_inner(ops)
     }
 }

@@ -11,7 +11,9 @@ use hdf5_reader::storage::{BytesStorage, DynStorage, Storage, StorageBuffer};
 use netcdf_nczarr::checksum::xxh64;
 use netcdf_nczarr::codec::zstd as nczarr_zstd;
 use netcdf_nczarr::store::{ZipCompression, ZipStoreWriter};
-use netcdf_reader::archive::zstd_seek::{SEEKABLE_FOOTER_MAGIC, SEEKABLE_SKIPPABLE_MAGIC};
+use netcdf_reader::archive::zstd_seek::{
+    SeekableZstdStorage, SEEKABLE_FOOTER_MAGIC, SEEKABLE_SKIPPABLE_MAGIC,
+};
 use netcdf_reader::archive::{
     detect_storage_container, list_archive_members, open_archive_storage, split_archive_spec,
     ContainerKind, SubRangeStorage,
@@ -660,4 +662,390 @@ fn plain_tar_with_nc4_first_member_detection_and_selection() {
         .map(|v| v.name.clone())
         .collect();
     assert_eq!(got_second, expected_b_vars);
+}
+
+struct RangeCountingStorage {
+    inner: DynStorage,
+    read_range_calls: AtomicUsize,
+    read_range_into_calls: AtomicUsize,
+    read_ranges_into_calls: AtomicUsize,
+    read_ranges_into_items: AtomicUsize,
+}
+
+impl RangeCountingStorage {
+    fn new(inner: DynStorage) -> Self {
+        Self {
+            inner,
+            read_range_calls: AtomicUsize::new(0),
+            read_range_into_calls: AtomicUsize::new(0),
+            read_ranges_into_calls: AtomicUsize::new(0),
+            read_ranges_into_items: AtomicUsize::new(0),
+        }
+    }
+
+    fn reset(&self) {
+        self.read_range_calls.store(0, Ordering::Relaxed);
+        self.read_range_into_calls.store(0, Ordering::Relaxed);
+        self.read_ranges_into_calls.store(0, Ordering::Relaxed);
+        self.read_ranges_into_items.store(0, Ordering::Relaxed);
+    }
+}
+
+impl Storage for RangeCountingStorage {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn read_range(&self, offset: u64, len: usize) -> hdf5_reader::error::Result<StorageBuffer> {
+        self.read_range_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.read_range(offset, len)
+    }
+
+    fn read_range_into(&self, offset: u64, dst: &mut [u8]) -> hdf5_reader::error::Result<()> {
+        self.read_range_into_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.read_range_into(offset, dst)
+    }
+
+    fn read_ranges_into(&self, ops: &mut [(u64, &mut [u8])]) -> hdf5_reader::error::Result<()> {
+        self.read_ranges_into_calls.fetch_add(1, Ordering::Relaxed);
+        self.read_ranges_into_items
+            .fetch_add(ops.len(), Ordering::Relaxed);
+        self.inner.read_ranges_into(ops)
+    }
+}
+
+#[test]
+fn sub_range_storage_forwards_multi_range_reads_for_tar_and_zip() {
+    let payload: Vec<u8> = (0..4096).map(|i| ((i * 17 + 3) % 251) as u8).collect();
+
+    // 1. Direct SubRangeStorage dispatch, empty/single/multi-range, and fail-fast OOB.
+    let mut outer = vec![0xAAu8; 256];
+    outer.extend_from_slice(&payload);
+    outer.extend_from_slice(&[0xBBu8; 128]);
+    let spy = Arc::new(RangeCountingStorage::new(Arc::new(BytesStorage::new(
+        outer,
+    ))));
+    let sub =
+        SubRangeStorage::new(Arc::clone(&spy) as DynStorage, 256, payload.len() as u64).unwrap();
+
+    // Empty ops makes zero backend calls.
+    let mut empty_ops: Vec<(u64, &mut [u8])> = Vec::new();
+    sub.read_ranges_into(&mut empty_ops).unwrap();
+    assert_eq!(spy.read_range_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(spy.read_range_into_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(spy.read_ranges_into_calls.load(Ordering::Relaxed), 0);
+
+    // Single op delegates directly to read_range_into.
+    let mut single_buf = vec![0u8; 64];
+    sub.read_ranges_into(&mut [(100, single_buf.as_mut_slice())])
+        .unwrap();
+    assert_eq!(single_buf, payload[100..164]);
+    assert_eq!(spy.read_range_into_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(spy.read_ranges_into_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(spy.read_range_calls.load(Ordering::Relaxed), 0);
+
+    // Multi-range forwards in a single inner.read_ranges_into call.
+    spy.reset();
+    let ranges = [(0usize, 32usize), (512, 64), (2000, 128), (4000, 96)];
+    let mut bufs: Vec<Vec<u8>> = ranges.iter().map(|(_, len)| vec![0u8; *len]).collect();
+    {
+        let mut ops: Vec<(u64, &mut [u8])> = ranges
+            .iter()
+            .zip(bufs.iter_mut())
+            .map(|((off, _), b)| (*off as u64, b.as_mut_slice()))
+            .collect();
+        sub.read_ranges_into(&mut ops).unwrap();
+    }
+    assert_eq!(spy.read_ranges_into_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(spy.read_ranges_into_items.load(Ordering::Relaxed), 4);
+    assert_eq!(spy.read_range_into_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(spy.read_range_calls.load(Ordering::Relaxed), 0);
+    for ((off, len), buf) in ranges.iter().zip(bufs.iter()) {
+        assert_eq!(buf.as_slice(), &payload[*off..*off + *len]);
+    }
+
+    // Fail-fast OOB (UnexpectedEof) before calling inner.
+    spy.reset();
+    let mut ok_buf = vec![0u8; 16];
+    let mut oob_buf = vec![0u8; 16];
+    let err = sub
+        .read_ranges_into(&mut [
+            (0, ok_buf.as_mut_slice()),
+            (payload.len() as u64 - 8, oob_buf.as_mut_slice()),
+        ])
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        hdf5_reader::error::Error::UnexpectedEof { .. }
+    ));
+    assert_eq!(spy.read_ranges_into_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(spy.read_range_into_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(spy.read_range_calls.load(Ordering::Relaxed), 0);
+
+    // Fail-fast offset overflow (OffsetOutOfBounds) before calling inner.
+    let err_ovf = sub
+        .read_ranges_into(&mut [
+            (0, ok_buf.as_mut_slice()),
+            (u64::MAX - 4, oob_buf.as_mut_slice()),
+        ])
+        .unwrap_err();
+    assert!(matches!(
+        err_ovf,
+        hdf5_reader::error::Error::OffsetOutOfBounds(_)
+    ));
+    assert_eq!(spy.read_ranges_into_calls.load(Ordering::Relaxed), 0);
+
+    // 2. TAR archive member via SubRangeStorage.
+    let mut tar_bytes = Vec::new();
+    push_tar_entry(&mut tar_bytes, "data.nc", "", b'0', &payload);
+    finish_tar(&mut tar_bytes);
+    let tar_spy = Arc::new(RangeCountingStorage::new(Arc::new(BytesStorage::new(
+        tar_bytes,
+    ))));
+    let tar_member = open_archive_storage(
+        Arc::clone(&tar_spy) as DynStorage,
+        None,
+        None,
+        Some("bundle.tar"),
+    )
+    .unwrap();
+    tar_spy.reset();
+    let mut tar_bufs: Vec<Vec<u8>> = ranges.iter().map(|(_, len)| vec![0u8; *len]).collect();
+    {
+        let mut ops: Vec<(u64, &mut [u8])> = ranges
+            .iter()
+            .zip(tar_bufs.iter_mut())
+            .map(|((off, _), b)| (*off as u64, b.as_mut_slice()))
+            .collect();
+        tar_member.read_ranges_into(&mut ops).unwrap();
+    }
+    assert_eq!(tar_spy.read_ranges_into_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(tar_spy.read_ranges_into_items.load(Ordering::Relaxed), 4);
+    assert_eq!(tar_spy.read_range_into_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(tar_spy.read_range_calls.load(Ordering::Relaxed), 0);
+    for ((off, len), buf) in ranges.iter().zip(tar_bufs.iter()) {
+        assert_eq!(buf.as_slice(), &payload[*off..*off + *len]);
+    }
+
+    // 3. Stored ZIP archive member via SubRangeStorage.
+    let store_zip = zip_bytes(&[("data.nc", &payload)], ZipCompression::Store);
+    let zip_spy = Arc::new(RangeCountingStorage::new(Arc::new(BytesStorage::new(
+        store_zip,
+    ))));
+    let zip_member = open_archive_storage(
+        Arc::clone(&zip_spy) as DynStorage,
+        None,
+        None,
+        Some("bundle.zip"),
+    )
+    .unwrap();
+    zip_spy.reset();
+    let mut zip_bufs: Vec<Vec<u8>> = ranges.iter().map(|(_, len)| vec![0u8; *len]).collect();
+    {
+        let mut ops: Vec<(u64, &mut [u8])> = ranges
+            .iter()
+            .zip(zip_bufs.iter_mut())
+            .map(|((off, _), b)| (*off as u64, b.as_mut_slice()))
+            .collect();
+        zip_member.read_ranges_into(&mut ops).unwrap();
+    }
+    assert_eq!(zip_spy.read_ranges_into_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(zip_spy.read_ranges_into_items.load(Ordering::Relaxed), 4);
+    assert_eq!(zip_spy.read_range_into_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(zip_spy.read_range_calls.load(Ordering::Relaxed), 0);
+    for ((off, len), buf) in ranges.iter().zip(zip_bufs.iter()) {
+        assert_eq!(buf.as_slice(), &payload[*off..*off + *len]);
+    }
+}
+
+#[test]
+fn seekable_zstd_coalesces_multi_range_and_multi_frame_reads() {
+    let frame_size = 1024usize;
+    let payload: Vec<u8> = (0..(12 * frame_size))
+        .map(|i| ((i * 29 + 7) % 251) as u8)
+        .collect();
+    let seek_bytes = build_seekable_zstd(&payload, frame_size, true);
+    let spy = Arc::new(RangeCountingStorage::new(Arc::new(BytesStorage::new(
+        seek_bytes,
+    ))));
+    let opened =
+        SeekableZstdStorage::open(Arc::clone(&spy) as DynStorage, 64 * 1024 * 1024).unwrap();
+
+    // 1. Multi-range read with duplicate and overlapping ranges across 4 unique frames (0, 1, 3, 5).
+    spy.reset();
+    let reqs = [
+        (100usize, 120usize),        // frame 0
+        (150, 80),                   // frame 0 (overlapping)
+        (frame_size - 32, 96),       // frames 0 and 1
+        (3 * frame_size + 10, 64),   // frame 3
+        (3 * frame_size + 10, 64),   // frame 3 (duplicate)
+        (5 * frame_size + 500, 100), // frame 5
+    ];
+    let mut bufs: Vec<Vec<u8>> = reqs.iter().map(|(_, len)| vec![0u8; *len]).collect();
+    {
+        let mut ops: Vec<(u64, &mut [u8])> = reqs
+            .iter()
+            .zip(bufs.iter_mut())
+            .map(|((off, _), b)| (*off as u64, b.as_mut_slice()))
+            .collect();
+        opened.read_ranges_into(&mut ops).unwrap();
+    }
+    assert_eq!(spy.read_ranges_into_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(spy.read_ranges_into_items.load(Ordering::Relaxed), 4);
+    assert_eq!(spy.read_range_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(spy.read_range_into_calls.load(Ordering::Relaxed), 0);
+    for ((off, len), buf) in reqs.iter().zip(bufs.iter()) {
+        assert_eq!(buf.as_slice(), &payload[*off..*off + *len]);
+    }
+
+    // 2. Re-reading cached ranges issues zero backend I/O.
+    spy.reset();
+    {
+        let mut ops: Vec<(u64, &mut [u8])> = reqs
+            .iter()
+            .zip(bufs.iter_mut())
+            .map(|((off, _), b)| (*off as u64, b.as_mut_slice()))
+            .collect();
+        opened.read_ranges_into(&mut ops).unwrap();
+    }
+    assert_eq!(spy.read_ranges_into_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(spy.read_range_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(spy.read_range_into_calls.load(Ordering::Relaxed), 0);
+
+    // 3. Partial cache hit (frames 0 & 3 cached, frames 2 & 4 uncached) fetches only 2 missing frames.
+    spy.reset();
+    let partial_reqs = [
+        (20usize, 40usize),       // frame 0 (cached)
+        (2 * frame_size + 5, 50), // frame 2 (missing)
+        (3 * frame_size + 5, 50), // frame 3 (cached)
+        (4 * frame_size + 5, 50), // frame 4 (missing)
+    ];
+    let mut partial_bufs: Vec<Vec<u8>> = partial_reqs
+        .iter()
+        .map(|(_, len)| vec![0u8; *len])
+        .collect();
+    {
+        let mut ops: Vec<(u64, &mut [u8])> = partial_reqs
+            .iter()
+            .zip(partial_bufs.iter_mut())
+            .map(|((off, _), b)| (*off as u64, b.as_mut_slice()))
+            .collect();
+        opened.read_ranges_into(&mut ops).unwrap();
+    }
+    assert_eq!(spy.read_ranges_into_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(spy.read_ranges_into_items.load(Ordering::Relaxed), 2);
+    assert_eq!(spy.read_range_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(spy.read_range_into_calls.load(Ordering::Relaxed), 0);
+    for ((off, len), buf) in partial_reqs.iter().zip(partial_bufs.iter()) {
+        assert_eq!(buf.as_slice(), &payload[*off..*off + *len]);
+    }
+
+    // 4. Multi-frame single read_range_into across 4 uncached frames (8..12) uses one read_ranges_into call.
+    spy.reset();
+    let start = 8 * frame_size + 16;
+    let span_len = 3 * frame_size + 200;
+    let mut multi_buf = vec![0u8; span_len];
+    opened
+        .read_range_into(start as u64, &mut multi_buf)
+        .unwrap();
+    assert_eq!(multi_buf.as_slice(), &payload[start..start + span_len]);
+    assert_eq!(spy.read_ranges_into_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(spy.read_ranges_into_items.load(Ordering::Relaxed), 4);
+    assert_eq!(spy.read_range_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(spy.read_range_into_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn seekable_zstd_bounds_frame_windows_and_validates_errors() {
+    let frame_size = 512usize;
+    let num_frames = 24usize;
+    let payload: Vec<u8> = (0..(num_frames * frame_size))
+        .map(|i| ((i * 13 + 5) % 251) as u8)
+        .collect();
+    let seek_bytes = build_seekable_zstd(&payload, frame_size, true);
+
+    // 1. Spanning 24 frames (> MAX_CACHED_FRAMES = 16) issues 2 bounded read_ranges_into windows (16 + 8)
+    //    and preserves exact output even though window 2 evicts early cached frames.
+    let spy = Arc::new(RangeCountingStorage::new(Arc::new(BytesStorage::new(
+        seek_bytes.clone(),
+    ))));
+    let opened =
+        SeekableZstdStorage::open(Arc::clone(&spy) as DynStorage, 64 * 1024 * 1024).unwrap();
+    spy.reset();
+    let mut all = vec![0u8; payload.len()];
+    opened.read_range_into(0, &mut all).unwrap();
+    assert_eq!(all, payload);
+    assert_eq!(spy.read_ranges_into_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        spy.read_ranges_into_items.load(Ordering::Relaxed),
+        num_frames
+    );
+    assert_eq!(spy.read_range_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(spy.read_range_into_calls.load(Ordering::Relaxed), 0);
+
+    // 2. Empty ops and empty individual dst buffers succeed without backend I/O.
+    spy.reset();
+    let mut empty_ops: Vec<(u64, &mut [u8])> = Vec::new();
+    opened.read_ranges_into(&mut empty_ops).unwrap();
+    let mut zero_a = Vec::new();
+    let mut zero_b = Vec::new();
+    opened
+        .read_ranges_into(&mut [
+            (0, zero_a.as_mut_slice()),
+            (payload.len() as u64, zero_b.as_mut_slice()),
+        ])
+        .unwrap();
+    assert_eq!(spy.read_ranges_into_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(spy.read_range_calls.load(Ordering::Relaxed), 0);
+
+    // 3. Fail-fast OOB and overflow before any backend I/O.
+    let mut buf_a = vec![0u8; 32];
+    let mut buf_b = vec![0u8; 32];
+    let err_eof = opened
+        .read_ranges_into(&mut [
+            (0, buf_a.as_mut_slice()),
+            (payload.len() as u64 - 8, buf_b.as_mut_slice()),
+        ])
+        .unwrap_err();
+    assert!(matches!(
+        err_eof,
+        hdf5_reader::error::Error::UnexpectedEof { .. }
+    ));
+    assert_eq!(spy.read_ranges_into_calls.load(Ordering::Relaxed), 0);
+
+    let err_ovf = opened
+        .read_ranges_into(&mut [
+            (0, buf_a.as_mut_slice()),
+            (u64::MAX - 4, buf_b.as_mut_slice()),
+        ])
+        .unwrap_err();
+    assert!(matches!(
+        err_ovf,
+        hdf5_reader::error::Error::OffsetOutOfBounds(_)
+    ));
+    assert_eq!(spy.read_ranges_into_calls.load(Ordering::Relaxed), 0);
+
+    // 4. Corrupt checksum returns InvalidData on read_ranges_into.
+    let mut bad = seek_bytes;
+    let csum_pos = bad.len() - 9 - 4;
+    bad[csum_pos] ^= 0xff;
+    let bad_opened = open_archive_storage(
+        Arc::new(BytesStorage::new(bad)) as DynStorage,
+        None,
+        None,
+        Some("bad_checksum.nc.zst"),
+    )
+    .unwrap();
+    let mut b0 = vec![0u8; 32];
+    let mut b_last = vec![0u8; 32];
+    let err_bad = bad_opened
+        .read_ranges_into(&mut [
+            (0, b0.as_mut_slice()),
+            (
+                (num_frames - 1) as u64 * frame_size as u64,
+                b_last.as_mut_slice(),
+            ),
+        ])
+        .unwrap_err();
+    assert!(matches!(err_bad, hdf5_reader::error::Error::InvalidData(_)));
 }
