@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import importlib.util
 import pathlib
+import subprocess
 import sys
+
+import pytest
 
 sys.dont_write_bytecode = True
 
@@ -377,11 +380,18 @@ def test_elf_profile_parsers_and_budget_gates(tmp_path: pathlib.Path) -> None:
 
     stripped_prof = guardrails.parse_nm_symbol_profile("")
     assert stripped_prof.symbols_stripped
+    stripped_errs = guardrails.evaluate_elf_profile_gate(
+        profile=stripped_prof,
+        wheel_bytes=5_000_000,
+        max_rayon_syms=2,
+        max_wheel_bytes=6_000_000,
+    )
+    assert any("no .symtab" in e and "CARGO_PROFILE_*_STRIP=none" in e for e in stripped_errs)
     assert (
         guardrails.evaluate_elf_profile_gate(
             profile=stripped_prof,
             wheel_bytes=5_000_000,
-            max_rayon_syms=2,
+            max_rayon_syms=None,
             max_wheel_bytes=6_000_000,
         )
         == []
@@ -412,6 +422,120 @@ def test_elf_profile_parsers_and_budget_gates(tmp_path: pathlib.Path) -> None:
     )
     assert any("exceeds budget 50 bytes" in e for e in whl_errs)
     assert "ELF Symbol & Size Profile" in summary_md.read_text(encoding="utf-8")
+
+
+def test_elf_profile_fail_closed_gate(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    missing_errs = guardrails.run_elf_profile(tmp_path / "missing.so", max_rayon_syms=320)
+    assert any("does not exist" in e for e in missing_errs)
+
+    so_path = tmp_path / "lib_netcdfrust_rs.unstripped.so"
+    so_path.write_bytes(b"\x7fELF")
+    whl_path = tmp_path / "netcdf_rust.whl"
+    whl_path.write_bytes(b"PK\x05\x06" + b"\x00" * 100)
+
+    size_out = (
+        "lib_netcdfrust_rs.unstripped.so  :\n"
+        "section                 size       addr\n"
+        ".text                8000000     374656\n"
+        ".rodata               500000    8374656\n"
+        ".eh_frame             900000    8874656\n"
+        ".gcc_except_table     300000    9774656\n"
+    )
+    nm_valid_out = (
+        "00000000001000 0000000000002048 t rayon::iter::plumbing::bridge\n"
+        "00000000002000 0000000000001024 t rayon_core::registry::Registry::new\n"
+        "00000000003000 0000000000004096 t hdf5_reader::dataset::Dataset::read_array\n"
+        "00000000004000 0000000000000512 t <rayon::range::Iter<usize> as rayon::iter::ParallelIterator>::drive_unindexed\n"
+    )
+
+    # 1. Stripped binary (nm exits 0 with empty stdout / "no symbols") must fail closed.
+    monkeypatch.setattr(guardrails.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    def _run_stripped(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "size" in cmd[0]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=size_out, stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="nm: lib_netcdfrust_rs.so: no symbols\n")
+
+    monkeypatch.setattr(guardrails.subprocess, "run", _run_stripped)
+    stripped_errs = guardrails.run_elf_profile(so_path, max_rayon_syms=320)
+    assert any("no .symtab" in e for e in stripped_errs)
+
+    # 2. Missing nm / llvm-nm must fail closed.
+    monkeypatch.setattr(
+        guardrails.shutil,
+        "which",
+        lambda name: "/usr/bin/size" if name in ("size", "llvm-size") else None,
+    )
+    missing_nm_errs = guardrails.run_elf_profile(so_path, max_rayon_syms=320)
+    assert any("nm" in e and "missing" in e for e in missing_nm_errs)
+    assert not any("no .symtab" in e for e in missing_nm_errs)
+
+    # 3. Failing nm (non-zero exit) must fail closed.
+    monkeypatch.setattr(guardrails.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    def _run_nm_fail(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "size" in cmd[0]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=size_out, stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="nm: file format not recognized\n")
+
+    monkeypatch.setattr(guardrails.subprocess, "run", _run_nm_fail)
+    nm_fail_errs = guardrails.run_elf_profile(so_path, max_rayon_syms=320)
+    assert any("ELF symbol tool failed" in e and "exited 1" in e for e in nm_fail_errs)
+    assert not any("no .symtab" in e for e in nm_fail_errs)
+
+    # 4. Missing or failing size / llvm-size must fail closed.
+    monkeypatch.setattr(
+        guardrails.shutil,
+        "which",
+        lambda name: "/usr/bin/nm" if name in ("nm", "llvm-nm") else None,
+    )
+
+    def _run_valid_nm(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, stdout=nm_valid_out, stderr="")
+
+    monkeypatch.setattr(guardrails.subprocess, "run", _run_valid_nm)
+    missing_size_errs = guardrails.run_elf_profile(so_path, max_rayon_syms=5)
+    assert any("size" in e and "missing" in e for e in missing_size_errs)
+
+    monkeypatch.setattr(guardrails.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    def _run_size_fail(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "size" in cmd[0]:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="size: file truncated\n")
+        return subprocess.CompletedProcess(cmd, 0, stdout=nm_valid_out, stderr="")
+
+    monkeypatch.setattr(guardrails.subprocess, "run", _run_size_fail)
+    size_fail_errs = guardrails.run_elf_profile(so_path, max_rayon_syms=5)
+    assert any("ELF size tool failed" in e and "exited 1" in e for e in size_fail_errs)
+
+    # 5. Valid unstripped binary passes under budget and fails over budget with Markdown summary.
+    def _run_valid_both(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "size" in cmd[0]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=size_out, stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout=nm_valid_out, stderr="")
+
+    monkeypatch.setattr(guardrails.subprocess, "run", _run_valid_both)
+    summary_md = tmp_path / "valid_summary.md"
+    pass_errs = guardrails.run_elf_profile(
+        so_path,
+        wheel_path=whl_path,
+        summary_path=str(summary_md),
+        max_rayon_syms=5,
+        max_wheel_bytes=1024,
+    )
+    assert pass_errs == []
+    summary_text = summary_md.read_text(encoding="utf-8")
+    assert "| Rayon symbols | 3 | 5 |" in summary_text
+    assert "| `.text` |" in summary_text
+    assert "| Wheel size |" in summary_text
+
+    over_budget_errs = guardrails.run_elf_profile(
+        so_path,
+        wheel_path=whl_path,
+        max_rayon_syms=2,
+        max_wheel_bytes=1024,
+    )
+    assert any("Rayon symbol count 3 exceeds budget 2" in e for e in over_budget_errs)
 
 
 def test_pyproject_sdist_readme_exclusion_guardrail() -> None:

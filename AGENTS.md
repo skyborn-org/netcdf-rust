@@ -45,8 +45,25 @@ CI enforces this with two Clippy tiers (see `.github/workflows/ci.yml`) and
   standalone crate manifest coverage (every `[workspace].exclude` directory
   with a `Cargo.toml` must be covered in `.github/workflows/security.yml` and
   `.github/dependabot.yml`), PR-diff hygiene, oversized-file growth advisories
-  (>3000 LOC), and the built-in pure-Python copy-paste duplication gate
+  (>3000 LOC), fail-closed Linux ELF symbol/size profiling (`--elf-profile`),
+  and the built-in pure-Python copy-paste duplication gate
   (`--cpd-threshold 0.2 --jscpd`).
+- Local Linux ELF symbol & size profile (mirrors CI `python-test` / `build_linux`
+  Rayon symbol gate; build an unstripped `.so` snapshot before
+  `maturin build --strip`, profile it, then delete the snapshot):
+  ```bash
+  CARGO_PROFILE_RELEASE_STRIP=none PYO3_PYTHON="$(command -v python3)" \
+    cargo build --release -p netcdf-rust-py --lib
+  cp -f target/release/lib_netcdfrust_rs.so "${TMPDIR:-/tmp}/lib_netcdfrust_rs.unstripped.so"
+  PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py \
+    --elf-profile "${TMPDIR:-/tmp}/lib_netcdfrust_rs.unstripped.so" \
+    --max-rayon-syms 320
+  rm -f "${TMPDIR:-/tmp}/lib_netcdfrust_rs.unstripped.so"
+  ```
+  For `dist` profile verification (release wheel budget `275`), substitute
+  `CARGO_PROFILE_DIST_STRIP=none`, `--profile dist`,
+  `target/dist/lib_netcdfrust_rs.so`, and `--max-rayon-syms 275` (optionally
+  pass `--wheel path/to.whl --max-wheel-bytes 6815744`).
 - Standalone crate security checks (run on Linux/CI or dedicated compute
   resources — or wrap with `./tools/with_ramdisk.sh` on macOS — before changing
   dependencies in `rust/netcdf-c-abi`, `rust/netcdf-wasm`, or `fuzz`; mirrors

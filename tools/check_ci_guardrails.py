@@ -2058,8 +2058,13 @@ def evaluate_elf_profile_gate(
 ) -> list[str]:
     """Validate symbol-count and wheel-size budgets against parsed measurements."""
     errors: list[str] = []
-    if max_rayon_syms is not None and not profile.symbols_stripped:
-        if profile.rayon_symbols > max_rayon_syms:
+    if max_rayon_syms is not None:
+        if profile.symbols_stripped:
+            errors.append(
+                f"Cannot enforce Rayon symbol budget ({max_rayon_syms}): "
+                "ELF binary has no .symtab (stripped); build with CARGO_PROFILE_*_STRIP=none before profiling"
+            )
+        elif profile.rayon_symbols > max_rayon_syms:
             errors.append(f"Rayon symbol count {profile.rayon_symbols} exceeds budget {max_rayon_syms}")
     if max_wheel_bytes is not None and wheel_bytes is not None:
         if wheel_bytes > max_wheel_bytes:
@@ -2129,12 +2134,20 @@ def run_elf_profile(
             return [f"Wheel file does not exist: {wheel_path}"]
         wheel_bytes = wheel_path.stat().st_size
 
+    tool_errors: list[str] = []
     sections: dict[str, int] = {}
     size_cmd = shutil.which("size") or shutil.which("llvm-size")
     if size_cmd:
         proc = subprocess.run([size_cmd, "-A", str(binary_path)], text=True, capture_output=True, check=False)
         if proc.returncode == 0:
             sections = parse_size_a_sections(proc.stdout)
+        elif max_rayon_syms is not None:
+            detail = (proc.stderr or proc.stdout).strip()
+            tool_errors.append(
+                f"ELF size tool failed ({size_cmd} -A exited {proc.returncode}) on {binary_path}: {detail}"
+            )
+    elif max_rayon_syms is not None:
+        tool_errors.append("ELF profiling tool missing: neither 'size' nor 'llvm-size' found in PATH")
 
     profile = ElfSymbolProfile(
         total_bytes=0,
@@ -2143,6 +2156,7 @@ def run_elf_profile(
         top_prefixes=(),
         symbols_stripped=True,
     )
+    nm_unavailable_or_failed = False
     nm_cmd = shutil.which("nm") or shutil.which("llvm-nm")
     if nm_cmd:
         proc = subprocess.run(
@@ -2153,8 +2167,19 @@ def run_elf_profile(
         )
         if proc.returncode == 0 and proc.stdout.strip():
             profile = parse_nm_symbol_profile(proc.stdout, top_n=10)
+        elif proc.returncode != 0:
+            nm_unavailable_or_failed = True
+            if max_rayon_syms is not None:
+                detail = (proc.stderr or proc.stdout).strip()
+                tool_errors.append(
+                    f"ELF symbol tool failed ({nm_cmd} exited {proc.returncode}) on {binary_path}: {detail}"
+                )
         elif "no symbols" in (proc.stderr + proc.stdout).lower():
             print(f"[elf-profile] NOTE: {binary_path.name} has no .symtab (already stripped)")
+    else:
+        nm_unavailable_or_failed = True
+        if max_rayon_syms is not None:
+            tool_errors.append("ELF profiling tool missing: neither 'nm' nor 'llvm-nm' found in PATH")
 
     md = format_elf_profile_markdown(
         artifact_name=binary_path.name,
@@ -2169,12 +2194,13 @@ def run_elf_profile(
         with pathlib.Path(summary_path).open("a", encoding="utf-8") as fh:
             fh.write(md + "\n")
 
-    return evaluate_elf_profile_gate(
+    gate_errors = evaluate_elf_profile_gate(
         profile=profile,
         wheel_bytes=wheel_bytes,
-        max_rayon_syms=max_rayon_syms,
+        max_rayon_syms=None if nm_unavailable_or_failed else max_rayon_syms,
         max_wheel_bytes=max_wheel_bytes,
     )
+    return tool_errors + gate_errors
 
 
 def main(argv: list[str] | None = None) -> int:

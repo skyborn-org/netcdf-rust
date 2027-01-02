@@ -264,7 +264,8 @@ jobs:
           set -euo pipefail
           python -m pip install --upgrade pip maturin numpy xarray pytest
           if [ "${{ runner.os }}" = "Linux" ]; then
-            export CARGO_PROFILE_RELEASE_STRIP=none
+            CARGO_PROFILE_RELEASE_STRIP=none PYO3_PYTHON="$(command -v python)" cargo build --release -p netcdf-rust-py --lib
+            cp -f target/release/lib_netcdfrust_rs.so "$RUNNER_TEMP/lib_netcdfrust_rs.unstripped.so"
           fi
           maturin build --release --strip --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
           WHL=$(find "$RUNNER_TEMP/wheels" -name 'netcdf_rust-*.whl' | head -n 1)
@@ -297,15 +298,13 @@ jobs:
               exit 1
             fi
             nm -D "$SO" | grep -q "PyInit__netcdfrust_rs"
-            UNSTRIPPED_SO=$(find target/release -maxdepth 2 -name 'lib_netcdfrust_rs.so' | head -n 1)
-            if [ -n "$UNSTRIPPED_SO" ]; then
-              python -B tools/check_ci_guardrails.py \
-                --elf-profile "$UNSTRIPPED_SO" \
-                --wheel "$WHL" \
-                --summary "$GITHUB_STEP_SUMMARY" \
-                --max-rayon-syms 320 \
-                --max-wheel-bytes 6815744
-            fi
+            python -B tools/check_ci_guardrails.py \
+              --elf-profile "$RUNNER_TEMP/lib_netcdfrust_rs.unstripped.so" \
+              --wheel "$WHL" \
+              --summary "$GITHUB_STEP_SUMMARY" \
+              --max-rayon-syms 320 \
+              --max-wheel-bytes 6815744
+            rm -f "$RUNNER_TEMP/lib_netcdfrust_rs.unstripped.so"
           fi
 
       - name: Run zero-C-library pytest suite
