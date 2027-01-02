@@ -647,3 +647,106 @@ fn async_to_sync_and_open_http_async_fetch_multi_ranges_concurrently_under_rtt()
         "expected NcFile::open_http_async read ({read_ms:.1}ms) to beat serial RTT bound ({serial_lower_bound_ms:.1}ms)"
     );
 }
+
+#[test]
+fn classic_multi_record_reads_over_http_range_dispatch_concurrently() {
+    // Build a CDF-2 classic file with 8 records, 1 KiB `target` (f32) and 80 KiB `spacer` (i8)
+    // so inter-record gap exceeds 64 KiB COALESCE_MAX_GAP_BYTES.
+    let n_t = 8usize;
+    let target_elems = 256usize;
+    let spacer_bytes = 80 * 1024usize;
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"CDF\x02");
+    raw.extend_from_slice(&(n_t as u32).to_be_bytes());
+    raw.extend_from_slice(&0x0000_000Au32.to_be_bytes());
+    raw.extend_from_slice(&3u32.to_be_bytes());
+    for (name, len) in [
+        ("t", 0u32),
+        ("n", target_elems as u32),
+        ("s", spacer_bytes as u32),
+    ] {
+        let b = name.as_bytes();
+        raw.extend_from_slice(&(b.len() as u32).to_be_bytes());
+        raw.extend_from_slice(b);
+        raw.resize(raw.len() + ((4 - (b.len() % 4)) % 4), 0);
+        raw.extend_from_slice(&len.to_be_bytes());
+    }
+    raw.extend_from_slice(&0u32.to_be_bytes());
+    raw.extend_from_slice(&0u32.to_be_bytes());
+    raw.extend_from_slice(&0x0000_000Bu32.to_be_bytes());
+    raw.extend_from_slice(&2u32.to_be_bytes());
+    let mut off_pos = Vec::new();
+    for (name, dim1, code, vsize) in [
+        ("target", 1u32, 5u32, (target_elems * 4) as u32),
+        ("spacer", 2u32, 1u32, spacer_bytes as u32),
+    ] {
+        let b = name.as_bytes();
+        raw.extend_from_slice(&(b.len() as u32).to_be_bytes());
+        raw.extend_from_slice(b);
+        raw.resize(raw.len() + ((4 - (b.len() % 4)) % 4), 0);
+        raw.extend_from_slice(&2u32.to_be_bytes());
+        raw.extend_from_slice(&0u32.to_be_bytes());
+        raw.extend_from_slice(&dim1.to_be_bytes());
+        raw.extend_from_slice(&0u32.to_be_bytes());
+        raw.extend_from_slice(&0u32.to_be_bytes());
+        raw.extend_from_slice(&code.to_be_bytes());
+        raw.extend_from_slice(&vsize.to_be_bytes());
+        off_pos.push(raw.len());
+        raw.extend_from_slice(&0u64.to_be_bytes());
+    }
+    let target_off = raw.len() as u64;
+    let spacer_off = target_off + (target_elems * 4) as u64;
+    raw[off_pos[0]..off_pos[0] + 8].copy_from_slice(&target_off.to_be_bytes());
+    raw[off_pos[1]..off_pos[1] + 8].copy_from_slice(&spacer_off.to_be_bytes());
+    let spacer_fill = vec![0x11u8; spacer_bytes];
+    for t in 0..n_t {
+        for i in 0..target_elems {
+            raw.extend_from_slice(&((t * 1000 + i) as f32).to_be_bytes());
+        }
+        raw.extend_from_slice(&spacer_fill);
+    }
+
+    let srv = MockRangeServer::start(
+        raw.clone(),
+        ServerBehavior {
+            rtt_delay: Duration::from_millis(25),
+            ..ServerBehavior::default()
+        },
+    );
+    let cfg = HttpRangeConfig {
+        coalesce: CoalescePolicy {
+            max_gap_bytes: 0,
+            max_coalesced_bytes: 4096,
+            max_concurrency: 8,
+        },
+        ..HttpRangeConfig::default()
+    };
+    let http = Arc::new(HttpRangeStorage::open(&srv.url("/classic_multi.nc"), cfg).unwrap());
+    let cf = netcdf_reader::classic::ClassicFile::from_storage(
+        http.clone(),
+        netcdf_reader::NcFormat::Offset64,
+    )
+    .unwrap();
+    let expected =
+        netcdf_reader::classic::ClassicFile::from_bytes(&raw, netcdf_reader::NcFormat::Offset64)
+            .unwrap()
+            .read_variable::<f32>("target")
+            .unwrap();
+
+    let before_groups = http.stats().coalesced_groups;
+    let t0 = Instant::now();
+    let got = cf.read_variable::<f32>("target").unwrap();
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let after_groups = http.stats().coalesced_groups;
+
+    assert_eq!(got, expected);
+    assert!(
+        after_groups > before_groups,
+        "expected HttpRangeStorage::read_ranges_concurrent to execute coalesced groups (before={before_groups}, after={after_groups})"
+    );
+    // 8 serial 25ms RTTs would take >=200ms; 8-way concurrent dispatch should finish well under 150ms.
+    assert!(
+        elapsed_ms < 150.0,
+        "expected concurrent HTTP classic multi-record read (<150ms), took {elapsed_ms:.1}ms"
+    );
+}

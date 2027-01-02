@@ -1099,20 +1099,31 @@ fn read_record_variable_slice_into_parallel<T: NcReadType, S: data::NcSlot<T> + 
         .ok_or_else(|| Error::InvalidData("classic slice byte count exceeds usize".into()))?;
     let policy = storage.parallel_read_policy();
 
-    // Fast path: contiguous inner record slab parallelizes directly over record chunks
-    // without materializing a per-record span vector.
-    if inner_plan.tail_start == 0 && total_bytes >= policy.min_bytes {
+    // Fast path: contiguous inner record slab.
+    // On dynamic range storage, delegate directly to bounded multi-range
+    // dispatch so we do not multiply Rayon workers by HTTP concurrency workers.
+    if inner_plan.tail_start == 0 {
         if let ResolvedClassicSelectionDim::Slice {
             start, step, count, ..
         } = *record_dim
         {
-            if count > 1 && inner_elements > 0 {
-                let range_plan = data::RecordRangeReadPlan {
-                    base_offset: var.data_offset,
-                    record_stride,
-                    elements_per_record: inner_elements,
-                    bytes_per_record: inner_plan.block_bytes,
-                };
+            let range_plan = data::RecordRangeReadPlan {
+                base_offset: var.data_offset,
+                record_stride,
+                elements_per_record: inner_elements,
+                bytes_per_record: inner_plan.block_bytes,
+            };
+            if storage.is_range_backing() {
+                return data::read_strided_record_slabs_into::<T, S>(
+                    storage,
+                    &range_plan,
+                    start,
+                    step,
+                    count,
+                    dst,
+                );
+            }
+            if total_bytes >= policy.min_bytes && count > 1 && inner_elements > 0 {
                 let records_per_chunk = policy
                     .target_chunk_bytes
                     .checked_div(inner_plan.block_bytes)
@@ -1365,7 +1376,7 @@ fn read_planned_spans_coalesced_into<T: NcReadType, S: data::NcSlot<T>>(
         return Ok(());
     }
 
-    let mut scratch: Vec<MaybeUninit<u8>> = Vec::new();
+    let mut reader = data::ClassicMultiRangeReader::for_storage(storage);
     let mut idx = 0usize;
     let mut dst_start = 0usize;
     while idx < spans.len() {
@@ -1401,10 +1412,13 @@ fn read_planned_spans_coalesced_into<T: NcReadType, S: data::NcSlot<T>>(
             let dst_end = dst_start.checked_add(first.elements).ok_or_else(|| {
                 Error::InvalidData("classic planned destination range exceeds usize".into())
             })?;
-            S::read_range(
+            reader.push_direct::<T, S>(
                 storage,
+                dst,
                 win_start,
-                data::subslice_mut(dst, dst_start, dst_end)?,
+                first.bytes,
+                dst_start,
+                first.elements,
             )?;
             dst_start = dst_end;
             idx = group_end;
@@ -1415,27 +1429,29 @@ fn read_planned_spans_coalesced_into<T: NcReadType, S: data::NcSlot<T>>(
             win_end.saturating_sub(win_start),
             "classic coalesced window length",
         )?;
-        let raw = data::read_window_into_scratch(storage, win_start, win_bytes, &mut scratch)?;
-        for span in spans.get(idx..group_end).unwrap_or_default() {
-            let rel_start = checked_usize_from_u64(
-                span.offset.saturating_sub(win_start),
-                "classic coalesced span offset",
-            )?;
-            let rel_end = rel_start.checked_add(span.bytes).ok_or_else(|| {
-                Error::InvalidData("classic coalesced span end exceeds usize".into())
-            })?;
-            let dst_end = dst_start.checked_add(span.elements).ok_or_else(|| {
-                Error::InvalidData("classic planned destination range exceeds usize".into())
-            })?;
-            S::decode_slice(
-                data::subslice(raw, rel_start, rel_end)?,
-                data::subslice_mut(dst, dst_start, dst_end)?,
-            )?;
-            dst_start = dst_end;
-        }
+        let group_spans = spans.get(idx..group_end).unwrap_or_default();
+        reader.push_window::<T, S>(storage, dst, win_start, win_bytes, &mut |slices| {
+            for span in group_spans {
+                let rel_offset = checked_usize_from_u64(
+                    span.offset.saturating_sub(win_start),
+                    "classic coalesced span offset",
+                )?;
+                let dst_end = dst_start.checked_add(span.elements).ok_or_else(|| {
+                    Error::InvalidData("classic planned destination range exceeds usize".into())
+                })?;
+                slices.push(data::WindowSlice {
+                    rel_offset,
+                    byte_len: span.bytes,
+                    dst_start,
+                    dst_elements: span.elements,
+                });
+                dst_start = dst_end;
+            }
+            Ok(())
+        })?;
         idx = group_end;
     }
-    Ok(())
+    reader.finish::<T, S>(storage, dst)
 }
 
 fn selection_result_elements(dims: &[ResolvedClassicSelectionDim]) -> Result<usize> {
@@ -1659,7 +1675,9 @@ fn read_planned_spans_maybe_parallel_into<T: NcReadType, S: data::NcSlot<T> + Se
 ) -> Result<()> {
     let total_bytes = planned_spans_total_bytes(spans)?;
     let policy = storage.parallel_read_policy();
-    if total_bytes < policy.min_bytes || spans.is_empty() {
+    // Dynamic range backings handle concurrency inside `read_ranges_into`;
+    // avoid multiplying Rayon workers by HTTP concurrency workers.
+    if storage.is_range_backing() || total_bytes < policy.min_bytes || spans.is_empty() {
         return read_planned_spans_serial_into::<T, S>(storage, spans, dst);
     }
 
