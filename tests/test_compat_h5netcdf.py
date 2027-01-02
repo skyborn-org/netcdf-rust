@@ -1230,26 +1230,37 @@ def test_xarray_vectorized_and_mfdataset_complex_decoding(tmp_path: pathlib.Path
         assert raw_static[0]["r"] == pytest.approx(float(static_c64[0].real))
         assert raw_static[0]["i"] == pytest.approx(float(static_c64[0].imag))
 
-    # 3. xr.open_mfdataset exposes complex64/complex128 BackendArray.dtype and preserves across pickle.
-    import pickle
-
-    with xr.open_mfdataset(paths, engine="netcdf-rust", concat_dim="y", combine="nested") as ds_mf:
+    # 3. netcdfrust.open_mfdataset exposes complex64/complex128 BackendArray.dtype and preserves across pickle.
+    with netcdfrust.open_mfdataset(paths, concat_dim="y", combine="nested") as ds_mf:
         assert ds_mf["c64"].dtype == np.dtype(np.complex64)
         assert ds_mf["c128"].dtype == np.dtype(np.complex128)
         assert ds_mf["c_static"].dtype == np.dtype(np.complex64)
         np.testing.assert_array_equal(ds_mf["c64"].values, expected_c64)
         np.testing.assert_array_equal(ds_mf["c128"].values, expected_c128)
         np.testing.assert_array_equal(ds_mf["c_static"].values, static_c64)
+
         restored_arr = pickle.loads(pickle.dumps(ds_mf["c64"]._variable._data.array))
         assert restored_arr.dtype == np.dtype(np.complex64)
-        np.testing.assert_array_equal(np.asarray(restored_arr[:]), expected_c64)
+        np.testing.assert_array_equal(
+            np.asarray(xr.core.indexing.LazilyIndexedArray(restored_arr)[:]),
+            expected_c64,
+        )
+        restored_static = pickle.loads(pickle.dumps(ds_mf["c_static"]._variable._data.array))
+        assert restored_static.dtype == np.dtype(np.complex64)
+        np.testing.assert_array_equal(
+            np.asarray(xr.core.indexing.LazilyIndexedArray(restored_static)[:]),
+            static_c64,
+        )
 
-    with xr.open_mfdataset(
+    with netcdfrust.open_mfdataset(
         paths,
-        engine="netcdf-rust",
         concat_dim="y",
         combine="nested",
         auto_complex=False,
     ) as ds_mf_raw:
         assert ds_mf_raw["c64"].dtype == np.dtype(object)
         assert isinstance(ds_mf_raw["c64"].values[0, 0], dict)
+        restored_raw = pickle.loads(pickle.dumps(ds_mf_raw["c64"]._variable._data.array))
+        assert restored_raw.dtype == np.dtype(object)
+        raw_restored_vals = np.asarray(xr.core.indexing.LazilyIndexedArray(restored_raw)[:])
+        assert isinstance(raw_restored_vals[0, 0], dict)
