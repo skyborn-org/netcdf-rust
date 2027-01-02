@@ -837,8 +837,9 @@ fn v4_extensible_array_and_fixed_array_roundtrip_with_max_shape() {
             ],
         })
         .unwrap();
+    let vals_ref = &vals_non_axis0;
     let expected_slice_1: Vec<f64> = (2..4)
-        .flat_map(|r| (2..6).map(move |c| vals_non_axis0[r * 6 + c]))
+        .flat_map(|r| (2..6).map(move |c| vals_ref[r * 6 + c]))
         .collect();
     assert_eq!(
         slice_1.iter().copied().collect::<Vec<_>>(),
