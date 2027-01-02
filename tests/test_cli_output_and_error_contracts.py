@@ -212,10 +212,20 @@ def test_gen_json_and_dump_mutually_exclusive_flags(
     assert gen_payload["output_path"] == str(out_json)
     assert gen_payload["format"] == "classic"
 
-    # dump mutually exclusive flags remain unchanged
-    rc_mutex = cli_main(["dump", "-k", "--json", str(out_json)])
-    assert rc_mutex == 2
-    assert "mutually exclusive" in capsys.readouterr().err
+    # dump mutually exclusive flags emit structured JSON error when --json is set
+    rc_mutex_json = cli_main(["dump", "-k", "--json", str(out_json)])
+    cap_json = capsys.readouterr()
+    assert rc_mutex_json == 1
+    assert cap_json.out == ""
+    mutex_payload = json.loads(cap_json.err)
+    assert mutex_payload["error"]["type"] == "ValueError"
+    assert "mutually exclusive" in mutex_payload["error"]["message"]
+
+    # non-JSON mutual exclusion keeps plain text stderr and exit code 2
+    rc_mutex_text = cli_main(["dump", "-k", "-x", str(out_json)])
+    cap_text = capsys.readouterr()
+    assert rc_mutex_text == 2
+    assert "mutually exclusive" in cap_text.err
 
 
 @pytest.mark.parametrize(
@@ -250,3 +260,38 @@ def test_json_mode_emits_structured_stderr_errors(
     assert "error" in err_payload
     assert isinstance(err_payload["error"]["type"], str) and err_payload["error"]["type"]
     assert isinstance(err_payload["error"]["message"], str) and err_payload["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_rc"),
+    [
+        (["repack", "{missing}", "-o", "{out}", "-k", "json"], 1),
+        (["rechunk", "{missing}", "-o", "{out}", "-k", "json"], 1),
+        (["gen", "{missing}", "-o", "{out}", "-k", "json"], 1),
+        (["ensemble-mean", "{missing}", "-o", "{out}", "-k", "json"], 1),
+        (["ensemble-diff", "{missing}", "{missing}", "-o", "{out}", "-k", "json"], 1),
+        (["anomaly", "{missing}", "{missing}", "-o", "{out}", "-k", "json"], 1),
+        (["catalog", "query", "{missing}", "--format", "json"], 2),
+    ],
+)
+def test_non_report_format_flags_do_not_trigger_json_error_envelope(
+    argv: list[str], expected_rc: int, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from netcdfrust.cli import _wants_json_output
+
+    missing = str(tmp_path / "does_not_exist.nc")
+    out = str(tmp_path / "out.nc")
+    resolved = [tok.format(missing=missing, out=out) for tok in argv]
+
+    parsed = _build_parser().parse_args(resolved)
+    assert not _wants_json_output(parsed)
+
+    rc = cli_main(resolved)
+    captured = capsys.readouterr()
+    assert rc == expected_rc
+    assert captured.out == ""
+    _assert_not_raw_json(captured.err)
+    assert captured.err.startswith("error: ")
+
+    parsed_json = _build_parser().parse_args([*resolved, "--json"])
+    assert _wants_json_output(parsed_json)

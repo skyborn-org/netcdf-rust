@@ -4216,6 +4216,10 @@ def to_netcdf(
             flat_only_args.append("profile")
         if verify_on_close is not None:
             flat_only_args.append("verify_on_close")
+        if append_history is not None:
+            flat_only_args.append("append_history")
+        if not atomic:
+            flat_only_args.append("atomic=False")
         if flat_only_args:
             joined = ", ".join(repr(arg) for arg in flat_only_args)
             raise ValueError(

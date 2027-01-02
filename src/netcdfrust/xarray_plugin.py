@@ -2531,9 +2531,22 @@ class NetcdfRustWritableDataStore(WritableCFDataStore):
                     fill_value_le=fill_le,
                     attrs=attr_tuples,
                 )
+            if fixed_s1_strlen is None and isinstance(dtype_spec, str):
+                rel_group = None if self._group == "/" else self._group.lstrip("/")
+                read_dtype_tag = "object" if dtype_spec == "string" else dtype_spec
+                read_arr = _NetcdfRustWritableReadArray(
+                    self._state,
+                    str(name),
+                    source_shape,
+                    read_dtype_tag,
+                    rel_group,
+                )
+                cached_data: Any = xr.core.indexing.LazilyIndexedArray(read_arr)
+            else:
+                cached_data = variable.data
             self._state.vars_by_group.setdefault(self._group, {})[str(name)] = xr.Variable(
                 variable.dims,
-                variable.data,
+                cached_data,
                 dict(variable.attrs),
                 dict(variable.encoding),
             )

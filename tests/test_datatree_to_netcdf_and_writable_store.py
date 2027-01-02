@@ -117,6 +117,10 @@ def test_to_netcdf_dispatches_datatree_roundtrip_and_modes(tmp_path: pathlib.Pat
         {"file_space_page_size": 4096},
         {"profile": "archival_nc4_classic"},
         {"verify_on_close": True},
+        {"append_history": "note"},
+        {"append_history": True},
+        {"append_history": False},
+        {"atomic": False},
     ],
 )
 def test_to_netcdf_rejects_flat_only_args_for_datatree(
@@ -356,3 +360,96 @@ def test_writable_store_append_and_rplus_exposes_existing_and_updated_metadata(
         np.testing.assert_allclose(nc.variables["a"][:], [1.0, 2.0, 3.0])
         np.testing.assert_allclose(nc.variables["c"][:], [4.0, 5.0, 6.0])
         np.testing.assert_array_equal(nc.groups["sub"].variables["b"][:], [10, 20])
+
+
+def test_datatree_unlimited_dims_mapping_normalizes_strings_and_empty_entries(
+    tmp_path: pathlib.Path,
+) -> None:
+    dt = xr.DataTree.from_dict(
+        {
+            "/": xr.Dataset({"base": ("base_dim", np.array([1.0, 2.0], dtype=np.float32))}),
+            "/str_node": xr.Dataset(
+                {"val": (("step", "s"), np.arange(6, dtype=np.float32).reshape(2, 3))}
+            ),
+            "/override_empty": xr.Dataset(
+                {"val": ("frame", np.array([3.0, 4.0], dtype=np.float32))}
+            ),
+            "/blank_str": xr.Dataset(
+                {"val": ("cycle", np.array([5.0, 6.0], dtype=np.float32))}
+            ),
+        }
+    )
+
+    unlim_map = {
+        "/": (),
+        "/str_node": "step",
+        "/override_empty": (),
+        "/root/override_empty": ["frame"],
+        "/blank_str": "",
+    }
+    write_path = tmp_path / "unlim_write.nc"
+    to_netcdf(dt, write_path, group="/root", unlimited_dims=unlim_map)
+    with netCDF4.Dataset(write_path, "r") as nc:
+        root = nc.groups["root"]
+        assert not root.dimensions["base_dim"].isunlimited()
+        str_grp = root.groups["str_node"]
+        assert str_grp.dimensions["step"].isunlimited()
+        assert not str_grp.dimensions["s"].isunlimited()
+        assert not root.groups["override_empty"].dimensions["frame"].isunlimited()
+        assert not root.groups["blank_str"].dimensions["cycle"].isunlimited()
+
+    append_path = tmp_path / "unlim_append.nc"
+    datatree_to_netcdf(xr.DataTree.from_dict({"/": xr.Dataset(attrs={"init": 1})}), append_path)
+    append_map = {
+        "/": (),
+        "/str_node": "step",
+        "/override_empty": (),
+        "/app/override_empty": ["frame"],
+        "/blank_str": "",
+    }
+    to_netcdf(dt, append_path, mode="a", group="/app", unlimited_dims=append_map)
+    with netCDF4.Dataset(append_path, "r") as nc:
+        app = nc.groups["app"]
+        assert not app.dimensions["base_dim"].isunlimited()
+        str_grp = app.groups["str_node"]
+        assert str_grp.dimensions["step"].isunlimited()
+        assert not str_grp.dimensions["s"].isunlimited()
+        assert not app.groups["override_empty"].dimensions["frame"].isunlimited()
+        assert not app.groups["blank_str"].dimensions["cycle"].isunlimited()
+
+
+def test_writable_store_get_variables_reflects_writes_before_close(
+    tmp_path: pathlib.Path,
+) -> None:
+    out_path = tmp_path / "live_reads.nc"
+    store = open_writable_store(out_path, mode="w", format="NETCDF4")
+    try:
+        initial = np.zeros((3, 4), dtype=np.float32)
+        updated = np.arange(12, dtype=np.float32).reshape(3, 4)
+        updated[0, 1] = np.nan
+        num_var = xr.Variable(("time", "x"), initial, attrs={"units": "K"})
+        target, _ = store.prepare_variable("temp", num_var, unlimited_dims=["time"])
+        cached_before_write = store.get_variables()["temp"]
+
+        target[...] = updated
+        np.testing.assert_allclose(
+            store.get_variables()["temp"].values, updated, equal_nan=True
+        )
+        np.testing.assert_allclose(cached_before_write.values, updated, equal_nan=True)
+
+        target[1:2, :] = np.full((1, 4), 99.0, dtype=np.float32)
+        expected = updated.copy()
+        expected[1:2, :] = 99.0
+        np.testing.assert_allclose(
+            store.get_variables()["temp"].values, expected, equal_nan=True
+        )
+
+        str_var = xr.Variable(("x",), np.array(["a", "b", "c", "d"], dtype=object))
+        str_target, _ = store.prepare_variable("label", str_var)
+        str_target[...] = np.array(["north", "south", "east", "west"], dtype=object)
+        np.testing.assert_array_equal(
+            store.get_variables()["label"].values,
+            np.array(["north", "south", "east", "west"], dtype=object),
+        )
+    finally:
+        store.close()
