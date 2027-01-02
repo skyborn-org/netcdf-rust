@@ -2299,6 +2299,7 @@ mod tests {
         for (var_name, expected_unwritten) in [("temp", 0.0_f64), ("temp_offset", 273.15_f64)] {
             let mut cfg = ExtractConfig::new(var_name);
             cfg.method = ExtractMethod::Nearest;
+            cfg.fixed_indices.insert("time".to_string(), 0);
 
             // Single-chunk hit on unwritten chunk (0, 0, 1) (try_read_single_chunk_direct).
             let single = extract_points(&path, &cfg, &[0.0], &[5.0]).unwrap();
