@@ -1071,6 +1071,8 @@ fn write_nc_dataset_spec<'py>(
         let verify = builder.effective_verify_on_close();
         if !atomic {
             crate::batch_manifest::invalidate_shared_cache_path(target);
+            let mut excl_guard = FileCleanupGuard::new(target);
+            excl_guard.committed = true;
             let mut open_opts = std::fs::OpenOptions::new();
             open_opts.read(true).write(true);
             if exclusive {
@@ -1079,11 +1081,9 @@ fn write_nc_dataset_spec<'py>(
                 open_opts.create(true).truncate(true);
             }
             let file = open_opts.open(target)?;
-            let mut excl_guard = if exclusive {
-                Some(FileCleanupGuard::new(target))
-            } else {
-                None
-            };
+            if exclusive {
+                excl_guard.committed = false;
+            }
             let _written = builder.write_seek(file, opts)?;
             if is_nc4 {
                 let mut app = Nc4Appender::open_path(target)?;
@@ -1096,9 +1096,7 @@ fn write_nc_dataset_spec<'py>(
                     let _ = app.finish()?;
                 }
             }
-            if let Some(ref mut g) = excl_guard {
-                g.committed = true;
-            }
+            excl_guard.committed = true;
             crate::batch_manifest::invalidate_shared_cache_path(target);
             return Ok(());
         }

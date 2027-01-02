@@ -46,8 +46,8 @@ pub use append::{AppendVarSlice, AppendVariableSpec, Nc4Appender};
 #[cfg(feature = "netcdf4")]
 pub use hdf5_writer::{
     verify_hdf5_bytes, verify_hdf5_file, verify_hdf5_path, verify_hdf5_storage,
-    ArchivalProfile as H5ArchivalProfile, DeflateProfile, VerificationReport,
-    DEFAULT_DEFLATE_BALANCED_LEVEL_MAP, DEFAULT_DEFLATE_COMPACT_LEVEL_MAP,
+    ArchivalProfile as H5ArchivalProfile, DeflateProfile, Error as Hdf5WriterError,
+    VerificationReport, DEFAULT_DEFLATE_BALANCED_LEVEL_MAP, DEFAULT_DEFLATE_COMPACT_LEVEL_MAP,
     DEFAULT_DEFLATE_FAST_LEVEL_MAP,
 };
 #[cfg(feature = "netcdf4")]
@@ -2373,6 +2373,11 @@ impl NcFileBuilder {
         }
 
         if !atomic {
+            let mut guard = RemoveGuard {
+                path: target,
+                active: false,
+                committed: false,
+            };
             let mut opts = OpenOptions::new();
             opts.read(true).write(true);
             if exclusive {
@@ -2382,12 +2387,9 @@ impl NcFileBuilder {
             }
             let mut file = opts.open(target)?;
             // Arm cleanup only after `create_new(true)` succeeds so a pre-existing
-            // target on `AlreadyExists` is never unlinked.
-            let mut guard = RemoveGuard {
-                path: target,
-                active: exclusive,
-                committed: false,
-            };
+            // target on `AlreadyExists` is never unlinked, and drop `file` before
+            // `guard` on error (required on Windows).
+            guard.active = exclusive;
             let format = self.write_seek_streaming_file(&mut file, options)?;
             file.flush()?;
             if verify {

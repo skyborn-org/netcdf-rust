@@ -83,14 +83,6 @@ fn compile_cdl_to_file_with_mode(
 ) -> Result<NcFormat> {
     let ast = parse_cdl(cdl)?;
     let (builder, format) = build_nc_file(&ast, format_override)?;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true);
-    if exclusive {
-        opts.create_new(true);
-    } else {
-        opts.create(true).truncate(true);
-    }
-    let file = opts.open(output_path)?;
     struct ExclusiveCleanup<'a> {
         path: &'a Path,
         active: bool,
@@ -105,9 +97,18 @@ fn compile_cdl_to_file_with_mode(
     }
     let mut cleanup = ExclusiveCleanup {
         path: output_path,
-        active: exclusive,
+        active: false,
         committed: false,
     };
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    if exclusive {
+        opts.create_new(true);
+    } else {
+        opts.create(true).truncate(true);
+    }
+    let file = opts.open(output_path)?;
+    cleanup.active = exclusive;
     let mut writer = BufWriter::new(file);
     let written = builder.write(&mut writer, NcWriteOptions { format })?;
     writer.flush()?;

@@ -40,7 +40,7 @@ use netcdf_ops::write_api::{
     ComplexStorageKind, ExtendedFloatKind, ExtendedVarOptions, RegionSliceSpec, VarEncodingOptions,
     WriteDatasetMode, WriteDatasetOptions, WriteVarRef,
 };
-use netcdf_ops::writer::{QuantizeConfig, QuantizeMode};
+use netcdf_ops::writer::{Error as NcWriterError, Hdf5WriterError, QuantizeConfig, QuantizeMode};
 use netcdf_ops::{common_parse_format, FileSpaceStrategy, OpsError};
 
 #[inline(never)]
@@ -341,6 +341,20 @@ fn write_netcdf_with_encoding(
 fn ops_err_to_py(err: OpsError) -> PyErr {
     match &err {
         OpsError::Io(io_err) => crate::exceptions::io_err_to_py(io_err, err.to_string()),
+        OpsError::Writer(w_err) => match w_err {
+            NcWriterError::Io(io_err) => crate::exceptions::io_err_to_py(io_err, err.to_string()),
+            NcWriterError::Guard(guard) => {
+                crate::exceptions::guard_err_to_py(guard, err.to_string())
+            }
+            _ => PyRuntimeError::new_err(err.to_string()),
+        },
+        OpsError::Hdf5Writer(h5_err) => match h5_err {
+            Hdf5WriterError::Io(io_err) => crate::exceptions::io_err_to_py(io_err, err.to_string()),
+            Hdf5WriterError::Guard(guard) => {
+                crate::exceptions::guard_err_to_py(guard, err.to_string())
+            }
+            _ => PyRuntimeError::new_err(err.to_string()),
+        },
         OpsError::Reader(nc_err) => {
             let msg = err.to_string();
             crate::exceptions::resource_limit_override(nc_err, &msg)
@@ -356,10 +370,10 @@ fn ops_err_to_py(err: OpsError) -> PyErr {
             | netcdf_planner::PlannerError::DimensionMismatch { .. } => {
                 PyValueError::new_err(err.to_string())
             }
-            netcdf_planner::PlannerError::Io(_)
-            | netcdf_planner::PlannerError::OfflineStorage(_) => {
-                PyIOError::new_err(err.to_string())
+            netcdf_planner::PlannerError::Io(io_err) => {
+                crate::exceptions::io_err_to_py(io_err, err.to_string())
             }
+            netcdf_planner::PlannerError::OfflineStorage(_) => PyIOError::new_err(err.to_string()),
             netcdf_planner::PlannerError::LeaseContended(_) => {
                 PyRuntimeError::new_err(err.to_string())
             }

@@ -2003,6 +2003,20 @@ where
     Ok(windows_written)
 }
 
+struct CleanupGuard<'a> {
+    path: &'a Path,
+    active: bool,
+    committed: bool,
+}
+
+impl Drop for CleanupGuard<'_> {
+    fn drop(&mut self) {
+        if self.active && !self.committed {
+            let _ = std::fs::remove_file(self.path);
+        }
+    }
+}
+
 fn write_new_streaming_file(
     path: &Path,
     dims: &[(String, u64)],
@@ -2036,18 +2050,6 @@ fn write_new_streaming_file(
         path.to_path_buf()
     };
 
-    struct CleanupGuard<'a> {
-        path: &'a Path,
-        active: bool,
-        committed: bool,
-    }
-    impl Drop for CleanupGuard<'_> {
-        fn drop(&mut self) {
-            if self.active && !self.committed {
-                let _ = std::fs::remove_file(self.path);
-            }
-        }
-    }
     let mut guard = CleanupGuard {
         path: &target_path,
         active: options.atomic,
@@ -2107,6 +2109,12 @@ fn write_nc4_sink_file(
     session: &PlannedSession,
     exclusive: bool,
 ) -> Result<(NcFormat, usize)> {
+    // Declare guard before `file`/`writer` so handles close before `remove_file` on Windows.
+    let mut cleanup = CleanupGuard {
+        path: target_path,
+        active: false,
+        committed: false,
+    };
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true);
     if exclusive {
@@ -2115,23 +2123,7 @@ fn write_nc4_sink_file(
         opts.create(true).truncate(true);
     }
     let file = opts.open(target_path)?;
-    struct ExclusiveCleanup<'a> {
-        path: &'a Path,
-        active: bool,
-        committed: bool,
-    }
-    impl Drop for ExclusiveCleanup<'_> {
-        fn drop(&mut self) {
-            if self.active && !self.committed {
-                let _ = std::fs::remove_file(self.path);
-            }
-        }
-    }
-    let mut cleanup = ExclusiveCleanup {
-        path: target_path,
-        active: exclusive,
-        committed: false,
-    };
+    cleanup.active = exclusive;
     let mut writer = std::io::BufWriter::new(file);
     let (actual_fmt, windows) =
         write_nc4_sink_to_writer(&mut writer, dims, prepared, format, options, session)?;
@@ -2884,28 +2876,18 @@ fn write_classic_or_default_nc4(
     let write_opts = NcWriteOptions {
         format: effective_format,
     };
+    // Declare guard before `writer` so handles/locks drop before `remove_file` on Windows.
+    let mut cleanup = CleanupGuard {
+        path: target_path,
+        active: false,
+        committed: false,
+    };
     let mut writer = if exclusive {
         StreamingNetcdfWriter::create_path_exclusive(target_path, schema, write_opts)?
     } else {
         StreamingNetcdfWriter::create_path(target_path, schema, write_opts)?
     };
-    struct ExclusiveCleanup<'a> {
-        path: &'a Path,
-        active: bool,
-        committed: bool,
-    }
-    impl Drop for ExclusiveCleanup<'_> {
-        fn drop(&mut self) {
-            if self.active && !self.committed {
-                let _ = std::fs::remove_file(self.path);
-            }
-        }
-    }
-    let mut cleanup = ExclusiveCleanup {
-        path: target_path,
-        active: exclusive,
-        committed: false,
-    };
+    cleanup.active = exclusive;
     let mut windows_written = 0usize;
     for (p, &vid) in prepared.iter().zip(&var_ids) {
         if p.data_le.is_empty() {

@@ -3356,7 +3356,10 @@ def _stream_into_nc4_editor_from_base(
         finally:
             editor.close()
         if atomic:
-            os.replace(work_path, path_str)
+            if exclusive:
+                _publish_exclusive_atomic(work_path, path_str)
+            else:
+                os.replace(work_path, path_str)
     except BaseException:
         if (atomic or created_exclusively) and os.path.exists(work_path):
             try:

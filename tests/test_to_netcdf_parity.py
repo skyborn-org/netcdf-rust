@@ -1489,3 +1489,29 @@ def test_mode_x_non_atomic_avoids_placeholder_reopen_and_preserves_existing_acro
         finally:
             monkeypatch.setattr(os.path, "exists", orig_exists)
         assert raced.read_bytes() == sentinel, f"raced {label} overwrote existing file"
+
+    # Direct Rust write_netcdf_dataset(mode='x', atomic=False) raises FileExistsError (not RuntimeError).
+    from netcdfrust._netcdfrust_rs import write_netcdf_dataset
+
+    direct_existing = tmp_path / "direct_write_dataset_existing.nc"
+    direct_existing.write_bytes(sentinel)
+    raw_payload = np.arange(4, dtype=np.float32).tobytes()
+    with pytest.raises(FileExistsError):
+        write_netcdf_dataset(
+            str(direct_existing),
+            [("x", 4)],
+            [{"name": "v", "dims": ["x"], "dtype": "f4", "shape": [4], "data": raw_payload}],
+            mode="x",
+            atomic=False,
+        )
+    assert direct_existing.read_bytes() == sentinel
+
+    # Mixed Nc4Editor streaming path with mode='x', atomic=True preserves existing files.
+    mixed_atomic_target = tmp_path / "mixed_atomic.nc"
+    ncr.to_netcdf(ds_mixed_stream, mixed_atomic_target, mode="x", atomic=True)
+    assert mixed_atomic_target.exists()
+    mixed_existing = tmp_path / "mixed_atomic_existing.nc"
+    mixed_existing.write_bytes(sentinel)
+    with pytest.raises(FileExistsError):
+        ncr.to_netcdf(ds_mixed_stream, mixed_existing, mode="x", atomic=True)
+    assert mixed_existing.read_bytes() == sentinel

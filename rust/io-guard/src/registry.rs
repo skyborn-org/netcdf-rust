@@ -376,7 +376,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let existing = dir.path().join("existing.nc");
         std::fs::write(&existing, b"original-bytes").unwrap();
-        let err = open_writer_for_exclusive_create(&existing, None).unwrap_err();
+        let err = match open_writer_for_exclusive_create(&existing, None) {
+            Ok(_) => panic!("expected AlreadyExists error"),
+            Err(e) => e,
+        };
         assert!(matches!(
             err,
             GuardError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::AlreadyExists
