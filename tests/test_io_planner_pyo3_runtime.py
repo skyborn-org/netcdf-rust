@@ -391,3 +391,137 @@ def test_nczarr_and_dap_schema_version_and_scalar_guards(tmp_path: pathlib.Path)
         dap_grp = CompatGroup(None, "/", "/")
         dap_grp._populate_from_handle(dh)
         assert "temp" in dap_grp.variables
+
+
+def _assert_arrow_holder_buffers_aligned(
+    holder: object,
+    checks: tuple[tuple[int, type[ctypes._SimpleCData]], ...],
+) -> None:
+    schema_cap, arr_cap = holder.__arrow_c_array__()  # type: ignore[attr-defined]
+    get_ptr = ctypes.pythonapi.PyCapsule_GetPointer
+    get_ptr.restype = ctypes.c_void_p
+    get_ptr.argtypes = [ctypes.py_object, ctypes.c_char_p]
+    arr_ptr = ctypes.cast(get_ptr(arr_cap, b"arrow_array"), ctypes.POINTER(_CArrowArray))
+    arr = arr_ptr.contents
+    for buf_idx, ctype in checks:
+        assert buf_idx < arr.n_buffers
+        buf_addr = arr.buffers[buf_idx]
+        assert buf_addr, f"expected non-null buffer[{buf_idx}]"
+        assert buf_addr % ctypes.alignment(ctype) == 0
+        assert buf_addr % 64 == 0
+    del arr, arr_ptr, arr_cap, schema_cap
+
+
+def test_arrow_exported_buffers_aligned_across_empty_and_non_empty(tmp_path: pathlib.Path) -> None:
+    src = tmp_path / "arrow_aligned.nc"
+    with CompatDataset(src, "w", format="NETCDF4") as ds:
+        ds.createDimension("empty", None)
+        ds.createDimension("n", 4)
+        ds.createDimension("m", 3)
+
+        ds.createVariable("empty_f64", "f8", ("empty",))
+        ds.createVariable("empty_f32", "f4", ("empty",))
+        ds.createVariable("empty_i32", "i4", ("empty",))
+        ds.createVariable("empty_str", str, ("empty",))
+
+        v_f64 = ds.createVariable("vals_f64", "f8", ("n",))
+        v_f64[:] = np.array([1.5, 2.5, 3.5, 4.5], dtype=np.float64)
+        v_f32 = ds.createVariable("vals_f32", "f4", ("n",))
+        v_f32[:] = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+        v_i32 = ds.createVariable("vals_i32", "i4", ("n",))
+        v_i32[:] = np.array([10, 20, 30, 40], dtype=np.int32)
+        v_i16 = ds.createVariable("vals_i16", "i2", ("n",))
+        v_i16[:] = np.array([1, 2, 3, 4], dtype=np.int16)
+        v_str = ds.createVariable("vals_str", str, ("n",))
+        v_str[:] = np.array(["a", "bb", "ccc", "dddd"], dtype=object)
+
+        v_lat = ds.createVariable("lat", "f8", ("m",))
+        v_lat[:] = np.array([0.0, 5.0, 1.0], dtype=np.float64)
+        v_grid = ds.createVariable("grid_f64", "f8", ("n", "m"))
+        v_grid[:] = np.arange(12, dtype=np.float64).reshape(4, 3)
+
+    handle = NcFileHandle.open(str(src))
+    try:
+        # 0-length unlimited dimension and 0-length v[0:0] slices must export aligned pointers.
+        for name, ctype in (
+            ("empty_f64", ctypes.c_double),
+            ("empty_f32", ctypes.c_float),
+            ("empty_i32", ctypes.c_int32),
+        ):
+            _assert_arrow_holder_buffers_aligned(handle.variable_to_arrow(name), ((1, ctype),))
+
+        _assert_arrow_holder_buffers_aligned(
+            handle.variable_to_arrow("empty_str"),
+            ((1, ctypes.c_int32), (2, ctypes.c_uint8)),
+        )
+
+        empty_slice = [(True, 0, 0, 1)]
+        for name, ctype in (
+            ("vals_f64", ctypes.c_double),
+            ("vals_f32", ctypes.c_float),
+            ("vals_i32", ctypes.c_int32),
+            ("vals_i16", ctypes.c_int16),
+        ):
+            _assert_arrow_holder_buffers_aligned(
+                handle.variable_to_arrow(name, selections=empty_slice),
+                ((1, ctype),),
+            )
+            _assert_arrow_holder_buffers_aligned(handle.variable_to_arrow(name), ((1, ctype),))
+
+        _assert_arrow_holder_buffers_aligned(
+            handle.variable_to_arrow("vals_str", selections=empty_slice),
+            ((1, ctypes.c_int32), (2, ctypes.c_uint8)),
+        )
+        _assert_arrow_holder_buffers_aligned(
+            handle.variable_to_arrow("vals_str"),
+            ((1, ctypes.c_int32), (2, ctypes.c_uint8)),
+        )
+
+        # Streaming export with non-contiguous inner gather (exercises take_owned_array).
+        stream = ext.open_arrow_stream(
+            str(src),
+            variables=["grid_f64"],
+            filters=[("lat", 0.0, 2.0)],
+            row_group_rows=4,
+        )
+        cap = stream.__arrow_c_stream__()
+        get_ptr = ctypes.pythonapi.PyCapsule_GetPointer
+        get_ptr.restype = ctypes.c_void_p
+        get_ptr.argtypes = [ctypes.py_object, ctypes.c_char_p]
+        stream_ptr = ctypes.cast(get_ptr(cap, b"arrow_array_stream"), ctypes.POINTER(_CArrowStream))
+        total_rows = 0
+        while True:
+            batch = _CArrowArray()
+            rc = stream_ptr.contents.get_next(stream_ptr, ctypes.byref(batch))
+            assert rc == 0
+            if not bool(batch.release):
+                break
+            total_rows += batch.length
+            for col_idx in range(batch.n_children):
+                col = batch.children[col_idx].contents
+                assert col.n_buffers >= 2
+                val_addr = col.buffers[1]
+                assert val_addr
+                assert val_addr % ctypes.alignment(ctypes.c_double) == 0
+                assert val_addr % 64 == 0
+            batch.release(ctypes.byref(batch))
+        assert total_rows == 8
+        del stream_ptr, cap
+        stream.close()
+
+        try:
+            pa = __import__("pyarrow")
+        except ImportError:
+            pa = None
+        if pa is not None:
+            assert pa.array(handle.variable_to_arrow("empty_f64")).to_pylist() == []
+            assert pa.array(handle.variable_to_arrow("vals_f64", selections=empty_slice)).to_pylist() == []
+            assert pa.array(handle.variable_to_arrow("vals_f64")).to_pylist() == [
+                1.5,
+                2.5,
+                3.5,
+                4.5,
+            ]
+            assert pa.array(handle.variable_to_arrow("vals_str", selections=empty_slice)).to_pylist() == []
+    finally:
+        del handle
