@@ -1524,7 +1524,8 @@ fn decode_nc_values_to_c_buf<'a>(
         };
         if end > dst.len() {
             free_c_udt_array_prefix(dtype, dst, elem_c, idx);
-            dst[off.min(dst.len())..].fill(0);
+            let start = off.min(dst.len());
+            dst[start..].fill(0);
             return Err(NC_EINVAL);
         }
         if let Err(err) = decode_nc_value_to_c_bytes(dtype, val, &mut dst[off..end]) {
@@ -2699,7 +2700,15 @@ mod tests {
             fields: vec![NcCompoundField {
                 name: "big".to_string(),
                 dtype: huge_array_field,
-                offset: u32::MAX,
+                offset: u64::from(u32::MAX),
+            }],
+        };
+        let wrap_compound = NcType::Compound {
+            size: 16,
+            fields: vec![NcCompoundField {
+                name: "wrap".to_string(),
+                dtype: NcType::Int,
+                offset: u64::MAX - 1,
             }],
         };
         let buf = [0u8; 16];
@@ -2712,6 +2721,14 @@ mod tests {
             decode_c_bytes_to_nc_value(&overflow_compound, &buf),
             Err(NC_EINVAL)
         );
+        assert_eq!(
+            encode_c_udt_element_to_le(&wrap_compound, &buf, &mut dst),
+            Err(NC_EINVAL)
+        );
+        assert_eq!(
+            decode_c_bytes_to_nc_value(&wrap_compound, &buf),
+            Err(NC_EINVAL)
+        );
         let dummy_val = NcValue::Compound(vec![NcCompoundValueField {
             name: "big".to_string(),
             value: NcValue::Array(netcdf_core::NcArrayValue {
@@ -2721,6 +2738,14 @@ mod tests {
         }]);
         assert_eq!(
             decode_nc_value_to_c_bytes(&overflow_compound, &dummy_val, &mut dst),
+            Err(NC_EINVAL)
+        );
+        let wrap_val = NcValue::Compound(vec![NcCompoundValueField {
+            name: "wrap".to_string(),
+            value: NcValue::Int(1),
+        }]);
+        assert_eq!(
+            decode_nc_value_to_c_bytes(&wrap_compound, &wrap_val, &mut dst),
             Err(NC_EINVAL)
         );
 
