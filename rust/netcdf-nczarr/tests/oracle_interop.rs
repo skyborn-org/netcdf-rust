@@ -128,6 +128,7 @@ fn bidirectional_oracle_interop() {
             consolidate: true,
             separator: '.',
             registry: CodecRegistry::new(),
+            num_threads: None,
         },
     )
     .unwrap();
@@ -190,6 +191,7 @@ fn bidirectional_oracle_interop() {
             consolidate: false,
             separator: '/',
             registry: CodecRegistry::new(),
+            num_threads: None,
         },
     )
     .unwrap();

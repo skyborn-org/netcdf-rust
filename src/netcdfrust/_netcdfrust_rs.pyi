@@ -1768,6 +1768,7 @@ class NczarrWriterHandle:
         zip_compression: str = "store",
         timeout_s: float = 30.0,
         storage_options: Mapping[str, Any] | None = None,
+        num_threads: int | None = None,
     ) -> NczarrWriterHandle: ...
     def create_group(self, path: str) -> None: ...
     def define_dimension(

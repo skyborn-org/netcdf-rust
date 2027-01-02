@@ -860,3 +860,64 @@ def test_compat_dap_and_nczarr_udt_kwargs_parity(tmp_path: pathlib.Path) -> None
         )
         with pytest.raises(ValueError, match="compound_mode"):
             zh.read_variable("temp", compound_mode="bad")
+
+
+def test_writer_num_threads_validation_and_bit_for_bit_parity(tmp_path: pathlib.Path) -> None:
+    with pytest.raises(ValueError, match="num_threads"):
+        NczarrWriterHandle.create(str(tmp_path / "bad_threads.zarr"), format="zarr_v3", num_threads=0)
+
+    arr = np.arange(32 * 16, dtype="<f8").reshape(32, 16)
+    labels = [f"label-{i:04d}" for i in range(64)]
+
+    def _write_store(dst: pathlib.Path, num_threads: int | None) -> dict[str, bytes]:
+        w = NczarrWriterHandle.create(
+            str(dst),
+            format="zarr_v3",
+            consolidate=False,
+            separator="/",
+            num_threads=num_threads,
+        )
+        w.define_dimension("", "y", 32)
+        w.define_dimension("", "x", 16)
+        w.define_dimension("", "s", 64)
+        w.define_variable(
+            "",
+            "temp",
+            "f8",
+            ["y", "x"],
+            chunk_shape=[4, 8],
+            codecs=[{"name": "gzip", "level": 4}],
+        )
+        w.write_variable("temp", arr.tobytes())
+        w.define_variable(
+            "",
+            "sharded",
+            "f8",
+            ["y", "x"],
+            chunk_shape=[4, 8],
+            shard_shape=[16, 16],
+            codecs=[{"name": "gzip", "level": 4}],
+        )
+        w.write_variable("sharded", arr.tobytes())
+        w.define_variable(
+            "",
+            "names",
+            "str",
+            ["s"],
+            chunk_shape=[8],
+            codecs=[{"name": "gzip", "level": 4}],
+        )
+        w.write_variable_strings("names", labels)
+        w.finish()
+        return {str(p.relative_to(dst)): p.read_bytes() for p in sorted(dst.rglob("*")) if p.is_file()}
+
+    serial_dir = tmp_path / "serial.zarr"
+    parallel_dir = tmp_path / "parallel.zarr"
+    serial_files = _write_store(serial_dir, 1)
+    parallel_files = _write_store(parallel_dir, 4)
+    assert serial_files == parallel_files
+
+    h = NczarrDatasetHandle.open_uri(f"file://{parallel_dir}#mode=nczarr,file")
+    np.testing.assert_array_equal(h.read_variable("temp"), arr)
+    np.testing.assert_array_equal(h.read_variable("sharded"), arr)
+    assert list(h.read_variable("names")) == labels

@@ -9,9 +9,14 @@ use crate::io_util::{
 };
 use crate::store::{ByteRange, ZarrStore};
 use serde_json::{json, Value};
+#[cfg(feature = "rayon")]
+use std::sync::Mutex;
 
 const EMPTY_ENTRY: u64 = u64::MAX;
 const INDEX_PAIR_BYTES: usize = 16;
+
+/// Minimum inner chunk count before parallelizing inner chunk compression inside a shard.
+pub(crate) const MIN_PARALLEL_INNER_ENCODES: usize = 4;
 
 /// Decoded shard index mapping flat inner-chunk slots to `(offset, nbytes)`.
 pub type ShardIndex = Vec<Option<(u64, u64)>>;
@@ -483,6 +488,37 @@ impl ShardingConfig {
         elem_size: usize,
         registry: &CodecRegistry,
     ) -> Result<Vec<u8>> {
+        self.encode_shard_owned(shard_shape, inner_chunks.to_vec(), elem_size, registry)
+    }
+
+    /// Encode owned inner chunk buffers into a complete shard without cloning inner payloads.
+    pub fn encode_shard_owned(
+        &self,
+        shard_shape: &[u64],
+        inner_chunks: Vec<Option<Vec<u8>>>,
+        elem_size: usize,
+        registry: &CodecRegistry,
+    ) -> Result<Vec<u8>> {
+        self.encode_shard_owned_with_parallelism(
+            shard_shape,
+            inner_chunks,
+            elem_size,
+            registry,
+            true,
+        )
+    }
+
+    /// Encode owned inner chunk buffers into a complete shard, optionally parallelizing
+    /// inner-chunk compression when `allow_parallel` is true and inner chunk count meets
+    /// [`MIN_PARALLEL_INNER_ENCODES`].
+    pub(crate) fn encode_shard_owned_with_parallelism(
+        &self,
+        shard_shape: &[u64],
+        inner_chunks: Vec<Option<Vec<u8>>>,
+        elem_size: usize,
+        registry: &CodecRegistry,
+        allow_parallel: bool,
+    ) -> Result<Vec<u8>> {
         let grid = self.chunks_per_shard(shard_shape)?;
         let n_chunks = grid
             .iter()
@@ -502,9 +538,11 @@ impl ShardingConfig {
                     .map_err(|_| Error::InvalidShape("inner chunk dim exceeds usize".into()))
             })
             .collect::<Result<_>>()?;
-        let idx_len = self.encoded_index_len(shard_shape)? as usize;
+        let idx_len = usize::try_from(self.encoded_index_len(shard_shape)?)
+            .map_err(|_| Error::InvalidShape("shard index length exceeds usize".into()))?;
         let base_offset = match self.index_location {
-            IndexLocation::Start => idx_len as u64,
+            IndexLocation::Start => u64::try_from(idx_len)
+                .map_err(|_| Error::InvalidShape("shard index length exceeds u64".into()))?,
             IndexLocation::End => 0u64,
         };
 
@@ -513,27 +551,72 @@ impl ShardingConfig {
             .ok_or_else(|| Error::InvalidShape("shard index size overflow".into()))?;
         let mut payload = Vec::new();
         let mut raw_index = vec![0u8; index_bytes];
-        for (i, slot) in inner_chunks.iter().enumerate() {
-            let entry_off = i * INDEX_PAIR_BYTES;
-            if let Some(chunk_bytes) = slot {
-                let encoded = encode_pipeline(
-                    chunk_bytes.clone(),
-                    &self.codecs,
-                    &inner_shape_usize,
-                    elem_size,
-                    registry,
+
+        let parallelize_inner = {
+            #[cfg(feature = "rayon")]
+            {
+                allow_parallel
+                    && n_chunks >= MIN_PARALLEL_INNER_ENCODES
+                    && netcdf_planner::should_parallelize(n_chunks, MIN_PARALLEL_INNER_ENCODES)
+            }
+            #[cfg(not(feature = "rayon"))]
+            {
+                let _ = allow_parallel;
+                false
+            }
+        };
+
+        if parallelize_inner {
+            #[cfg(feature = "rayon")]
+            {
+                let slots: Vec<Mutex<Option<Vec<u8>>>> =
+                    inner_chunks.into_iter().map(Mutex::new).collect();
+                let encoded_slots: Vec<Option<Vec<u8>>> =
+                    netcdf_parallel::par_try_map_indexed_safe(n_chunks, &|i| {
+                        let chunk_opt = slots
+                            .get(i)
+                            .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take());
+                        match chunk_opt {
+                            Some(chunk_bytes) => encode_pipeline(
+                                chunk_bytes,
+                                &self.codecs,
+                                &inner_shape_usize,
+                                elem_size,
+                                registry,
+                            )
+                            .map(Some),
+                            None => Ok(None),
+                        }
+                    })?;
+                for (i, encoded_opt) in encoded_slots.into_iter().enumerate() {
+                    append_encoded_shard_entry(
+                        i,
+                        encoded_opt.as_deref(),
+                        base_offset,
+                        &mut payload,
+                        &mut raw_index,
+                    )?;
+                }
+            }
+        } else {
+            for (i, slot) in inner_chunks.into_iter().enumerate() {
+                let encoded_opt = match slot {
+                    Some(chunk_bytes) => Some(encode_pipeline(
+                        chunk_bytes,
+                        &self.codecs,
+                        &inner_shape_usize,
+                        elem_size,
+                        registry,
+                    )?),
+                    None => None,
+                };
+                append_encoded_shard_entry(
+                    i,
+                    encoded_opt.as_deref(),
+                    base_offset,
+                    &mut payload,
+                    &mut raw_index,
                 )?;
-                let offset = base_offset
-                    .checked_add(payload.len() as u64)
-                    .ok_or_else(|| Error::InvalidShape("shard payload offset overflow".into()))?;
-                let nbytes = encoded.len() as u64;
-                raw_index[entry_off..entry_off + 8].copy_from_slice(&offset.to_le_bytes());
-                raw_index[entry_off + 8..entry_off + 16].copy_from_slice(&nbytes.to_le_bytes());
-                payload.extend_from_slice(&encoded);
-            } else {
-                raw_index[entry_off..entry_off + 8].copy_from_slice(&EMPTY_ENTRY.to_le_bytes());
-                raw_index[entry_off + 8..entry_off + 16]
-                    .copy_from_slice(&EMPTY_ENTRY.to_le_bytes());
             }
         }
 
@@ -562,4 +645,32 @@ impl ShardingConfig {
         }
         Ok(shard)
     }
+}
+
+fn append_encoded_shard_entry(
+    flat_idx: usize,
+    encoded_opt: Option<&[u8]>,
+    base_offset: u64,
+    payload: &mut Vec<u8>,
+    raw_index: &mut [u8],
+) -> Result<()> {
+    let entry_off = flat_idx
+        .checked_mul(INDEX_PAIR_BYTES)
+        .ok_or_else(|| Error::InvalidShape("shard index entry offset overflow".into()))?;
+    if let Some(encoded) = encoded_opt {
+        let payload_len_u64 = u64::try_from(payload.len())
+            .map_err(|_| Error::InvalidShape("shard payload length exceeds u64".into()))?;
+        let offset = base_offset
+            .checked_add(payload_len_u64)
+            .ok_or_else(|| Error::InvalidShape("shard payload offset overflow".into()))?;
+        let nbytes = u64::try_from(encoded.len())
+            .map_err(|_| Error::InvalidShape("encoded inner chunk length exceeds u64".into()))?;
+        raw_index[entry_off..entry_off + 8].copy_from_slice(&offset.to_le_bytes());
+        raw_index[entry_off + 8..entry_off + 16].copy_from_slice(&nbytes.to_le_bytes());
+        payload.extend_from_slice(encoded);
+    } else {
+        raw_index[entry_off..entry_off + 8].copy_from_slice(&EMPTY_ENTRY.to_le_bytes());
+        raw_index[entry_off + 8..entry_off + 16].copy_from_slice(&EMPTY_ENTRY.to_le_bytes());
+    }
+    Ok(())
 }

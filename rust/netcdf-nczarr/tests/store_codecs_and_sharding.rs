@@ -313,6 +313,7 @@ fn zarr_v3_sharding_targeted_range_fetches_start_and_end() {
                 consolidate: false,
                 separator: '/',
                 registry: CodecRegistry::new(),
+                num_threads: None,
             },
         )
         .unwrap();
@@ -418,6 +419,7 @@ fn directory_and_zip_store_round_trips_and_object_adapter() {
             consolidate: false,
             separator: '/',
             registry: CodecRegistry::new(),
+            num_threads: None,
         },
     )
     .unwrap();
@@ -747,6 +749,7 @@ fn zarr_v3_sharding_outer_codecs_roundtrip_and_ordering_validation() {
             consolidate: false,
             separator: '/',
             registry: CodecRegistry::new(),
+            num_threads: None,
         },
     )
     .unwrap();
@@ -1413,6 +1416,7 @@ fn inner_shard_truncated_or_oversized_payload_returns_codec_error() {
                 consolidate: false,
                 separator: '/',
                 registry: CodecRegistry::new(),
+                num_threads: None,
             },
         )
         .unwrap();
@@ -2175,6 +2179,7 @@ fn zarr_v3_sharding_concurrent_range_fetches_overlap_latency() {
             consolidate: false,
             separator: '/',
             registry: CodecRegistry::new(),
+            num_threads: None,
         },
     )
     .unwrap();
@@ -2298,6 +2303,7 @@ fn zarr_v3_sharding_parallel_decode_parity_across_layouts_and_codecs() {
                 consolidate: false,
                 separator: '/',
                 registry: CodecRegistry::new(),
+                num_threads: None,
             },
         )
         .unwrap();
@@ -2426,6 +2432,7 @@ fn zarr_v3_sharding_parallel_decode_parity_across_layouts_and_codecs() {
             consolidate: false,
             separator: '/',
             registry: CodecRegistry::new(),
+            num_threads: None,
         },
     )
     .unwrap();
@@ -2601,6 +2608,7 @@ fn single_shard_and_multi_shard_reads_inline_guard_and_thread_parity() {
             consolidate: false,
             separator: '/',
             registry: CodecRegistry::new(),
+            num_threads: None,
         },
     )
     .unwrap();
