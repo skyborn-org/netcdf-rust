@@ -2,6 +2,32 @@
 
 All notable changes to `netcdf-rust` are documented in this file.
 
+## [0.4.1] - 2027-01-02
+
+### Added
+
+- **`DataTree` `to_netcdf` Dispatch & Writable Store Parity (`#500`)**: Added `DataTree` dispatch inside `to_netcdf` and aligned `NetcdfRustWritableDataStore` behavior.
+- **`compat_h5netcdf` `legacyapi` & HDF5 Kwargs Mapping (`#497`)**: Subclassed `compat_h5netcdf` for `legacyapi` and mapped `File` HDF5 keyword arguments.
+- **`compat` `Variable` Protocol Hooks & CDL Wrappers (`#499`)**: Added `Variable` protocol hooks, metadata helpers, and `Dataset` CDL wrappers in `netcdfrust.compat`.
+- **Unified CLI `--json` Flags & Error Contracts (`#516`)**: Standardized `--json` flags, human-readable defaults, and structured JSON error envelopes across the CLI.
+- **Portal Navigation, Theme Sync & WCAG 2.2 AA Accessibility (`#511`, `#512`, `#517`)**: Unified portal navigation, theme/contrast sync, `compat_h5netcdf` reference documentation, build-time docs manifest, expanded footer link hit areas with zh-CN ecosystem labels, and desktop scroll-ruler `aria-controls`.
+
+### Performance
+
+- **Batched HDF4 Reads & Strided-Block Scatter (`#513`, `#514`, `#535`)**: Batched intersecting HDF4 chunk and linked-span reads via `read_ranges_into` (gated on zero-copy storage fast paths) and added a dedicated strided-block scatter helper.
+- **HDF5 Global Heap Prefetch & Bounded Alloc Accounting (`#515`, `#533`, closes `#525`)**: Added speculative 4 KiB multi-range prefetching for HDF5 global heap collections and fixed `SecurityState` allocation over-charging and leaks via RAII `AllocReservation`.
+
+### Fixed
+
+- **Chunked Streaming for Uncompressed Fixed-Dim `Nc4Editor` Writes (`#522`, `#536`, closes `#526`)**: Unified NetCDF-4 default auto-chunking with `nc4_find_default_chunksizes2` and restored `O(slab)` chunked streaming on uncompressed fixed-dim `Nc4Editor` writes via opt-in `auto_chunk` without overriding explicit `contiguous=True`.
+- **`compat_h5netcdf` Legacy Forwarding & HDF5 Kwargs (`#532`, closes `#524`)**: Fixed legacy option forwarding, symmetric `_FillValue` attributes, `compression_opts`/`lzf` validation, `userblock_size`/HDF5 kwargs, and `swmr` reopen handling.
+- **`fromcdl` Write Modes, `MaskedArray` `__array__` & Memory `tocdl` (`#534`, closes `#527`)**: Preserved `fromcdl` write modes, `Variable`/`_MFVariable.__array__` mask fidelity, and zero-copy read-only memory `tocdl` via Rust `NcFileHandle.dump_cdl`.
+- **`DataTree`, HDF4 Zero-Copy, CLI JSON & Docs Crate Counts (`#535`, closes `#528`)**: Resolved `DataTree` `append_history`/`atomic=False` validation, mapping `unlimited_dims` normalization, live `NetcdfRustWritableDataStore` cache invalidation, HDF4 zero-copy check, CLI `--json` flag collision and `dump` mutex exit code `2`, and stale docs crate counts.
+
+### Changed
+
+- **Shared `netcdf-parallel` Crate & Internal Hygiene (`#492`, `#494`, `#495`, `#496`, `#518`, `#520`, `#521`, `#523`)**: Extracted the shared `netcdf-parallel` workspace crate, centralized the HDF4/NetCDF format registry across Python entrypoints, deduplicated HDF5 reader/writer helpers, forwarded store kwargs through `xarray` entrypoint open methods, added `build_sdist` unpacked rebuild verification and guardrails, and aligned diff-aware contrast routing in `tools/fast_verify.py`.
+
 ## [0.4.0] - 2026-12-31
 
 ### Added

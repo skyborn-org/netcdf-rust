@@ -1,18 +1,19 @@
 # netcdf-rust
 
-> Pure-Rust, zero-C-library NetCDF-3 (CDF-1/2/5) and NetCDF-4 (HDF5) reader, writer, CLI, and xarray backend.
+> Pure-Rust, zero-C-library NetCDF-3 (CDF-1/2/5), NetCDF-4 (HDF5), and read-only HDF4-SD reader, writer, CLI, and xarray backend across 16 pure-Rust crates (14 workspace including `netcdf-parallel` + optional standalone `netcdf-c-abi` and `netcdf-wasm`).
 
 ## Key capabilities
-- Zero linkage to `libnetcdf` or `libhdf5`; wheels are stripped and ship no C libraries.
-- Supports Classic CDF-1, 64-bit offset CDF-2, 64-bit data CDF-5, NetCDF-4, and NetCDF-4 Classic.
-- Pure-Rust codecs: deflate/zlib, shuffle, fletcher32, LZ4, Zstd, Bzip2, Blosc/Blosc2, Bitshuffle, SZIP, N-bit, Scale-Offset.
+- Zero linkage to `libnetcdf`, `libhdf5`, or `libmfhdf`; wheels are stripped and ship no C libraries.
+- Supports Classic CDF-1, 64-bit offset CDF-2, 64-bit data CDF-5, NetCDF-4, NetCDF-4 Classic (including `archival_nc4_classic`), and read-only HDF4-SD (`CDF0.0` Vgroup hierarchy).
+- 16 pure-Rust codecs: deflate/zlib, shuffle, fletcher32, LZ4, Zstd, Bzip2, Blosc/Blosc2, Bitshuffle, SZIP, N-bit, Scale-Offset, LZF (`32000`), FCIDECOMP (`32011`, read-only), ZFP (`32013`), and SZ3 (`32024`).
 - Lazy `import netcdfrust` (does not eagerly import NumPy or xarray).
 - Unified `SecurityLimits` with `SecurityLimits::untrusted()` preset for adversarial inputs.
 
 ## Primary Python APIs
-- Reading: `netcdfrust.open_dataset`, `netcdfrust.open_mfdataset`, `netcdfrust.open_datatree`, `netcdfrust.open_remote`
-- Writing: `netcdfrust.to_netcdf`, `netcdfrust.to_bytes`
-- Operations: `netcdfrust.repack_netcdf`, `netcdfrust.compare_netcdf`, `netcdfrust.validate_netcdf`, `netcdfrust.subset_netcdf`, `netcdfrust.concat_netcdf`, `netcdfrust.rechunk_netcdf`, `netcdfrust.scan_file`, `netcdfrust.recover_file`
+- Reading: `netcdfrust.open_dataset`, `netcdfrust.open_mfdataset`, `netcdfrust.open_datatree`, `netcdfrust.open_mfdatatree`, `netcdfrust.open_remote`
+- Compatibility: `netcdfrust.compat` (`netCDF4`), `netcdfrust.compat_h5netcdf` (including `legacyapi`), `netcdfrust.compat_h5py`
+- Writing: `netcdfrust.to_netcdf` (including `DataTree` dispatch), `netcdfrust.to_bytes`
+- Operations: `netcdfrust.repack_netcdf`, `netcdfrust.optimize_netcdf`, `netcdfrust.compare_netcdf`, `netcdfrust.validate_netcdf`, `netcdfrust.validate_archival`, `netcdfrust.subset_netcdf`, `netcdfrust.concat_netcdf`, `netcdfrust.rechunk_netcdf`, `netcdfrust.extract_points`, `netcdfrust.extract_trajectory`, `netcdfrust.extract_mask`, `netcdfrust.scan_file`, `netcdfrust.recover_file`
 - CF / CDL / Diagnostics: `netcdfrust.lint_cf`, `netcdfrust.dump_cdl`, `netcdfrust.compile_cdl`, `netcdfrust.doctor`, `netcdfrust.resource_budget`
 - xarray integration: `xr.open_dataset(path, engine="netcdf-rust")`
 

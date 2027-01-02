@@ -1,6 +1,6 @@
 # Architecture
 
-`netcdf-rust` is a pure-Rust workspace providing NetCDF-3 (CDF-1/2/5) and NetCDF-4 (HDF5) I/O without linking `libnetcdf` or `libhdf5`.
+`netcdf-rust` is a pure-Rust workspace providing NetCDF-3 (CDF-1/2/5), NetCDF-4 (HDF5), and read-only HDF4-SD I/O without linking `libnetcdf`, `libhdf5`, or `libmfhdf`.
 
 ## Crate layering
 
@@ -9,10 +9,11 @@ rust/
   io-guard/         Cross-platform advisory locking, snapshot drift, retry, CacheAdvice, Linux io_uring prefetch
   hdf5-core/        HDF5 format model, checksums, codec registry, VDS model, SecurityLimits
   netcdf-core/      NetCDF format model, types, dimensions, attributes, storage mode enum
+  netcdf-parallel/  Centralized type-erased Rayon parallel dispatch and thread-budget helpers
   netcdf-planner/   CPU/NUMA/cgroup/RAM probing, memory budgets, wavefront/rechunk planning
   hdf5-reader/      Random-access HDF5 decoder (B-trees, heaps, filters, VDS, VFDs)
   hdf5-writer/      Monolithic, streaming, archival, and append-in-place HDF5 writer
-  netcdf-reader/    Unified CDF-1/2/5 + NetCDF-4 reader, CF conventions, diff engine, remote/archive
+  netcdf-reader/    Unified CDF-1/2/5 + NetCDF-4 + read-only HDF4-SD reader, CF conventions, diff engine, remote/archive
   netcdf-writer/    Classic/CDF-5/NC4/NC4-Classic/archival_nc4_classic builder, streaming writer, Nc4Appender
   netcdf-cdl/       CDL/NcML/JSON dumper and CDL compiler
   netcdf-dap/       Pure-Rust OPeNDAP/DAP2/DAP4 range transport
