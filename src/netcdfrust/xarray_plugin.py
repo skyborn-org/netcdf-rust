@@ -1678,6 +1678,7 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         "in Xarray using netcdf-rust"
     )
     url = "https://github.com/skyborn-org/netcdf-rust"
+    supports_groups = True
     open_dataset_parameters = (
         "filename_or_obj",
         "mask_and_scale",
@@ -1919,8 +1920,8 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
     ) -> dict[str, xr.Dataset]:
         from xarray.core.treenode import NodePath
 
-        root_store = NetcdfRustDataStore(filename_or_obj, group=group, **store_kwargs)
         parent = NodePath("/") / NodePath(group) if group else NodePath("/")
+        root_store = NetcdfRustDataStore(filename_or_obj, group=group, **store_kwargs)
         groups_dict: dict[str, xr.Dataset] = {}
         try:
             handle = root_store._require_handle()
@@ -1973,7 +1974,7 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
                 )
                 key = str(NodePath(full_path).relative_to(parent)) if group else str(NodePath(full_path))
                 groups_dict[key] = ds
-        except Exception:
+        except BaseException:
             for ds in groups_dict.values():
                 ds.close()
             raise

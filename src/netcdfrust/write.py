@@ -10,7 +10,7 @@ import numbers
 import os
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
-from typing import Any
+from typing import Any, TypeVar
 
 _ENV_TRUTHY = frozenset({"1", "true", "yes", "on"})
 
@@ -2257,6 +2257,45 @@ def _publish_exclusive_atomic(tmp_path: str, dst_path: str) -> None:
                 pass
 
 
+_ExclusiveT = TypeVar("_ExclusiveT")
+
+
+def _write_exclusive_path(
+    path_str: str,
+    *,
+    atomic: bool,
+    write_fn: Callable[[str], _ExclusiveT],
+) -> _ExclusiveT:
+    if os.path.exists(path_str):
+        raise FileExistsError(f"File already exists: {path_str!r}")
+    parent = os.path.dirname(os.path.abspath(path_str)) or "."
+    os.makedirs(parent, exist_ok=True)
+    if atomic:
+        tmp_path = _make_exclusive_temp_path(path_str)
+        try:
+            res = write_fn(tmp_path)
+            _publish_exclusive_atomic(tmp_path, path_str)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            raise
+        return res
+    fd = os.open(path_str, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+    os.close(fd)
+    try:
+        return write_fn(path_str)
+    except BaseException:
+        if os.path.exists(path_str):
+            try:
+                os.unlink(path_str)
+            except OSError:
+                pass
+        raise
+
+
 def _qualify_var_spec(raw_vs: dict[str, Any], norm_group: str) -> dict[str, Any]:
     if norm_group == "/":
         return raw_vs
@@ -4150,35 +4189,23 @@ def _execute_write(
         "append_history": append_history,
     }
     if mode_norm == "x":
-        if os.path.exists(path_str):
-            raise FileExistsError(f"File already exists: {path_str!r}")
-        parent = os.path.dirname(os.path.abspath(path_str)) or "."
-        os.makedirs(parent, exist_ok=True)
         if atomic:
-            tmp_path = _make_exclusive_temp_path(path_str)
-            try:
-                rep = _execute_write_to_disk(obj, tmp_path, mode_norm="w", atomic=False, **disk_kwargs)
-                _publish_exclusive_atomic(tmp_path, path_str)
-            except BaseException:
-                if os.path.exists(tmp_path):
-                    try:
-                        os.unlink(tmp_path)
-                    except OSError:
-                        pass
-                raise
+            rep = _write_exclusive_path(
+                path_str,
+                atomic=True,
+                write_fn=lambda target: _execute_write_to_disk(
+                    obj, target, mode_norm="w", atomic=False, **disk_kwargs
+                ),
+            )
             rep["output_path"] = path_str
             return rep
-        fd = os.open(path_str, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
-        os.close(fd)
-        try:
-            return _execute_write_to_disk(obj, path_str, mode_norm="w", atomic=False, **disk_kwargs)
-        except BaseException:
-            if os.path.exists(path_str):
-                try:
-                    os.unlink(path_str)
-                except OSError:
-                    pass
-            raise
+        return _write_exclusive_path(
+            path_str,
+            atomic=False,
+            write_fn=lambda target: _execute_write_to_disk(
+                obj, target, mode_norm="w", atomic=False, **disk_kwargs
+            ),
+        )
 
     return _execute_write_to_disk(obj, path_str, mode_norm=mode_norm, atomic=atomic, **disk_kwargs)
 
@@ -4278,10 +4305,6 @@ def to_netcdf(
             flat_only_args.append("profile")
         if verify_on_close is not None:
             flat_only_args.append("verify_on_close")
-        if append_history is not None:
-            flat_only_args.append("append_history")
-        if not atomic:
-            flat_only_args.append("atomic=False")
         if flat_only_args:
             joined = ", ".join(repr(arg) for arg in flat_only_args)
             raise ValueError(
@@ -4303,6 +4326,8 @@ def to_netcdf(
             unlimited_dims=unlimited_dims,
             group=group,
             max_mem_bytes=max_mem_bytes,
+            atomic=atomic,
+            append_history=append_history,
             write_inherited_coords=write_inherited_coords,
             compute=compute,
         )
