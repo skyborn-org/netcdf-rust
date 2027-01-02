@@ -16,7 +16,7 @@ workspace = true
 
 [features]
 default = ["rayon", "lz4"]
-rayon = ["dep:rayon"]
+rayon = ["dep:netcdf-parallel", "netcdf-parallel/rayon"]
 lz4 = ["dep:lz4_flex", "hdf5-reader/lz4"]
 planner = ["dep:netcdf-planner"]
 
@@ -25,9 +25,9 @@ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 hdf5-core = { path = "../hdf5-core" }
 hdf5-reader = { path = "../hdf5-reader", default-features = false }
 lz4_flex = { workspace = true, optional = true }
+netcdf-parallel = { path = "../netcdf-parallel", default-features = false, optional = true }
 netcdf-planner = { workspace = true, optional = true }
 io-guard = { path = "../io-guard" }
-rayon = { version = "1", optional = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

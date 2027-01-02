@@ -1558,10 +1558,7 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
 RAYON_DISPATCH_ALLOWLIST: frozenset[str] = frozenset(
     {
         "rust/netcdf-planner/src/thread_pool.rs",
-        "rust/hdf5-reader/src/parallel.rs",
-        "rust/hdf5-writer/src/parallel.rs",
-        "rust/netcdf-reader/src/parallel.rs",
-        "rust/netcdf-nczarr/src/parallel.rs",
+        "rust/netcdf-parallel/src/lib.rs",
     }
 )
 RAYON_DISPATCH_SKIP_DIRS: frozenset[str] = frozenset({"tests", "benches", "examples", "fuzz"})

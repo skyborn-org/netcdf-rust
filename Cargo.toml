@@ -8,6 +8,7 @@ members = [
     "rust/netcdf-core",
     "rust/netcdf-dap",
     "rust/netcdf-nczarr",
+    "rust/netcdf-parallel",
     "rust/netcdf-planner",
     "rust/netcdf-reader",
     "rust/netcdf-writer",
@@ -28,6 +29,7 @@ repository = "https://github.com/skyborn-org/netcdf-rust"
 
 [workspace.dependencies]
 netcdf-core = { path = "rust/netcdf-core" }
+netcdf-parallel = { path = "rust/netcdf-parallel" }
 netcdf-planner = { path = "rust/netcdf-planner" }
 netcdf-reader = { path = "rust/netcdf-reader" }
 netcdf-cdl = { path = "rust/netcdf-cdl" }
@@ -100,6 +102,9 @@ opt-level = "s"
 
 [profile.release.package.netcdf-dap]
 opt-level = "z"
+
+[profile.release.package.netcdf-parallel]
+opt-level = "s"
 
 [profile.release.package.rayon]
 opt-level = "s"

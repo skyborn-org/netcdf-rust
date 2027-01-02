@@ -138,7 +138,7 @@ use crate::FileContext;
 use hdf5_core::FilterDescription;
 
 #[cfg(feature = "rayon")]
-type GatherPool<'a> = Option<&'a crate::parallel::ThreadPool>;
+type GatherPool<'a> = Option<&'a netcdf_parallel::ThreadPool>;
 #[cfg(not(feature = "rayon"))]
 type GatherPool<'a> = Option<&'a ()>;
 
@@ -2278,6 +2278,7 @@ impl Dataset {
                     )));
                 }
 
+                self.prefetch_vlen_global_heaps(&raw[..expected_bytes]);
                 let mut strings = Vec::with_capacity(count);
                 for i in 0..count {
                     let offset = i * ref_size;
@@ -2319,6 +2320,7 @@ impl Dataset {
                     )));
                 }
 
+                self.prefetch_vlen_global_heaps(&raw[..expected_bytes]);
                 let mut strings = Vec::with_capacity(count);
                 for i in 0..count {
                     let offset = i * ref_size;
@@ -2466,7 +2468,7 @@ impl Dataset {
     #[cfg(feature = "rayon")]
     pub fn read_array_in_pool<T: H5Type>(
         &self,
-        pool: &crate::parallel::ThreadPool,
+        pool: &netcdf_parallel::ThreadPool,
     ) -> Result<ArrayD<T>> {
         self.check_full_read_budget()?;
         match &self.layout {
@@ -2477,7 +2479,7 @@ impl Dataset {
                 chunk_indexing,
             } => {
                 let mut out: Option<Result<ArrayD<T>>> = None;
-                crate::parallel::run_in_pool_erased(pool, &mut || {
+                netcdf_parallel::run_in_pool_erased(pool, &mut || {
                     out = Some(self.read_chunked_parallel::<T>(
                         *address,
                         dims,
@@ -2860,6 +2862,65 @@ impl Dataset {
     /// references whose width depends on the file offset size.
     pub fn raw_element_size(&self) -> Result<usize> {
         raw_element_size_for_datatype(&self.datatype, self.vlen_reference_size())
+    }
+
+    /// Prefetch the specified global heap collection addresses into the file's
+    /// cache using a speculative 4 KiB multi-range read.
+    pub fn prefetch_global_heaps(&self, addresses: &[u64]) {
+        self.context.prefetch_global_heaps(addresses);
+    }
+
+    /// Scan a contiguous raw element buffer matching this dataset's datatype for
+    /// top-level variable-length global heap references (including nested compound
+    /// and array datatypes) and prefetch their uncached collections.
+    pub fn prefetch_vlen_global_heaps(&self, raw: &[u8]) {
+        if self.context.storage.is_zero_copy() || !datatype_contains_vlen(&self.datatype) {
+            return;
+        }
+        let Ok(elem_size) = self.raw_element_size() else {
+            return;
+        };
+        if elem_size == 0 || raw.len() < elem_size {
+            return;
+        }
+        let offset_size = self.offset_size();
+        let ref_size = self.vlen_reference_size();
+        let mut addresses = Vec::with_capacity(raw.len() / elem_size);
+        for elem in raw.chunks_exact(elem_size) {
+            collect_vlen_heap_addresses_from_value(
+                &self.datatype,
+                elem,
+                offset_size,
+                ref_size,
+                &mut addresses,
+            );
+        }
+        self.context.prefetch_global_heaps(&addresses);
+    }
+
+    /// Scan an iterator of raw element slices matching this dataset's datatype for
+    /// top-level variable-length global heap references and prefetch their uncached
+    /// collections.
+    pub fn prefetch_vlen_global_heaps_for_elements<'a>(
+        &self,
+        elements: impl IntoIterator<Item = &'a [u8]>,
+    ) {
+        if self.context.storage.is_zero_copy() || !datatype_contains_vlen(&self.datatype) {
+            return;
+        }
+        let offset_size = self.offset_size();
+        let ref_size = self.vlen_reference_size();
+        let mut addresses = Vec::new();
+        for elem in elements {
+            collect_vlen_heap_addresses_from_value(
+                &self.datatype,
+                elem,
+                offset_size,
+                ref_size,
+                &mut addresses,
+            );
+        }
+        self.context.prefetch_global_heaps(&addresses);
     }
 
     /// Resolve one HDF5 variable-length reference into logical element bytes.
@@ -3797,7 +3858,7 @@ impl Dataset {
         &self,
         rows: (u64, u64, u64),
         columns: &[u64],
-        pool: &crate::parallel::ThreadPool,
+        pool: &netcdf_parallel::ThreadPool,
     ) -> Result<Option<ArrayD<T>>> {
         self.read_rows_columns_impl(rows, columns, true, Some(pool))
     }
@@ -3988,9 +4049,12 @@ impl Dataset {
                 });
             #[cfg(feature = "rayon")]
             if use_parallel {
-                let pieces = crate::parallel::par_try_map_in_pool(pool, entries.len(), &|idx| {
-                    gather_chunk(&entries[idx], None)
-                })?;
+                let pieces = netcdf_parallel::par_try_map_in_pool(
+                    pool,
+                    entries.len(),
+                    &|idx| gather_chunk(&entries[idx], None),
+                    &|| Error::InvalidData("thread pool task did not execute".into()),
+                )?;
                 for piece in pieces {
                     scatter(piece);
                 }
@@ -4138,8 +4202,8 @@ impl Dataset {
                 self.context.storage.prefetch_range(span.start, span_len);
             }
         }
-        if spans.len() >= crate::parallel::current_num_threads() || entries.len() == spans.len() {
-            return crate::parallel::par_try_for_each_index(spans.len(), &|idx| {
+        if spans.len() >= netcdf_parallel::current_num_threads() || entries.len() == spans.len() {
+            return netcdf_parallel::par_try_for_each_index(spans.len(), &|idx| {
                 let span = &spans[idx];
                 let res = self.visit_coalesced_span(
                     entries,
@@ -4158,7 +4222,7 @@ impl Dataset {
             });
         }
         if spans.len() >= 2 {
-            return crate::parallel::par_try_for_each_index(spans.len(), &|idx| {
+            return netcdf_parallel::par_try_for_each_index(spans.len(), &|idx| {
                 let span = &spans[idx];
                 let res = self.visit_coalesced_span_parallel(
                     entries,
@@ -4241,7 +4305,7 @@ impl Dataset {
             miss_runs.push(&span.entries[start..]);
         }
 
-        crate::parallel::par_try_for_each_index(hits.len(), &|pos| {
+        netcdf_parallel::par_try_for_each_index(hits.len(), &|pos| {
             let (idx, cached) = &hits[pos];
             let entry = &entries[*idx];
             let data = self.finalize_cached_chunk(entry, chunk_shape, elem_size, cached)?;
@@ -4281,7 +4345,7 @@ impl Dataset {
         if run.len() > 1 {
             if let Some((run_start_addr, span_buf)) = self.try_read_contiguous_run(entries, run)? {
                 let slice = span_buf.as_ref();
-                return crate::parallel::par_try_for_each_index(run.len(), &|pos| {
+                return netcdf_parallel::par_try_for_each_index(run.len(), &|pos| {
                     let entry = &entries[run[pos]];
                     let raw = slice_chunk_from_span(entry, run_start_addr, slice)?;
                     self.with_exact_chunk_bytes(
@@ -4297,7 +4361,7 @@ impl Dataset {
                 });
             }
         }
-        crate::parallel::par_try_for_each_index(run.len(), &|pos| {
+        netcdf_parallel::par_try_for_each_index(run.len(), &|pos| {
             self.with_exact_chunk_bytes(
                 &entries[run[pos]],
                 None,
@@ -5739,7 +5803,7 @@ impl Dataset {
         if use_parallel {
             let base_ptr = result_buf.as_mut_ptr() as usize;
             let total_len = result_buf.len();
-            crate::parallel::par_try_for_each_index(blocks.len(), &|pos| {
+            netcdf_parallel::par_try_for_each_index(blocks.len(), &|pos| {
                 let (file_offset, dst_start) = blocks[pos];
                 let dst_end = checked_add_usize(
                     dst_start,
@@ -6185,6 +6249,107 @@ fn normalize_layout(layout: DataLayout, dataspace: &DataspaceMessage) -> DataLay
             }
         }
         other => other,
+    }
+}
+
+fn datatype_contains_vlen(dtype: &Datatype) -> bool {
+    match dtype {
+        Datatype::String {
+            size: StringSize::Variable,
+            ..
+        }
+        | Datatype::VarLen { .. } => true,
+        Datatype::Compound { fields, .. } => fields
+            .iter()
+            .any(|field| datatype_contains_vlen(&field.datatype)),
+        Datatype::Array { base, .. } => datatype_contains_vlen(base),
+        _ => false,
+    }
+}
+
+fn collect_vlen_heap_addresses_from_value(
+    dtype: &Datatype,
+    bytes: &[u8],
+    offset_size: u8,
+    ref_size: usize,
+    out: &mut Vec<u64>,
+) {
+    match dtype {
+        Datatype::String {
+            size: StringSize::Variable,
+            ..
+        }
+        | Datatype::VarLen { .. } => {
+            if bytes.len() < ref_size {
+                return;
+            }
+            let mut cursor = Cursor::new(bytes);
+            if cursor.skip(4).is_err() {
+                return;
+            }
+            let Ok(heap_addr) = cursor.read_offset(offset_size) else {
+                return;
+            };
+            let Ok(obj_index) = cursor.read_u32_le() else {
+                return;
+            };
+            if heap_addr != 0
+                && obj_index != 0
+                && !Cursor::is_undefined_offset(heap_addr, offset_size)
+            {
+                out.push(heap_addr);
+            }
+        }
+        Datatype::Compound { fields, .. } => {
+            for field in fields {
+                if !datatype_contains_vlen(&field.datatype) {
+                    continue;
+                }
+                let start = field.byte_offset as usize;
+                let Ok(len) = raw_element_size_for_datatype(&field.datatype, ref_size) else {
+                    continue;
+                };
+                let Some(end) = start.checked_add(len) else {
+                    continue;
+                };
+                if let Some(field_bytes) = bytes.get(start..end) {
+                    collect_vlen_heap_addresses_from_value(
+                        &field.datatype,
+                        field_bytes,
+                        offset_size,
+                        ref_size,
+                        out,
+                    );
+                }
+            }
+        }
+        Datatype::Array { base, dims } => {
+            if !datatype_contains_vlen(base) {
+                return;
+            }
+            let Ok(elem_size) = raw_element_size_for_datatype(base, ref_size) else {
+                return;
+            };
+            if elem_size == 0 {
+                return;
+            }
+            let Ok(count) = dims.iter().try_fold(1usize, |acc, &dim| {
+                let dim = checked_usize(dim, "array datatype dimension")?;
+                checked_mul_usize(acc, dim, "array datatype element count")
+            }) else {
+                return;
+            };
+            for elem_bytes in bytes.chunks_exact(elem_size).take(count) {
+                collect_vlen_heap_addresses_from_value(
+                    base,
+                    elem_bytes,
+                    offset_size,
+                    ref_size,
+                    out,
+                );
+            }
+        }
+        _ => {}
     }
 }
 
