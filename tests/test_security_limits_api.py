@@ -700,9 +700,7 @@ def test_external_links_blocked_by_default_and_untrusted_opt_in_allowed(tmp_path
     finally:
         del opt_in
 
-    mem_opt_in = NcFileHandle.from_bytes(
-        raw, allow_external_links=True, external_base_dir=str(tmp_path)
-    )
+    mem_opt_in = NcFileHandle.from_bytes(raw, allow_external_links=True, external_base_dir=str(tmp_path))
     try:
         assert "ext_link" in mem_opt_in.variable_names()
         np.testing.assert_array_equal(np.asarray(mem_opt_in.read_variable("ext_link")), secret)
@@ -717,4 +715,3 @@ def test_external_links_blocked_by_default_and_untrusted_opt_in_allowed(tmp_path
 
     with xr.open_dataset(main_path, engine="netcdfrust", allow_external_links=True) as xds:
         np.testing.assert_array_equal(xds["ext_link"].values, secret)
-
