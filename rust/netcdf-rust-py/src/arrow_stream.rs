@@ -20,8 +20,9 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::arrow_ffi::{
-    build_validity_bitmap, wrap_schema_capsule, wrap_stream_capsule, AlignedArrowBuffer,
-    ArrowArrayHolder, ArrowBatchProducer, ArrowField, ArrowType, OwnedArrowArray,
+    build_validity_bitmap, wrap_schema_capsule, wrap_stream_capsule, write_uninit_slice,
+    AlignedArrowBuffer, ArrowArrayHolder, ArrowBatchProducer, ArrowField, ArrowType,
+    OwnedArrowArray,
 };
 use crate::exceptions::nc_err_to_py;
 use crate::qualify_var_path;
@@ -256,7 +257,7 @@ where
     let (validity, null_count) = build_validity_bitmap(raw.len(), |i| {
         let iv = to_i128(raw[i]);
         !coding.fill_i128.contains(&iv)
-    });
+    })?;
     if coding.has_scaling {
         let scale = coding.scale.unwrap_or(1.0);
         let off = coding.offset.unwrap_or(0.0);
@@ -286,7 +287,7 @@ fn read_float_column(
                 return false;
             }
             !matches_any_float_fill(v, &coding.fill_f64, false)
-        });
+        })?;
         if coding.has_scaling {
             let scale = coding.scale.unwrap_or(1.0);
             let off = coding.offset.unwrap_or(0.0);
@@ -306,7 +307,7 @@ fn read_float_column(
                 return false;
             }
             !matches_any_float_fill(v, &coding.fill_f64, true)
-        });
+        })?;
         if coding.has_scaling {
             let scale = coding.scale.unwrap_or(1.0);
             let off = coding.offset.unwrap_or(0.0);
@@ -796,10 +797,13 @@ fn broadcast_coord_f64(
     OwnedArrowArray::primitive(ArrowType::Float64, out, None, 0)
 }
 
-fn build_validity_from_opt(arrays: &[OwnedArrowArray], total: usize) -> (Option<Vec<u8>>, usize) {
+fn build_validity_from_opt(
+    arrays: &[OwnedArrowArray],
+    total: usize,
+) -> Result<(Option<AlignedArrowBuffer>, usize), String> {
     let any_null = arrays.iter().any(|a| a.null_count > 0);
     if !any_null {
-        return (None, 0);
+        return Ok((None, 0));
     }
     build_validity_bitmap(total, |pos| {
         let mut rem = pos;
@@ -825,19 +829,74 @@ fn concat_owned_arrays(arrays: &[OwnedArrowArray]) -> Result<OwnedArrowArray, St
     }
     let dtype = arrays[0].dtype.clone();
     let total: usize = arrays.iter().map(|a| a.length).sum();
-    let (validity, null_count) = build_validity_from_opt(arrays, total);
+    let (validity, null_count) = build_validity_from_opt(arrays, total)?;
     if matches!(dtype, ArrowType::Utf8 | ArrowType::Binary) {
         let off_bytes_len = total
             .checked_add(1)
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| "Arrow offset buffer size overflow".to_string())?;
-        let mut out_offsets = AlignedArrowBuffer::zeroed(off_bytes_len)?;
-        let mut out_data_bytes = Vec::new();
-        {
-            let off_dst = out_offsets.as_mut_slice();
-            off_dst[..4].copy_from_slice(&0i32.to_le_bytes());
+        let mut total_data_bytes = 0usize;
+        for a in arrays {
+            let Some(Some(off_bytes)) = a.buffers.get(1) else {
+                return Err("variable-width Arrow array missing offsets".into());
+            };
+            let Some(Some(data_bytes)) = a.buffers.get(2) else {
+                return Err("variable-width Arrow array missing data".into());
+            };
+            for i in 0..a.length {
+                let s = i32::from_le_bytes(
+                    off_bytes[i * 4..(i + 1) * 4]
+                        .try_into()
+                        .map_err(|_| "offset slice error")?,
+                );
+                let e = i32::from_le_bytes(
+                    off_bytes[(i + 1) * 4..(i + 2) * 4]
+                        .try_into()
+                        .map_err(|_| "offset slice error")?,
+                );
+                let su = usize::try_from(s).map_err(|_| "negative offset")?;
+                let eu = usize::try_from(e).map_err(|_| "negative offset")?;
+                let slice_len = eu
+                    .checked_sub(su)
+                    .ok_or_else(|| "inverted variable-width Arrow offset".to_string())?;
+                if eu > data_bytes.len() {
+                    return Err("variable-width Arrow data offset out of bounds".into());
+                }
+                total_data_bytes = total_data_bytes
+                    .checked_add(slice_len)
+                    .ok_or_else(|| "concatenated Arrow data buffer size overflow".to_string())?;
+            }
+        }
+        let out_offsets = AlignedArrowBuffer::try_init(off_bytes_len, |off_dst| {
+            write_uninit_slice(&mut off_dst[..4], &0i32.to_le_bytes());
             let mut off_pos = 4usize;
             let mut running = 0i32;
+            for a in arrays {
+                let Some(Some(off_bytes)) = a.buffers.get(1) else {
+                    return Err("variable-width Arrow array missing offsets".into());
+                };
+                for i in 0..a.length {
+                    let s = i32::from_le_bytes(
+                        off_bytes[i * 4..(i + 1) * 4]
+                            .try_into()
+                            .map_err(|_| "offset slice error")?,
+                    );
+                    let e = i32::from_le_bytes(
+                        off_bytes[(i + 1) * 4..(i + 2) * 4]
+                            .try_into()
+                            .map_err(|_| "offset slice error")?,
+                    );
+                    running = running
+                        .checked_add(e - s)
+                        .ok_or_else(|| "Arrow UTF-8/Binary offset overflow".to_string())?;
+                    write_uninit_slice(&mut off_dst[off_pos..off_pos + 4], &running.to_le_bytes());
+                    off_pos += 4;
+                }
+            }
+            Ok(())
+        })?;
+        let out_data = AlignedArrowBuffer::try_init(total_data_bytes, |data_dst| {
+            let mut data_pos = 0usize;
             for a in arrays {
                 let Some(Some(off_bytes)) = a.buffers.get(1) else {
                     return Err("variable-width Arrow array missing offsets".into());
@@ -858,24 +917,22 @@ fn concat_owned_arrays(arrays: &[OwnedArrowArray]) -> Result<OwnedArrowArray, St
                     );
                     let su = usize::try_from(s).map_err(|_| "negative offset")?;
                     let eu = usize::try_from(e).map_err(|_| "negative offset")?;
-                    out_data_bytes.extend_from_slice(&data_bytes[su..eu]);
-                    running = running
-                        .checked_add(e - s)
-                        .ok_or_else(|| "Arrow UTF-8/Binary offset overflow".to_string())?;
-                    off_dst[off_pos..off_pos + 4].copy_from_slice(&running.to_le_bytes());
-                    off_pos += 4;
+                    let elem = &data_bytes[su..eu];
+                    let data_end = data_pos + elem.len();
+                    write_uninit_slice(&mut data_dst[data_pos..data_end], elem);
+                    data_pos = data_end;
                 }
             }
-        }
-        let out_data = AlignedArrowBuffer::from_slice(&out_data_bytes)?;
-        return OwnedArrowArray::variable_width_buffers(
+            Ok(())
+        })?;
+        return Ok(OwnedArrowArray::variable_width_buffers(
             dtype,
             total,
             out_offsets,
             out_data,
             validity,
             null_count,
-        );
+        ));
     }
     let mut total_bytes = 0usize;
     for a in arrays {
@@ -886,20 +943,21 @@ fn concat_owned_arrays(arrays: &[OwnedArrowArray]) -> Result<OwnedArrowArray, St
             .checked_add(val_bytes.len())
             .ok_or_else(|| "concatenated Arrow buffer byte size overflow".to_string())?;
     }
-    let mut out_data = AlignedArrowBuffer::zeroed(total_bytes)?;
-    {
-        let dst = out_data.as_mut_slice();
+    let out_data = AlignedArrowBuffer::try_init(total_bytes, |dst| {
         let mut pos = 0usize;
         for a in arrays {
             let Some(Some(val_bytes)) = a.buffers.get(1) else {
                 return Err("primitive Arrow array missing values".into());
             };
             let end = pos + val_bytes.len();
-            dst[pos..end].copy_from_slice(val_bytes);
+            write_uninit_slice(&mut dst[pos..end], val_bytes);
             pos = end;
         }
-    }
-    OwnedArrowArray::primitive_from_buffer(dtype, total, out_data, validity, null_count)
+        Ok(())
+    })?;
+    Ok(OwnedArrowArray::primitive_from_buffer(
+        dtype, total, out_data, validity, null_count,
+    ))
 }
 
 fn estimate_var_row_bytes(var: &NcVariable) -> usize {
@@ -1496,7 +1554,6 @@ fn take_owned_array(src: &OwnedArrowArray, indices: &[u32]) -> Result<OwnedArrow
         .len()
         .checked_mul(width)
         .ok_or_else(|| "take output byte size overflow".to_string())?;
-    let mut out_buf = AlignedArrowBuffer::zeroed(out_byte_len)?;
     let src_valid = src.buffers.first().and_then(|o| o.as_deref());
     let (validity, null_count) = if let Some(bm) = src_valid {
         for &idx in indices {
@@ -1509,12 +1566,11 @@ fn take_owned_array(src: &OwnedArrowArray, indices: &[u32]) -> Result<OwnedArrow
             let i = usize::try_from(indices[pos]).unwrap_or(0);
             bm.get(i / 8)
                 .is_some_and(|&byte| (byte >> (i % 8)) & 1 == 1)
-        })
+        })?
     } else {
         (None, 0)
     };
-    {
-        let dst = out_buf.as_mut_slice();
+    let out_buf = AlignedArrowBuffer::try_init(out_byte_len, |dst| {
         for (out_idx, &idx) in indices.iter().enumerate() {
             let i = usize::try_from(idx).map_err(|_| "take index overflow")?;
             let start = i
@@ -1527,16 +1583,17 @@ fn take_owned_array(src: &OwnedArrowArray, indices: &[u32]) -> Result<OwnedArrow
                 .get(start..end)
                 .ok_or_else(|| format!("take index {i} out of bounds for values buffer"))?;
             let dst_start = out_idx * width;
-            dst[dst_start..dst_start + width].copy_from_slice(slice);
+            write_uninit_slice(&mut dst[dst_start..dst_start + width], slice);
         }
-    }
-    OwnedArrowArray::primitive_from_buffer(
+        Ok(())
+    })?;
+    Ok(OwnedArrowArray::primitive_from_buffer(
         src.dtype.clone(),
         indices.len(),
         out_buf,
         validity,
         null_count,
-    )
+    ))
 }
 
 /// Pure-Rust CF Simple Geometries streaming producer emitting bounded WKB batches.
@@ -2553,6 +2610,20 @@ mod tests {
         let u1 = OwnedArrowArray::utf8(&[], None, 0).unwrap();
         let cat_utf8_empty = concat_owned_arrays(&[u0, u1]).unwrap();
         assert_exported_aligned::<i32>(cat_utf8_empty, &[1, 2]);
+
+        let ue0 = OwnedArrowArray::utf8(&[String::new()], None, 0).unwrap();
+        let ue1 = OwnedArrowArray::utf8(&[String::new()], None, 0).unwrap();
+        let cat_empty_strings = concat_owned_arrays(&[ue0, ue1]).unwrap();
+        assert_eq!(cat_empty_strings.length, 2);
+        assert_eq!(
+            cat_empty_strings.buffers[1].as_deref().unwrap(),
+            [0i32, 0, 0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>()
+                .as_slice()
+        );
+        assert_exported_aligned::<i32>(cat_empty_strings, &[1, 2]);
 
         let u2 = OwnedArrowArray::utf8(&["hi".to_string()], None, 0).unwrap();
         let u3 = OwnedArrowArray::utf8(&["there".to_string()], None, 0).unwrap();
