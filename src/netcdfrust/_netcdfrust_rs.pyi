@@ -67,6 +67,7 @@ class Nc4Editor:
         blocksize: int | None = None,
         endian: str | None = None,
         deflate_profile: DeflateProfile | str | None = None,
+        auto_chunk: bool = False,
     ) -> None: ...
     def set_variable_deflate_profile(
         self,

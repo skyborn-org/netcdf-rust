@@ -726,6 +726,7 @@ def _extract_encoding_from_raw(
         "fill_disabled": fill_disabled,
         "packing": packing,
         "byte_order": byte_order,
+        "contiguous": bool(raw.get("contiguous", False)),
         "complex_storage": complex_storage,
         "dtype_override": dtype_override,
     }
@@ -1409,27 +1410,22 @@ def _resolve_streaming_editor_chunks(
     src_chunks = getattr(stream_source, "chunks", None)
     if dtype_spec == "S1" and len(src_shape) + 1 == len(shape_tuple):
         strlen = shape_tuple[-1]
-        first_box = next(
-            _iter_dask_slab_boxes(shape_tuple[:-1], src_chunks, max(1, strlen), eff_budget),
-            None,
-        )
-        if first_box is None:
-            return None
-        return [max(1, int(s)) for s in first_box[1]] + [strlen]
-    if len(src_shape) != len(shape_tuple):
-        return None
-    if dtype_spec == "string" or isinstance(dtype_spec, Mapping):
-        elem_sz = 16
+        box_shape, elem_sz, suffix = shape_tuple[:-1], max(1, strlen), [strlen]
+    elif len(src_shape) == len(shape_tuple):
+        if dtype_spec == "string" or isinstance(dtype_spec, Mapping):
+            elem_sz = 16
+        else:
+            elem_sz = max(1, int(getattr(getattr(stream_source, "dtype", None), "itemsize", 8)))
+        box_shape, suffix = shape_tuple, []
     else:
-        src_dt = getattr(stream_source, "dtype", None)
-        elem_sz = max(1, int(getattr(src_dt, "itemsize", 8)))
+        return None
     first_box = next(
-        _iter_dask_slab_boxes(shape_tuple, src_chunks, elem_sz, eff_budget),
+        _iter_dask_slab_boxes(box_shape, src_chunks, elem_sz, eff_budget),
         None,
     )
     if first_box is None:
         return None
-    return [max(1, int(s)) for s in first_box[1]]
+    return [max(1, int(s)) for s in first_box[1]] + suffix
 
 
 def _add_nc4_editor_variable(
@@ -1445,9 +1441,19 @@ def _add_nc4_editor_variable(
     default_chunks_shape: Sequence[int] | None = None,
     stream_source: Any = None,
     max_mem_bytes: int | None = None,
+    auto_chunk: bool = False,
 ) -> None:
     chunks = storage.get("chunksizes") if "chunksizes" in storage else storage.get("chunks")
-    if chunks is None and raw_le_bytes is None and default_chunks_shape and stream_source is not None:
+    explicit_contiguous = (
+        bool(storage.get("contiguous", False)) or storage.get("layout") == "contiguous"
+    )
+    if (
+        chunks is None
+        and raw_le_bytes is None
+        and default_chunks_shape
+        and stream_source is not None
+        and not explicit_contiguous
+    ):
         chunks = _resolve_streaming_editor_chunks(
             dtype_spec,
             default_chunks_shape,
@@ -1479,6 +1485,7 @@ def _add_nc4_editor_variable(
         blocksize=storage.get("blocksize"),
         endian=endian,
         deflate_profile=storage.get("deflate_profile"),
+        auto_chunk=bool(auto_chunk and not explicit_contiguous),
     )
 
 
@@ -3108,6 +3115,7 @@ def _stream_into_nc4_editor_from_base(
                     default_chunks_shape=item["shape"],
                     stream_source=item["data_obj"],
                     max_mem_bytes=max_mem_bytes,
+                    auto_chunk=True,
                 )
 
                 def _emit_ed(
@@ -3838,6 +3846,7 @@ def _execute_streaming_append(
                     default_chunks_shape=item["shape"],
                     stream_source=item["data_obj"],
                     max_mem_bytes=max_mem_bytes,
+                    auto_chunk=True,
                 )
 
                 def _emit_new(

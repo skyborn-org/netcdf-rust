@@ -1225,6 +1225,31 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         endianness: NcEndianness,
         deflate_profile: Option<DeflateProfile>,
     ) -> Result<()> {
+        self.add_variable_raw_le_with_auto_chunk(
+            spec,
+            raw_le_bytes,
+            extra_filters,
+            endianness,
+            deflate_profile,
+            false,
+        )
+    }
+
+    /// Add a brand-new variable with explicit control over deferred auto-chunking.
+    ///
+    /// When `auto_chunk` is `true` and `raw_le_bytes` is `None`, non-empty
+    /// fixed-dimension unfiltered variables without explicit chunking select
+    /// chunked layout via [`chunking::choose_chunk_shape`] instead of eagerly
+    /// allocating a full contiguous backing buffer upfront.
+    pub fn add_variable_raw_le_with_auto_chunk(
+        &mut self,
+        spec: &AppendVariableSpec,
+        raw_le_bytes: Option<&[u8]>,
+        extra_filters: &[H5FilterDesc],
+        endianness: NcEndianness,
+        deflate_profile: Option<DeflateProfile>,
+        auto_chunk: bool,
+    ) -> Result<()> {
         let var_key = validate_path_name(spec.name.clone(), "variable")?;
         if self.var_dims.contains_key(&var_key) {
             return Err(Error::InvalidDefinition(format!(
@@ -1309,7 +1334,8 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         } else {
             None
         };
-        let defer_chunked = raw_le_bytes.is_none()
+        let defer_chunked = auto_chunk
+            && raw_le_bytes.is_none()
             && !has_unlimited
             && !has_filters
             && spec.chunk_shape.is_none()

@@ -862,3 +862,59 @@ def test_uncompressed_fixed_dim_streaming_editor_stays_chunked_and_matches_monol
         assert nc.variables["field"].chunking() != "contiguous"
         got_default = np.asarray(nc.variables["field"][:], dtype=np.float64)
         assert np.array_equal(got_default, ref_field, equal_nan=True)
+
+
+def test_explicit_contiguous_preserved_on_nc4_editor_callers(tmp_path: pathlib.Path) -> None:
+    import netcdfrust.compat as nc_compat
+    from xarray.backends.common import ArrayWriter
+    from xarray.backends.writers import dump_to_store
+
+    arr = np.arange(16 * 16, dtype=np.float64).reshape(16, 16)
+    labels = np.array(["a", "b"], dtype=object)
+
+    # 1. Streaming write with explicit contiguous=True keeps contiguous layout.
+    stream_contig = tmp_path / "stream_contig.nc"
+    ds_stream = xr.Dataset(
+        {
+            "field": (("y", "x"), da.from_array(arr, chunks=(8, 16))),
+            "label": (("s",), labels),
+        }
+    )
+    ncr.to_netcdf(
+        ds_stream,
+        stream_contig,
+        format="NETCDF4",
+        encoding={"field": {"contiguous": True}},
+        max_mem_bytes=1024,
+    )
+    with netCDF4.Dataset(stream_contig, "r") as nc:
+        assert nc.variables["field"].chunking() == "contiguous"
+        np.testing.assert_array_equal(nc.variables["field"][:], arr)
+
+    # 2. Writable store prepare_variable with contiguous=True keeps contiguous layout.
+    store_contig = tmp_path / "store_contig.nc"
+    store = open_writable_store(store_contig, mode="w", format="NETCDF4")
+    writer = ArrayWriter(lock=store._state.lock)
+    try:
+        dump_to_store(
+            xr.Dataset({"field": (("y", "x"), da.from_array(arr, chunks=(8, 16)))}),
+            store,
+            writer=writer,
+            encoding={"field": {"contiguous": True}},
+        )
+        writer.sync(compute=True)
+    finally:
+        store.close()
+    with netCDF4.Dataset(store_contig, "r") as nc:
+        assert nc.variables["field"].chunking() == "contiguous"
+        np.testing.assert_array_equal(nc.variables["field"][:], arr)
+
+    # 3. compat.Dataset with contiguous=True and NC_STRING _FillValue keeps contiguous layout.
+    compat_contig = tmp_path / "compat_contig_str.nc"
+    with nc_compat.Dataset(compat_contig, "w", format="NETCDF4") as root:
+        root.createDimension("s", 3)
+        sv = root.createVariable("name", str, ("s",), contiguous=True, fill_value="missing")
+        sv[:] = np.array(["x", "y", "z"], dtype=object)
+    with netCDF4.Dataset(compat_contig, "r") as nc:
+        assert nc.variables["name"].chunking() == "contiguous"
+        assert list(nc.variables["name"][:]) == ["x", "y", "z"]
