@@ -1443,6 +1443,7 @@ impl Nc4EditSession {
                 },
                 fill_time: var.no_fill.then_some(NcFillTime::Never),
                 fill_value_le: var.fill_value_le,
+                committed_datatype: None,
                 attributes: var.attrs.clone(),
             };
             let mut extra_filters = Vec::new();

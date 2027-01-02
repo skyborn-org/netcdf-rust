@@ -734,3 +734,84 @@ fn appender_partial_chunk_updates_with_fletcher32_pipelines_and_mask() {
         &expected
     ));
 }
+
+#[test]
+fn appender_commits_shared_enum_datatype_and_rejects_conflicts() {
+    use hdf5_writer::{ByteOrder, Datatype, EnumMember};
+
+    let base_bytes = Hdf5Builder::new()
+        .into_plan()
+        .unwrap()
+        .encode(WriteOptions::default())
+        .unwrap();
+    let enum_dt = Datatype::Enum {
+        base: Box::new(Datatype::FixedPoint {
+            size: 1,
+            signed: true,
+            byte_order: ByteOrder::LittleEndian,
+        }),
+        members: vec![
+            EnumMember {
+                name: "bad".to_string(),
+                value: vec![0_u8],
+            },
+            EnumMember {
+                name: "good".to_string(),
+                value: vec![1_u8],
+            },
+        ],
+    };
+
+    let mut appender = Hdf5Appender::open(Cursor::new(base_bytes)).unwrap();
+    let addr1 = appender
+        .commit_datatype("quality", enum_dt.clone())
+        .unwrap();
+    // Idempotent re-commit returns the same address.
+    let addr2 = appender
+        .commit_datatype("quality", enum_dt.clone())
+        .unwrap();
+    assert_eq!(addr1, addr2);
+    assert_eq!(appender.committed_datatype_address("quality"), Some(addr1));
+
+    // Conflicting definition under the same path is rejected.
+    let conflicting = Datatype::Enum {
+        base: Box::new(Datatype::FixedPoint {
+            size: 1,
+            signed: true,
+            byte_order: ByteOrder::LittleEndian,
+        }),
+        members: vec![EnumMember {
+            name: "bad".to_string(),
+            value: vec![2_u8],
+        }],
+    };
+    assert!(appender.commit_datatype("quality", conflicting).is_err());
+
+    let empty_refs = std::collections::BTreeMap::new();
+    let ds1 =
+        StreamingDatasetDef::new("flag1", enum_dt.clone(), vec![4]).committed_datatype("quality");
+    let ds2 = StreamingDatasetDef::new("flag2", enum_dt.clone(), vec![4])
+        .chunked(vec![4])
+        .committed_datatype("quality");
+    appender
+        .add_dataset(&ds1, Some(&[0_u8, 1, 1, 0]), &empty_refs)
+        .unwrap();
+    appender.add_dataset(&ds2, None, &empty_refs).unwrap();
+    appender
+        .write_slab("flag2", &[0], &[4], &[1_u8, 0, 0, 1])
+        .unwrap();
+    let bytes = appender.finish().unwrap().into_inner();
+
+    let h5 = Hdf5File::from_bytes(&bytes).unwrap();
+    let committed = h5.root_group().unwrap().committed_datatypes().unwrap();
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0].0, "quality");
+    assert_eq!(
+        h5.dataset("/flag1").unwrap().read_raw_bytes().unwrap(),
+        vec![0_u8, 1, 1, 0]
+    );
+    assert_eq!(
+        h5.dataset("/flag2").unwrap().read_raw_bytes().unwrap(),
+        vec![1_u8, 0, 0, 1]
+    );
+}

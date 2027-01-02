@@ -109,3 +109,75 @@ def test_lock_free_concurrent_reads() -> None:
             results = list(pool.map(read_once, range(16)))
         for res in results:
             np.testing.assert_array_equal(res, expected)
+
+
+def test_xarray_enum_read_indexing_and_pickle(tmp_path: pathlib.Path) -> None:
+    import pickle
+
+    h5py = pytest.importorskip("h5py")
+    netCDF4 = pytest.importorskip("netCDF4")
+
+    src = tmp_path / "enum_groups.nc"
+    with netCDF4.Dataset(src, "w", format="NETCDF4") as nc:
+        nc.createDimension("x", 4)
+        q_enum = nc.createEnumType(np.int8, "quality", {"bad": 0, "good": 1, "missing": -1})
+        v = nc.createVariable("flag", q_enum, ("x",), fill_value=-1)
+        v[:] = [0, 1, -1, 1]
+        grp = nc.createGroup("sub")
+        grp.createDimension("y", 3)
+        sv_inherited = grp.createVariable("inherited_flag", q_enum, ("y",))
+        sv_inherited[:] = [1, 0, 1]
+        sub_enum = grp.createEnumType(np.uint16, "status", {"off": 0, "on": 10})
+        sv_local = grp.createVariable("local_status", sub_enum, ("y",))
+        sv_local[:] = [0, 10, 0]
+
+    # Direct NcFileHandle default enum_mode="object" remains unchanged.
+    from netcdfrust.internals import NcFileHandle
+
+    handle = NcFileHandle.open(str(src))
+    direct_vals = handle.read_variable("flag")
+    assert direct_vals.dtype == object
+    assert list(direct_vals) == [0, 1, -1, 1]
+
+    # xarray reads enum as base integer array with enum metadata in encoding["dtype"].
+    with xr.open_dataset(src, engine="netcdf-rust", mask_and_scale=False) as ds:
+        assert ds["flag"].dtype == np.dtype(np.int8)
+        np.testing.assert_array_equal(ds["flag"].values, np.array([0, 1, -1, 1], dtype=np.int8))
+        assert ds["flag"].encoding["dtype"].metadata == {
+            "enum": {"bad": 0, "good": 1, "missing": -1},
+            "enum_name": "quality",
+        }
+        # Vectorized indexing falls back cleanly and returns base integer values.
+        vidx = xr.DataArray([2, 0, 3], dims="p")
+        np.testing.assert_array_equal(ds["flag"].isel(x=vidx).values, np.array([-1, 0, 1], dtype=np.int8))
+
+        # BackendArray pickling preserves enum_mode="int" and integer dtype.
+        ba = ds["flag"]._variable._data.array
+        ba_roundtrip = pickle.loads(pickle.dumps(ba))
+        assert ba_roundtrip.dtype == np.dtype(np.int8)
+        np.testing.assert_array_equal(
+            np.asarray(xr.core.indexing.LazilyIndexedArray(ba_roundtrip)),
+            np.array([0, 1, -1, 1], dtype=np.int8),
+        )
+
+    # Subgroup resolves both local and ancestor-group committed enum types.
+    with xr.open_dataset(src, engine="netcdf-rust", group="sub", mask_and_scale=False) as dsub:
+        assert dsub["inherited_flag"].encoding["dtype"].metadata == {
+            "enum": {"bad": 0, "good": 1, "missing": -1},
+            "enum_name": "quality",
+        }
+        assert dsub["local_status"].encoding["dtype"].metadata == {
+            "enum": {"off": 0, "on": 10},
+            "enum_name": "status",
+        }
+        np.testing.assert_array_equal(dsub["local_status"].values, np.array([0, 10, 0], dtype=np.uint16))
+
+    # Anonymous (uncommitted) HDF5 enum dataset exposes metadata={"enum": ...} without enum_name.
+    anon_path = tmp_path / "anon_enum.h5"
+    anon_dt = h5py.enum_dtype({"zero": 0, "one": 1}, basetype=np.uint8)
+    with h5py.File(anon_path, "w") as hf:
+        hf.create_dataset("anon_flag", data=np.array([0, 1, 0], dtype=np.uint8), dtype=anon_dt)
+    with xr.open_dataset(anon_path, engine="netcdf-rust", phony_dims="access") as danon:
+        assert danon["anon_flag"].dtype == np.dtype(np.uint8)
+        np.testing.assert_array_equal(danon["anon_flag"].values, np.array([0, 1, 0], dtype=np.uint8))
+        assert danon["anon_flag"].encoding["dtype"].metadata == {"enum": {"zero": 0, "one": 1}}

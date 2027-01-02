@@ -2786,3 +2786,79 @@ fn nc4_builder_deflate_profile_preserves_metadata_and_orders_sizes() {
         sizes[0]
     );
 }
+
+#[test]
+fn nc4_appender_commits_shared_enum_and_preserves_fill_value() {
+    use netcdf_core::{NcEnumMember, NcIntegerValue};
+    use netcdf_writer::{AppendVariableSpec, Nc4Appender};
+
+    let base = NcFileBuilder::new();
+    let (_fmt, base_bytes) = base.into_vec(nc4_options()).unwrap();
+    let enum_ty = NcType::Enum {
+        base: Box::new(NcType::Byte),
+        members: vec![
+            NcEnumMember {
+                name: "bad".to_string(),
+                value: NcIntegerValue::I8(0),
+            },
+            NcEnumMember {
+                name: "good".to_string(),
+                value: NcIntegerValue::I8(1),
+            },
+            NcEnumMember {
+                name: "missing".to_string(),
+                value: NcIntegerValue::I8(-1),
+            },
+        ],
+    };
+
+    let mut appender = Nc4Appender::open(std::io::Cursor::new(base_bytes)).unwrap();
+    appender.add_dimension("x", 4, false).unwrap();
+    appender
+        .commit_datatype_path("quality", enum_ty.clone())
+        .unwrap();
+    // Idempotent re-commit succeeds.
+    appender
+        .commit_datatype_path("quality", enum_ty.clone())
+        .unwrap();
+    // Conflicting commit fails.
+    let bad_enum = NcType::Enum {
+        base: Box::new(NcType::Byte),
+        members: vec![NcEnumMember {
+            name: "other".to_string(),
+            value: NcIntegerValue::I8(9),
+        }],
+    };
+    assert!(appender.commit_datatype_path("quality", bad_enum).is_err());
+
+    let mut spec1 = AppendVariableSpec::new::<i8>("flag1", vec!["x".to_string()])
+        .committed_datatype("quality")
+        .fill_value(-1_i8)
+        .unwrap();
+    spec1.dtype = enum_ty.clone();
+    let mut spec2 =
+        AppendVariableSpec::new::<i8>("flag2", vec!["x".to_string()]).committed_datatype("quality");
+    spec2.dtype = enum_ty.clone();
+    appender
+        .add_variable_raw_le(&spec1, Some(&[0_u8, 1, 0xFF, 1]))
+        .unwrap();
+    appender
+        .add_variable_raw_le(&spec2, Some(&[1_u8, 0, 1, 0]))
+        .unwrap();
+
+    let out_bytes = appender.finish().unwrap().into_inner();
+    let nc = NcFile::from_bytes(&out_bytes).unwrap();
+    let committed = nc.group_committed_types("").unwrap();
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0].0, "quality");
+    assert_eq!(committed[0].1, enum_ty);
+    assert_eq!(
+        nc.variable("flag1")
+            .unwrap()
+            .attribute("_FillValue")
+            .map(|a| &a.value),
+        Some(&NcAttrValue::Bytes(vec![-1]))
+    );
+    let raw1 = nc.read_variable_raw_bytes("flag1").unwrap();
+    assert_eq!(raw1, vec![0_u8, 1, 0xFF, 1]);
+}

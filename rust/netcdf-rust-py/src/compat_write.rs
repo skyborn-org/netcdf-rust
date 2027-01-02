@@ -22,7 +22,7 @@ use netcdf_ops::writer::{
 };
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList};
+use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyMemoryView};
 
 use crate::exceptions::{guard_err_to_py, io_err_to_py};
 use crate::filters::parse_deflate_profile_opt;
@@ -451,6 +451,7 @@ fn set_fill_from_le(
         NcType::UInt64 => set_one!(u64, 8, u64::from_le_bytes),
         NcType::Float => set_one!(f32, 4, f32::from_le_bytes),
         NcType::Double => set_one!(f64, 8, f64::from_le_bytes),
+        NcType::Enum { base, .. } => set_fill_from_le(builder, var_id, base, raw),
         other => Err(PyValueError::new_err(format!(
             "fill_value_le is not supported for non-primitive type {other:?}"
         ))),
@@ -651,14 +652,24 @@ fn add_variable_from_dict(
                 .add_user_defined_variable_path(&name, &dim_ids, dtype.clone())
                 .map_err(writer_err_to_py)?;
             if let Some(obj) = data_obj {
-                let ints: Vec<i128> = obj.extract()?;
-                let vals: Vec<NcIntegerValue> = ints
-                    .into_iter()
-                    .map(|v| parse_int_value(base, v))
-                    .collect::<PyResult<_>>()?;
-                builder
-                    .write_enum_variable(vid, &vals)
-                    .map_err(writer_err_to_py)?;
+                if obj.is_instance_of::<PyBytes>()
+                    || obj.is_instance_of::<PyByteArray>()
+                    || obj.is_instance_of::<PyMemoryView>()
+                {
+                    let raw = extract_byte_payload(obj.py(), &obj)?;
+                    builder
+                        .write_user_defined_variable_bytes(vid, raw.as_slice())
+                        .map_err(writer_err_to_py)?;
+                } else {
+                    let ints: Vec<i128> = obj.extract()?;
+                    let vals: Vec<NcIntegerValue> = ints
+                        .into_iter()
+                        .map(|v| parse_int_value(base, v))
+                        .collect::<PyResult<_>>()?;
+                    builder
+                        .write_enum_variable(vid, &vals)
+                        .map_err(writer_err_to_py)?;
+                }
             }
             vid
         }
@@ -717,6 +728,17 @@ fn add_variable_from_dict(
             )?
         }
     };
+
+    if let Some(dt_path) = vd
+        .get_item("committed_datatype")?
+        .filter(|o| !o.is_none())
+        .map(|o| o.extract::<String>())
+        .transpose()?
+    {
+        builder
+            .set_variable_committed_datatype(vid, &dt_path)
+            .map_err(writer_err_to_py)?;
+    }
 
     let chunks = vd
         .get_item("chunks")?
@@ -889,6 +911,22 @@ fn write_nc_dataset_spec<'py>(
 
     if let Some(dp) = parse_deflate_profile_opt(spec.get_item("deflate_profile")?.as_ref())? {
         builder.set_deflate_profile(dp);
+    }
+
+    if let Some(committed_obj) = spec.get_item("committed_types")?.filter(|o| !o.is_none()) {
+        for item in committed_obj.cast::<PyList>()?.iter() {
+            let tup = item.cast::<pyo3::types::PyTuple>()?;
+            let dt_path: String = tup.get_item(0)?.extract()?;
+            let dt_spec = tup.get_item(1)?;
+            let dt = parse_dtype_spec(&dt_spec)?;
+            let key = dt_path.trim_matches('/').to_string();
+            builder
+                .commit_datatype_path(&key, dt)
+                .map_err(writer_err_to_py)?;
+            if let Some((parent, _)) = key.rsplit_once('/') {
+                populated_groups.insert(parent.to_string());
+            }
+        }
     }
 
     if let Some(vars_obj) = spec.get_item("vars")?.filter(|o| !o.is_none()) {
@@ -1096,6 +1134,7 @@ fn decode_fill_attr_from_le(dtype: &NcType, raw: &[u8]) -> PyResult<Option<NcAtt
         NcType::UInt64 => one!(u64, 8, u64::from_le_bytes, UInt64s),
         NcType::Float => one!(f32, 4, f32::from_le_bytes, Floats),
         NcType::Double => one!(f64, 8, f64::from_le_bytes, Doubles),
+        NcType::Enum { base, .. } => decode_fill_attr_from_le(base, raw),
         _ => Ok(None),
     }
 }
@@ -1578,6 +1617,7 @@ impl Nc4Editor {
         endian=None,
         deflate_profile=None,
         auto_chunk=false,
+        committed_datatype=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
@@ -1606,6 +1646,7 @@ impl Nc4Editor {
         endian: Option<&str>,
         deflate_profile: Option<&Bound<'_, PyAny>>,
         auto_chunk: bool,
+        committed_datatype: Option<String>,
     ) -> PyResult<()> {
         let dtype = parse_dtype_spec(dtype_spec)?;
         let endianness = parse_endianness(endian)?;
@@ -1684,6 +1725,7 @@ impl Nc4Editor {
             },
             fill_time: None,
             fill_value_le,
+            committed_datatype,
             attributes: parsed_attrs,
         };
         let qkey = name.trim_matches('/').to_string();
@@ -1702,6 +1744,21 @@ impl Nc4Editor {
                 quantized.insert(qkey, st);
             }
             Ok(())
+        })
+    }
+
+    #[pyo3(signature = (path, dtype_spec))]
+    fn commit_datatype(
+        &self,
+        py: Python<'_>,
+        path: &str,
+        dtype_spec: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let dtype = parse_dtype_spec(dtype_spec)?;
+        let path_owned = path.to_string();
+        self.with_appender_detached(py, move |app| {
+            app.commit_datatype_path(&path_owned, dtype)
+                .map_err(writer_err_to_py)
         })
     }
 

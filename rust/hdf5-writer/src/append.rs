@@ -38,11 +38,12 @@ use crate::streaming::{fill_slice_in_place, make_fill_buffer, StreamingDatasetDe
 use crate::{
     align_u64, checked_add_u64, checked_mul_u64, checked_usize, copy_chunk_rows,
     datatype_element_size, encode_attribute_message, encode_btree_v1_chunk_index_abs,
-    encode_dataset_header_raw, encode_global_heap, encode_superblock_with_version,
-    expected_data_len, increment_row_major_index, pad_sink_to, parent_path, path_basename,
-    plan_attribute_list, row_major_strides, validate_writer_filters_raw, AllocTime,
-    AttributeBuilder, ChunkLocation, GlobalHeapObjectPlan, HeaderMessage, HeapLayout,
-    PlannedLayout, MSG_ATTRIBUTE_INFO, MSG_FLAG_SHARED, SUPERBLOCK_V2_SIZE, UNDEFINED_ADDRESS,
+    encode_committed_datatype_header, encode_dataset_header_raw_with_committed, encode_global_heap,
+    encode_superblock_with_version, expected_data_len, increment_row_major_index, pad_sink_to,
+    parent_path, path_basename, plan_attribute_list, row_major_strides,
+    validate_writer_filters_raw, AllocTime, AttributeBuilder, ChunkLocation, GlobalHeapObjectPlan,
+    HeaderMessage, HeapLayout, PlannedLayout, MSG_ATTRIBUTE_INFO, MSG_FLAG_SHARED,
+    SUPERBLOCK_V2_SIZE, UNDEFINED_ADDRESS,
 };
 use crate::{Error, Result};
 
@@ -448,6 +449,12 @@ impl WrittenGlobalHeap {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CommittedDatatypeEntry {
+    address: u64,
+    datatype: Datatype,
+}
+
 /// Incremental updater over an existing HDF5 superblock v2/v3 file (with
 /// read-only metadata discovery for superblock v0/v1 files).
 pub struct Hdf5Appender<F: Read + Write + Seek> {
@@ -455,6 +462,7 @@ pub struct Hdf5Appender<F: Read + Write + Seek> {
     sb: ParsedSuperblock,
     groups: BTreeMap<String, ParsedGroup>,
     datasets: BTreeMap<String, DatasetEntry>,
+    committed_datatypes: BTreeMap<String, CommittedDatatypeEntry>,
     eof: u64,
     guards: Option<WriterGuards>,
     options: AppenderOptions,
@@ -637,6 +645,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 sb,
                 groups,
                 datasets,
+                committed_datatypes: BTreeMap::new(),
                 eof,
                 guards,
                 options,
@@ -662,6 +671,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
 
         let mut groups = BTreeMap::new();
         let mut datasets = BTreeMap::new();
+        let mut committed_datatypes = BTreeMap::new();
         let mut visited = BTreeSet::new();
         let mut read_only_reason = None;
         walk_group(
@@ -672,6 +682,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             &mut visited,
             &mut groups,
             &mut datasets,
+            &mut committed_datatypes,
             &mut reader_state,
             &mut read_only_reason,
         )?;
@@ -680,6 +691,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             sb,
             groups,
             datasets,
+            committed_datatypes,
             eof,
             guards,
             options,
@@ -2847,6 +2859,78 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         self.write_slab(&key, &[old_len], &[new_len - old_len], &zeros)
     }
 
+    /// Return the discovered or committed datatype at `path`, if present.
+    pub fn committed_datatype(&self, path: &str) -> Option<&Datatype> {
+        let key = normalize_path(path);
+        self.committed_datatypes.get(&key).map(|e| &e.datatype)
+    }
+
+    /// Return the HDF5 object-header address of a committed datatype at `path`, if present.
+    pub fn committed_datatype_address(&self, path: &str) -> Option<u64> {
+        let key = normalize_path(path);
+        self.committed_datatypes.get(&key).map(|e| e.address)
+    }
+
+    /// Commit (persist) a named HDF5 datatype (`H5Tcommit`) at `path`.
+    ///
+    /// If an identical committed datatype already exists at `path`, its existing
+    /// object-header address is returned without creating duplicate links. If a
+    /// different committed datatype or another HDF5 object already occupies `path`,
+    /// an error is returned.
+    pub fn commit_datatype(&mut self, path: &str, datatype: Datatype) -> Result<u64> {
+        self.ensure_writable()?;
+        let key = normalize_path(path);
+        if key.is_empty() {
+            return Err(Error::InvalidDefinition(
+                "committed datatype path must not be empty".into(),
+            ));
+        }
+        Self::validate_path_segments(&key, path)?;
+        if let Some(existing) = self.committed_datatypes.get(&key) {
+            if existing.datatype == datatype {
+                return Ok(existing.address);
+            }
+            return Err(Error::InvalidDefinition(format!(
+                "committed datatype '{key}' already exists with a different definition"
+            )));
+        }
+        if self.datasets.contains_key(&key) || self.groups.contains_key(&key) {
+            return Err(Error::InvalidDefinition(format!(
+                "HDF5 object '{key}' already exists"
+            )));
+        }
+        if let Some(parent) = parent_path(&key) {
+            self.validate_group_path_creatable(parent)?;
+        }
+        let header_bytes = encode_committed_datatype_header(&datatype, 1)?;
+        let hdr_len = u64::try_from(header_bytes.len())
+            .map_err(|_| Error::InvalidDefinition("committed datatype header overflow".into()))?;
+        let dt_addr = self.with_mutation_guard(|this| {
+            if let Some(parent) = parent_path(&key) {
+                this.ensure_group_path(parent)?;
+            }
+            let addr = this.alloc_space(hdr_len)?;
+            this.file.seek(SeekFrom::Start(addr))?;
+            this.file.write_all(&header_bytes)?;
+
+            let parent_key = parent_path(&key).unwrap_or("").to_string();
+            let link_name = path_basename(&key).to_string();
+            let link_payload = this.encode_group_link_message(&parent_key, &link_name, addr)?;
+            this.append_group_message(&parent_key, MSG_LINK, link_payload)?;
+
+            this.reader_state.invalidate();
+            this.committed_datatypes.insert(
+                key.clone(),
+                CommittedDatatypeEntry {
+                    address: addr,
+                    datatype,
+                },
+            );
+            Ok(addr)
+        })?;
+        Ok(dt_addr)
+    }
+
     /// Add a brand-new dataset to an existing root or nested group without
     /// moving or rewriting existing datasets' chunks.
     pub fn add_dataset(
@@ -2858,11 +2942,30 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         self.ensure_writable()?;
         def.validate()?;
         let key = normalize_path(&def.name);
-        if self.datasets.contains_key(&key) || self.groups.contains_key(&key) {
+        if self.datasets.contains_key(&key)
+            || self.groups.contains_key(&key)
+            || self.committed_datatypes.contains_key(&key)
+        {
             return Err(Error::InvalidDefinition(format!(
                 "HDF5 object '{key}' already exists"
             )));
         }
+        let committed_datatype_addr = if let Some(dt_path) = def.committed_datatype_name() {
+            let dt_key = normalize_path(dt_path);
+            let entry = self.committed_datatypes.get(&dt_key).ok_or_else(|| {
+                Error::InvalidDefinition(format!(
+                    "dataset '{key}' references unknown committed datatype '{dt_key}'"
+                ))
+            })?;
+            if entry.datatype != def.datatype {
+                return Err(Error::InvalidDefinition(format!(
+                    "dataset '{key}' datatype does not match committed datatype '{dt_key}'"
+                )));
+            }
+            Some(entry.address)
+        } else {
+            None
+        };
         let element_size = datatype_element_size(&def.datatype)?;
         let filters =
             validate_writer_filters_raw(&def.layout, &def.shape, &def.filters, element_size)?;
@@ -3014,14 +3117,18 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             for (p, g) in &this.groups {
                 targets.entry(p.clone()).or_insert(g.address);
             }
+            for (p, dt) in &this.committed_datatypes {
+                targets.entry(p.clone()).or_insert(dt.address);
+            }
             let mut heap_objects = Vec::new();
             let planned_attrs =
                 plan_attribute_list(def.attributes.iter(), &targets, &mut heap_objects)?;
             let written_heap = this.write_global_heap_objects(&heap_objects)?;
             let heap = written_heap.layout();
 
-            let header_bytes = encode_dataset_header_raw(
+            let header_bytes = encode_dataset_header_raw_with_committed(
                 &def.datatype,
+                committed_datatype_addr,
                 &def.shape,
                 def.max_shape.as_deref(),
                 &def.layout,
@@ -3032,8 +3139,11 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 contiguous_size,
                 &[],
                 layout_address,
+                None,
                 &planned_attrs,
                 heap,
+                false,
+                1,
             )?;
             let hdr_len = u64::try_from(header_bytes.len())
                 .map_err(|_| Error::InvalidDefinition("dataset header overflow".into()))?;
@@ -3048,9 +3158,10 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             this.append_group_message(&parent_key, MSG_LINK, link_payload)?;
 
             this.reader_state.invalidate();
-            let file_len = this.file.seek(SeekFrom::End(0))?.max(this.eof);
+            let file_len = this.file.seek(SeekFrom::End(0))?;
             let mut dummy_groups = BTreeMap::new();
             let mut dummy_datasets = BTreeMap::new();
+            let mut dummy_committed = BTreeMap::new();
             let mut active_stack = BTreeSet::new();
             let mut ro_reason = None;
             walk_object(
@@ -3061,6 +3172,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 &mut active_stack,
                 &mut dummy_groups,
                 &mut dummy_datasets,
+                &mut dummy_committed,
                 &mut this.reader_state,
                 &mut ro_reason,
             )?;
@@ -4077,6 +4189,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
         let file_len = self.file.seek(SeekFrom::End(0))?.max(self.eof);
         let mut dummy_groups = BTreeMap::new();
         let mut dummy_datasets = BTreeMap::new();
+        let mut dummy_committed = BTreeMap::new();
         let mut active_stack = BTreeSet::new();
         let mut ro_reason = None;
         walk_object(
@@ -4087,6 +4200,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
             &mut active_stack,
             &mut dummy_groups,
             &mut dummy_datasets,
+            &mut dummy_committed,
             &mut self.reader_state,
             &mut ro_reason,
         )?;
@@ -4584,6 +4698,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                 self.append_group_message(&current, MSG_LINK, link_payload)?;
                 let mut visited = BTreeSet::new();
                 let mut dummy_ds = BTreeMap::new();
+                let mut dummy_committed = BTreeMap::new();
                 let mut ro_reason = None;
                 let file_len = self.file.seek(SeekFrom::End(0))?.max(self.eof);
                 self.reader_state.invalidate();
@@ -4595,6 +4710,7 @@ impl<F: Read + Write + Seek> Hdf5Appender<F> {
                     &mut visited,
                     &mut self.groups,
                     &mut dummy_ds,
+                    &mut dummy_committed,
                     &mut self.reader_state,
                     &mut ro_reason,
                 )?;
@@ -6196,6 +6312,7 @@ fn walk_group<F: Read + Seek>(
     active_stack: &mut BTreeSet<u64>,
     groups: &mut BTreeMap<String, ParsedGroup>,
     datasets: &mut BTreeMap<String, DatasetEntry>,
+    committed_datatypes: &mut BTreeMap<String, CommittedDatatypeEntry>,
     reader_state: &mut ReaderState<F>,
     read_only_reason: &mut Option<String>,
 ) -> Result<()> {
@@ -6265,6 +6382,7 @@ fn walk_group<F: Read + Seek>(
                 active_stack,
                 groups,
                 datasets,
+                committed_datatypes,
                 reader_state,
                 read_only_reason,
             )?;
@@ -6287,6 +6405,7 @@ fn walk_object<F: Read + Seek>(
     active_stack: &mut BTreeSet<u64>,
     groups: &mut BTreeMap<String, ParsedGroup>,
     datasets: &mut BTreeMap<String, DatasetEntry>,
+    committed_datatypes: &mut BTreeMap<String, CommittedDatatypeEntry>,
     reader_state: &mut ReaderState<F>,
     read_only_reason: &mut Option<String>,
 ) -> Result<()> {
@@ -6304,6 +6423,18 @@ fn walk_object<F: Read + Seek>(
         datasets.insert(path.to_string(), entry);
         Ok(())
     } else if has_datatype {
+        if let Some(dt_msg) = header.messages.iter().find(|m| m.type_id == MSG_DATATYPE) {
+            if (dt_msg.flags & MSG_FLAG_SHARED) == 0 {
+                let datatype =
+                    reader_dt::parse(&mut HdfCursor::new(&dt_msg.payload), dt_msg.payload.len())
+                        .map_err(reader_err)?
+                        .datatype;
+                committed_datatypes.insert(
+                    path.to_string(),
+                    CommittedDatatypeEntry { address, datatype },
+                );
+            }
+        }
         Ok(())
     } else {
         walk_group(
@@ -6314,6 +6445,7 @@ fn walk_object<F: Read + Seek>(
             active_stack,
             groups,
             datasets,
+            committed_datatypes,
             reader_state,
             read_only_reason,
         )

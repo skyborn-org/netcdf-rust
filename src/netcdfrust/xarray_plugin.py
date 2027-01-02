@@ -525,6 +525,59 @@ def _resolve_backend_dtype(
     )
 
 
+def _collect_ancestor_committed_enums(
+    handle: NcFileHandle,
+    group_path: str | None,
+) -> list[tuple[str, str, dict[str, int]]]:
+    """Return committed enum types ``(name, base_tag, members)`` from ``group_path`` up to root."""
+    if not getattr(handle, "has_committed_types", False):
+        return []
+    out: list[tuple[str, str, dict[str, int]]] = []
+    cur = (group_path or "").strip("/")
+    while True:
+        raw_types = handle.group_udt_types(group_path=(cur if cur else None))
+        for entry in raw_types.get("enum", ()):
+            if (
+                isinstance(entry, Mapping)
+                and isinstance(entry.get("name"), str)
+                and isinstance(entry.get("base"), str)
+                and isinstance(entry.get("members"), Mapping)
+            ):
+                out.append(
+                    (
+                        entry["name"],
+                        entry["base"],
+                        {str(k): int(v) for k, v in entry["members"].items()},
+                    )
+                )
+        if not cur:
+            break
+        cur = cur.rsplit("/", 1)[0] if "/" in cur else ""
+    return out
+
+
+def _resolve_enum_udt(
+    udt: Mapping[str, Any],
+    committed_enums: Sequence[tuple[str, str, dict[str, int]]],
+) -> tuple[str, np.dtype[Any]]:
+    """Resolve a variable's enum UDT dict to ``(base_tag, encoding_dtype_with_metadata)``."""
+    base_tag = str(udt["base"])
+    raw_members = udt.get("members")
+    members: dict[str, int] = (
+        {str(k): int(v) for k, v in raw_members.items()} if isinstance(raw_members, Mapping) else {}
+    )
+    matched_name: str | None = None
+    for cname, cbase, cmembers in committed_enums:
+        if cbase == base_tag and cmembers == members:
+            matched_name = cname
+            break
+    base_dt = resolve_dtype_from_tag(base_tag)
+    meta: dict[str, Any] = {"enum": members}
+    if matched_name is not None:
+        meta["enum_name"] = matched_name
+    return base_tag, np.dtype(base_dt, metadata=meta)
+
+
 def _lazy_store(
     source_spec: _SourceSpec,
     group_path: str | None,
@@ -655,6 +708,7 @@ class NetcdfRustBackendArray(BackendArray):
         *,
         is_vlen_string: bool = False,
         complex_kind: str | None = None,
+        is_enum: bool = False,
     ) -> None:
         self.datastore = datastore
         self.var_name = var_name
@@ -662,6 +716,7 @@ class NetcdfRustBackendArray(BackendArray):
         self.dtype_tag = dtype_tag
         self._is_vlen_string = bool(is_vlen_string)
         self._complex_kind = complex_kind
+        self._is_enum = bool(is_enum)
         self.dtype = _resolve_backend_dtype(
             dtype_tag,
             complex_kind=complex_kind,
@@ -703,6 +758,7 @@ class NetcdfRustBackendArray(BackendArray):
             self.datastore._auto_complex,
             self._is_vlen_string,
             self._complex_kind,
+            self._is_enum,
         )
 
     def __setstate__(self, state: _BackendArrayState) -> None:
@@ -739,6 +795,7 @@ class NetcdfRustBackendArray(BackendArray):
         auto_complex = extra[2] if len(extra) > 2 else None
         is_vlen_string = bool(extra[3]) if len(extra) > 3 else False
         complex_kind = extra[4] if len(extra) > 4 else None
+        is_enum = bool(extra[5]) if len(extra) > 5 else False
         if source_spec is None:
             raise RuntimeError("Cannot unpickle NetcdfRustBackendArray opened from in-memory bytes")
         if isinstance(source_spec, str):
@@ -775,6 +832,7 @@ class NetcdfRustBackendArray(BackendArray):
         self.dtype_tag = dtype_tag
         self._is_vlen_string = is_vlen_string
         self._complex_kind = complex_kind
+        self._is_enum = is_enum
         self.dtype = _resolve_backend_dtype(
             dtype_tag,
             complex_kind=complex_kind,
@@ -801,9 +859,14 @@ class NetcdfRustBackendArray(BackendArray):
                     key.tuple,
                     group_path=self.group_path,
                     decode_complex=self.datastore._decode_complex,
+                    enum_mode="int" if self._is_enum else "object",
                 )
             )
-        if isinstance(key, xr.core.indexing.VectorizedIndexer) and hasattr(handle, "read_vectorized"):
+        if (
+            isinstance(key, xr.core.indexing.VectorizedIndexer)
+            and hasattr(handle, "read_vectorized")
+            and not self._is_enum
+        ):
             return self._postprocess(
                 read_var_vectorized(
                     handle,
@@ -835,6 +898,7 @@ class NetcdfRustBackendArray(BackendArray):
                 key,
                 group_path=self.group_path,
                 decode_complex=self.datastore._decode_complex,
+                enum_mode="int" if self._is_enum else "object",
             )
         )
 
@@ -1155,6 +1219,15 @@ class NetcdfRustDataStore(AbstractDataStore):
         self._decode_vlen_strings: bool = bool(decode_vlen_strings)
         self._invalid_netcdf: bool | None = invalid_netcdf
         self._auto_complex: bool | None = auto_complex
+        self._committed_enums: list[tuple[str, str, dict[str, int]]] | None = None
+
+    def _committed_enums_for_group(self) -> list[tuple[str, str, dict[str, int]]]:
+        if self._committed_enums is None:
+            self._committed_enums = _collect_ancestor_committed_enums(
+                self._require_handle(),
+                self._group_path,
+            )
+        return self._committed_enums
 
     @property
     def _decode_complex(self) -> bool:
@@ -1205,6 +1278,8 @@ class NetcdfRustDataStore(AbstractDataStore):
             self._invalid_netcdf = None
         if not hasattr(self, "_auto_complex"):
             self._auto_complex = None
+        if not hasattr(self, "_committed_enums"):
+            self._committed_enums = None
         self._handle_lock = threading.Lock()
         if self._source_path is not None:
             self._pool = (
@@ -1489,19 +1564,28 @@ class NetcdfRustDataStore(AbstractDataStore):
         is_vlen_string = isinstance(udt, Mapping) and udt.get("kind") == "string" and dtype_tag == "object"
         complex_kind_raw = udt.get("complex_kind") if isinstance(udt, Mapping) else None
         complex_kind = complex_kind_raw if isinstance(complex_kind_raw, str) else None
+        is_enum = isinstance(udt, Mapping) and udt.get("kind") == "enum"
+        effective_dtype_tag = dtype_tag
+        encoding_dtype: np.dtype[Any] | None = None
+        if is_enum and isinstance(udt, Mapping):
+            effective_dtype_tag, encoding_dtype = _resolve_enum_udt(
+                udt,
+                self._committed_enums_for_group(),
+            )
         backend_array = NetcdfRustBackendArray(
             self,
             name,
             shape_tuple,
-            dtype_tag,
+            effective_dtype_tag,
             group_path=self._group_path,
             is_vlen_string=is_vlen_string,
             complex_kind=complex_kind,
+            is_enum=is_enum,
         )
         data: Any = xr.core.indexing.LazilyIndexedArray(backend_array)
         encoding: dict[str, Any] = {
             "original_shape": shape_tuple,
-            "dtype": backend_array.dtype,
+            "dtype": encoding_dtype if encoding_dtype is not None else backend_array.dtype,
         }
         if storage is not None:
             self._apply_storage_encoding(
@@ -2027,6 +2111,7 @@ class _WritableStoreState:
         "closed",
         "dims_by_group",
         "editor",
+        "enumtypes_by_group",
         "filename",
         "format",
         "lock",
@@ -2055,6 +2140,7 @@ class _WritableStoreState:
         self.dims_by_group: dict[str, dict[str, int]] = {"/": {}}
         self.attrs_by_group: dict[str, dict[str, Any]] = {"/": {}}
         self.vars_by_group: dict[str, dict[str, xr.Variable]] = {"/": {}}
+        self.enumtypes_by_group: dict[str, dict[str, tuple[str, dict[str, int]]]] = {"/": {}}
         self.vars_meta: dict[str, tuple[tuple[int, ...], Any, np.dtype[Any]]] = {}
 
 
@@ -2070,12 +2156,14 @@ class _NetcdfRustWritableReadArray(BackendArray):
         group_path: str | None,
         *,
         complex_kind: str | None = None,
+        is_enum: bool = False,
     ) -> None:
         self._state = state
         self._var_name = var_name
         self.shape = shape
         self._dtype_tag = dtype_tag
         self._group_path = group_path
+        self._is_enum = bool(is_enum)
         self.dtype = _resolve_backend_dtype(
             dtype_tag,
             complex_kind=complex_kind,
@@ -2111,6 +2199,7 @@ class _NetcdfRustWritableReadArray(BackendArray):
                     key,
                     group_path=self._group_path,
                     decode_complex=True,
+                    enum_mode="int" if self._is_enum else "object",
                 )
             except BaseException as exc:
                 orig_exc = exc
@@ -2287,14 +2376,32 @@ class NetcdfRustWritableDataStore(WritableCFDataStore):
         initial_dims: dict[str, dict[str, int]] = {"/": {}}
         initial_attrs: dict[str, dict[str, Any]] = {"/": {}}
         initial_vars_raw: dict[str, list[Any]] = {"/": []}
+        initial_enumtypes: dict[str, dict[str, tuple[str, dict[str, int]]]] = {"/": {}}
         if eff_mode in {"a", "r+"} and os.path.exists(path_str):
             fh = NcFileHandle.open(path_str)
             try:
+                has_committed = bool(getattr(fh, "has_committed_types", False))
                 for gpath, gdims, gvars, gattrs, _sub in fh.walk_groups_metadata(schema_version=2):
                     norm_g = "/" if not gpath or gpath == "/" else "/" + gpath.strip("/")
                     initial_dims[norm_g] = {str(dn): int(dsz) for dn, dsz, _u in gdims}
                     initial_attrs[norm_g] = dict(gattrs)
                     initial_vars_raw[norm_g] = list(gvars)
+                    grp_enums: dict[str, tuple[str, dict[str, int]]] = {}
+                    if has_committed:
+                        rel_g = None if norm_g == "/" else norm_g.lstrip("/")
+                        raw_udt = fh.group_udt_types(group_path=rel_g)
+                        for entry in raw_udt.get("enum", ()):
+                            if (
+                                isinstance(entry, Mapping)
+                                and isinstance(entry.get("name"), str)
+                                and isinstance(entry.get("base"), str)
+                                and isinstance(entry.get("members"), Mapping)
+                            ):
+                                grp_enums[entry["name"]] = (
+                                    entry["base"],
+                                    {str(k): int(v) for k, v in entry["members"].items()},
+                                )
+                    initial_enumtypes[norm_g] = grp_enums
             finally:
                 del fh
 
@@ -2304,9 +2411,18 @@ class NetcdfRustWritableDataStore(WritableCFDataStore):
         )
         state.dims_by_group = initial_dims
         state.attrs_by_group = initial_attrs
+        state.enumtypes_by_group = initial_enumtypes
         for norm_g, raw_vars in initial_vars_raw.items():
             grp_vars: dict[str, xr.Variable] = {}
             rel_group = None if norm_g == "/" else norm_g.lstrip("/")
+            ancestor_enums: list[tuple[str, str, dict[str, int]]] = []
+            cur_g = norm_g
+            while True:
+                for ename, (ebase, emembers) in initial_enumtypes.get(cur_g, {}).items():
+                    ancestor_enums.append((ename, ebase, emembers))
+                if cur_g == "/":
+                    break
+                cur_g = cur_g.rsplit("/", 1)[0] or "/"
             for entry in raw_vars:
                 if isinstance(entry, Mapping):
                     vname = str(entry["name"])
@@ -2324,17 +2440,23 @@ class NetcdfRustWritableDataStore(WritableCFDataStore):
                     udt = None
                 complex_kind_raw = udt.get("complex_kind") if isinstance(udt, Mapping) else None
                 complex_kind = complex_kind_raw if isinstance(complex_kind_raw, str) else None
+                is_enum = isinstance(udt, Mapping) and udt.get("kind") == "enum"
+                eff_tag = vdtype_tag
+                enc_dtype: np.dtype[Any] | None = None
+                if is_enum and isinstance(udt, Mapping):
+                    eff_tag, enc_dtype = _resolve_enum_udt(udt, ancestor_enums)
                 read_arr = _NetcdfRustWritableReadArray(
                     state,
                     vname,
                     vshape,
-                    vdtype_tag,
+                    eff_tag,
                     rel_group,
                     complex_kind=complex_kind,
+                    is_enum=is_enum,
                 )
                 vencoding: dict[str, Any] = {
                     "original_shape": vshape,
-                    "dtype": read_arr.dtype,
+                    "dtype": enc_dtype if enc_dtype is not None else read_arr.dtype,
                     "source": path_str,
                 }
                 grp_vars[vname] = xr.Variable(
@@ -2366,6 +2488,7 @@ class NetcdfRustWritableDataStore(WritableCFDataStore):
                 self._state.dims_by_group[target] = {}
                 self._state.attrs_by_group.setdefault(target, {})
                 self._state.vars_by_group.setdefault(target, {})
+                self._state.enumtypes_by_group.setdefault(target, {})
         return NetcdfRustWritableDataStore(self._state, group=target)
 
     def set_dimension(self, dim: str, length: int | None, is_unlimited: bool = False) -> None:
@@ -2410,8 +2533,10 @@ class NetcdfRustWritableDataStore(WritableCFDataStore):
             _add_nc4_editor_variable,
             _allocate_char_dim,
             _encode_scalar_fill_le,
+            _extract_enum_dtype_info,
             _materialize_array,
             _normalize_raw_dtype,
+            _register_group_enum,
         )
 
         if unlimited_dims is None:
@@ -2473,9 +2598,27 @@ class NetcdfRustWritableDataStore(WritableCFDataStore):
 
         fixed_s1_strlen: int | None = None
         source_shape = tuple(int(s) for s in variable.shape)
-        if dt.kind == "S" and dt.itemsize > 1:
+        enum_info = _extract_enum_dtype_info(
+            str(name),
+            enc_dict.get("dtype"),
+            format_name=self._state.format,
+            np_mod=np,
+        )
+        if enum_info is None:
+            enum_info = _extract_enum_dtype_info(
+                str(name),
+                dt,
+                format_name=self._state.format,
+                np_mod=np,
+            )
+        committed_datatype: str | None = None
+        dtype_spec: Any
+        if enum_info is not None:
+            enum_name, enum_base_tag, np_dtype, enum_members, dtype_spec = enum_info
+            committed_datatype = self._qualify(enum_name)
+        elif dt.kind == "S" and dt.itemsize > 1:
             if supports_nc_string and raw_dt_key in {"str", "string", "object"}:
-                dtype_spec: Any = "string"
+                dtype_spec = "string"
                 np_dtype = np.dtype(object)
             else:
                 fixed_s1_strlen = max(1, int(dt.itemsize))
@@ -2527,6 +2670,11 @@ class NetcdfRustWritableDataStore(WritableCFDataStore):
 
         attr_tuples = _var_attr_tuples(attrs, dtype_spec, fill_le)
         with self._state.lock:
+            if enum_info is not None and committed_datatype is not None:
+                enum_name, enum_base_tag, _enum_np, enum_members, _enum_spec = enum_info
+                grp_enums = self._state.enumtypes_by_group.setdefault(self._group, {})
+                if _register_group_enum(grp_enums, str(name), enum_name, enum_base_tag, enum_members):
+                    self._state.editor.commit_datatype(committed_datatype, dtype_spec)
             existing = set(self._state.editor.variable_names())
             if qname not in existing:
                 _add_nc4_editor_variable(
@@ -2537,8 +2685,26 @@ class NetcdfRustWritableDataStore(WritableCFDataStore):
                     storage_for_editor,
                     fill_value_le=fill_le,
                     attrs=attr_tuples,
+                    committed_datatype=committed_datatype,
                 )
-            if fixed_s1_strlen is None and isinstance(dtype_spec, str):
+            cached_encoding = dict(variable.encoding)
+            if enum_info is not None:
+                enum_name, enum_base_tag, _enum_np, enum_members, _enum_spec = enum_info
+                rel_group = None if self._group == "/" else self._group.lstrip("/")
+                read_arr = _NetcdfRustWritableReadArray(
+                    self._state,
+                    str(name),
+                    source_shape,
+                    enum_base_tag,
+                    rel_group,
+                    is_enum=True,
+                )
+                cached_data: Any = xr.core.indexing.LazilyIndexedArray(read_arr)
+                cached_encoding["dtype"] = np.dtype(
+                    np_dtype,
+                    metadata={"enum": dict(enum_members), "enum_name": enum_name},
+                )
+            elif fixed_s1_strlen is None and isinstance(dtype_spec, str):
                 rel_group = None if self._group == "/" else self._group.lstrip("/")
                 read_dtype_tag = "object" if dtype_spec == "string" else dtype_spec
                 read_arr = _NetcdfRustWritableReadArray(
@@ -2548,14 +2714,14 @@ class NetcdfRustWritableDataStore(WritableCFDataStore):
                     read_dtype_tag,
                     rel_group,
                 )
-                cached_data: Any = xr.core.indexing.LazilyIndexedArray(read_arr)
+                cached_data = xr.core.indexing.LazilyIndexedArray(read_arr)
             else:
                 cached_data = variable.data
             self._state.vars_by_group.setdefault(self._group, {})[str(name)] = xr.Variable(
                 variable.dims,
                 cached_data,
                 dict(variable.attrs),
-                dict(variable.encoding),
+                cached_encoding,
             )
         target = _NetcdfRustWritableArray(
             self._state,

@@ -68,7 +68,9 @@ class Nc4Editor:
         endian: str | None = None,
         deflate_profile: DeflateProfile | str | None = None,
         auto_chunk: bool = False,
+        committed_datatype: str | None = None,
     ) -> None: ...
+    def commit_datatype(self, path: str, dtype_spec: Any) -> None: ...
     def set_variable_deflate_profile(
         self,
         name: str,

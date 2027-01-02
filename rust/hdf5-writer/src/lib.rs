@@ -5460,7 +5460,10 @@ fn encode_group_header_from_links(
     encode_object_header_v2_with_order(&messages, track_creation_order)
 }
 
-fn encode_committed_datatype_header(datatype: &Datatype, ref_count: u32) -> Result<Vec<u8>> {
+pub(crate) fn encode_committed_datatype_header(
+    datatype: &Datatype,
+    ref_count: u32,
+) -> Result<Vec<u8>> {
     let payload = encode_datatype_message(datatype)?;
     let mut messages = vec![HeaderMessage {
         type_id: MSG_DATATYPE,
@@ -5531,49 +5534,9 @@ pub(crate) fn encode_group_info_message_with_phase_change(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "single shared HDF5 dataset object-header encoder used by monolithic, streaming, and append paths"
-)]
-pub(crate) fn encode_dataset_header_raw(
-    datatype: &Datatype,
-    shape: &[u64],
-    max_shape: Option<&[u64]>,
-    layout: &PlannedLayout,
-    filters: &[FilterDescription],
-    fill_value: Option<&[u8]>,
-    fill_time: FillTime,
-    alloc_time: AllocTime,
-    contiguous_size: u64,
-    compact_data: &[u8],
-    layout_address: u64,
-    attributes: &[PlannedAttribute],
-    heap: HeapLayout<'_>,
-) -> Result<Vec<u8>> {
-    encode_dataset_header_raw_with_committed(
-        datatype,
-        None,
-        shape,
-        max_shape,
-        layout,
-        filters,
-        fill_value,
-        fill_time,
-        alloc_time,
-        contiguous_size,
-        compact_data,
-        layout_address,
-        None,
-        attributes,
-        heap,
-        false,
-        1,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
     reason = "single shared HDF5 dataset object-header encoder used by monolithic, streaming, append, and v4/v5 paths"
 )]
-fn encode_dataset_header_raw_with_committed(
+pub(crate) fn encode_dataset_header_raw_with_committed(
     datatype: &Datatype,
     committed_datatype_addr: Option<u64>,
     shape: &[u64],
