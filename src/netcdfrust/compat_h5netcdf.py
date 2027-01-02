@@ -9,6 +9,7 @@ Provides the modern ``h5netcdf`` API (``File``, ``Group``, ``Variable``,
 from __future__ import annotations
 
 import importlib as _importlib
+import math
 import os
 import sys
 import types
@@ -21,11 +22,25 @@ else:
     np = _importlib.import_module("numpy")
 
 from . import compat as _compat
-from .compat_h5py import _BOOL_ENUM_SPEC, check_string_dtype
+from .compat_h5py import (
+    _BOOL_ENUM_SPEC,
+    _detect_hdf5_userblock_size,
+    _resolve_locking_mode,
+    _validate_userblock_size,
+    check_string_dtype,
+)
 from .dataset import encode_vlen_strings_as_bytes
 
 _VALID_FILE_MODES = frozenset({"r", "r+", "w", "w-", "x", "a"})
 _SUPPORTED_DRIVERS = frozenset({"sec2", "core"})
+_LEVEL_CODECS = frozenset({"gzip", "zlib", "deflate", "zstd", "bzip2", "bitshuffle_zstd"})
+
+
+def _compression_takes_level(name: str) -> bool:
+    norm = name.strip().lower()
+    return norm in _LEVEL_CODECS or norm.startswith("blosc")
+
+
 _COMPAT_DATASET_KWARGS = frozenset(
     {
         "diskless",
@@ -453,6 +468,16 @@ class Variable:
         for name in ("zstd", "bzip2", "blosc", "szip"):
             if flt.get(name):
                 return name
+        storage = self._var._ensure_storage()
+        if storage is not None:
+            for entry in storage.get("filters") or []:
+                if int(entry.get("id", 0)) == 32000:
+                    return "lzf"
+        elif (
+            self._var._write_spec is not None
+            and str(self._var._write_spec.get("compression") or "").strip().lower() == "lzf"
+        ):
+            return "lzf"
         return None
 
     @property
@@ -699,27 +724,64 @@ class Group(Mapping[str, Any]):
         **kwargs: Any,
     ) -> Variable:
         """Create a variable on this group with ``h5netcdf`` semantics."""
-        _ = chunking_heuristic
         if "scaleoffset" in kwargs:
             _invalid_netcdf_feature("scale-offset filters", self._root.invalid_netcdf)
             raise NotImplementedError("scale-offset HDF5 filters are not supported by netcdf-rust writer")
         if kwargs:
             unexpected = ", ".join(repr(k) for k in sorted(kwargs))
             raise TypeError(f"create_variable() got unexpected keyword argument(s): {unexpected}")
+        return self._create_variable_with_options(
+            name,
+            dimensions=dimensions,
+            dtype=dtype,
+            data=data,
+            fillvalue=fillvalue,
+            chunks=chunks,
+            chunking_heuristic=chunking_heuristic,
+            compression=compression,
+            compression_opts=compression_opts,
+            shuffle=shuffle,
+            fletcher32=fletcher32,
+        )
 
+    def _create_variable_with_options(
+        self,
+        name: str,
+        dimensions: Sequence[str] = (),
+        dtype: Any = None,
+        data: Any = None,
+        fillvalue: Any = None,
+        chunks: tuple[int, ...] | list[int] | bool | None = None,
+        chunking_heuristic: Any = None,
+        *,
+        compression: str | None = None,
+        compression_opts: Any = None,
+        shuffle: bool = False,
+        fletcher32: bool = False,
+        endian: str = "native",
+        least_significant_digit: int | None = None,
+        significant_digits: int | None = None,
+        quantize_mode: str | None = None,
+    ) -> Variable:
+        _ = chunking_heuristic
         if "/" in name:
             target_group, leaf = self._resolve_target_group(name)
-            return target_group.create_variable(
+            return target_group._create_variable_with_options(
                 leaf,
                 dimensions=dimensions,
                 dtype=dtype,
                 data=data,
                 fillvalue=fillvalue,
                 chunks=chunks,
+                chunking_heuristic=chunking_heuristic,
                 compression=compression,
                 compression_opts=compression_opts,
                 shuffle=shuffle,
                 fletcher32=fletcher32,
+                endian=endian,
+                least_significant_digit=least_significant_digit,
+                significant_digits=significant_digits,
+                quantize_mode=quantize_mode,
             )
 
         dim_tuple = (dimensions,) if isinstance(dimensions, str) else tuple(dimensions)
@@ -743,22 +805,27 @@ class Group(Mapping[str, Any]):
         )
 
         zlib = False
-        complevel = 4
+        complevel: int | None = None
         extra_comp: str | None = None
         if compression is not None:
             norm_comp = compression.strip().lower()
             if norm_comp in {"gzip", "zlib", "deflate"}:
                 zlib = True
-                if compression_opts is not None:
-                    complevel = int(compression_opts)
-            else:
+                complevel = int(compression_opts) if compression_opts is not None else 4
+            elif norm_comp not in {"", "none"}:
                 extra_comp = norm_comp
-                if isinstance(compression_opts, int):
+                if isinstance(compression_opts, int) and not isinstance(compression_opts, bool):
                     complevel = int(compression_opts)
+                elif _compression_takes_level(norm_comp):
+                    complevel = 4
 
         chunksizes: tuple[int, ...] | None
-        if chunks is None or chunks is False:
+        contiguous = False
+        if chunks is None:
             chunksizes = None
+        elif chunks is False:
+            chunksizes = None
+            contiguous = True
         elif chunks is True:
             chunksizes = tuple(max(1, self._group._lookup_dimension(d).size) for d in dim_tuple)
         else:
@@ -766,13 +833,20 @@ class Group(Mapping[str, Any]):
 
         create_kwargs: dict[str, Any] = {
             "zlib": zlib,
-            "complevel": complevel,
+            "complevel": complevel if complevel is not None else 4,
             "shuffle": bool(shuffle),
             "fletcher32": bool(fletcher32),
             "chunksizes": chunksizes,
+            "contiguous": contiguous,
+            "endian": endian,
+            "least_significant_digit": least_significant_digit,
+            "significant_digits": significant_digits,
+            "quantize_mode": quantize_mode,
         }
         if extra_comp is not None:
             create_kwargs["compression"] = extra_comp
+            if complevel is None:
+                create_kwargs["complevel"] = None
 
         if fillvalue is None:
             create_kwargs["fill_value"] = False
@@ -902,8 +976,9 @@ def _translate_file_kwargs(kwargs: dict[str, Any]) -> tuple[dict[str, Any], dict
         if isinstance(rdcc_w0, bool) or not isinstance(rdcc_w0, (int, float)):
             raise TypeError(f"rdcc_w0 must be a float or None, got {type(rdcc_w0).__name__}")
         rdcc_w0 = float(rdcc_w0)
-        if not 0.0 <= rdcc_w0 <= 1.0:
+        if not math.isfinite(rdcc_w0) or not 0.0 <= rdcc_w0 <= 1.0:
             raise ValueError(f"rdcc_w0 must be between 0.0 and 1.0, got {rdcc_w0!r}")
+        ds_kwargs["chunk_cache_preemption"] = rdcc_w0
 
     driver = rem.pop("driver", None)
     if driver is not None:
@@ -924,8 +999,12 @@ def _translate_file_kwargs(kwargs: dict[str, Any]) -> tuple[dict[str, Any], dict
             ds_kwargs["persist"] = backing_store
 
     locking = rem.pop("locking", None)
-    if locking is not None and not isinstance(locking, (bool, str)):
-        raise TypeError(f"locking must be a bool, str, or None, got {type(locking).__name__}")
+    if locking is not None:
+        if not isinstance(locking, (bool, str)):
+            raise TypeError(f"locking must be a bool, str, or None, got {type(locking).__name__}")
+        resolved_locking = _resolve_locking_mode(locking)
+        if resolved_locking is not None:
+            ds_kwargs["file_locking"] = resolved_locking
 
     track_order = rem.pop("track_order", None)
     if track_order is not None and not isinstance(track_order, bool):
@@ -934,6 +1013,8 @@ def _translate_file_kwargs(kwargs: dict[str, Any]) -> tuple[dict[str, Any], dict
     swmr = rem.pop("swmr", False)
     if not isinstance(swmr, bool):
         raise TypeError(f"swmr must be a bool, got {type(swmr).__name__}")
+    if swmr:
+        ds_kwargs["swmr"] = True
 
     libver = rem.pop("libver", None)
     if libver is not None:
@@ -946,7 +1027,8 @@ def _translate_file_kwargs(kwargs: dict[str, Any]) -> tuple[dict[str, Any], dict
 
     userblock_size = rem.pop("userblock_size", None)
     if userblock_size is not None:
-        _validate_non_negative_int("userblock_size", userblock_size)
+        userblock_size = _validate_userblock_size(userblock_size)
+        ds_kwargs["userblock_size"] = userblock_size
 
     auto_complex = rem.pop("auto_complex", None)
     if auto_complex is not None and not isinstance(auto_complex, bool):
@@ -970,7 +1052,13 @@ def _translate_file_kwargs(kwargs: dict[str, Any]) -> tuple[dict[str, Any], dict
 
 
 class File(Group):
-    """``h5netcdf.File`` compatible container backed by pure-Rust NetCDF-4 reader/writer."""
+    """``h5netcdf.File`` compatible container backed by pure-Rust NetCDF-4 reader/writer.
+
+    ``rdcc_nbytes``, ``rdcc_nslots``, ``rdcc_w0``, ``locking``, ``driver``,
+    ``backing_store``, ``swmr``, and ``userblock_size`` are forwarded to the
+    underlying reader/writer. ``track_order`` and ``libver`` are validated as
+    compatibility hints because the underlying editor does not enforce them on write.
+    """
 
     def __init__(
         self,
@@ -993,6 +1081,20 @@ class File(Group):
             raise TypeError(f"decode_vlen_strings must be a bool, got {type(decode_vlen_strings).__name__}")
 
         ds_kwargs, hints = _translate_file_kwargs(kwargs)
+        req_userblock = hints["userblock_size"]
+        if req_userblock is not None and (
+            mode in {"r", "r+"}
+            or (mode == "a" and isinstance(path, (str, os.PathLike)) and os.path.exists(os.fspath(path)))
+        ):
+            detect_target = ds_kwargs.get("memory", path) if mode == "r" else path
+            if not (
+                isinstance(detect_target, (str, os.PathLike)) and not os.path.isfile(os.fspath(detect_target))
+            ):
+                detected_ub = _detect_hdf5_userblock_size(detect_target)
+                if detected_ub != req_userblock:
+                    raise ValueError(
+                        f"userblock_size {req_userblock} does not match existing file userblock_size {detected_ub}"
+                    )
         compat_mode = "x" if mode == "w-" else mode
         ds = _compat.Dataset(
             path,
@@ -1116,13 +1218,17 @@ class HasAttributesMixin:
             raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}") from None
 
     def __setattr__(self, name: str, value: Any) -> None:
-        if name.startswith("_") or any(name in cls.__dict__ for cls in type(self).__mro__):
+        if (name.startswith("_") and name != "_FillValue") or any(
+            name in cls.__dict__ for cls in type(self).__mro__
+        ):
             object.__setattr__(self, name, value)
             return
         self.attrs[name] = value
 
     def __delattr__(self, name: str) -> None:
-        if name.startswith("_") or any(name in cls.__dict__ for cls in type(self).__mro__):
+        if (name.startswith("_") and name != "_FillValue") or any(
+            name in cls.__dict__ for cls in type(self).__mro__
+        ):
             object.__delattr__(self, name)
             return
         self.delncattr(name)
@@ -1186,22 +1292,35 @@ class _LegacyGroup(Group, HasAttributesMixin):
         chunking_heuristic: Any = None,
         **kwargs: Any,
     ) -> _LegacyVariable:
-        _ = (endian, least_significant_digit, significant_digits, quantize_mode)
         if contiguous and chunksizes is not None:
             raise ValueError("cannot specify both contiguous=True and chunksizes")
+        if "scaleoffset" in kwargs:
+            _invalid_netcdf_feature("scale-offset filters", self._root.invalid_netcdf)
+            raise NotImplementedError("scale-offset HDF5 filters are not supported by netcdf-rust writer")
+        has_compression_opts = "compression_opts" in kwargs
+        explicit_compression_opts = kwargs.pop("compression_opts", None)
+        if kwargs:
+            unexpected = ", ".join(repr(k) for k in sorted(kwargs))
+            raise TypeError(f"createVariable() got unexpected keyword argument(s): {unexpected}")
         eff_compression = compression
         eff_compression_opts: Any = None
         if eff_compression is None and zlib:
             eff_compression = "gzip"
-            eff_compression_opts = complevel
+            eff_compression_opts = explicit_compression_opts if has_compression_opts else complevel
         elif eff_compression is not None:
-            eff_compression_opts = complevel
+            norm_comp = eff_compression.strip().lower()
+            if norm_comp in {"", "none"}:
+                eff_compression = None
+            elif has_compression_opts:
+                eff_compression_opts = explicit_compression_opts
+            elif _compression_takes_level(norm_comp):
+                eff_compression_opts = complevel
         eff_shuffle = bool(shuffle) and eff_compression is not None
         eff_chunks: tuple[int, ...] | bool | None = (
             False if contiguous else (tuple(int(c) for c in chunksizes) if chunksizes is not None else None)
         )
         eff_fillvalue = None if fill_value is False else fill_value
-        var = self.create_variable(
+        var = self._create_variable_with_options(
             varname,
             dimensions=dimensions,
             dtype=datatype,
@@ -1212,7 +1331,10 @@ class _LegacyGroup(Group, HasAttributesMixin):
             compression_opts=eff_compression_opts,
             shuffle=eff_shuffle,
             fletcher32=bool(fletcher32),
-            **kwargs,
+            endian=endian,
+            least_significant_digit=least_significant_digit,
+            significant_digits=significant_digits,
+            quantize_mode=quantize_mode,
         )
         assert isinstance(var, _LegacyVariable)
         return var
