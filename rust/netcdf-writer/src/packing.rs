@@ -795,10 +795,20 @@ mod tests {
 
     #[test]
     fn compute_packing_params_rejects_non_finite_add_offset() {
-        let err = compute_packing_params(&[1.5e308, 1.7e308], NcType::Short, None).unwrap_err();
+        // Signed range [1.5e308, 1.7e308] keeps add_offset inside [vmin, vmax] and finite.
+        let ok_cfg = compute_packing_params(&[1.5e308, 1.7e308], NcType::Short, None).unwrap();
+        assert!(ok_cfg.scale_factor.is_finite());
+        assert!(ok_cfg.add_offset.is_finite());
+
+        // Unsigned range with lo = 1 (`fill = 0`) and finite span overflows `vmin - lo * scale`.
+        let err =
+            compute_packing_params(&[-1.797e308, -1.0e308], NcType::UByte, Some(0)).unwrap_err();
         assert!(
             err.to_string().contains("add_offset"),
             "unexpected error for overflowing add_offset: {err}"
         );
+
+        // Spanning across +/-1.5e308 overflows `span = vmax - vmin` into non-finite scale_factor.
+        assert!(compute_packing_params(&[-1.5e308, 1.5e308], NcType::Short, None).is_err());
     }
 }
