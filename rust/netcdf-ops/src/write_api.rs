@@ -1455,6 +1455,7 @@ fn write_add_new_vars(
             fill_mode: netcdf_writer::NcFillMode::Fill,
             fill_time: None,
             fill_value_le: eff_fill,
+            committed_datatype: None,
             attributes: eff_attrs,
         };
         if has_fill {

@@ -107,6 +107,118 @@ def _normalize_raw_dtype(raw_dtype: Any, np_mod: Any) -> str:
     return str(np_mod.dtype(raw_dtype)).lower()
 
 
+def _is_enum_dtype_spec(dtype_spec: Any) -> bool:
+    return isinstance(dtype_spec, Mapping) and dtype_spec.get("kind") == "enum"
+
+
+def _extract_enum_dtype_info(
+    var_name: str,
+    raw_dtype: Any,
+    *,
+    format_name: str,
+    np_mod: Any,
+) -> tuple[str, str, Any, dict[str, int], dict[str, Any]] | None:
+    """Extract and validate NetCDF-4 enum metadata from an encoding or array ``np.dtype``.
+
+    Returns ``(enum_name, base_tag, base_np_dtype, members, dtype_spec)`` or ``None``
+    when ``raw_dtype`` does not carry enum metadata.
+    """
+    if not isinstance(raw_dtype, np_mod.dtype):
+        return None
+    meta = raw_dtype.metadata
+    if not isinstance(meta, Mapping) or ("enum" not in meta and "enum_name" not in meta):
+        return None
+    from .compat import _FORMAT_ALIASES, _normalize_write_dtype
+
+    fmt_norm = _FORMAT_ALIASES.get(format_name.strip().upper(), format_name.strip().upper())
+    if fmt_norm != "NETCDF4":
+        raise ValueError(
+            f"enum dtype for variable {var_name!r} is only supported in NETCDF4 format, got {format_name!r}"
+        )
+    enum_name_raw = meta.get("enum_name")
+    if not isinstance(enum_name_raw, str) or not enum_name_raw.strip() or "/" in enum_name_raw:
+        raise ValueError(
+            f"enum dtype for variable {var_name!r} requires a non-empty 'enum_name' without '/' in dtype metadata"
+        )
+    raw_members = meta.get("enum")
+    if not isinstance(raw_members, Mapping) or len(raw_members) == 0:
+        raise ValueError(
+            f"enum dtype for variable {var_name!r} requires a non-empty 'enum' mapping in dtype metadata"
+        )
+    base_dt = np_mod.dtype(raw_dtype.str)
+    if base_dt.kind not in {"i", "u"}:
+        raise ValueError(
+            f"enum dtype for variable {var_name!r} requires an integer base dtype, got {base_dt!r}"
+        )
+    info = np_mod.iinfo(base_dt)
+    members: dict[str, int] = {}
+    for k, v in raw_members.items():
+        if not isinstance(k, str) or not k:
+            raise ValueError(f"enum member name for variable {var_name!r} must be a non-empty str, got {k!r}")
+        if isinstance(v, (bool, np_mod.bool_)) or not isinstance(v, (int, np_mod.integer)):
+            raise ValueError(
+                f"enum member {k!r} for variable {var_name!r} must have an integer value, got {v!r}"
+            )
+        iv = int(v)
+        if iv < int(info.min) or iv > int(info.max):
+            raise ValueError(
+                f"enum member {k!r}={iv} for variable {var_name!r} is out of range for {base_dt!r}"
+            )
+        members[k] = iv
+    base_tag, base_np_dtype = _normalize_write_dtype(base_dt)
+    dtype_spec: dict[str, Any] = {"kind": "enum", "base": base_tag, "members": dict(members)}
+    return enum_name_raw, str(base_tag), base_np_dtype, members, dtype_spec
+
+
+def _register_group_enum(
+    registry: dict[str, tuple[str, dict[str, int]]],
+    var_name: str,
+    enum_name: str,
+    base_tag: str,
+    members: Mapping[str, int],
+) -> bool:
+    """Register ``enum_name`` in ``registry``, returning ``True`` if newly added.
+
+    Reuses an existing entry when ``(base_tag, members)`` matches; raises
+    ``ValueError`` when a conflicting definition exists under ``enum_name``.
+    """
+    norm_members = dict(members)
+    existing = registry.get(enum_name)
+    if existing is None:
+        registry[enum_name] = (base_tag, norm_members)
+        return True
+    if existing != (base_tag, norm_members):
+        raise ValueError(
+            f"Cannot save variable {var_name!r} because an enum {enum_name!r} "
+            "already exists in the group with a different definition. "
+            "Ensure all variables sharing an enum_name use the same base dtype and members."
+        )
+    return False
+
+
+def _collect_committed_enum_types(
+    items: Sequence[Mapping[str, Any]],
+    norm_group: str,
+) -> list[tuple[str, Mapping[str, Any]]]:
+    from .compat import _qualify_path
+
+    registry: dict[str, tuple[str, dict[str, int]]] = {}
+    committed: list[tuple[str, Mapping[str, Any]]] = []
+    for item in items:
+        enum_name = item.get("enum_name")
+        dt_spec = item.get("dtype")
+        if enum_name and isinstance(dt_spec, Mapping) and dt_spec.get("kind") == "enum":
+            if _register_group_enum(
+                registry,
+                str(item["name"]),
+                str(enum_name),
+                str(dt_spec["base"]),
+                dt_spec["members"],
+            ):
+                committed.append((_qualify_path(norm_group, str(enum_name)), dt_spec))
+    return committed
+
+
 def _is_floating_fill_scalar(fill_raw: Any) -> bool:
     if isinstance(fill_raw, float):
         return True
@@ -1384,7 +1496,12 @@ def _encode_scalar_fill_le(
     np_dtype: Any,
     np_mod: Any,
 ) -> bytes | None:
-    if fill_value is None or not isinstance(dtype_spec, str) or dtype_spec in {"string", "S1"}:
+    if fill_value is None:
+        return None
+    if isinstance(dtype_spec, str):
+        if dtype_spec in {"string", "S1"}:
+            return None
+    elif not _is_enum_dtype_spec(dtype_spec):
         return None
     fill_arr = np_mod.asarray(fill_value, dtype=np_mod.dtype(np_dtype).newbyteorder("<"))
     return fill_arr.tobytes() if fill_arr.size == 1 else None
@@ -1442,6 +1559,7 @@ def _add_nc4_editor_variable(
     stream_source: Any = None,
     max_mem_bytes: int | None = None,
     auto_chunk: bool = False,
+    committed_datatype: str | None = None,
 ) -> None:
     chunks = storage.get("chunksizes") if "chunksizes" in storage else storage.get("chunks")
     explicit_contiguous = bool(storage.get("contiguous", False)) or storage.get("layout") == "contiguous"
@@ -1484,6 +1602,7 @@ def _add_nc4_editor_variable(
         endian=endian,
         deflate_profile=storage.get("deflate_profile"),
         auto_chunk=bool(auto_chunk and not explicit_contiguous),
+        committed_datatype=committed_datatype,
     )
 
 
@@ -1774,6 +1893,7 @@ def _collect_dataset_payload(
 
     fmt_norm = format.strip().upper()
     supports_nc_string = fmt_norm in {"NETCDF4", "NC4"}
+    group_enum_registry: dict[str, tuple[str, dict[str, int]]] = {}
     vars_out: list[dict[str, Any]] = []
     for idx in range(len(raw_vars)):
         item = raw_vars[idx]
@@ -1850,10 +1970,20 @@ def _collect_dataset_payload(
 
         arr = values if values.ndim == 0 else np.ascontiguousarray(values)
         del values
+        enum_info = _extract_enum_dtype_info(
+            name, var_enc.get("dtype"), format_name=fmt_norm, np_mod=np
+        ) or _extract_enum_dtype_info(name, arr.dtype, format_name=fmt_norm, np_mod=np)
+        var_enc_eff: Mapping[str, Any] = var_enc
+        enum_name: str | None = None
+        enum_dtype_spec: dict[str, Any] | None = None
+        if enum_info is not None:
+            enum_name, enum_base_tag, enum_base_np_dt, enum_members, enum_dtype_spec = enum_info
+            _register_group_enum(group_enum_registry, name, enum_name, enum_base_tag, enum_members)
+            var_enc_eff = {**var_enc, "dtype": enum_base_np_dt}
         dtype_tag, _src_tag, enc, vattrs, cast_le_dt, nan_fill = _resolve_var_cast_and_encoding(
             name,
             arr.dtype,
-            var_enc,
+            var_enc_eff,
             vattrs,
             arr,
             is_dask=False,
@@ -1884,7 +2014,8 @@ def _collect_dataset_payload(
             {
                 "name": name,
                 "dims": list(vdims),
-                "dtype": dtype_tag,
+                "dtype": enum_dtype_spec if enum_dtype_spec is not None else dtype_tag,
+                "enum_name": enum_name,
                 "shape": shape_out,
                 "data": data_payload,
                 "chunksizes": enc["chunksizes"],
@@ -1967,6 +2098,7 @@ def _validate_existing_append_target(
     group: str | None,
     norm_group: str,
     has_nc_string: bool = False,
+    has_nc_enum: bool = False,
 ) -> None:
     if _detect_hdf4_magic(path_str):
         raise PermissionError("HDF4-SD datasets are read-only (NC_EPERM)")
@@ -1977,12 +2109,16 @@ def _validate_existing_append_target(
             )
         if has_nc_string:
             raise ValueError("variable-length string dtype requires NETCDF4, got NetCDF-3 Classic/CDF-5")
+        if has_nc_enum:
+            raise ValueError("enum dtype requires NETCDF4, got NetCDF-3 Classic/CDF-5")
         return
-    if (norm_group != "/" or has_nc_string) and _detect_existing_nc4_classic(path_str):
+    if (norm_group != "/" or has_nc_string or has_nc_enum) and _detect_existing_nc4_classic(path_str):
         if norm_group != "/":
             raise ValueError(
                 f"subgroups (group={group!r}) require format='NETCDF4', got existing NETCDF4_CLASSIC file"
             )
+        if has_nc_enum:
+            raise ValueError("enum dtype requires NETCDF4, got existing NETCDF4_CLASSIC file")
         raise ValueError("variable-length string dtype requires NETCDF4, got existing NETCDF4_CLASSIC file")
 
 
@@ -2023,8 +2159,9 @@ def _build_compat_var_spec(
     endian: str | None,
     attrs: list[tuple[str, str | None, Any]],
     deflate_profile: str | None = None,
+    committed_datatype: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "name": name,
         "dims": list(dims),
         "dtype": dtype_spec,
@@ -2045,6 +2182,9 @@ def _build_compat_var_spec(
         "endian": endian,
         "attrs": attrs,
     }
+    if committed_datatype is not None:
+        out["committed_datatype"] = committed_datatype
+    return out
 
 
 def _emit_compat_dataset_spec(
@@ -2154,6 +2294,7 @@ def _pack_and_build_compat_var_spec(
         endian=vs["byte_order"],
         attrs=attr_tuples,
         deflate_profile=vs.get("deflate_profile"),
+        committed_datatype=vs.get("committed_datatype"),
     )
 
 
@@ -2339,10 +2480,14 @@ def _write_via_compat_spec(
         (_qualify_path(norm_group, dname), int(dsize), dname in unlim_set) for dname, dsize in dims_out
     ]
     spec_attrs = [(norm_group, ak, *_attr_value_and_tag(av)) for ak, av in global_attrs.items()]
-    spec_vars = [
-        _pack_and_build_compat_var_spec(_qualify_var_spec(raw_vs, norm_group), np) for raw_vs in vars_out
-    ]
-    spec = {
+    committed_types = _collect_committed_enum_types(vars_out, norm_group)
+    spec_vars = []
+    for raw_vs in vars_out:
+        q_vs = _qualify_var_spec(raw_vs, norm_group)
+        if raw_vs.get("enum_name") and _is_enum_dtype_spec(raw_vs.get("dtype")):
+            q_vs = {**q_vs, "committed_datatype": _qualify_path(norm_group, str(raw_vs["enum_name"]))}
+        spec_vars.append(_pack_and_build_compat_var_spec(q_vs, np))
+    spec: dict[str, Any] = {
         "format": fmt_norm,
         "fill_mode": "fill",
         "dims": spec_dims,
@@ -2355,6 +2500,8 @@ def _write_via_compat_spec(
         "cloud_optimized": cloud_optimized,
         "file_space_page_size": file_space_page_size,
     }
+    if committed_types:
+        spec["committed_types"] = committed_types
     emitted = _emit_compat_dataset_spec(spec, path=path, stream=stream)
     if stream is not None:
         assert isinstance(emitted, int)
@@ -2697,6 +2844,7 @@ def _prepare_streaming_var_specs(
         unlim_list = []
     unlim_set = set(unlim_list)
 
+    group_enum_registry: dict[str, tuple[str, dict[str, int]]] = {}
     prepared: list[dict[str, Any]] = []
     for vname, vdims, data_obj, vattrs, da_enc in raw_entries:
         var_enc = _merge_var_encoding(vname, da_enc, encoding)
@@ -2898,11 +3046,22 @@ def _prepare_streaming_var_specs(
             )
             continue
 
+        enum_info = _extract_enum_dtype_info(
+            vname, var_enc.get("dtype"), format_name=fmt_norm, np_mod=np_mod
+        ) or _extract_enum_dtype_info(vname, src_dt, format_name=fmt_norm, np_mod=np_mod)
+        var_enc_eff: Mapping[str, Any] = var_enc
+        enum_name: str | None = None
+        enum_dtype_spec: dict[str, Any] | None = None
+        if enum_info is not None:
+            enum_name, enum_base_tag, enum_base_np_dt, enum_members, enum_dtype_spec = enum_info
+            _register_group_enum(group_enum_registry, vname, enum_name, enum_base_tag, enum_members)
+            var_enc_eff = {**var_enc, "dtype": enum_base_np_dt}
+
         dtype_tag, src_dtype_tag, enc, vattrs, cast_le_dtype, nan_fill_for_int_cast = (
             _resolve_var_cast_and_encoding(
                 vname,
                 src_dt,
-                var_enc,
+                var_enc_eff,
                 vattrs,
                 data_obj,
                 is_dask=is_dask,
@@ -2918,7 +3077,8 @@ def _prepare_streaming_var_specs(
                 "name": vname,
                 "dims": list(vdims),
                 "shape": list(shape),
-                "dtype": dtype_tag,
+                "dtype": enum_dtype_spec if enum_dtype_spec is not None else dtype_tag,
+                "enum_name": enum_name,
                 "src_dtype_tag": src_dtype_tag,
                 "data_obj": data_obj,
                 "is_dask": is_dask,
@@ -2954,6 +3114,7 @@ def _stream_prepared_var_slabs(
     nan_fill = item["nan_fill_for_int_cast"]
     fixed_s1_strlen = item["fixed_s1_strlen"]
     is_string_var = item["dtype"] == "string"
+    enum_dtype_spec = item["dtype"] if _is_enum_dtype_spec(item["dtype"]) else None
     src_tag = item["src_dtype_tag"]
 
     def _emit_converted_slab(origin: tuple[int, ...], slab_shape: tuple[int, ...], raw_slab: Any) -> None:
@@ -2973,7 +3134,13 @@ def _stream_prepared_var_slabs(
         )
         write_orig = (*origin, 0) if fixed_s1_strlen is not None else origin
         write_sh = (*slab_shape, fixed_s1_strlen) if fixed_s1_strlen is not None else slab_shape
-        emit_slab(name, list(write_orig), list(write_sh), out_tag, payload)
+        emit_slab(
+            name,
+            list(write_orig),
+            list(write_sh),
+            enum_dtype_spec if enum_dtype_spec is not None else out_tag,
+            payload,
+        )
         del payload, arr_ref
 
     if item["is_dask"] or item["is_chunked_arr"]:
@@ -3031,7 +3198,13 @@ def _stream_prepared_var_slabs(
         nan_fill_for_int_cast=nan_fill,
         fixed_s1_strlen=None,
     )
-    emit_slab(name, [0] * len(shape), list(shape), out_tag, payload)
+    emit_slab(
+        name,
+        [0] * len(shape),
+        list(shape),
+        enum_dtype_spec if enum_dtype_spec is not None else out_tag,
+        payload,
+    )
     del payload, arr_ref
 
 
@@ -3102,6 +3275,11 @@ def _stream_into_nc4_editor_from_base(
                 "packing": enc["packing"],
                 "byte_order": enc["byte_order"],
                 "attrs": dict(item["attrs"]),
+                **(
+                    {"committed_datatype": _qualify_path(norm_group, str(item["enum_name"]))}
+                    if item.get("enum_name") and _is_enum_dtype_spec(item.get("dtype"))
+                    else {}
+                ),
             }
             non_stream_vars.append(
                 _pack_and_build_compat_var_spec(spec_base, np_mod, no_fill=enc["fill_disabled"])
@@ -3109,11 +3287,12 @@ def _stream_into_nc4_editor_from_base(
         else:
             stream_vars.append(item)
 
+    committed_types = _collect_committed_enum_types(prepared, norm_group)
     parent = os.path.dirname(os.path.abspath(path_str)) or "."
     os.makedirs(parent, exist_ok=True)
     work_path = f"{path_str}.stream_{os.getpid()}.tmp" if atomic else path_str
     try:
-        base_spec = {
+        base_spec: dict[str, Any] = {
             "format": fmt_norm,
             "fill_mode": "fill",
             "dims": [
@@ -3128,6 +3307,8 @@ def _stream_into_nc4_editor_from_base(
             "cloud_optimized": cloud_optimized,
             "file_space_page_size": file_space_page_size,
         }
+        if committed_types:
+            base_spec["committed_types"] = committed_types
         _emit_compat_dataset_spec(base_spec, path=work_path)
         windows = len(non_stream_vars)
         editor = Nc4Editor.open(work_path)
@@ -3141,6 +3322,11 @@ def _stream_into_nc4_editor_from_base(
                 qname = _qualify_path(norm_group, item["name"])
                 qdims = [_qualify_path(norm_group, d) for d in item["dims"]]
                 attrs_t = _var_attr_tuples(item["attrs"], item["dtype"], enc["fill_value_le"])
+                q_enum_path = (
+                    _qualify_path(norm_group, str(item["enum_name"]))
+                    if item.get("enum_name") and _is_enum_dtype_spec(item.get("dtype"))
+                    else None
+                )
                 _add_nc4_editor_variable(
                     editor,
                     qname,
@@ -3153,6 +3339,7 @@ def _stream_into_nc4_editor_from_base(
                     stream_source=item["data_obj"],
                     max_mem_bytes=max_mem_bytes,
                     auto_chunk=True,
+                    committed_datatype=q_enum_path,
                 )
 
                 def _emit_ed(
@@ -3226,9 +3413,11 @@ def _execute_streaming_write(
         _prepend_history_attr(global_attrs, history_entry)
 
     has_nc_string = any(item["dtype"] == "string" for item in prepared)
+    has_nc_enum = any(_is_enum_dtype_spec(item["dtype"]) for item in prepared)
     has_subgroup_s1 = norm_group != "/" and any(item["dtype"] == "S1" for item in prepared)
     has_ext_only = any(
-        item["dtype"] in {"f2", "bfloat16"} or item["enc"]["complex_storage"] == "hdf5_complex"
+        (isinstance(item["dtype"], str) and item["dtype"] in {"f2", "bfloat16"})
+        or item["enc"]["complex_storage"] == "hdf5_complex"
         for item in prepared
     )
     if has_ext_only:
@@ -3249,7 +3438,7 @@ def _execute_streaming_write(
             verify_on_close=verify_on_close,
             np_mod=np,
         )
-    if has_nc_string or has_subgroup_s1:
+    if has_nc_string or has_nc_enum or has_subgroup_s1:
         return _stream_into_nc4_editor_from_base(
             path_str,
             dims_map,
@@ -3585,8 +3774,13 @@ def _append_via_nc4_editor(
 
     norm_group = _normalize_target_group(group)
     has_nc_string = any(v["dtype"] == "string" for v in vars_out)
+    has_nc_enum = any(_is_enum_dtype_spec(v["dtype"]) for v in vars_out)
     _validate_existing_append_target(
-        path_str, group=group, norm_group=norm_group, has_nc_string=has_nc_string
+        path_str,
+        group=group,
+        norm_group=norm_group,
+        has_nc_string=has_nc_string,
+        has_nc_enum=has_nc_enum,
     )
     region_bounds = _normalize_region(region)
     unlim_set = set(unlimited_dims or ())
@@ -3659,11 +3853,18 @@ def _append_via_nc4_editor(
         else:
             np = importlib.import_module("numpy")
             _apply_nc4_editor_group_and_dims(editor, norm_group, dims_out, global_attrs, unlim_set)
+            for dt_path, dt_spec in _collect_committed_enum_types(vars_out, norm_group):
+                editor.commit_datatype(dt_path, dt_spec)
             for raw_vs in vars_out:
                 vs = _pack_var_in_python(raw_vs, np)
                 qname = _qualify_path(norm_group, vs["name"])
                 qdims = [_qualify_path(norm_group, d) for d in vs["dims"]]
                 attrs_t = _var_attr_tuples(vs["attrs"], vs["dtype"], vs["fill_value_le"])
+                q_enum_path = (
+                    _qualify_path(norm_group, str(vs["enum_name"]))
+                    if vs.get("enum_name") and _is_enum_dtype_spec(vs.get("dtype"))
+                    else None
+                )
                 if vs["dtype"] == "string":
                     _add_nc4_editor_variable(
                         editor,
@@ -3688,6 +3889,7 @@ def _append_via_nc4_editor(
                         fill_value_le=vs["fill_value_le"],
                         attrs=attrs_t,
                         default_chunks_shape=vs["shape"],
+                        committed_datatype=q_enum_path,
                     )
                 windows += 1
     finally:
@@ -3863,6 +4065,8 @@ def _execute_streaming_append(
                 pos += cnt
         else:
             _apply_nc4_editor_group_and_dims(editor, norm_group, dims_map.items(), gattrs, set(unlim_list))
+            for dt_path, dt_spec in _collect_committed_enum_types(prepared, norm_group):
+                editor.commit_datatype(dt_path, dt_spec)
             for item in prepared:
                 enc = item["enc"]
                 if enc["packing"] is not None:
@@ -3872,6 +4076,11 @@ def _execute_streaming_append(
                 qname = _qualify_path(norm_group, item["name"])
                 qdims = [_qualify_path(norm_group, d) for d in item["dims"]]
                 attrs_t = _var_attr_tuples(item["attrs"], item["dtype"], enc["fill_value_le"])
+                q_enum_path = (
+                    _qualify_path(norm_group, str(item["enum_name"]))
+                    if item.get("enum_name") and _is_enum_dtype_spec(item.get("dtype"))
+                    else None
+                )
                 _add_nc4_editor_variable(
                     editor,
                     qname,
@@ -3884,6 +4093,7 @@ def _execute_streaming_append(
                     stream_source=item["data_obj"],
                     max_mem_bytes=max_mem_bytes,
                     auto_chunk=True,
+                    committed_datatype=q_enum_path,
                 )
 
                 def _emit_new(
@@ -3995,21 +4205,31 @@ def _execute_write_to_disk(
     unlim = _resolve_unlimited_dims(obj, unlimited_dims)
 
     has_nc_string = any(v["dtype"] == "string" for v in vars_out)
+    has_nc_enum = any(_is_enum_dtype_spec(v["dtype"]) for v in vars_out)
     is_append = mode_norm in {"a", "append"}
     if is_append:
         _validate_existing_append_target(
-            path_str, group=group, norm_group=norm_group, has_nc_string=has_nc_string
+            path_str,
+            group=group,
+            norm_group=norm_group,
+            has_nc_string=has_nc_string,
+            has_nc_enum=has_nc_enum,
         )
         if _detect_classic_magic(path_str):
             return _append_classic_dataset(path_str, vars_out, append_dim=append_dim, region=region)
         if not os.path.exists(path_str) and region is None:
-            if eff_format.strip().upper() in _CLASSIC_ALL_FORMATS or has_nc_string or norm_group != "/":
+            if (
+                eff_format.strip().upper() in _CLASSIC_ALL_FORMATS
+                or has_nc_string
+                or has_nc_enum
+                or norm_group != "/"
+            ):
                 is_append = False
                 if append_dim is not None:
                     unlim = sorted({*(unlim or ()), append_dim})
                     append_dim = None
 
-    if is_append and (has_nc_string or norm_group != "/"):
+    if is_append and (has_nc_string or has_nc_enum or norm_group != "/"):
         if eff_verify:
             raise ValueError("incremental mode='a' is not supported with verify_on_close=True in to_netcdf")
         return _append_via_nc4_editor(
@@ -4023,7 +4243,9 @@ def _execute_write_to_disk(
             region=region,
         )
 
-    use_compat_spec = has_nc_string or norm_group != "/" or eff_profile is not None or eff_verify
+    use_compat_spec = (
+        has_nc_string or has_nc_enum or norm_group != "/" or eff_profile is not None or eff_verify
+    )
     if use_compat_spec:
         if is_append:
             raise ValueError(
@@ -4090,7 +4312,10 @@ def _execute_write_in_memory(
         _prepend_history_attr(global_attrs, history_entry)
     unlim = _resolve_unlimited_dims(obj, unlimited_dims)
     has_nc_string = any(v["dtype"] == "string" for v in vars_out)
-    use_compat_spec = has_nc_string or norm_group != "/" or eff_profile is not None or eff_verify
+    has_nc_enum = any(_is_enum_dtype_spec(v["dtype"]) for v in vars_out)
+    use_compat_spec = (
+        has_nc_string or has_nc_enum or norm_group != "/" or eff_profile is not None or eff_verify
+    )
     if use_compat_spec:
         return _write_via_compat_spec(
             dims_out,

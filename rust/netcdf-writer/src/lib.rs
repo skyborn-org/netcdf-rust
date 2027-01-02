@@ -519,6 +519,8 @@ struct VariableDef {
     fill_value_string: Option<String>,
     #[cfg(feature = "netcdf4")]
     virtual_layout: Option<VirtualLayoutSpec>,
+    #[cfg(feature = "netcdf4")]
+    committed_datatype: Option<String>,
     /// Last `(dim_id, extent)` registered in `DimensionDef::single_var_extents`.
     tracked_unlimited_contribution: Option<(DimensionId, u64)>,
     /// Per-variable shape of the slice-allocated payload buffer, tracked
@@ -1000,7 +1002,9 @@ impl NcFileBuilder {
     ) -> Result<()> {
         let variable = self.variable_mut(variable)?;
         let expected = T::nc_type();
-        if variable.dtype != expected {
+        let dtype_matches = variable.dtype == expected
+            || matches!(&variable.dtype, NcType::Enum { base, .. } if base.as_ref() == &expected);
+        if !dtype_matches {
             return Err(Error::TypeMismatch {
                 expected: format!("{:?}", variable.dtype),
                 actual: format!("{expected:?}"),
@@ -1276,7 +1280,31 @@ impl NcFileBuilder {
     pub fn commit_datatype_path(&mut self, path: impl Into<String>, dtype: NcType) -> Result<()> {
         let p = validate_path_name(path.into(), "committed datatype")?;
         let _ = nc_type_to_hdf5(&dtype)?;
+        if let Some((_, existing)) = self
+            .explicit_committed_types
+            .iter()
+            .find(|(ep, _)| ep == &p)
+        {
+            if existing == &dtype {
+                return Ok(());
+            }
+            return Err(Error::InvalidDefinition(format!(
+                "committed datatype '{p}' already exists with a different definition"
+            )));
+        }
         self.explicit_committed_types.push((p, dtype));
+        Ok(())
+    }
+
+    /// Bind a NetCDF-4 variable to an explicitly committed datatype path.
+    #[cfg(feature = "netcdf4")]
+    pub fn set_variable_committed_datatype(
+        &mut self,
+        variable: VariableId,
+        path: impl Into<String>,
+    ) -> Result<()> {
+        let p = validate_path_name(path.into(), "committed datatype")?;
+        self.variable_mut(variable)?.committed_datatype = Some(p);
         Ok(())
     }
 
@@ -2956,7 +2984,18 @@ impl NcFileBuilder {
             ) {
                 let h5_dt = dataset.datatype().clone();
                 let parent = parent_group_path(h5_path).unwrap_or("");
-                let dt_path = if let Some((_, _, existing_path)) = committed_cache
+                let dt_path = if let Some(explicit_path) = variable.committed_datatype.as_ref() {
+                    let matched = committed_cache
+                        .iter()
+                        .find(|(_, dt, p)| p == explicit_path && dt == &h5_dt);
+                    if matched.is_none() {
+                        return Err(Error::InvalidDefinition(format!(
+                            "variable '{}' references unknown or mismatched committed datatype '{explicit_path}'",
+                            variable.name
+                        )));
+                    }
+                    explicit_path.clone()
+                } else if let Some((_, _, existing_path)) = committed_cache
                     .iter()
                     .find(|(grp, dt, _)| grp == parent && dt == &h5_dt)
                 {
@@ -3311,6 +3350,8 @@ impl NcFileBuilder {
             fill_value_string: None,
             #[cfg(feature = "netcdf4")]
             virtual_layout: None,
+            #[cfg(feature = "netcdf4")]
+            committed_datatype: None,
             tracked_unlimited_contribution: None,
             buffered_shape: None,
         });
@@ -7465,7 +7506,11 @@ fn fill_value_from_attr_with_meta(
             });
         }
     }
-    let (classic_bytes, hdf5_bytes) = match (dtype, value) {
+    let effective_dtype = match dtype {
+        NcType::Enum { base, .. } => base.as_ref(),
+        other => other,
+    };
+    let (classic_bytes, hdf5_bytes) = match (effective_dtype, value) {
         (NcType::Byte, NcAttrValue::Bytes(v)) if v.len() == 1 => {
             (vec![v[0] as u8], vec![v[0] as u8])
         }

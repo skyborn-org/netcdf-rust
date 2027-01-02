@@ -869,8 +869,12 @@ def read_var_slice(
     group_path: str | None = None,
     *,
     decode_complex: bool = True,
+    enum_mode: str = "object",
 ) -> np.ndarray:
     """Read a basic or outer slice from ``NcFileHandle`` with Rust-native reversal/scatter."""
+    extra_kwargs: dict[str, Any] = {}
+    if enum_mode != "object":
+        extra_kwargs["enum_mode"] = enum_mode
     if len(shape) == 0:
         _ = _expand_key_tuple(key, 0)
         out = np.asarray(
@@ -878,6 +882,7 @@ def read_var_slice(
                 name,
                 group_path=group_path,
                 decode_complex=decode_complex,
+                **extra_kwargs,
             )
         )
     else:
@@ -888,6 +893,7 @@ def read_var_slice(
                 axes,
                 group_path=group_path,
                 decode_complex=decode_complex,
+                **extra_kwargs,
             )
         )
 

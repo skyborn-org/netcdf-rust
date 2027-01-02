@@ -53,6 +53,7 @@ pub struct AppendVariableSpec {
     pub fill_mode: NcFillMode,
     pub fill_time: Option<NcFillTime>,
     pub fill_value_le: Option<Vec<u8>>,
+    pub committed_datatype: Option<String>,
     pub attributes: Vec<NcAttribute>,
 }
 
@@ -69,8 +70,14 @@ impl AppendVariableSpec {
             fill_mode: NcFillMode::Fill,
             fill_time: None,
             fill_value_le: None,
+            committed_datatype: None,
             attributes: Vec::new(),
         }
+    }
+
+    pub fn committed_datatype(mut self, path: impl Into<String>) -> Self {
+        self.committed_datatype = Some(path.into());
+        self
     }
 
     pub fn chunked(mut self, chunk_shape: Vec<u64>) -> Self {
@@ -832,6 +839,17 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         })
     }
 
+    /// Commit (persist) a named NetCDF-4 datatype (`H5Tcommit`) at `path`.
+    pub fn commit_datatype_path(&mut self, path: impl Into<String>, dtype: NcType) -> Result<()> {
+        let p = validate_path_name(path.into(), "committed datatype")?;
+        let h5_dt = crate::nc_type_to_hdf5(&dtype)?;
+        let _ = self
+            .h5
+            .commit_datatype(&p, h5_dt)
+            .map_err(hdf5_error_to_unsupported)?;
+        Ok(())
+    }
+
     /// Return the resolved NetCDF datatype of an existing variable.
     pub fn variable_nc_type(&self, name: &str) -> Result<NcType> {
         let key = name.trim_matches('/');
@@ -1410,6 +1428,9 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         let h5_dtype = nc_type_to_hdf5_with_order(&spec.dtype, target_order)?;
         let mut def =
             StreamingDatasetDef::new(&h5_path, h5_dtype, shape.clone()).fill_time(fill_time);
+        if let Some(ref dt_path) = spec.committed_datatype {
+            def = def.committed_datatype(dt_path.clone());
+        }
         if let Some(fv) = effective_fill_bytes {
             def = def.fill_value(fv);
         }

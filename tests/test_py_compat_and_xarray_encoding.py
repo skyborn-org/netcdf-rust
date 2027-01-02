@@ -1761,3 +1761,114 @@ def test_compat_chartostring_edge_cases_and_partial_s1_writes(tmp_path: pathlib.
     with netcdfrust.Dataset(p_edges, "r") as ds:
         assert str(ds["list_labels"][0]) == "YZe1"
         assert str(ds["unlim_grow"][3]) == "0123456789"
+
+
+def test_netcdf4_enum_roundtrip_and_validation(tmp_path: pathlib.Path) -> None:
+    h5py = pytest.importorskip("h5py")
+    h5netcdf = pytest.importorskip("h5netcdf")
+    from netcdfrust.xarray_plugin import open_writable_store
+
+    enum_dict = {"bad": 0, "good": 1, "missing": -1}
+    enum_dt = np.dtype(np.int8, metadata={"enum": enum_dict, "enum_name": "quality"})
+
+    ds = xr.Dataset(
+        {
+            "flag1": ("x", np.array([0, 1, -1, 1], dtype=np.int8)),
+            "flag2": ("x", np.array([1, 0, 1, 0], dtype=np.int8)),
+        }
+    )
+    ds["flag1"].encoding["dtype"] = enum_dt
+    ds["flag1"].encoding["_FillValue"] = np.int8(-1)
+    ds["flag2"].encoding["dtype"] = enum_dt
+
+    # 1. Write via netcdfrust.to_netcdf, NetcdfRustWritableDataStore, Dask streaming, and to_bytes.
+    p_ncr = tmp_path / "enum_ncr.nc"
+    netcdfrust.to_netcdf(ds, p_ncr)
+
+    p_ws = tmp_path / "enum_ws.nc"
+    store = open_writable_store(p_ws, mode="w", format="NETCDF4")
+    try:
+        ds.dump_to_store(store)
+    finally:
+        store.close()
+
+    p_dask = tmp_path / "enum_dask.nc"
+    netcdfrust.to_netcdf(ds.chunk({"x": 2}), p_dask)
+
+    raw_bytes = netcdfrust.to_bytes(ds)
+    with xr.open_dataset(raw_bytes, engine="netcdf-rust", mask_and_scale=False) as d_mem:
+        assert d_mem["flag1"].encoding["dtype"].metadata == {"enum": enum_dict, "enum_name": "quality"}
+        np.testing.assert_array_equal(d_mem["flag1"].values, np.array([0, 1, -1, 1], dtype=np.int8))
+
+    for out_path in (p_ncr, p_ws, p_dask):
+        with netCDF4.Dataset(out_path, "r") as nc:
+            assert "quality" in nc.enumtypes
+            assert nc.enumtypes["quality"].enum_dict == enum_dict
+            assert nc.variables["flag1"].datatype.name == "quality"
+            assert nc.variables["flag2"].datatype.name == "quality"
+            assert int(nc.variables["flag1"]._FillValue) == -1
+            assert np.ma.is_masked(nc.variables["flag1"][2])
+        with h5netcdf.File(out_path, "r") as hf:
+            assert "quality" in hf.enumtypes
+        with h5py.File(out_path, "r") as h5f:
+            assert h5py.h5o.get_info(h5f["quality"].id).rc == 1
+        with xr.open_dataset(out_path, engine="netcdf-rust", mask_and_scale=False) as d_rt:
+            assert d_rt["flag1"].encoding["dtype"].metadata == {"enum": enum_dict, "enum_name": "quality"}
+            assert d_rt["flag2"].encoding["dtype"].metadata == {"enum": enum_dict, "enum_name": "quality"}
+            np.testing.assert_array_equal(d_rt["flag1"].values, np.array([0, 1, -1, 1], dtype=np.int8))
+            np.testing.assert_array_equal(d_rt["flag2"].values, np.array([1, 0, 1, 0], dtype=np.int8))
+
+    # 2. Default mask_and_scale=True roundtrip preserves _FillValue masking and enum metadata.
+    with xr.open_dataset(p_ncr, engine="netcdf-rust") as d_ms:
+        assert np.isnan(d_ms["flag1"].values[2])
+        assert d_ms["flag1"].encoding["dtype"].metadata == {"enum": enum_dict, "enum_name": "quality"}
+        p_ms_rt = tmp_path / "enum_ms_rt.nc"
+        netcdfrust.to_netcdf(d_ms, p_ms_rt)
+    with netCDF4.Dataset(p_ms_rt, "r") as nc:
+        assert "quality" in nc.enumtypes
+        assert int(nc.variables["flag1"]._FillValue) == -1
+        assert np.ma.is_masked(nc.variables["flag1"][2])
+
+    # 3. Append mode reuses existing committed enum and rejects conflicting definitions.
+    ds_add = xr.Dataset({"flag3": ("x", np.array([0, 0, 1, 1], dtype=np.int8))})
+    ds_add["flag3"].encoding["dtype"] = enum_dt
+    netcdfrust.to_netcdf(ds_add, p_ncr, mode="a")
+    with h5py.File(p_ncr, "r") as h5f:
+        assert h5py.h5o.get_info(h5f["quality"].id).rc == 1
+    with netCDF4.Dataset(p_ncr, "r") as nc:
+        assert nc.variables["flag3"].datatype.name == "quality"
+
+    conflicting_dt = np.dtype(np.int8, metadata={"enum": {"bad": 0, "good": 2}, "enum_name": "quality"})
+    ds_conflict_append = xr.Dataset({"flag4": ("x", np.array([0, 2, 0, 2], dtype=np.int8))})
+    ds_conflict_append["flag4"].encoding["dtype"] = conflicting_dt
+    with pytest.raises(ValueError):
+        netcdfrust.to_netcdf(ds_conflict_append, p_ncr, mode="a")
+
+    # 4. Conflicting enum definitions in the same write raise ValueError (members and base dtype).
+    ds_conflict = xr.Dataset(
+        {
+            "a": ("x", np.array([0, 1, 0, 1], dtype=np.int8)),
+            "b": ("x", np.array([0, 2, 0, 2], dtype=np.int8)),
+        }
+    )
+    ds_conflict["a"].encoding["dtype"] = enum_dt
+    ds_conflict["b"].encoding["dtype"] = conflicting_dt
+    with pytest.raises(ValueError):
+        netcdfrust.to_netcdf(ds_conflict, tmp_path / "conflict_members.nc")
+
+    diff_base_dt = np.dtype(np.int16, metadata={"enum": enum_dict, "enum_name": "quality"})
+    ds_conflict["b"].encoding["dtype"] = diff_base_dt
+    with pytest.raises(ValueError):
+        netcdfrust.to_netcdf(ds_conflict, tmp_path / "conflict_base.nc")
+
+    # 5. Missing enum_name raises ValueError.
+    anon_dt = np.dtype(np.int8, metadata={"enum": enum_dict})
+    ds_anon = xr.Dataset({"a": ("x", np.array([0, 1, 0, 1], dtype=np.int8))})
+    ds_anon["a"].encoding["dtype"] = anon_dt
+    with pytest.raises(ValueError, match="enum_name"):
+        netcdfrust.to_netcdf(ds_anon, tmp_path / "missing_name.nc")
+
+    # 6. Non-NETCDF4 formats reject enum dtypes with ValueError.
+    for fmt in ("NETCDF4_CLASSIC", "NETCDF3_CLASSIC", "NETCDF3_64BIT", "NETCDF3_64BIT_DATA"):
+        with pytest.raises(ValueError, match="NETCDF4"):
+            netcdfrust.to_netcdf(ds, tmp_path / f"reject_{fmt.lower()}.nc", format=fmt)

@@ -47,6 +47,7 @@ pub struct StreamingDatasetDef {
     pub(crate) fill_time: Option<FillTime>,
     pub(crate) alloc_time: Option<AllocTime>,
     pub(crate) unallocated: bool,
+    pub(crate) committed_datatype: Option<String>,
     pub(crate) attributes: Vec<AttributeBuilder>,
 }
 
@@ -64,8 +65,20 @@ impl StreamingDatasetDef {
             fill_time: None,
             alloc_time: None,
             unallocated: false,
+            committed_datatype: None,
             attributes: Vec::new(),
         }
+    }
+
+    /// Reference a committed (named) HDF5 datatype path for this dataset.
+    pub fn committed_datatype(mut self, path: impl Into<String>) -> Self {
+        self.committed_datatype = Some(path.into());
+        self
+    }
+
+    /// Return the referenced committed datatype path, if any.
+    pub fn committed_datatype_name(&self) -> Option<&str> {
+        self.committed_datatype.as_deref()
     }
 
     /// Emit metadata only with zero backing storage (`SIZE 0, OFFSET HADDR_UNDEF`),
