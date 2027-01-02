@@ -19,8 +19,8 @@ use netcdf_writer::{NcWriteFormat, NcWriteOptions, StreamingNcSchema, StreamingN
 
 use crate::common::{
     apply_classic_fill_attr, atomic_write_file, build_canonical_filters, check_chunk_nonzero,
-    checked_product_u64, classic_write_slab_bytes, collect_groups, default_fill_bytes_le,
-    extract_fill_bytes_le, filters_embed_chunk_dims, for_each_box_row,
+    checked_product_u64, choose_default_nc4_chunk_shape, classic_write_slab_bytes, collect_groups,
+    default_fill_bytes_le, extract_fill_bytes_le, filters_embed_chunk_dims, for_each_box_row,
     for_each_manifest_chunk_batch, format_label, increment_coords, is_classic_format, is_coord_var,
     is_little_endian_datatype, is_nc4_write_format, join_path, maybe_append_history_attr,
     nc_format_to_write, nc_type_to_h5, normalize_rel_path, path_basename, raw_chunk_batch_budget,
@@ -2053,7 +2053,11 @@ fn convert_netcdf_inner(
     let mut target_filters: Vec<Vec<FilterDescription>> = Vec::with_capacity(vars.len());
     let mut raw_flags: Vec<bool> = Vec::with_capacity(vars.len());
 
-    for lv in &vars {
+    let dim_unlim_map: HashMap<&str, bool> = dims
+        .iter()
+        .map(|(name, _, is_unlim)| (name.as_str(), *is_unlim))
+        .collect();
+    for (vidx, lv) in vars.iter().enumerate() {
         let leaf = split_parent_leaf(&lv.rel_path).1;
         let specific_ov = opts
             .var_overrides
@@ -2113,7 +2117,13 @@ fn convert_netcdf_inner(
         };
         let mut out_fl = if is_scalar { Vec::new() } else { candidate_fl };
         if is_nc4_write_format(opts.kind) && !is_scalar && out_cs.is_none() && !out_fl.is_empty() {
-            out_cs = Some(var_shape.iter().map(|&s| s.clamp(1, 64)).collect());
+            let is_unlim: Vec<bool> = var_dim_paths[vidx]
+                .iter()
+                .map(|dp| dim_unlim_map.get(dp.as_str()).copied().unwrap_or(false))
+                .collect();
+            out_cs = Some(choose_default_nc4_chunk_shape(
+                &var_shape, &is_unlim, elem_sz,
+            )?);
         }
         if !is_scalar && out_cs != src_cs {
             out_fl = refresh_filters_for_chunk_shape(&out_fl, out_cs.as_deref(), elem_sz)?;

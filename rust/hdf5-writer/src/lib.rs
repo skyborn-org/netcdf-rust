@@ -6478,7 +6478,7 @@ fn string_encoding_bits(encoding: StringEncoding) -> u32 {
     }
 }
 
-pub(crate) fn datatype_element_size(datatype: &Datatype) -> Result<usize> {
+pub fn datatype_element_size(datatype: &Datatype) -> Result<usize> {
     let size = match datatype {
         Datatype::FixedPoint { size, .. }
         | Datatype::FloatingPoint { size, .. }

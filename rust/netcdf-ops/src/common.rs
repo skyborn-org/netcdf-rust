@@ -17,12 +17,31 @@ use netcdf_core::{
     NC_FILL_UINT, NC_FILL_UINT64, NC_FILL_USHORT,
 };
 use netcdf_writer::{
+    chunking::{choose_chunk_shape, ChunkingConfig},
     NcWriteFormat, NcWriteOptions, StreamingNcSchema, StreamingNetcdfWriter, VariableId,
 };
 
 use crate::{OpsError, Result};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Compute a default NetCDF-4 chunk shape using `netcdf-writer`'s
+/// `nc4_find_default_chunksizes2` balanced divisor policy.
+pub(crate) fn choose_default_nc4_chunk_shape(
+    shape: &[u64],
+    is_unlimited: &[bool],
+    elem_size: usize,
+) -> Result<Vec<u64>> {
+    let dim_names = vec![""; shape.len()];
+    choose_chunk_shape(
+        shape,
+        is_unlimited,
+        &dim_names,
+        elem_size,
+        &ChunkingConfig::default(),
+    )
+    .map_err(|e| OpsError::InvalidOption(e.to_string()))
+}
 
 /// Generate a collision-free sibling temporary file path inside `dir`.
 pub fn unique_temp_path(dir: &Path, prefix: &str, suffix: &str) -> PathBuf {

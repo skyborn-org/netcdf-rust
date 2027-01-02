@@ -25,10 +25,11 @@ use netcdf_writer::{
 
 use crate::common::{
     apply_classic_fill_attr, atomic_write_file, build_canonical_filters, checked_product_u64,
-    classic_write_slab_bytes, default_fill_bytes_le, extract_fill_bytes_le, for_each_box_row,
-    format_label, is_coord_var, is_nc4_write_format, maybe_append_history_attr, nc_format_to_write,
-    nc_type_to_h5, path_basename, resolve_h5_dataset, resolve_target_nc_format,
-    schema_add_variable, slice_for_box, ClassicFormatVar,
+    choose_default_nc4_chunk_shape, classic_write_slab_bytes, default_fill_bytes_le,
+    extract_fill_bytes_le, for_each_box_row, format_label, is_coord_var, is_nc4_write_format,
+    maybe_append_history_attr, nc_format_to_write, nc_type_to_h5, path_basename,
+    resolve_h5_dataset, resolve_target_nc_format, schema_add_variable, slice_for_box,
+    ClassicFormatVar,
 };
 use crate::nc4_sink::{Nc4SinkBuilder, SinkVar};
 use crate::ops::{
@@ -847,7 +848,13 @@ fn prepare_reduced_vars(
                         .collect(),
                 ),
                 None if !out_filters.is_empty() => {
-                    Some(shape.iter().map(|&s| s.clamp(1, 64)).collect())
+                    let is_unlim: Vec<bool> =
+                        lv.var.dimensions().iter().map(|d| d.is_unlimited).collect();
+                    Some(choose_default_nc4_chunk_shape(
+                        &shape,
+                        &is_unlim,
+                        std::mem::size_of::<f64>(),
+                    )?)
                 }
                 None => None,
             }
