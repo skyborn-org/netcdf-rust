@@ -395,19 +395,43 @@ fn chunks_per_dim(dataset_shape: &[u64], chunk_dims: &[u32]) -> Result<Vec<u64>>
         .collect()
 }
 
+fn effective_fixed_array_chunks_per_dim(
+    dataset_shape: &[u64],
+    max_dims: Option<&[u64]>,
+    chunk_dims: &[u32],
+) -> Result<(Vec<u64>, Vec<u64>)> {
+    let cur_chunks_per_dim = chunks_per_dim(dataset_shape, chunk_dims)?;
+    let fa_chunks_per_dim = match max_dims {
+        Some(max_dims)
+            if max_dims.len() == dataset_shape.len()
+                && !max_dims.contains(&crate::messages::dataspace::UNLIMITED) =>
+        {
+            chunks_per_dim(max_dims, chunk_dims)?
+                .into_iter()
+                .zip(&cur_chunks_per_dim)
+                .map(|(m, &c)| m.max(c))
+                .collect()
+        }
+        _ => cur_chunks_per_dim.clone(),
+    };
+    Ok((cur_chunks_per_dim, fa_chunks_per_dim))
+}
+
 fn linear_target_offsets(
     dataset_shape: &[u64],
+    max_dims: Option<&[u64]>,
     chunk_dims: &[u32],
     chunk_bounds: Option<(&[u64], &[u64])>,
 ) -> Result<Vec<(usize, Vec<u64>)>> {
     let ndim = dataset_shape.len();
-    let chunks_per_dim = chunks_per_dim(dataset_shape, chunk_dims)?;
+    let (cur_chunks_per_dim, fa_chunks_per_dim) =
+        effective_fixed_array_chunks_per_dim(dataset_shape, max_dims, chunk_dims)?;
 
     if ndim == 0 {
         return Ok(vec![(0, Vec::new())]);
     }
     // An empty extent has no chunks to look up.
-    if chunks_per_dim.contains(&0) {
+    if cur_chunks_per_dim.contains(&0) {
         return Ok(Vec::new());
     }
 
@@ -415,7 +439,7 @@ fn linear_target_offsets(
         Some((first, last)) => (first.to_vec(), last.to_vec()),
         None => (
             vec![0u64; ndim],
-            chunks_per_dim
+            cur_chunks_per_dim
                 .iter()
                 .map(|count| count.saturating_sub(1))
                 .collect(),
@@ -433,7 +457,7 @@ fn linear_target_offsets(
         let mut linear_idx = 0u64;
         let mut offsets = Vec::with_capacity(ndim);
         for ((chunk_index, count), chunk) in
-            chunk_indices.iter().zip(&chunks_per_dim).zip(chunk_dims)
+            chunk_indices.iter().zip(&fa_chunks_per_dim).zip(chunk_dims)
         {
             linear_idx = linear_idx
                 .checked_mul(*count)
@@ -572,10 +596,11 @@ fn collect_fixed_array_chunk_entries_bounded(
     header: &FaHeader,
     offset_size: u8,
     dataset_shape: &[u64],
+    max_dims: Option<&[u64]>,
     chunk_dims: &[u32],
     chunk_bounds: (&[u64], &[u64]),
 ) -> Result<Vec<ChunkEntry>> {
-    let targets = linear_target_offsets(dataset_shape, chunk_dims, Some(chunk_bounds))?;
+    let targets = linear_target_offsets(dataset_shape, max_dims, chunk_dims, Some(chunk_bounds))?;
     let block_header_len = add(6, usize::from(offset_size), "data block header")?;
     let geometry = FaGeometry::new(header, offset_size)?;
     let is_filtered = header.client_id == 1;
@@ -768,12 +793,14 @@ fn raw_entries_to_chunks(
     raw_entries: &[FaRawEntry],
     offset_size: u8,
     dataset_shape: &[u64],
+    max_dims: Option<&[u64]>,
     chunk_dims: &[u32],
     is_filtered: Option<bool>,
 ) -> Result<Vec<ChunkEntry>> {
     let ndim = dataset_shape.len();
-    let chunks_per_dim = chunks_per_dim(dataset_shape, chunk_dims)?;
-    if chunks_per_dim.contains(&0) {
+    let (cur_chunks_per_dim, fa_chunks_per_dim) =
+        effective_fixed_array_chunks_per_dim(dataset_shape, max_dims, chunk_dims)?;
+    if cur_chunks_per_dim.contains(&0) {
         return Ok(Vec::new());
     }
 
@@ -784,20 +811,29 @@ fn raw_entries_to_chunks(
             continue;
         }
 
-        // Convert linear index to multi-dimensional chunk offsets.
+        // Convert linear index (in max_dims chunk grid) to multi-dimensional chunk offsets.
         let mut remaining = u64::try_from(linear_idx).map_err(|_| size_error("chunk index"))?;
         let mut offsets = vec![0u64; ndim];
-        for ((slot, count), chunk) in offsets
+        let mut out_of_extent = false;
+        for (((slot, fa_count), cur_count), chunk) in offsets
             .iter_mut()
-            .zip(&chunks_per_dim)
+            .zip(&fa_chunks_per_dim)
+            .zip(&cur_chunks_per_dim)
             .zip(chunk_dims)
             .rev()
         {
-            *slot = remaining
-                .checked_rem(*count)
-                .and_then(|index| index.checked_mul(u64::from(*chunk)))
+            let chunk_index = remaining.checked_rem(*fa_count).unwrap_or(0);
+            if chunk_index >= *cur_count {
+                out_of_extent = true;
+                break;
+            }
+            *slot = chunk_index
+                .checked_mul(u64::from(*chunk))
                 .ok_or_else(|| size_error("chunk offset"))?;
-            remaining = remaining.checked_div(*count).unwrap_or(0);
+            remaining = remaining.checked_div(*fa_count).unwrap_or(0);
+        }
+        if out_of_extent {
+            continue;
         }
 
         entries.push(ChunkEntry {
@@ -818,12 +854,17 @@ fn raw_entries_to_chunks(
 ///
 /// Reads the FAHD header and FADB data block, then converts linear entry
 /// indices to multi-dimensional chunk offsets.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches collect_extensible_array_chunk_entries signature including max_dims"
+)]
 pub fn collect_fixed_array_chunk_entries(
     data: &[u8],
     header_address: u64,
     offset_size: u8,
     length_size: u8,
     dataset_shape: &[u64],
+    max_dims: Option<&[u64]>,
     chunk_dims: &[u32],
     chunk_bounds: Option<(&[u64], &[u64])>,
 ) -> Result<Vec<ChunkEntry>> {
@@ -839,23 +880,36 @@ pub fn collect_fixed_array_chunk_entries(
             &header,
             offset_size,
             dataset_shape,
+            max_dims,
             chunk_dims,
             bounds,
         );
     }
 
     let raw_entries = parse_data_block(data, header.data_block_address, &header, offset_size)?;
-    raw_entries_to_chunks(&raw_entries, offset_size, dataset_shape, chunk_dims, None)
+    raw_entries_to_chunks(
+        &raw_entries,
+        offset_size,
+        dataset_shape,
+        max_dims,
+        chunk_dims,
+        None,
+    )
 }
 
 /// Collect the entries of the chunks in `set` from a Fixed Array index,
 /// reading only their entries.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches collect_extensible_array_chunk_entries_in_set_storage signature including max_dims"
+)]
 pub(crate) fn collect_fixed_array_chunk_entries_in_set_storage(
     storage: &dyn Storage,
     header_address: u64,
     offset_size: u8,
     length_size: u8,
     dataset_shape: &[u64],
+    max_dims: Option<&[u64]>,
     chunk_dims: &[u32],
     set: &ChunkSet,
 ) -> Result<Vec<ChunkEntry>> {
@@ -865,18 +919,19 @@ pub(crate) fn collect_fixed_array_chunk_entries_in_set_storage(
     {
         return Ok(Vec::new());
     }
-    let chunks_per_dim = chunks_per_dim(dataset_shape, chunk_dims)?;
+    let (cur_chunks_per_dim, fa_chunks_per_dim) =
+        effective_fixed_array_chunks_per_dim(dataset_shape, max_dims, chunk_dims)?;
     let mut targets = Vec::new();
     for chunk_indices in set.chunks() {
         if chunk_indices
             .iter()
-            .zip(&chunks_per_dim)
+            .zip(&cur_chunks_per_dim)
             .any(|(index, count)| index >= count)
         {
             continue;
         }
         let mut linear_idx = 0u64;
-        for (&index, &count) in chunk_indices.iter().zip(&chunks_per_dim) {
+        for (&index, &count) in chunk_indices.iter().zip(&fa_chunks_per_dim) {
             linear_idx = linear_idx
                 .checked_mul(count)
                 .and_then(|n| n.checked_add(index))
@@ -898,12 +953,17 @@ pub(crate) fn collect_fixed_array_chunk_entries_in_set_storage(
 }
 
 /// Collect chunk entries from a Fixed Array index using random-access storage.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches collect_extensible_array_chunk_entries_storage signature including max_dims"
+)]
 pub fn collect_fixed_array_chunk_entries_storage(
     storage: &dyn Storage,
     header_address: u64,
     offset_size: u8,
     length_size: u8,
     dataset_shape: &[u64],
+    max_dims: Option<&[u64]>,
     chunk_dims: &[u32],
     chunk_bounds: Option<(&[u64], &[u64])>,
 ) -> Result<Vec<ChunkEntry>> {
@@ -914,7 +974,7 @@ pub fn collect_fixed_array_chunk_entries_storage(
     }
 
     if let Some(bounds) = chunk_bounds {
-        let targets = linear_target_offsets(dataset_shape, chunk_dims, Some(bounds))?;
+        let targets = linear_target_offsets(dataset_shape, max_dims, chunk_dims, Some(bounds))?;
         return collect_fixed_array_chunk_entries_at_storage(
             storage,
             &header,
@@ -941,6 +1001,7 @@ pub fn collect_fixed_array_chunk_entries_storage(
         &raw_entries,
         offset_size,
         dataset_shape,
+        max_dims,
         chunk_dims,
         Some(is_filtered),
     )
@@ -1138,10 +1199,19 @@ mod tests {
         count: u64,
         bounds: Option<(&[u64], &[u64])>,
     ) -> Result<Vec<ChunkEntry>> {
-        let in_memory = collect_fixed_array_chunk_entries(data, 0, 8, 8, &[count], &[1], bounds);
+        let in_memory =
+            collect_fixed_array_chunk_entries(data, 0, 8, 8, &[count], None, &[1], bounds);
         let storage = BytesStorage::new(data.to_vec());
-        let lazy =
-            collect_fixed_array_chunk_entries_storage(&storage, 0, 8, 8, &[count], &[1], bounds);
+        let lazy = collect_fixed_array_chunk_entries_storage(
+            &storage,
+            0,
+            8,
+            8,
+            &[count],
+            None,
+            &[1],
+            bounds,
+        );
         match (in_memory, lazy) {
             (Ok(a), Ok(b)) => {
                 let addresses = |entries: &[ChunkEntry]| -> Vec<u64> {
@@ -1251,9 +1321,17 @@ mod tests {
         let data = unpaged_file(5);
         for chunk_dims in [&[0u32][..], &[][..]] {
             for bounds in [None, Some((&[3u64][..], &[3u64][..]))] {
-                let err =
-                    collect_fixed_array_chunk_entries(&data, 0, 8, 8, &[5], chunk_dims, bounds)
-                        .unwrap_err();
+                let err = collect_fixed_array_chunk_entries(
+                    &data,
+                    0,
+                    8,
+                    8,
+                    &[5],
+                    None,
+                    chunk_dims,
+                    bounds,
+                )
+                .unwrap_err();
                 assert!(matches!(err, Error::InvalidData(_)), "{err:?}");
                 let storage = BytesStorage::new(data.clone());
                 let err = collect_fixed_array_chunk_entries_storage(
@@ -1262,6 +1340,7 @@ mod tests {
                     8,
                     8,
                     &[5],
+                    None,
                     chunk_dims,
                     bounds,
                 )
@@ -1299,9 +1378,17 @@ mod tests {
             }
             Ok(vec![0u8; len.min(64)])
         });
-        let err =
-            collect_fixed_array_chunk_entries_storage(&storage, 0, 8, 8, &[32 << 20], &[1], None)
-                .unwrap_err();
+        let err = collect_fixed_array_chunk_entries_storage(
+            &storage,
+            0,
+            8,
+            8,
+            &[32 << 20],
+            None,
+            &[1],
+            None,
+        )
+        .unwrap_err();
         assert!(matches!(err, Error::ResourceLimit(_)), "{err:?}");
         assert!(!called.load(Ordering::SeqCst));
     }
@@ -1361,9 +1448,17 @@ mod tests {
     #[test]
     fn paged_fixed_array_queries_use_read_ranges_into_for_multi_page_reads() {
         let data = multi_page_file(false);
-        let expected_bounded =
-            collect_fixed_array_chunk_entries(&data, 0, 8, 8, &[32], &[1], Some((&[0], &[31])))
-                .unwrap();
+        let expected_bounded = collect_fixed_array_chunk_entries(
+            &data,
+            0,
+            8,
+            8,
+            &[32],
+            None,
+            &[1],
+            Some((&[0], &[31])),
+        )
+        .unwrap();
         assert_eq!(expected_bounded.len(), 20);
 
         // Bounded query spanning all 5 initialized pages: 2 read_range (FAHD + FADB head)
@@ -1375,6 +1470,7 @@ mod tests {
             8,
             8,
             &[32],
+            None,
             &[1],
             Some((&[0], &[31])),
         )
@@ -1391,9 +1487,17 @@ mod tests {
         // ChunkSet query spanning 4 distinct initialized pages (0, 2, 4, 7) and 1 uninitialized (1).
         let set = ChunkSet::new(vec![vec![1, 5, 9, 17, 29]]);
         let spy_set = SpyStorage::new(data.clone());
-        let actual_set =
-            collect_fixed_array_chunk_entries_in_set_storage(&spy_set, 0, 8, 8, &[32], &[1], &set)
-                .unwrap();
+        let actual_set = collect_fixed_array_chunk_entries_in_set_storage(
+            &spy_set,
+            0,
+            8,
+            8,
+            &[32],
+            None,
+            &[1],
+            &set,
+        )
+        .unwrap();
         assert_eq!(addresses(&actual_set), vec![0x1001, 0x1009, 0x1011, 0x101d]);
         assert_eq!(*spy_set.read_range_calls.lock().unwrap(), 2);
         assert_eq!(*spy_set.read_range_into_calls.lock().unwrap(), 0);
@@ -1408,6 +1512,7 @@ mod tests {
             8,
             8,
             &[32],
+            None,
             &[1],
             Some((&[0], &[3])),
         )
@@ -1423,9 +1528,17 @@ mod tests {
     #[test]
     fn filtered_paged_fixed_array_queries_use_read_ranges_into_and_match_slice_scan() {
         let data = multi_page_file(true);
-        let expected =
-            collect_fixed_array_chunk_entries(&data, 0, 8, 8, &[32], &[1], Some((&[0], &[31])))
-                .unwrap();
+        let expected = collect_fixed_array_chunk_entries(
+            &data,
+            0,
+            8,
+            8,
+            &[32],
+            None,
+            &[1],
+            Some((&[0], &[31])),
+        )
+        .unwrap();
         assert_eq!(expected.len(), 20);
 
         let spy = SpyStorage::new(data);
@@ -1435,6 +1548,7 @@ mod tests {
             8,
             8,
             &[32],
+            None,
             &[1],
             Some((&[0], &[31])),
         )
@@ -1442,5 +1556,107 @@ mod tests {
         assert_eq!(chunk_summary(&actual), chunk_summary(&expected));
         assert_eq!(*spy.read_range_calls.lock().unwrap(), 2);
         assert_eq!(*spy.read_ranges_into_sizes.lock().unwrap(), vec![5]);
+    }
+
+    #[test]
+    fn fixed_array_max_dims_striding_matches_across_all_query_paths() {
+        // 2-D dataset with current shape [4, 4], max_dims [8, 8], chunk_dims [2, 2] -> 4x4 FA grid.
+        // Active chunks occupy slots (0,0)=0, (0,1)=1, (1,0)=4, (1,1)=5; slot 8 is stale (2,0).
+        let count = 16u64;
+        let mut hdr = b"FAHD".to_vec();
+        hdr.extend_from_slice(&[0, 0, 8, 0]);
+        hdr.extend_from_slice(&count.to_le_bytes());
+        hdr.extend_from_slice(&DBLK_ADDR.to_le_bytes());
+        let mut data = seal(hdr);
+        data.resize(usize::try_from(DBLK_ADDR).unwrap(), 0);
+
+        let mut block = b"FADB".to_vec();
+        block.extend_from_slice(&[0, 0]);
+        block.extend_from_slice(&0u64.to_le_bytes());
+        for idx in 0..16u64 {
+            let addr = match idx {
+                0 => 0x2000,
+                1 => 0x2001,
+                4 => 0x2010,
+                5 => 0x2011,
+                8 => 0x2020,
+                _ => u64::MAX,
+            };
+            block.extend_from_slice(&addr.to_le_bytes());
+        }
+        data.extend(seal(block));
+
+        let expected = vec![
+            (0x2000, 0, 0, vec![0, 0]),
+            (0x2001, 0, 0, vec![0, 2]),
+            (0x2010, 0, 0, vec![2, 0]),
+            (0x2011, 0, 0, vec![2, 2]),
+        ];
+        let mem_all = collect_fixed_array_chunk_entries(
+            &data,
+            0,
+            8,
+            8,
+            &[4, 4],
+            Some(&[8, 8]),
+            &[2, 2],
+            None,
+        )
+        .unwrap();
+        assert_eq!(chunk_summary(&mem_all), expected);
+
+        let mem_bounded = collect_fixed_array_chunk_entries(
+            &data,
+            0,
+            8,
+            8,
+            &[4, 4],
+            Some(&[8, 8]),
+            &[2, 2],
+            Some((&[0, 0], &[1, 1])),
+        )
+        .unwrap();
+        assert_eq!(chunk_summary(&mem_bounded), expected);
+
+        let storage = BytesStorage::new(data);
+        let st_all = collect_fixed_array_chunk_entries_storage(
+            &storage,
+            0,
+            8,
+            8,
+            &[4, 4],
+            Some(&[8, 8]),
+            &[2, 2],
+            None,
+        )
+        .unwrap();
+        assert_eq!(chunk_summary(&st_all), expected);
+
+        let st_bounded = collect_fixed_array_chunk_entries_storage(
+            &storage,
+            0,
+            8,
+            8,
+            &[4, 4],
+            Some(&[8, 8]),
+            &[2, 2],
+            Some((&[1, 0], &[1, 1])),
+        )
+        .unwrap();
+        assert_eq!(chunk_summary(&st_bounded), expected[2..]);
+
+        let set = ChunkSet::new(vec![vec![1], vec![0]]);
+        let st_set = collect_fixed_array_chunk_entries_in_set_storage(
+            &storage,
+            0,
+            8,
+            8,
+            &[4, 4],
+            Some(&[8, 8]),
+            &[2, 2],
+            &set,
+        )
+        .unwrap();
+        assert_eq!(chunk_summary(&st_set), expected[2..3]);
     }
 }

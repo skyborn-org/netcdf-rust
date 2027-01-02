@@ -2,7 +2,7 @@
 //! `SingleChunk` (1), `Implicit` (2), `FixedArray` (3), `ExtensibleArray` (4),
 //! and `BTreeV2` (5).
 
-use hdf5_core::{jenkins_lookup3, max_value_for_width};
+use hdf5_core::{jenkins_lookup3, max_value_for_width, UNLIMITED};
 
 use crate::dense::{encode_btree_v2_tree, DEFAULT_BTREE_V2_NODE_SIZE};
 use crate::{align_u64, write_uvar, Error, Result, OFFSET_SIZE, UNDEFINED_ADDRESS};
@@ -115,22 +115,23 @@ impl Default for ExtArrayParams {
     }
 }
 
-/// Compute effective Extensible Array geometry for `chunk_shape` and `shape`.
+/// Compute effective Extensible Array geometry for `chunk_shape`, `shape`, and `max_shape`.
 pub(crate) fn effective_ext_params(
     format: ChunkIndexFormat,
     chunk_shape: &[u64],
     shape: &[u64],
+    max_shape: Option<&[u64]>,
     base: &ExtArrayParams,
 ) -> ExtArrayParams {
     if matches!(
         format,
         ChunkIndexFormat::V4ExtensibleArray | ChunkIndexFormat::V5ExtensibleArray
     ) {
-        let grid_total = chunk_shape
-            .iter()
-            .zip(shape)
-            .try_fold(1usize, |acc, (&c, &d)| {
-                acc.checked_mul(usize::try_from(d.div_ceil(c)).unwrap_or(1))
+        let grid_total = EaChunkNumbering::new(shape, chunk_shape, max_shape)
+            .and_then(|numbering| numbering.num_entries())
+            .and_then(|count| {
+                usize::try_from(count)
+                    .map_err(|_| Error::InvalidDefinition("chunk grid count overflow".into()))
             })
             .unwrap_or(usize::from(base.idx_blk_elmts));
         ExtArrayParams {
@@ -233,12 +234,13 @@ pub fn encode_chunked_layout_v4_v5(
 pub fn encode_fixed_array_index(
     chunks: &[IndexedChunk],
     dataset_shape: &[u64],
+    max_shape: Option<&[u64]>,
     chunk_shape: &[u64],
     is_filtered: bool,
     chunk_size_len: u8,
     base_address: u64,
 ) -> Result<Vec<u8>> {
-    let grid = chunk_grid_dims(dataset_shape, chunk_shape)?;
+    let grid = fixed_array_grid_dims(dataset_shape, max_shape, chunk_shape)?;
     let num_entries = grid
         .iter()
         .try_fold(1u64, |acc, &g| acc.checked_mul(g))
@@ -257,9 +259,16 @@ pub fn encode_fixed_array_index(
 
     let mut slot_map: Vec<Option<&IndexedChunk>> = vec![None; total_usize];
     for chunk in chunks {
-        let lin = linear_chunk_index(&chunk.scaled_offsets, &grid)?;
-        if lin < slot_map.len() {
-            slot_map[lin] = Some(chunk);
+        if chunk
+            .scaled_offsets
+            .iter()
+            .zip(&grid)
+            .all(|(&coord, &g)| coord < g)
+        {
+            let lin = linear_chunk_index(&chunk.scaled_offsets, &grid)?;
+            if lin < slot_map.len() {
+                slot_map[lin] = Some(chunk);
+            }
         }
     }
 
@@ -317,20 +326,22 @@ pub fn encode_fixed_array_index(
 /// Currently emits inline entries when `num_entries <= idx_blk_elmts` and
 /// auto-sizes `idx_blk_elmts` cleanly (capped at 255) for single-unlimited
 /// chunk sets up to 255 chunks.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public layout_v4 encoder taking dataset_shape, optional max_shape, chunk_shape, and EA params"
+)]
 pub fn encode_extensible_array_index(
     chunks: &[IndexedChunk],
     dataset_shape: &[u64],
+    max_shape: Option<&[u64]>,
     chunk_shape: &[u64],
     is_filtered: bool,
     chunk_size_len: u8,
     params: &ExtArrayParams,
     base_address: u64,
 ) -> Result<(ExtArrayParams, Vec<u8>)> {
-    let grid = chunk_grid_dims(dataset_shape, chunk_shape)?;
-    let num_entries = grid
-        .iter()
-        .try_fold(1u64, |acc, &g| acc.checked_mul(g))
-        .ok_or_else(|| Error::InvalidDefinition("chunk grid count overflow".into()))?;
+    let numbering = EaChunkNumbering::new(dataset_shape, chunk_shape, max_shape)?;
+    let num_entries = numbering.num_entries()?;
     let total_usize = usize::try_from(num_entries).map_err(|_| {
         Error::UnsupportedFeature("extensible array chunk count exceeds usize".into())
     })?;
@@ -359,7 +370,7 @@ pub fn encode_extensible_array_index(
 
     let mut slot_map: Vec<Option<&IndexedChunk>> = vec![None; eff_inline];
     for chunk in chunks {
-        let lin = linear_chunk_index(&chunk.scaled_offsets, &grid)?;
+        let lin = numbering.index(&chunk.scaled_offsets)?;
         if lin < slot_map.len() {
             slot_map[lin] = Some(chunk);
         }
@@ -466,6 +477,129 @@ pub fn encode_btree_v2_chunk_index(
         base_address,
     )?;
     Ok(bytes)
+}
+
+struct EaChunkNumbering {
+    order: Vec<usize>,
+    weights: Vec<u64>,
+    counts: Vec<u64>,
+}
+
+impl EaChunkNumbering {
+    fn new(dataset_shape: &[u64], chunk_shape: &[u64], max_shape: Option<&[u64]>) -> Result<Self> {
+        let ndim = dataset_shape.len();
+        let counts = chunk_grid_dims(dataset_shape, chunk_shape)?;
+        if let Some(ms) = max_shape {
+            if ms.len() != ndim {
+                return Err(Error::InvalidDefinition(
+                    "dataset max_shape rank must match shape rank".into(),
+                ));
+            }
+        }
+        let max_dims = max_shape.filter(|md| md.len() == ndim);
+        let unlimited = max_dims
+            .and_then(|md| md.iter().position(|&d| d == UNLIMITED))
+            .unwrap_or(0);
+        let order: Vec<usize> = std::iter::once(unlimited)
+            .chain((0..ndim).filter(|&d| d != unlimited))
+            .take(ndim)
+            .collect();
+        let max_counts: Vec<u64> = order
+            .iter()
+            .map(|&dim| {
+                let count = counts[dim];
+                match max_dims.and_then(|md| md.get(dim)) {
+                    Some(&max) if max != UNLIMITED => max.div_ceil(chunk_shape[dim]).max(count),
+                    _ => count,
+                }
+            })
+            .collect();
+        let mut weights = Vec::with_capacity(ndim);
+        let mut weight = 1u64;
+        for (rev_idx, &count) in max_counts.iter().rev().enumerate() {
+            weights.push(weight);
+            if rev_idx.saturating_add(1) < ndim {
+                weight = weight
+                    .checked_mul(count)
+                    .ok_or_else(|| Error::InvalidDefinition("chunk grid count overflow".into()))?;
+            }
+        }
+        weights.reverse();
+        Ok(Self {
+            order,
+            weights,
+            counts,
+        })
+    }
+
+    fn index(&self, scaled_offsets: &[u64]) -> Result<usize> {
+        if scaled_offsets.len() != self.order.len() {
+            return Err(Error::InvalidDefinition(
+                "chunk coordinate rank must match dataset rank".into(),
+            ));
+        }
+        let lin = self
+            .order
+            .iter()
+            .zip(&self.weights)
+            .try_fold(0u64, |acc, (&dim, &weight)| {
+                let term = scaled_offsets[dim].checked_mul(weight).ok_or_else(|| {
+                    Error::InvalidDefinition("linear chunk index overflow".into())
+                })?;
+                acc.checked_add(term)
+                    .ok_or_else(|| Error::InvalidDefinition("linear chunk index overflow".into()))
+            })?;
+        usize::try_from(lin)
+            .map_err(|_| Error::UnsupportedFeature("linear chunk index exceeds usize".into()))
+    }
+
+    fn num_entries(&self) -> Result<u64> {
+        if self.counts.contains(&0) {
+            return Ok(0);
+        }
+        let last: Vec<u64> = self.counts.iter().map(|c| c.saturating_sub(1)).collect();
+        let max_idx =
+            self.order
+                .iter()
+                .zip(&self.weights)
+                .try_fold(0u64, |acc, (&dim, &weight)| {
+                    let term = last[dim].checked_mul(weight).ok_or_else(|| {
+                        Error::InvalidDefinition("chunk grid count overflow".into())
+                    })?;
+                    acc.checked_add(term)
+                        .ok_or_else(|| Error::InvalidDefinition("chunk grid count overflow".into()))
+                })?;
+        max_idx
+            .checked_add(1)
+            .ok_or_else(|| Error::InvalidDefinition("chunk grid count overflow".into()))
+    }
+}
+
+fn fixed_array_grid_dims(
+    dataset_shape: &[u64],
+    max_shape: Option<&[u64]>,
+    chunk_shape: &[u64],
+) -> Result<Vec<u64>> {
+    let cur_grid = chunk_grid_dims(dataset_shape, chunk_shape)?;
+    let Some(max_shape) = max_shape else {
+        return Ok(cur_grid);
+    };
+    if max_shape.len() != dataset_shape.len() {
+        return Err(Error::InvalidDefinition(
+            "dataset max_shape rank must match shape rank".into(),
+        ));
+    }
+    if max_shape.contains(&UNLIMITED) {
+        return Err(Error::UnsupportedFeature(
+            "FixedArray chunk index does not support UNLIMITED dimensions".into(),
+        ));
+    }
+    let max_grid = chunk_grid_dims(max_shape, chunk_shape)?;
+    Ok(cur_grid
+        .into_iter()
+        .zip(max_grid)
+        .map(|(c, m)| c.max(m))
+        .collect())
 }
 
 fn chunk_grid_dims(dataset_shape: &[u64], chunk_shape: &[u64]) -> Result<Vec<u64>> {

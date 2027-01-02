@@ -2113,7 +2113,7 @@ fn audit_dataset(
                             (
                                 "Fixed Array",
                                 collect_fixed_array_chunk_entries_storage(
-                                    &view, *address, off_sz, len_sz, dims, chunk_dims, None,
+                                    &view, *address, off_sz, len_sz, dims, None, chunk_dims, None,
                                 ),
                             )
                         } else {

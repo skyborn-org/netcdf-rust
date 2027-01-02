@@ -500,13 +500,14 @@ fn large_64bit_chunk_headers_round_trip_without_allocating_4gib() {
             scaled_offsets: vec![1],
         },
     ];
-    let fa_bytes = encode_fixed_array_index(&chunks, &[2048], &[1024], true, 8, 0).unwrap();
+    let fa_bytes = encode_fixed_array_index(&chunks, &[2048], None, &[1024], true, 8, 0).unwrap();
     let fa_entries = hdf5_reader::fixed_array::collect_fixed_array_chunk_entries(
         &fa_bytes,
         0,
         8,
         8,
         &[2048],
+        None,
         &[1024],
         None,
     )
@@ -517,8 +518,17 @@ fn large_64bit_chunk_headers_round_trip_without_allocating_4gib() {
     assert_eq!(fa_entries[1].filter_mask, 1);
 
     // 3. ExtensibleArray v4 round-trip.
-    let (_, ea_bytes) =
-        encode_extensible_array_index(&chunks, &[2048], &[1024], true, 8, &ext_params, 0).unwrap();
+    let (_, ea_bytes) = encode_extensible_array_index(
+        &chunks,
+        &[2048],
+        Some(&[UNLIMITED]),
+        &[1024],
+        true,
+        8,
+        &ext_params,
+        0,
+    )
+    .unwrap();
     let ea_entries = hdf5_reader::extensible_array::collect_extensible_array_chunk_entries(
         &ea_bytes,
         0,

@@ -695,9 +695,13 @@ fn create_streaming_hdf5_init(
             }
         };
         let eff_ext = match chunk_shape.as_deref() {
-            Some(cs) => {
-                layout_v4::effective_ext_params(chunk_index_format, cs, &ds.shape, &base_ext_params)
-            }
+            Some(cs) => layout_v4::effective_ext_params(
+                chunk_index_format,
+                cs,
+                &ds.shape,
+                ds.max_shape.as_deref(),
+                &base_ext_params,
+            ),
             None => base_ext_params,
         };
         let (placeholder_header, _) = encode_dataset_header_core(
@@ -2465,6 +2469,7 @@ fn finalize_streaming_hdf5_metadata(
                         Some(layout_v4::encode_fixed_array_index(
                             &indexed(),
                             &state.current_shape,
+                            state.def.max_shape.as_deref(),
                             chunk_shape,
                             is_filtered,
                             chunk_size_len,
@@ -2475,6 +2480,7 @@ fn finalize_streaming_hdf5_metadata(
                         let (eff, bytes) = layout_v4::encode_extensible_array_index(
                             &indexed(),
                             &state.current_shape,
+                            state.def.max_shape.as_deref(),
                             chunk_shape,
                             is_filtered,
                             chunk_size_len,
