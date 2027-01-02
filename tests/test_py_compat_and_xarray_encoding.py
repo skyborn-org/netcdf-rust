@@ -1445,3 +1445,319 @@ def test_compat_variable_and_mfvariable_array_protocol_preserves_mask_and_avoids
             assert returned_mf is fresh_mf
         finally:
             type(mf_var).__getitem__ = orig_mf_getitem  # type: ignore[method-assign]
+
+
+def test_compat_get_variables_by_attributes_parity(tmp_path: pathlib.Path) -> None:
+    netCDF4 = pytest.importorskip("netCDF4")
+
+    path = tmp_path / "attr_query.nc"
+    with netCDF4.Dataset(path, "w", format="NETCDF4") as nc:
+        nc.createDimension("x", 3)
+        v_temp = nc.createVariable("temp", "f4", ("x",), fill_value=np.float32(-999.0))
+        v_temp.standard_name = "air_temperature"
+        v_temp.axis = "X"
+        v_temp.valid_range = np.array([200.0, 350.0], dtype=np.float32)
+
+        v_pres = nc.createVariable("pres", "f4", ("x",))
+        v_pres.standard_name = "air_pressure"
+        v_pres.valid_range = np.array([900.0, 1100.0], dtype=np.float32)
+
+        v_plain = nc.createVariable("plain", "i4", ("x",))
+        v_plain.axis = "Y"
+
+        sub = nc.createGroup("nested")
+        sub.createDimension("x", 3)
+        v_sub = sub.createVariable("sub_temp", "f4", ("x",))
+        v_sub.standard_name = "air_temperature"
+
+    with netcdfrust.Dataset(path, "r") as ds_rs, netCDF4.Dataset(path, "r") as ds_nc:
+        assert [v.name for v in ds_rs.get_variables_by_attributes()] == [
+            v.name for v in ds_nc.get_variables_by_attributes()
+        ]
+        assert [v.name for v in ds_rs.get_variables_by_attributes(standard_name="air_temperature")] == [
+            v.name for v in ds_nc.get_variables_by_attributes(standard_name="air_temperature")
+        ]
+        # Single-group semantics: subgroup variable is excluded from root query
+        assert [v.name for v in ds_rs.get_variables_by_attributes(standard_name="air_temperature")] == [
+            "temp"
+        ]
+        assert [
+            v.name
+            for v in ds_rs.groups["nested"].get_variables_by_attributes(standard_name="air_temperature")
+        ] == ["sub_temp"]
+
+        # None absence filter (matches variables where the attribute is absent)
+        assert [v.name for v in ds_rs.get_variables_by_attributes(axis=None)] == ["pres"]
+        assert [v.name for v in ds_rs.get_variables_by_attributes(_FillValue=None)] == ["pres", "plain"]
+
+        # Callable predicate (receives attribute value if present, None if absent)
+        assert [v.name for v in ds_rs.get_variables_by_attributes(axis=lambda x: x in {"X", "Y"})] == [
+            v.name for v in ds_nc.get_variables_by_attributes(axis=lambda x: x in {"X", "Y"})
+        ]
+        assert [v.name for v in ds_rs.get_variables_by_attributes(axis=lambda x: x is None)] == [
+            v.name for v in ds_nc.get_variables_by_attributes(axis=lambda x: x is None)
+        ]
+
+        # Combined filters
+        assert [
+            v.name
+            for v in ds_rs.get_variables_by_attributes(
+                standard_name=lambda s: isinstance(s, str) and s.startswith("air_"),
+                axis=None,
+            )
+        ] == ["pres"]
+
+        # NumPy array attribute matching (shape and values)
+        assert [
+            v.name
+            for v in ds_rs.get_variables_by_attributes(valid_range=np.array([200.0, 350.0], dtype=np.float32))
+        ] == ["temp"]
+        assert (
+            ds_rs.get_variables_by_attributes(valid_range=np.array([200.0, 350.0, 400.0], dtype=np.float32))
+            == []
+        )
+
+    # Closed Dataset raises RuntimeError
+    with pytest.raises(RuntimeError):
+        ds_rs.get_variables_by_attributes(standard_name="air_temperature")
+
+    # MFDataset.get_variables_by_attributes parity and closed-dataset guard
+    mf_paths = []
+    for idx in range(2):
+        fp = tmp_path / f"mf_attr_{idx}.nc"
+        with netCDF4.Dataset(fp, "w", format="NETCDF4_CLASSIC") as nc:
+            nc.createDimension("t", None)
+            v1 = nc.createVariable("temp", "f4", ("t",))
+            v1.standard_name = "air_temperature"
+            v1.bounds = np.array([0.0, 100.0], dtype=np.float32)
+            v1[:] = np.array([float(idx)], dtype=np.float32)
+            v2 = nc.createVariable("flag", "i4", ("t",))
+            v2.axis = "T"
+            v2[:] = np.array([idx], dtype=np.int32)
+        mf_paths.append(fp)
+
+    with (
+        netcdfrust.MFDataset(mf_paths, aggdim="t") as mf_rs,
+        netCDF4.MFDataset([str(p) for p in mf_paths], aggdim="t") as mf_nc,
+    ):
+        assert [v.name for v in mf_rs.get_variables_by_attributes(standard_name="air_temperature")] == [
+            v.name for v in mf_nc.get_variables_by_attributes(standard_name="air_temperature")
+        ]
+        assert [v.name for v in mf_rs.get_variables_by_attributes(axis=None)] == ["temp"]
+        assert [v.name for v in mf_rs.get_variables_by_attributes(axis=lambda a: a == "T")] == [
+            v.name for v in mf_nc.get_variables_by_attributes(axis=lambda a: a == "T")
+        ]
+        assert [
+            v.name for v in mf_rs.get_variables_by_attributes(bounds=np.array([0.0, 100.0], dtype=np.float32))
+        ] == ["temp"]
+
+    with pytest.raises(RuntimeError):
+        mf_rs.get_variables_by_attributes(standard_name="air_temperature")
+
+
+def test_compat_auto_chartostring_toggle_and_s1_roundtrip_parity(tmp_path: pathlib.Path) -> None:
+    netCDF4 = pytest.importorskip("netCDF4")
+
+    # 1. Staged (w) write + read parity with netCDF4-python, including unlimited dim, masked array, and non-encoded S1
+    p_rs = tmp_path / "chartostr_rs.nc"
+    p_nc = tmp_path / "chartostr_nc.nc"
+    for fp, mod in ((p_rs, netcdfrust), (p_nc, netCDF4)):
+        with mod.Dataset(fp, "w", format="NETCDF4") as ds:
+            ds.createDimension("t", None)
+            ds.createDimension("n", 3)
+            ds.createDimension("strlen", 5)
+
+            v2d = ds.createVariable("labels", "S1", ("n", "strlen"))
+            assert v2d.chartostring is True
+            v2d._Encoding = "utf-8"
+            v2d[:] = np.array(["hi", "café", "abcde"], dtype="U")
+
+            v1d = ds.createVariable("single", "S1", ("strlen",))
+            v1d._Encoding = "utf-8"
+            v1d[:] = "abc"
+
+            vu = ds.createVariable("unlim", "S1", ("t", "strlen"))
+            vu._Encoding = "utf-8"
+            vu[:] = np.array(["one", "two"], dtype="U")
+            vu[2] = "three"
+
+            vraw = ds.createVariable("raw_s1", "S1", ("strlen",))
+            vraw[:] = np.array([b"a", b"b", b"c", b"\x00", b"\x00"], dtype="S1")
+
+            # Propagation to subgroups and newly created children
+            ds.set_auto_chartostring(False)
+            assert v2d.chartostring is False
+            g = ds.createGroup("sub")
+            g.createDimension("k", 2)
+            gv = g.createVariable("gv", "S1", ("k",))
+            if mod is netcdfrust:
+                assert gv.chartostring is False
+            ds.set_auto_chartostring(False)
+            assert gv.chartostring is False
+            ds.set_auto_chartostring(True)
+            assert v2d.chartostring is True
+            assert gv.chartostring is True
+
+    with netcdfrust.Dataset(p_rs, "r") as ds_rs, netCDF4.Dataset(p_nc, "r") as ds_nc:
+        # Decoded Unicode reads match netCDF4-python
+        np.testing.assert_array_equal(ds_rs["labels"][:], ds_nc["labels"][:])
+        assert str(ds_rs["labels"][0]) == str(ds_nc["labels"][0]) == "hi"
+        assert str(ds_rs["single"][:]) == str(ds_nc["single"][:]) == "abc"
+        np.testing.assert_array_equal(ds_rs["unlim"][:], ds_nc["unlim"][:])
+
+        # Partial or scalar trailing-axis slices remain raw S1
+        assert ds_rs["labels"][:, 0].dtype == np.dtype("S1")
+        assert ds_rs["labels"][:, 0:2].dtype == np.dtype("S1")
+        assert ds_rs["single"][0].dtype == np.dtype("S1")
+
+        # Raw S1 bytes stored on disk match netCDF4-python (NUL-padded)
+        ds_rs["labels"].set_auto_chartostring(False)
+        ds_nc["labels"].set_auto_chartostring(False)
+        assert ds_rs["labels"].chartostring is False
+        ds_rs["labels"].set_auto_mask(False)
+        ds_nc["labels"].set_auto_mask(False)
+        np.testing.assert_array_equal(ds_rs["labels"][:], ds_nc["labels"][:])
+        assert ds_rs["labels"][:].dtype == np.dtype("S1")
+
+        # auto_mask=False + chartostring=True still decodes
+        ds_rs["labels"].set_auto_chartostring(True)
+        np.testing.assert_array_equal(ds_rs["labels"][:], np.array(["hi", "café", "abcde"], dtype="U"))
+
+        # S1 variable without _Encoding stays raw S1 regardless of chartostring
+        assert ds_rs["raw_s1"].chartostring is True
+        raw_got = ds_rs["raw_s1"][:]
+        assert raw_got.dtype == np.dtype("S1")
+        np.testing.assert_array_equal(raw_got, np.array([b"a", b"b", b"c", b"\x00", b"\x00"], dtype="S1"))
+
+    # 2. Masked Unicode array write + read with _FillValue and in-place r+ mode
+    p_masked = tmp_path / "chartostr_masked.nc"
+    with netcdfrust.Dataset(p_masked, "w", format="NETCDF4") as ds:
+        ds.createDimension("n", 3)
+        ds.createDimension("strlen", 5)
+        vm = ds.createVariable("vm", "S1", ("n", "strlen"), fill_value=b"?")
+        vm._Encoding = "utf-8"
+        ma = np.ma.masked_array(np.array(["ab", "cd", "ef"], dtype="U"), mask=[False, True, False])
+        vm[:] = ma
+
+    with netcdfrust.Dataset(p_masked, "r") as ds:
+        got = ds["vm"][:]
+        assert np.ma.isMaskedArray(got)
+        np.testing.assert_array_equal(got.mask, np.array([False, True, False]))
+        assert list(got.compressed()) == ["ab", "ef"]
+
+        ds["vm"].set_auto_chartostring(False)
+        ds["vm"].set_auto_mask(False)
+        raw_vm = ds["vm"][:]
+        np.testing.assert_array_equal(raw_vm[1], np.full((5,), b"?", dtype="S1"))
+
+    # In-place (r+) Unicode write and read-back
+    with netcdfrust.Dataset(p_masked, "r+") as ds:
+        ds["vm"][0] = "zz"
+        ds["vm"][1:3] = np.array(["café", "xy"], dtype="U")
+
+    with netcdfrust.Dataset(p_masked, "r") as ds:
+        np.testing.assert_array_equal(ds["vm"][:], np.array(["zz", "café", "xy"], dtype="U"))
+
+    # 3. MFDataset & _MFVariable chartostring toggle and decoding
+    mf_files = []
+    for idx in range(2):
+        fp = tmp_path / f"mf_str_{idx}.nc"
+        with netcdfrust.Dataset(fp, "w", format="NETCDF4_CLASSIC") as ds:
+            ds.createDimension("t", None)
+            ds.createDimension("strlen", 5)
+            v = ds.createVariable("lbl", "S1", ("t", "strlen"))
+            v._Encoding = "utf-8"
+            v[:] = np.array([f"a{idx}", f"b{idx}"], dtype="U")
+        mf_files.append(fp)
+
+    with netcdfrust.MFDataset(mf_files, aggdim="t") as mf:
+        v_mf = mf["lbl"]
+        assert v_mf.chartostring is True
+        np.testing.assert_array_equal(v_mf[:], np.array(["a0", "b0", "a1", "b1"], dtype="U"))
+
+        mf.set_auto_chartostring(False)
+        assert v_mf.chartostring is False
+        raw_mf = v_mf[:]
+        assert raw_mf.dtype == np.dtype("S1")
+        assert raw_mf.shape == (4, 5)
+
+        v_mf.set_auto_chartostring(True)
+        assert v_mf.chartostring is True
+        np.testing.assert_array_equal(v_mf[1], "b0")
+
+
+def test_compat_chartostring_edge_cases_and_partial_s1_writes(tmp_path: pathlib.Path) -> None:
+    # 1. Zero-width and empty-shape chartostring conversion must not raise ValueError.
+    empty_2d = netcdfrust.chartostring(np.empty((0, 0), dtype="S1"))
+    assert empty_2d.shape == (0,)
+    assert empty_2d.dtype.kind == "U"
+
+    zero_width_rows = netcdfrust.chartostring(np.empty((3, 0), dtype="S1"))
+    np.testing.assert_array_equal(zero_width_rows, np.array(["", "", ""], dtype="U1"))
+
+    empty_masked = netcdfrust.chartostring(np.ma.masked_array(np.empty((0, 0), dtype="S1"), mask=False))
+    assert empty_masked.shape == (0,)
+
+    zero_width_masked = netcdfrust.chartostring(
+        np.ma.masked_array(np.empty((3, 0), dtype="S1"), mask=np.zeros((3, 0), dtype=bool))
+    )
+    assert not np.ma.isMaskedArray(zero_width_masked)
+    np.testing.assert_array_equal(zero_width_masked, np.array(["", "", ""], dtype="U1"))
+
+    # 2. Unlimited trailing char dim grows across subsequent longer writes; fixed dim rejects overflow.
+    p_edges = tmp_path / "chartostr_edges.nc"
+    with netcdfrust.Dataset(p_edges, "w", format="NETCDF4") as ds:
+        ds.createDimension("t", None)
+        ds.createDimension("n", 3)
+        ds.createDimension("ustr", None)
+        ds.createDimension("fstr", 4)
+
+        vu = ds.createVariable("unlim_grow", "S1", ("t", "ustr"))
+        vu._Encoding = "utf-8"
+        vu[0] = "abc"
+        vu[1] = "abcdefgh"
+        vu[2] = "xy"
+
+        # Python list/tuple of str writes match stringtochar semantics.
+        vl = ds.createVariable("list_labels", "S1", ("n", "fstr"))
+        vl._Encoding = "utf-8"
+        vl[:] = ["hi", "ok", "z"]
+        vl[:] = ("one", "two", "four")
+
+        # Partial and scalar trailing-axis writes do not crash or misbroadcast.
+        vl[0, 0] = "X"
+        vl[1, 0:2] = "AB"
+        vl[2, 0:2] = ["C", "D"]
+        vl[:, 3] = ["1", "2", "3"]
+
+        # Fixed trailing char dim rejects multi-byte UTF-8 or wider strings instead of silently truncating.
+        with pytest.raises(ValueError, match="exceeds fixed dimension size"):
+            vl[0] = "café"
+        with pytest.raises(ValueError, match="exceeds fixed dimension size"):
+            vl[0] = "12345"
+
+    with netcdfrust.Dataset(p_edges, "r") as ds:
+        np.testing.assert_array_equal(ds["unlim_grow"][:], np.array(["abc", "abcdefgh", "xy"], dtype="U"))
+        assert ds["list_labels"].shape == (3, 4)
+        np.testing.assert_array_equal(ds["list_labels"][:], np.array(["Xne1", "ABo2", "CDu3"], dtype="U"))
+
+        # Reversed and reordered full-length trailing-axis slices must stay raw S1 (not decoded).
+        rev = ds["list_labels"][:, ::-1]
+        assert rev.dtype == np.dtype("S1")
+        assert rev.shape == (3, 4)
+        np.testing.assert_array_equal(rev[0], np.array([b"1", b"e", b"n", b"X"], dtype="S1"))
+
+        fancy = ds["list_labels"][:, [3, 2, 1, 0]]
+        assert fancy.dtype == np.dtype("S1")
+        assert fancy.shape == (3, 4)
+
+    # 3. In-place (r+) partial S1 writes and unlimited trailing char growth.
+    with netcdfrust.Dataset(p_edges, "r+") as ds:
+        ds["list_labels"][0, 0:2] = "YZ"
+        ds["unlim_grow"][3] = "0123456789"
+        with pytest.raises(ValueError, match="exceeds fixed dimension size"):
+            ds["list_labels"][0] = "café"
+
+    with netcdfrust.Dataset(p_edges, "r") as ds:
+        assert str(ds["list_labels"][0]) == "YZe1"
+        assert str(ds["unlim_grow"][3]) == "0123456789"
