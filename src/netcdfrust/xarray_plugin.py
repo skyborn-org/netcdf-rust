@@ -1913,6 +1913,20 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
     ) -> dict[str, xr.Dataset]:
         from xarray.core.treenode import NodePath
 
+        (
+            eff_mask_and_scale,
+            eff_decode_times,
+            eff_concat_characters,
+            eff_decode_coords,
+            eff_decode_timedelta,
+        ) = _resolve_cf_decode_flags(
+            decode_cf=decode_cf,
+            mask_and_scale=mask_and_scale,
+            decode_times=decode_times,
+            concat_characters=concat_characters,
+            decode_coords=decode_coords,
+            decode_timedelta=decode_timedelta,
+        )
         parent = NodePath("/") / NodePath(group) if group else NodePath("/")
         root_store = NetcdfRustDataStore(filename_or_obj, group=group, **store_kwargs)
         groups_dict: dict[str, xr.Dataset] = {}
@@ -1955,18 +1969,18 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
                     invalid_netcdf=root_store._invalid_netcdf,
                     auto_complex=root_store._auto_complex,
                 )
-                ds = _decode_store_to_dataset(
+                ds = self._decode_store(
                     group_store,
-                    mask_and_scale=mask_and_scale,
-                    decode_times=decode_times,
-                    concat_characters=concat_characters,
-                    decode_coords=decode_coords,
+                    mask_and_scale=eff_mask_and_scale,
+                    decode_times=eff_decode_times,
+                    concat_characters=eff_concat_characters,
+                    decode_coords=eff_decode_coords,
                     drop_variables=drop_variables,
                     use_cftime=use_cftime,
-                    decode_timedelta=decode_timedelta,
-                    decode_cf=decode_cf,
-                    cache=cache,
+                    decode_timedelta=eff_decode_timedelta,
                 )
+                if cache is True:
+                    _apply_memory_cache(ds)
                 key = str(NodePath(full_path).relative_to(parent)) if group else str(NodePath(full_path))
                 groups_dict[key] = ds
         except BaseException:
@@ -2975,6 +2989,20 @@ def _resolve_cf_decode_flags(
     return mask_and_scale, decode_times, concat_characters, decode_coords, decode_timedelta
 
 
+def _apply_memory_cache(ds: xr.Dataset) -> None:
+    """Wrap unchunked lazy variables in ``MemoryCachedArray`` in place."""
+    for var in ds.variables.values():
+        if isinstance(var._data, xr.core.indexing.ExplicitlyIndexedNDArrayMixin) and not isinstance(
+            var._data,
+            (
+                xr.core.indexing.MemoryCachedArray,
+                xr.core.indexing.NumpyIndexingAdapter,
+                xr.core.indexing.PandasIndexingAdapter,
+            ),
+        ):
+            var.data = xr.core.indexing.MemoryCachedArray(var._data)
+
+
 def _decode_cf_dataset(
     vars_dict: Mapping[Any, xr.Variable],
     attrs: Mapping[Any, Any],
@@ -3023,16 +3051,7 @@ def _decode_cf_dataset(
     ds = xr.Dataset(decoded_vars, attrs=decoded_attrs)
     ds = ds.set_coords(coord_names.intersection(decoded_vars))
     if cache is True and chunks is None:
-        for var in ds.variables.values():
-            if isinstance(var._data, xr.core.indexing.ExplicitlyIndexedNDArrayMixin) and not isinstance(
-                var._data,
-                (
-                    xr.core.indexing.MemoryCachedArray,
-                    xr.core.indexing.NumpyIndexingAdapter,
-                    xr.core.indexing.PandasIndexingAdapter,
-                ),
-            ):
-                var.data = xr.core.indexing.MemoryCachedArray(var._data)
+        _apply_memory_cache(ds)
     return ds
 
 
