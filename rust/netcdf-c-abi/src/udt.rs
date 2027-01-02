@@ -113,21 +113,25 @@ pub(crate) fn mark_type_in_use(guard: &mut WriteSession, typeid: c_int) {
 }
 
 pub(crate) fn c_udt_size(dtype: &NcType) -> Result<usize, c_int> {
-    match dtype {
-        NcType::VLen { .. } => Ok(std::mem::size_of::<nc_vlen_t>()),
-        NcType::String => Ok(std::mem::size_of::<*mut c_char>()),
-        NcType::Enum { base, .. } => base.size().map_err(|_| NC_EBADTYPE),
-        NcType::Compound { size, .. } | NcType::Opaque { size, .. } => Ok(*size as usize),
+    let size = match dtype {
+        NcType::VLen { .. } => std::mem::size_of::<nc_vlen_t>(),
+        NcType::String => std::mem::size_of::<*mut c_char>(),
+        NcType::Enum { base, .. } => base.size().map_err(|_| NC_EBADTYPE)?,
+        NcType::Compound { size, .. } | NcType::Opaque { size, .. } => {
+            usize::try_from(*size).map_err(|_| NC_ENOMEM)?
+        }
         NcType::Array { base, dims } => {
             let elem = c_udt_size(base)?;
             let count = dims.iter().try_fold(1usize, |acc, &d| {
                 let du = usize::try_from(d).map_err(|_| NC_ENOMEM)?;
                 acc.checked_mul(du).ok_or(NC_ENOMEM)
             })?;
-            elem.checked_mul(count).ok_or(NC_ENOMEM)
+            elem.checked_mul(count).ok_or(NC_ENOMEM)?
         }
-        other => other.size().map_err(|_| NC_EBADTYPE),
-    }
+        other => other.size().map_err(|_| NC_EBADTYPE)?,
+    };
+    check_slice_byte_len::<u8>(size)?;
+    Ok(size)
 }
 
 fn udt_class_code(dtype: &NcType) -> Option<c_int> {
@@ -1335,6 +1339,37 @@ pub unsafe extern "C" fn nc_inq_opaque(
     })
 }
 
+fn checked_elem_range(idx: usize, elem_size: usize) -> Option<(usize, usize)> {
+    let off = idx.checked_mul(elem_size)?;
+    let end = off.checked_add(elem_size)?;
+    Some((off, end))
+}
+
+fn free_c_udt_array_prefix(dtype: &NcType, buf: &mut [u8], elem_size: usize, count: usize) {
+    for prev in 0..count {
+        if let Some((off, end)) = checked_elem_range(prev, elem_size) {
+            if end <= buf.len() {
+                free_c_udt_allocations(dtype, &mut buf[off..end]);
+            }
+        }
+    }
+}
+
+fn free_c_udt_compound_prefix(fields: &[NcCompoundField], dst: &mut [u8]) {
+    for prev_field in fields {
+        if let (Ok(poff), Ok(pfc)) = (
+            usize::try_from(prev_field.offset),
+            c_udt_size(&prev_field.dtype),
+        ) {
+            if let Some(pend) = poff.checked_add(pfc) {
+                if pend <= dst.len() {
+                    free_c_udt_allocations(&prev_field.dtype, &mut dst[poff..pend]);
+                }
+            }
+        }
+    }
+}
+
 fn encode_c_udt_element_to_le(dtype: &NcType, src: &[u8], dst: &mut [u8]) -> Result<(), c_int> {
     macro_rules! copy_prim {
         ($t:ty, $n:expr) => {{
@@ -1380,19 +1415,24 @@ fn encode_c_udt_element_to_le(dtype: &NcType, src: &[u8], dst: &mut [u8]) -> Res
                 let du = usize::try_from(d).map_err(|_| NC_ENOMEM)?;
                 acc.checked_mul(du).ok_or(NC_ENOMEM)
             })?;
+            let total_c = count.checked_mul(elem_c).ok_or(NC_ENOMEM)?;
+            let total_le = count.checked_mul(elem_le).ok_or(NC_ENOMEM)?;
+            if src.len() < total_c || dst.len() < total_le {
+                return Err(NC_EINVAL);
+            }
             for i in 0..count {
-                let s_off = i * elem_c;
-                let d_off = i * elem_le;
+                let (s_off, s_end) = checked_elem_range(i, elem_c).ok_or(NC_ENOMEM)?;
+                let (d_off, d_end) = checked_elem_range(i, elem_le).ok_or(NC_ENOMEM)?;
                 encode_c_udt_element_to_le(
                     base,
-                    &src[s_off..s_off + elem_c],
-                    &mut dst[d_off..d_off + elem_le],
+                    src.get(s_off..s_end).ok_or(NC_EINVAL)?,
+                    dst.get_mut(d_off..d_end).ok_or(NC_EINVAL)?,
                 )?;
             }
             Ok(())
         }
         NcType::Compound { size, fields } => {
-            let n = *size as usize;
+            let n = usize::try_from(*size).map_err(|_| NC_ENOMEM)?;
             if src.len() < n || dst.len() < n {
                 return Err(NC_EINVAL);
             }
@@ -1401,14 +1441,12 @@ fn encode_c_udt_element_to_le(dtype: &NcType, src: &[u8], dst: &mut [u8]) -> Res
                 let off = usize::try_from(field.offset).map_err(|_| NC_EINVAL)?;
                 let fc = c_udt_size(&field.dtype)?;
                 let fle = field.dtype.size().map_err(|_| NC_EBADTYPE)?;
-                if off + fc > n || off + fle > n {
+                let c_end = off.checked_add(fc).ok_or(NC_EINVAL)?;
+                let le_end = off.checked_add(fle).ok_or(NC_EINVAL)?;
+                if c_end > n || le_end > n {
                     return Err(NC_EINVAL);
                 }
-                encode_c_udt_element_to_le(
-                    &field.dtype,
-                    &src[off..off + fc],
-                    &mut dst[off..off + fle],
-                )?;
+                encode_c_udt_element_to_le(&field.dtype, &src[off..c_end], &mut dst[off..le_end])?;
             }
             Ok(())
         }
@@ -1437,17 +1475,16 @@ fn free_c_udt_allocations(dtype: &NcType, bytes: &mut [u8]) {
                 let mut vl = unsafe { ptr::read_unaligned(bytes.as_ptr().cast::<nc_vlen_t>()) };
                 if !vl.p.is_null() && vl.len > 0 {
                     if let Ok(elem_c) = c_udt_size(base) {
-                        if let Some(byte_len) = vl.len.checked_mul(elem_c) {
+                        if let Some(byte_len) = vl
+                            .len
+                            .checked_mul(elem_c)
+                            .filter(|&n| n <= isize::MAX as usize)
+                        {
                             // SAFETY: `vl.p` points to `byte_len` bytes allocated by `alloc_vlen_buf`.
                             let inner = unsafe {
                                 std::slice::from_raw_parts_mut(vl.p.cast::<u8>(), byte_len)
                             };
-                            for i in 0..vl.len {
-                                free_c_udt_allocations(
-                                    base,
-                                    &mut inner[i * elem_c..(i + 1) * elem_c],
-                                );
-                            }
+                            free_c_udt_array_prefix(base, inner, elem_c, vl.len);
                         }
                     }
                 }
@@ -1464,23 +1501,11 @@ fn free_c_udt_allocations(dtype: &NcType, bytes: &mut [u8]) {
                         usize::try_from(d).ok().and_then(|du| acc.checked_mul(du))
                     })
                     .unwrap_or(0);
-                for i in 0..count {
-                    let off = i.saturating_mul(elem_c);
-                    if off.saturating_add(elem_c) <= bytes.len() {
-                        free_c_udt_allocations(base, &mut bytes[off..off + elem_c]);
-                    }
-                }
+                free_c_udt_array_prefix(base, bytes, elem_c, count);
             }
         }
         NcType::Compound { fields, .. } => {
-            for field in fields {
-                if let (Ok(off), Ok(fc)) = (usize::try_from(field.offset), c_udt_size(&field.dtype))
-                {
-                    if off.saturating_add(fc) <= bytes.len() {
-                        free_c_udt_allocations(&field.dtype, &mut bytes[off..off + fc]);
-                    }
-                }
-            }
+            free_c_udt_compound_prefix(fields, bytes);
         }
         _ => {}
     }
@@ -1493,12 +1518,17 @@ fn decode_nc_values_to_c_buf<'a>(
 ) -> Result<(), c_int> {
     let elem_c = c_udt_size(dtype)?;
     for (idx, val) in values.into_iter().enumerate() {
-        let off = idx * elem_c;
-        if let Err(err) = decode_nc_value_to_c_bytes(dtype, val, &mut dst[off..off + elem_c]) {
-            for prev in 0..idx {
-                let prev_off = prev * elem_c;
-                free_c_udt_allocations(dtype, &mut dst[prev_off..prev_off + elem_c]);
-            }
+        let Some((off, end)) = checked_elem_range(idx, elem_c) else {
+            free_c_udt_array_prefix(dtype, dst, elem_c, idx);
+            return Err(NC_ENOMEM);
+        };
+        if end > dst.len() {
+            free_c_udt_array_prefix(dtype, dst, elem_c, idx);
+            dst[off.min(dst.len())..].fill(0);
+            return Err(NC_EINVAL);
+        }
+        if let Err(err) = decode_nc_value_to_c_bytes(dtype, val, &mut dst[off..end]) {
+            free_c_udt_array_prefix(dtype, dst, elem_c, idx);
             dst[off..].fill(0);
             return Err(err);
         }
@@ -1532,16 +1562,16 @@ unsafe fn encode_vlen_c_to_le_sequences(
             return Err(NC_EINVAL);
         }
         let c_bytes_len = vl.len.checked_mul(elem_c).ok_or(NC_ENOMEM)?;
+        check_slice_byte_len::<u8>(c_bytes_len)?;
         let le_bytes_len = vl.len.checked_mul(elem_le).ok_or(NC_ENOMEM)?;
+        check_slice_byte_len::<u8>(le_bytes_len)?;
         // SAFETY: `vl.p` holds `c_bytes_len` readable bytes per `<netcdf.h>`.
         let src = unsafe { std::slice::from_raw_parts(vl.p.cast::<u8>(), c_bytes_len) };
         let mut dst = vec![0u8; le_bytes_len];
         for i in 0..vl.len {
-            encode_c_udt_element_to_le(
-                base,
-                &src[i * elem_c..(i + 1) * elem_c],
-                &mut dst[i * elem_le..(i + 1) * elem_le],
-            )?;
+            let (s_off, s_end) = checked_elem_range(i, elem_c).ok_or(NC_ENOMEM)?;
+            let (d_off, d_end) = checked_elem_range(i, elem_le).ok_or(NC_ENOMEM)?;
+            encode_c_udt_element_to_le(base, &src[s_off..s_end], &mut dst[d_off..d_end])?;
         }
         sequences.push(dst);
     }
@@ -1562,18 +1592,15 @@ unsafe fn encode_udt_c_slice_to_le(
     let elem_le = dtype.size().map_err(|_| NC_EBADTYPE)?;
     let total_c = total_elems.checked_mul(elem_c).ok_or(NC_ENOMEM)?;
     let total_le = total_elems.checked_mul(elem_le).ok_or(NC_ENOMEM)?;
-    if total_c > isize::MAX as usize {
-        return Err(NC_ENOMEM);
-    }
+    check_slice_byte_len::<u8>(total_c)?;
+    check_slice_byte_len::<u8>(total_le)?;
     // SAFETY: caller guarantees `op` holds `total_c` readable bytes.
     let src = unsafe { std::slice::from_raw_parts(op.cast::<u8>(), total_c) };
     let mut le_buf = vec![0u8; total_le];
     for i in 0..total_elems {
-        encode_c_udt_element_to_le(
-            dtype,
-            &src[i * elem_c..(i + 1) * elem_c],
-            &mut le_buf[i * elem_le..(i + 1) * elem_le],
-        )?;
+        let (s_off, s_end) = checked_elem_range(i, elem_c).ok_or(NC_ENOMEM)?;
+        let (d_off, d_end) = checked_elem_range(i, elem_le).ok_or(NC_ENOMEM)?;
+        encode_c_udt_element_to_le(dtype, &src[s_off..s_end], &mut le_buf[d_off..d_end])?;
     }
     Ok((elem_le, le_buf))
 }
@@ -1639,19 +1666,16 @@ fn decode_nc_value_to_c_bytes(dtype: &NcType, val: &NcValue, dst: &mut [u8]) -> 
         (NcType::Array { base, .. }, NcValue::Array(arr)) => {
             let elem_c = c_udt_size(base)?;
             for (i, item) in arr.values.iter().enumerate() {
-                let off = i * elem_c;
-                if off + elem_c > dst.len() {
-                    for prev in 0..i {
-                        free_c_udt_allocations(base, &mut dst[prev * elem_c..(prev + 1) * elem_c]);
-                    }
+                let Some((off, end)) = checked_elem_range(i, elem_c) else {
+                    free_c_udt_array_prefix(base, dst, elem_c, i);
+                    return Err(NC_ENOMEM);
+                };
+                if end > dst.len() {
+                    free_c_udt_array_prefix(base, dst, elem_c, i);
                     return Err(NC_EINVAL);
                 }
-                if let Err(err) =
-                    decode_nc_value_to_c_bytes(base, item, &mut dst[off..off + elem_c])
-                {
-                    for prev in 0..i {
-                        free_c_udt_allocations(base, &mut dst[prev * elem_c..(prev + 1) * elem_c]);
-                    }
+                if let Err(err) = decode_nc_value_to_c_bytes(base, item, &mut dst[off..end]) {
+                    free_c_udt_array_prefix(base, dst, elem_c, i);
                     return Err(err);
                 }
             }
@@ -1659,22 +1683,23 @@ fn decode_nc_value_to_c_bytes(dtype: &NcType, val: &NcValue, dst: &mut [u8]) -> 
         }
         (NcType::Compound { fields, .. }, NcValue::Compound(vals)) => {
             for (idx, field) in fields.iter().enumerate() {
-                let off = usize::try_from(field.offset).map_err(|_| NC_EINVAL)?;
-                let fc = c_udt_size(&field.dtype)?;
-                if off + fc > dst.len() {
-                    for prev_field in &fields[..idx] {
-                        if let (Ok(poff), Ok(pfc)) = (
-                            usize::try_from(prev_field.offset),
-                            c_udt_size(&prev_field.dtype),
-                        ) {
-                            if poff + pfc <= dst.len() {
-                                free_c_udt_allocations(
-                                    &prev_field.dtype,
-                                    &mut dst[poff..poff + pfc],
-                                );
-                            }
-                        }
+                let Ok(off) = usize::try_from(field.offset) else {
+                    free_c_udt_compound_prefix(&fields[..idx], dst);
+                    return Err(NC_EINVAL);
+                };
+                let fc = match c_udt_size(&field.dtype) {
+                    Ok(fc) => fc,
+                    Err(err) => {
+                        free_c_udt_compound_prefix(&fields[..idx], dst);
+                        return Err(err);
                     }
+                };
+                let Some(end) = off.checked_add(fc) else {
+                    free_c_udt_compound_prefix(&fields[..idx], dst);
+                    return Err(NC_EINVAL);
+                };
+                if end > dst.len() {
+                    free_c_udt_compound_prefix(&fields[..idx], dst);
                     return Err(NC_EINVAL);
                 }
                 let Some(fval) = vals
@@ -1682,37 +1707,13 @@ fn decode_nc_value_to_c_bytes(dtype: &NcType, val: &NcValue, dst: &mut [u8]) -> 
                     .find(|v| v.name == field.name)
                     .or_else(|| vals.get(idx))
                 else {
-                    for prev_field in &fields[..idx] {
-                        if let (Ok(poff), Ok(pfc)) = (
-                            usize::try_from(prev_field.offset),
-                            c_udt_size(&prev_field.dtype),
-                        ) {
-                            if poff + pfc <= dst.len() {
-                                free_c_udt_allocations(
-                                    &prev_field.dtype,
-                                    &mut dst[poff..poff + pfc],
-                                );
-                            }
-                        }
-                    }
+                    free_c_udt_compound_prefix(&fields[..idx], dst);
                     return Err(NC_EINVAL);
                 };
                 if let Err(err) =
-                    decode_nc_value_to_c_bytes(&field.dtype, &fval.value, &mut dst[off..off + fc])
+                    decode_nc_value_to_c_bytes(&field.dtype, &fval.value, &mut dst[off..end])
                 {
-                    for prev_field in &fields[..idx] {
-                        if let (Ok(poff), Ok(pfc)) = (
-                            usize::try_from(prev_field.offset),
-                            c_udt_size(&prev_field.dtype),
-                        ) {
-                            if poff + pfc <= dst.len() {
-                                free_c_udt_allocations(
-                                    &prev_field.dtype,
-                                    &mut dst[poff..poff + pfc],
-                                );
-                            }
-                        }
-                    }
+                    free_c_udt_compound_prefix(&fields[..idx], dst);
                     return Err(err);
                 }
             }
@@ -1721,22 +1722,23 @@ fn decode_nc_value_to_c_bytes(dtype: &NcType, val: &NcValue, dst: &mut [u8]) -> 
         (NcType::VLen { base }, NcValue::VLen(elems)) => {
             let elem_c = c_udt_size(base)?;
             let byte_len = elems.len().checked_mul(elem_c).ok_or(NC_ENOMEM)?;
+            check_slice_byte_len::<u8>(byte_len)?;
             let p = alloc_vlen_buf(byte_len)?;
             if byte_len > 0 {
                 // SAFETY: `p` was just allocated with `byte_len` writable bytes.
                 let buf = unsafe { std::slice::from_raw_parts_mut(p.cast::<u8>(), byte_len) };
                 for (i, item) in elems.iter().enumerate() {
-                    if let Err(err) = decode_nc_value_to_c_bytes(
-                        base,
-                        item,
-                        &mut buf[i * elem_c..(i + 1) * elem_c],
-                    ) {
-                        for prev in 0..i {
-                            free_c_udt_allocations(
-                                base,
-                                &mut buf[prev * elem_c..(prev + 1) * elem_c],
-                            );
-                        }
+                    let Some((off, end)) = checked_elem_range(i, elem_c) else {
+                        free_c_udt_array_prefix(base, buf, elem_c, i);
+                        let mut tmp = nc_vlen_t {
+                            len: elems.len(),
+                            p,
+                        };
+                        free_one_vlen(&mut tmp);
+                        return Err(NC_ENOMEM);
+                    };
+                    if let Err(err) = decode_nc_value_to_c_bytes(base, item, &mut buf[off..end]) {
+                        free_c_udt_array_prefix(base, buf, elem_c, i);
                         let mut tmp = nc_vlen_t {
                             len: elems.len(),
                             p,
@@ -1811,10 +1813,15 @@ pub(crate) fn decode_c_bytes_to_nc_value(dtype: &NcType, src: &[u8]) -> Result<N
                 let du = usize::try_from(d).map_err(|_| NC_ENOMEM)?;
                 acc.checked_mul(du).ok_or(NC_ENOMEM)
             })?;
+            let total_c = count.checked_mul(elem_c).ok_or(NC_ENOMEM)?;
+            if src.len() < total_c {
+                return Err(NC_EINVAL);
+            }
             let mut values = Vec::with_capacity(count);
             for i in 0..count {
-                let off = i * elem_c;
-                values.push(decode_c_bytes_to_nc_value(base, &src[off..off + elem_c])?);
+                let (off, end) = checked_elem_range(i, elem_c).ok_or(NC_ENOMEM)?;
+                let slice = src.get(off..end).ok_or(NC_EINVAL)?;
+                values.push(decode_c_bytes_to_nc_value(base, slice)?);
             }
             Ok(NcValue::Array(netcdf_core::NcArrayValue {
                 dims: dims.clone(),
@@ -1826,12 +1833,11 @@ pub(crate) fn decode_c_bytes_to_nc_value(dtype: &NcType, src: &[u8]) -> Result<N
             for field in fields {
                 let off = usize::try_from(field.offset).map_err(|_| NC_EINVAL)?;
                 let fc = c_udt_size(&field.dtype)?;
-                if off + fc > src.len() {
-                    return Err(NC_EINVAL);
-                }
+                let end = off.checked_add(fc).ok_or(NC_EINVAL)?;
+                let slice = src.get(off..end).ok_or(NC_EINVAL)?;
                 out.push(NcCompoundValueField {
                     name: field.name.clone(),
-                    value: decode_c_bytes_to_nc_value(&field.dtype, &src[off..off + fc])?,
+                    value: decode_c_bytes_to_nc_value(&field.dtype, slice)?,
                 });
             }
             Ok(NcValue::Compound(out))
@@ -1851,6 +1857,10 @@ pub(crate) unsafe fn write_udt_fill_to_c(
     fill_valuep: *mut c_void,
 ) -> Result<(), c_int> {
     let c_size = c_udt_size(dtype)?;
+    check_slice_byte_len::<u8>(c_size)?;
+    if fill_valuep.is_null() {
+        return Err(NC_EINVAL);
+    }
     // SAFETY: caller guarantees `fill_valuep` holds `c_size` writable bytes.
     let dst = unsafe { std::slice::from_raw_parts_mut(fill_valuep.cast::<u8>(), c_size) };
     if let Some(NcAttrValue::UserDefined { values, .. }) = attr {
@@ -1868,69 +1878,128 @@ unsafe fn put_var_generic_impl(
     sel_mode: WriteSel,
     op: *const c_void,
 ) -> c_int {
-    let dtype_res: Result<NcType, c_int> = (|| {
+    ffi_guard(|| {
         let (handle, _, gid) = lookup_writable_handle(ncid)?;
-        match handle {
+        let dtype = match handle {
             WritableHandle::Write(session) => {
                 let guard = session.lock().unwrap_or_else(|e| e.into_inner());
                 let slot = require_var_slot(&guard, gid, varid)?;
-                Ok(guard.vars[slot].dtype.clone())
+                guard.vars[slot].dtype.clone()
             }
             WritableHandle::EditClassic(session) => {
                 let guard = session.lock().unwrap_or_else(|e| e.into_inner());
-                Ok(guard.find_var(varid)?.dtype.clone())
+                guard.find_var(varid)?.dtype.clone()
             }
             #[cfg(feature = "netcdf4")]
             WritableHandle::EditNc4(session) => {
                 let guard = session.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.in_define_mode {
+                    return Err(crate::constants::NC_EINDEFINE);
+                }
                 let slot = guard.var_slot(gid, varid)?;
-                Ok(guard.vars[slot].dtype.clone())
+                guard.vars[slot].dtype.clone()
+            }
+        };
+
+        // SAFETY: atomic types delegate to the existing typed writers.
+        unsafe {
+            match &dtype {
+                NcType::Byte => {
+                    return Ok(put_var_numeric::<i8>(
+                        ncid,
+                        varid,
+                        NC_BYTE,
+                        sel_mode,
+                        op.cast(),
+                    ))
+                }
+                NcType::UByte => {
+                    return Ok(put_var_numeric::<u8>(
+                        ncid,
+                        varid,
+                        NC_UBYTE,
+                        sel_mode,
+                        op.cast(),
+                    ))
+                }
+                NcType::Short => {
+                    return Ok(put_var_numeric::<i16>(
+                        ncid,
+                        varid,
+                        NC_SHORT,
+                        sel_mode,
+                        op.cast(),
+                    ))
+                }
+                NcType::UShort => {
+                    return Ok(put_var_numeric::<u16>(
+                        ncid,
+                        varid,
+                        NC_USHORT,
+                        sel_mode,
+                        op.cast(),
+                    ))
+                }
+                NcType::Int => {
+                    return Ok(put_var_numeric::<i32>(
+                        ncid,
+                        varid,
+                        NC_INT,
+                        sel_mode,
+                        op.cast(),
+                    ))
+                }
+                NcType::UInt => {
+                    return Ok(put_var_numeric::<u32>(
+                        ncid,
+                        varid,
+                        NC_UINT,
+                        sel_mode,
+                        op.cast(),
+                    ))
+                }
+                NcType::Int64 => {
+                    return Ok(put_var_numeric::<i64>(
+                        ncid,
+                        varid,
+                        NC_INT64,
+                        sel_mode,
+                        op.cast(),
+                    ))
+                }
+                NcType::UInt64 => {
+                    return Ok(put_var_numeric::<u64>(
+                        ncid,
+                        varid,
+                        NC_UINT64,
+                        sel_mode,
+                        op.cast(),
+                    ))
+                }
+                NcType::Float => {
+                    return Ok(put_var_numeric::<f32>(
+                        ncid,
+                        varid,
+                        NC_FLOAT,
+                        sel_mode,
+                        op.cast(),
+                    ))
+                }
+                NcType::Double => {
+                    return Ok(put_var_numeric::<f64>(
+                        ncid,
+                        varid,
+                        NC_DOUBLE,
+                        sel_mode,
+                        op.cast(),
+                    ))
+                }
+                NcType::Char => return Ok(put_var_text(ncid, varid, sel_mode, op.cast())),
+                NcType::String => return Ok(put_var_string(ncid, varid, sel_mode, op.cast())),
+                _ => {}
             }
         }
-    })();
-    let dtype = match dtype_res {
-        Ok(d) => d,
-        Err(e) => return e,
-    };
 
-    // SAFETY: atomic types delegate to the existing typed writers.
-    unsafe {
-        match &dtype {
-            NcType::Byte => {
-                return put_var_numeric::<i8>(ncid, varid, NC_BYTE, sel_mode, op.cast())
-            }
-            NcType::UByte => {
-                return put_var_numeric::<u8>(ncid, varid, NC_UBYTE, sel_mode, op.cast())
-            }
-            NcType::Short => {
-                return put_var_numeric::<i16>(ncid, varid, NC_SHORT, sel_mode, op.cast())
-            }
-            NcType::UShort => {
-                return put_var_numeric::<u16>(ncid, varid, NC_USHORT, sel_mode, op.cast())
-            }
-            NcType::Int => return put_var_numeric::<i32>(ncid, varid, NC_INT, sel_mode, op.cast()),
-            NcType::UInt => {
-                return put_var_numeric::<u32>(ncid, varid, NC_UINT, sel_mode, op.cast())
-            }
-            NcType::Int64 => {
-                return put_var_numeric::<i64>(ncid, varid, NC_INT64, sel_mode, op.cast())
-            }
-            NcType::UInt64 => {
-                return put_var_numeric::<u64>(ncid, varid, NC_UINT64, sel_mode, op.cast())
-            }
-            NcType::Float => {
-                return put_var_numeric::<f32>(ncid, varid, NC_FLOAT, sel_mode, op.cast())
-            }
-            NcType::Double => {
-                return put_var_numeric::<f64>(ncid, varid, NC_DOUBLE, sel_mode, op.cast())
-            }
-            NcType::Char => return put_var_text(ncid, varid, sel_mode, op.cast()),
-            NcType::String => return put_var_string(ncid, varid, sel_mode, op.cast()),
-            _ => {}
-        }
-    }
-
-    ffi_guard(|| {
         let (handle, _, gid) = lookup_writable_handle(ncid)?;
         match handle {
             WritableHandle::Write(session) => {
@@ -2043,64 +2112,118 @@ unsafe fn get_var_generic_impl(
     sel_mode: ReadSel,
     ip: *mut c_void,
 ) -> c_int {
-    let dtype_res: Result<NcType, c_int> = (|| {
+    ffi_guard(|| {
         let (target, gid) = lookup_read_target(ncid)?;
-        match target {
+        let dtype = match target {
             ReadTarget::OpenFile(open_file) => {
                 let (var, _) = open_file.variable_meta(gid, varid)?;
-                Ok(var.dtype.clone())
+                var.dtype.clone()
             }
             ReadTarget::ClassicEdit(session) => {
                 let guard = session.lock().unwrap_or_else(|e| e.into_inner());
-                Ok(guard.find_var(varid)?.dtype.clone())
+                guard.find_var(varid)?.dtype.clone()
+            }
+        };
+
+        // SAFETY: atomic types delegate to the existing typed readers.
+        unsafe {
+            match &dtype {
+                NcType::Byte => {
+                    return Ok(read_var_numeric::<i8>(
+                        ncid,
+                        varid,
+                        NC_BYTE,
+                        sel_mode,
+                        ip.cast(),
+                    ))
+                }
+                NcType::UByte => {
+                    return Ok(read_var_numeric::<u8>(
+                        ncid,
+                        varid,
+                        NC_UBYTE,
+                        sel_mode,
+                        ip.cast(),
+                    ))
+                }
+                NcType::Short => {
+                    return Ok(read_var_numeric::<i16>(
+                        ncid,
+                        varid,
+                        NC_SHORT,
+                        sel_mode,
+                        ip.cast(),
+                    ))
+                }
+                NcType::UShort => {
+                    return Ok(read_var_numeric::<u16>(
+                        ncid,
+                        varid,
+                        NC_USHORT,
+                        sel_mode,
+                        ip.cast(),
+                    ))
+                }
+                NcType::Int => {
+                    return Ok(read_var_numeric::<i32>(
+                        ncid,
+                        varid,
+                        NC_INT,
+                        sel_mode,
+                        ip.cast(),
+                    ))
+                }
+                NcType::UInt => {
+                    return Ok(read_var_numeric::<u32>(
+                        ncid,
+                        varid,
+                        NC_UINT,
+                        sel_mode,
+                        ip.cast(),
+                    ))
+                }
+                NcType::Int64 => {
+                    return Ok(read_var_numeric::<i64>(
+                        ncid,
+                        varid,
+                        NC_INT64,
+                        sel_mode,
+                        ip.cast(),
+                    ))
+                }
+                NcType::UInt64 => {
+                    return Ok(read_var_numeric::<u64>(
+                        ncid,
+                        varid,
+                        NC_UINT64,
+                        sel_mode,
+                        ip.cast(),
+                    ))
+                }
+                NcType::Float => {
+                    return Ok(read_var_numeric::<f32>(
+                        ncid,
+                        varid,
+                        NC_FLOAT,
+                        sel_mode,
+                        ip.cast(),
+                    ))
+                }
+                NcType::Double => {
+                    return Ok(read_var_numeric::<f64>(
+                        ncid,
+                        varid,
+                        NC_DOUBLE,
+                        sel_mode,
+                        ip.cast(),
+                    ))
+                }
+                NcType::Char => return Ok(read_var_text(ncid, varid, sel_mode, ip.cast())),
+                NcType::String => return Ok(read_var_string(ncid, varid, sel_mode, ip.cast())),
+                _ => {}
             }
         }
-    })();
-    let dtype = match dtype_res {
-        Ok(d) => d,
-        Err(e) => return e,
-    };
 
-    // SAFETY: atomic types delegate to the existing typed readers.
-    unsafe {
-        match &dtype {
-            NcType::Byte => {
-                return read_var_numeric::<i8>(ncid, varid, NC_BYTE, sel_mode, ip.cast())
-            }
-            NcType::UByte => {
-                return read_var_numeric::<u8>(ncid, varid, NC_UBYTE, sel_mode, ip.cast())
-            }
-            NcType::Short => {
-                return read_var_numeric::<i16>(ncid, varid, NC_SHORT, sel_mode, ip.cast())
-            }
-            NcType::UShort => {
-                return read_var_numeric::<u16>(ncid, varid, NC_USHORT, sel_mode, ip.cast())
-            }
-            NcType::Int => {
-                return read_var_numeric::<i32>(ncid, varid, NC_INT, sel_mode, ip.cast())
-            }
-            NcType::UInt => {
-                return read_var_numeric::<u32>(ncid, varid, NC_UINT, sel_mode, ip.cast())
-            }
-            NcType::Int64 => {
-                return read_var_numeric::<i64>(ncid, varid, NC_INT64, sel_mode, ip.cast())
-            }
-            NcType::UInt64 => {
-                return read_var_numeric::<u64>(ncid, varid, NC_UINT64, sel_mode, ip.cast())
-            }
-            NcType::Float => {
-                return read_var_numeric::<f32>(ncid, varid, NC_FLOAT, sel_mode, ip.cast())
-            }
-            NcType::Double => {
-                return read_var_numeric::<f64>(ncid, varid, NC_DOUBLE, sel_mode, ip.cast())
-            }
-            NcType::Char => return read_var_text(ncid, varid, sel_mode, ip.cast()),
-            NcType::String => return read_var_string(ncid, varid, sel_mode, ip.cast()),
-            _ => {}
-        }
-    }
-
-    ffi_guard(|| {
         #[cfg(not(feature = "netcdf4"))]
         {
             let _ = sel_mode;
@@ -2391,10 +2514,8 @@ pub unsafe extern "C" fn nc_put_att(
                 };
                 let mut values = Vec::with_capacity(len);
                 for i in 0..len {
-                    values.push(decode_c_bytes_to_nc_value(
-                        &dtype,
-                        &src[i * elem_c..(i + 1) * elem_c],
-                    )?);
+                    let (off, end) = checked_elem_range(i, elem_c).ok_or(NC_ENOMEM)?;
+                    values.push(decode_c_bytes_to_nc_value(&dtype, &src[off..end])?);
                 }
                 let attr_val = NcAttrValue::UserDefined {
                     dtype: dtype.clone(),
@@ -2503,4 +2624,241 @@ pub unsafe extern "C" fn nc_get_att(
         decode_nc_values_to_c_buf(dtype, values, dst)?;
         Ok(NC_NOERR)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::constants::NC_EBADID;
+    #[cfg(feature = "netcdf4")]
+    use crate::constants::{NC_CLOBBER, NC_EINDEFINE, NC_NETCDF4, NC_WRITE};
+    #[cfg(feature = "netcdf4")]
+    use crate::{
+        nc_close, nc_create, nc_def_dim, nc_def_var, nc_def_vlen, nc_enddef, nc_inq_dimid, nc_open,
+        nc_redef,
+    };
+
+    #[cfg(feature = "netcdf4")]
+    fn unique_temp_nc_path(label: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "netcdf_c_abi_udt_unit_{label}_{}_{id}.nc",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn c_udt_size_and_fill_reject_above_isize_max() {
+        let oversized_array = NcType::Array {
+            base: Box::new(NcType::Double),
+            dims: vec![(isize::MAX as u64 / 8) + 1],
+        };
+        assert_eq!(c_udt_size(&oversized_array), Err(NC_ENOMEM));
+
+        let mut dummy = [0u8; 8];
+        // SAFETY: `c_udt_size` returns `Err(NC_ENOMEM)` before dereferencing `fill_valuep`.
+        let fill_err = unsafe {
+            write_udt_fill_to_c(&oversized_array, None, dummy.as_mut_ptr().cast::<c_void>())
+        };
+        assert_eq!(fill_err, Err(NC_ENOMEM));
+
+        // SAFETY: passing NULL `fill_valuep` is explicitly rejected with `NC_EINVAL`.
+        let null_err = unsafe { write_udt_fill_to_c(&NcType::Int, None, ptr::null_mut()) };
+        assert_eq!(null_err, Err(NC_EINVAL));
+    }
+
+    #[test]
+    fn encode_vlen_c_to_le_sequences_rejects_above_isize_max() {
+        let mut sentinel = 1u8;
+        let vl = nc_vlen_t {
+            len: (isize::MAX as usize) + 1,
+            p: (&mut sentinel as *mut u8).cast::<c_void>(),
+        };
+        // SAFETY: `vl` points to a single valid `nc_vlen_t` on the stack; `encode_vlen_c_to_le_sequences`
+        // must reject `c_bytes_len > isize::MAX as usize` with `NC_ENOMEM` before reading `vl.p`.
+        let res = unsafe {
+            encode_vlen_c_to_le_sequences(
+                &NcType::UByte,
+                (&vl as *const nc_vlen_t).cast::<c_void>(),
+                1,
+            )
+        };
+        assert_eq!(res, Err(NC_ENOMEM));
+    }
+
+    #[test]
+    fn udt_encode_decode_checked_offsets_reject_overflow_and_short_buffers() {
+        let huge_array_field = NcType::Array {
+            base: Box::new(NcType::UByte),
+            dims: vec![isize::MAX as u64],
+        };
+        let overflow_compound = NcType::Compound {
+            size: 16,
+            fields: vec![NcCompoundField {
+                name: "big".to_string(),
+                dtype: huge_array_field,
+                offset: u32::MAX,
+            }],
+        };
+        let buf = [0u8; 16];
+        let mut dst = [0u8; 16];
+        assert_eq!(
+            encode_c_udt_element_to_le(&overflow_compound, &buf, &mut dst),
+            Err(NC_EINVAL)
+        );
+        assert_eq!(
+            decode_c_bytes_to_nc_value(&overflow_compound, &buf),
+            Err(NC_EINVAL)
+        );
+        let dummy_val = NcValue::Compound(vec![NcCompoundValueField {
+            name: "big".to_string(),
+            value: NcValue::Array(netcdf_core::NcArrayValue {
+                dims: vec![0],
+                values: Vec::new(),
+            }),
+        }]);
+        assert_eq!(
+            decode_nc_value_to_c_bytes(&overflow_compound, &dummy_val, &mut dst),
+            Err(NC_EINVAL)
+        );
+
+        // Short buffers for fixed-size Array must return Err(NC_EINVAL) without panicking.
+        let arr_dt = NcType::Array {
+            base: Box::new(NcType::Int),
+            dims: vec![4],
+        };
+        let short = [0u8; 8];
+        let mut short_dst = [0u8; 8];
+        assert_eq!(
+            encode_c_udt_element_to_le(&arr_dt, &short, &mut short_dst),
+            Err(NC_EINVAL)
+        );
+        assert_eq!(decode_c_bytes_to_nc_value(&arr_dt, &short), Err(NC_EINVAL));
+        let arr_val = NcValue::Array(netcdf_core::NcArrayValue {
+            dims: vec![4],
+            values: vec![
+                NcValue::Int(1),
+                NcValue::Int(2),
+                NcValue::Int(3),
+                NcValue::Int(4),
+            ],
+        });
+        assert_eq!(
+            decode_nc_value_to_c_bytes(&arr_dt, &arr_val, &mut short_dst),
+            Err(NC_EINVAL)
+        );
+    }
+
+    #[cfg(feature = "netcdf4")]
+    #[test]
+    fn edit_nc4_put_var_generic_pending_var_in_define_mode_returns_ein_define() {
+        let path = unique_temp_nc_path("edit_nc4_ein_define");
+        let cpath = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        let mut ncid = -1;
+        let mut dimid = -1;
+        let mut init_var = -1;
+        let mut vlen_tid = -1;
+        let mut vlen_var = -1;
+
+        // SAFETY: all pointers reference live stack variables and NUL-terminated strings.
+        unsafe {
+            assert_eq!(
+                nc_create(cpath.as_ptr(), NC_CLOBBER | NC_NETCDF4, &mut ncid),
+                NC_NOERR
+            );
+            assert_eq!(nc_def_dim(ncid, c"x".as_ptr(), 2, &mut dimid), NC_NOERR);
+            assert_eq!(
+                nc_def_var(ncid, c"init".as_ptr(), NC_INT, 1, &dimid, &mut init_var),
+                NC_NOERR
+            );
+            assert_eq!(
+                nc_def_vlen(ncid, c"u8_vlen".as_ptr(), NC_UBYTE, &mut vlen_tid),
+                NC_NOERR
+            );
+            assert_eq!(
+                nc_def_var(
+                    ncid,
+                    c"vl".as_ptr(),
+                    vlen_tid,
+                    0,
+                    ptr::null(),
+                    &mut vlen_var
+                ),
+                NC_NOERR
+            );
+            assert_eq!(nc_enddef(ncid), NC_NOERR);
+
+            // Oversized vlen sequence via nc_put_var must return NC_ENOMEM without reading `.p`.
+            let mut dummy_byte = 1u8;
+            let bad_vl = nc_vlen_t {
+                len: (isize::MAX as usize) + 1,
+                p: (&mut dummy_byte as *mut u8).cast::<c_void>(),
+            };
+            assert_eq!(
+                nc_put_var(
+                    ncid,
+                    vlen_var,
+                    (&bad_vl as *const nc_vlen_t).cast::<c_void>()
+                ),
+                NC_ENOMEM
+            );
+
+            let init_vals = [10i32, 20i32];
+            assert_eq!(
+                nc_put_var(ncid, init_var, init_vals.as_ptr().cast::<c_void>()),
+                NC_NOERR
+            );
+            assert_eq!(nc_close(ncid), NC_NOERR);
+
+            // Reopen with NC_WRITE (EditNc4), enter define mode, define pending vars, and check nc_put_var.
+            let mut encid = -1;
+            assert_eq!(nc_open(cpath.as_ptr(), NC_WRITE, &mut encid), NC_NOERR);
+            assert_eq!(nc_redef(encid), NC_NOERR);
+            let mut edim = -1;
+            assert_eq!(nc_inq_dimid(encid, c"x".as_ptr(), &mut edim), NC_NOERR);
+            let mut pending_var = -1;
+            assert_eq!(
+                nc_def_var(
+                    encid,
+                    c"pending_i32".as_ptr(),
+                    NC_INT,
+                    1,
+                    &edim,
+                    &mut pending_var
+                ),
+                NC_NOERR
+            );
+            let vals = [1i32, 2i32];
+            assert_eq!(
+                nc_put_var(encid, pending_var, vals.as_ptr().cast::<c_void>()),
+                NC_EINDEFINE
+            );
+
+            assert_eq!(nc_enddef(encid), NC_NOERR);
+            assert_eq!(
+                nc_put_var(encid, pending_var, vals.as_ptr().cast::<c_void>()),
+                NC_NOERR
+            );
+            assert_eq!(nc_close(encid), NC_NOERR);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn generic_var_bad_ncid_guarded_inside_ffi_guard() {
+        let mut val = 0i32;
+        // SAFETY: invalid ncid must return NC_EBADID cleanly through ffi_guard.
+        unsafe {
+            assert_eq!(
+                nc_put_var(-999, 0, (&val as *const i32).cast::<c_void>()),
+                NC_EBADID
+            );
+            assert_eq!(
+                nc_get_var(-999, 0, (&mut val as *mut i32).cast::<c_void>()),
+                NC_EBADID
+            );
+        }
+    }
 }
