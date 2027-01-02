@@ -88,11 +88,11 @@ pub fn reverse_axis_in_place_bytes(
     axis: usize,
 ) {
     let len = shape[axis];
-    if len <= 1 || elem_bytes == 0 {
+    if len <= 1 || elem_bytes == 0 || shape.contains(&0) {
         return;
     }
-    let outer = shape[..axis].iter().copied().product::<usize>().max(1);
-    let inner = shape[axis + 1..].iter().copied().product::<usize>().max(1);
+    let outer: usize = shape[..axis].iter().copied().product();
+    let inner: usize = shape[axis + 1..].iter().copied().product();
     let row_bytes = inner.saturating_mul(elem_bytes);
     let outer_bytes = len.saturating_mul(row_bytes);
     if row_bytes == 0 || outer_bytes == 0 || outer.saturating_mul(outer_bytes) > data.len() {
@@ -578,16 +578,18 @@ pub fn fill_mapped_slots_bytes(
     fill_bytes: &[MaybeUninit<u8>],
 ) {
     let elem_bytes = fill_bytes.len();
-    if elem_bytes == 0 {
+    if elem_bytes == 0 || out_map.is_empty() || out_shape.contains(&0) {
         return;
     }
-    let outer_count = out_shape[..out_c_ax]
-        .iter()
-        .copied()
-        .product::<usize>()
-        .max(1);
+    let outer_count: usize = out_shape[..out_c_ax].iter().copied().product();
+    if outer_count == 0 {
+        return;
+    }
     let inner_len = out_strides[out_c_ax];
     let inner_bytes = inner_len.saturating_mul(elem_bytes);
+    if inner_bytes == 0 {
+        return;
+    }
     let outer_bytes = out_shape[out_c_ax].saturating_mul(inner_bytes);
     for outer in 0..outer_count {
         let base = outer.saturating_mul(outer_bytes);
@@ -661,17 +663,19 @@ pub unsafe fn scatter_piece_bytes_into_ptr(
         return Ok(());
     };
 
-    let outer_count = piece_shape[..c_ax]
-        .iter()
-        .copied()
-        .product::<usize>()
-        .max(1);
+    if piece_shape.contains(&0) || out_shape.contains(&0) || mapping.is_empty() || elem_bytes == 0 {
+        return Ok(());
+    }
+    let outer_count: usize = piece_shape[..c_ax].iter().copied().product();
     let inner_len = out_strides[c_ax];
     let src_outer_stride = piece_shape[c_ax].saturating_mul(inner_len);
     let dst_outer_stride = out_shape[c_ax].saturating_mul(inner_len);
     let inner_bytes = inner_len.checked_mul(elem_bytes).ok_or_else(|| {
         Error::InvalidData("inner scatter byte count overflows usize".to_string())
     })?;
+    if outer_count == 0 || inner_bytes == 0 {
+        return Ok(());
+    }
 
     for outer in 0..outer_count {
         let src_base = outer.saturating_mul(src_outer_stride);
@@ -747,5 +751,35 @@ pub unsafe fn scatter_piece_into_ptr<T: Copy>(
             out_c_ax,
             mapping,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_length_outer_axis_is_noop_for_fill_scatter_and_reverse() {
+        let mut empty_out: Vec<MaybeUninit<f64>> = Vec::new();
+        fill_mapped_slots(&mut empty_out, &[0, 4, 3], &[12, 3, 1], 1, &[0, 1], 0.0);
+
+        let mut empty_bytes: Vec<MaybeUninit<u8>> = Vec::new();
+        reverse_axis_in_place_bytes(&mut empty_bytes, &[0, 4, 3], 8, 1);
+
+        let empty_piece = ArrayD::<f64>::zeros(ndarray::IxDyn(&[0, 2, 3]));
+        let mut dummy_byte = 0u8;
+        // SAFETY: zero-length piece writes zero bytes.
+        unsafe {
+            scatter_piece_into_ptr(
+                &empty_piece,
+                &mut dummy_byte as *mut u8,
+                0,
+                &[0, 4, 3],
+                &[12, 3, 1],
+                Some(1),
+                &[(0, 0), (1, 1)],
+            )
+            .unwrap();
+        }
     }
 }

@@ -1130,6 +1130,155 @@ def test_h5netcdf_userblock_and_hdf5_kwarg_forwarding(tmp_path: pathlib.Path) ->
         np.testing.assert_array_equal(r["series"][:], np.array([[1.0, 2.0]], dtype=np.float32))
 
 
+def test_xarray_vectorized_and_mfdataset_complex_decoding(tmp_path: pathlib.Path) -> None:
+    from netcdfrust import compat
+
+    xr = pytest.importorskip("xarray")
+
+    c64_a = np.array(
+        [[1.0 + 2.0j, -3.5 + 0.5j, 0.0 - 4.0j], [2.5 - 1.5j, 4.0 + 0.0j, -1.0 + 3.0j]], dtype=np.complex64
+    )
+    c64_b = np.array([[7.0 - 2.0j, -1.5 + 6.5j, 3.0 + 1.0j]], dtype=np.complex64)
+    c128_a = c64_a.astype(np.complex128) * 1.25
+    c128_b = c64_b.astype(np.complex128) * 1.25
+    static_c64 = np.array([9.0 - 1.0j, -2.0 + 5.0j, 3.5 + 0.25j], dtype=np.complex64)
+
+    paths = []
+    for fname, arr64, arr128 in (("mf_c_0.nc", c64_a, c128_a), ("mf_c_1.nc", c64_b, c128_b)):
+        p = tmp_path / fname
+        with compat_h5netcdf.File(p, "w", invalid_netcdf=True) as f:
+            f.dimensions = {"y": None, "x": 3}
+            f.resize_dimension("y", arr64.shape[0])
+            v64 = f.create_variable("c64", ("y", "x"), dtype=np.complex64)
+            v64[:] = arr64
+            v128 = f.create_variable("c128", ("y", "x"), dtype=np.complex128)
+            v128[:] = arr128
+            vs = f.create_variable("c_static", ("x",), dtype=np.complex64)
+            vs[:] = static_c64
+        paths.append(p)
+
+    # 1. Xarray VectorizedIndexer (2-D shared-dim DataArray indexers) honors auto_complex.
+    y_idx = xr.DataArray([1, 0, 1], dims=("p",))
+    x_idx = xr.DataArray([2, 0, 1], dims=("p",))
+    empty_idx = xr.DataArray(np.array([], dtype=np.int64), dims=("p",))
+
+    for auto_c in (None, True):
+        open_kw = {} if auto_c is None else {"auto_complex": auto_c}
+        with xr.open_dataset(paths[0], engine="netcdf-rust", **open_kw) as ds:
+            sel64 = ds["c64"].isel(y=y_idx, x=x_idx)
+            assert sel64.dtype == np.dtype(np.complex64)
+            np.testing.assert_array_equal(sel64.values, c64_a[[1, 0, 1], [2, 0, 1]])
+
+            sel128 = ds["c128"].isel(y=y_idx, x=x_idx)
+            assert sel128.dtype == np.dtype(np.complex128)
+            np.testing.assert_array_equal(sel128.values, c128_a[[1, 0, 1], [2, 0, 1]])
+
+            empty64 = ds["c64"].isel(y=empty_idx, x=empty_idx)
+            assert empty64.dtype == np.dtype(np.complex64)
+            assert empty64.shape == (0,)
+
+    with xr.open_dataset(paths[0], engine="netcdf-rust", auto_complex=False) as ds_raw:
+        raw_vec = ds_raw["c64"].isel(y=y_idx, x=x_idx).values
+        assert raw_vec.dtype == np.dtype(object)
+        assert isinstance(raw_vec[0], dict)
+        assert raw_vec[0]["r"] == pytest.approx(float(c64_a[1, 2].real))
+        assert raw_vec[0]["i"] == pytest.approx(float(c64_a[1, 2].imag))
+
+    # 2. compat.MFDataset honors decode_complex=True (default) vs decode_complex=False,
+    # including .dtype metadata parity before indexing.
+    expected_c64 = np.concatenate([c64_a, c64_b], axis=0)
+    expected_c128 = np.concatenate([c128_a, c128_b], axis=0)
+    with compat.MFDataset(paths, aggdim="y") as mf:
+        assert mf.variables["c64"].dtype == np.dtype(np.complex64)
+        assert mf.variables["c128"].dtype == np.dtype(np.complex128)
+        assert mf.variables["c_static"].dtype == np.dtype(np.complex64)
+
+        got64 = mf.variables["c64"][:]
+        assert got64.dtype == np.dtype(np.complex64)
+        np.testing.assert_array_equal(got64, expected_c64)
+
+        got128 = mf.variables["c128"][1:3, ::2]
+        assert got128.dtype == np.dtype(np.complex128)
+        np.testing.assert_array_equal(got128, expected_c128[1:3, ::2])
+
+        # Drop concat axis (single-index slice) and zero-length concat slice
+        got_drop = mf.variables["c64"][2]
+        assert got_drop.dtype == np.dtype(np.complex64)
+        np.testing.assert_array_equal(got_drop, expected_c64[2])
+
+        got_empty = mf.variables["c64"][0:0]
+        assert got_empty.dtype == np.dtype(np.complex64)
+        assert got_empty.shape == (0, 3)
+
+        got_static = mf.variables["c_static"][:]
+        assert got_static.dtype == np.dtype(np.complex64)
+        np.testing.assert_array_equal(got_static, static_c64)
+
+    with compat.MFDataset(paths, aggdim="y", decode_complex=False) as mf_raw:
+        assert mf_raw.variables["c64"].dtype == np.dtype(object)
+        assert mf_raw.variables["c_static"].dtype == np.dtype(object)
+
+        raw_concat = mf_raw.variables["c64"][:]
+        assert raw_concat.dtype == np.dtype(object)
+        assert isinstance(raw_concat[2, 1], dict)
+        assert raw_concat[2, 1]["r"] == pytest.approx(float(expected_c64[2, 1].real))
+        assert raw_concat[2, 1]["i"] == pytest.approx(float(expected_c64[2, 1].imag))
+
+        raw_static = mf_raw.variables["c_static"][:]
+        assert raw_static.dtype == np.dtype(object)
+        assert isinstance(raw_static[0], dict)
+        assert raw_static[0]["r"] == pytest.approx(float(static_c64[0].real))
+        assert raw_static[0]["i"] == pytest.approx(float(static_c64[0].imag))
+
+    # 3. netcdfrust.open_mfdataset exposes complex64/complex128 BackendArray.dtype and preserves across pickle.
+    with netcdfrust.open_mfdataset(
+        paths,
+        concat_dim="y",
+        combine="nested",
+        data_vars="minimal",
+    ) as ds_mf:
+        assert ds_mf["c64"].dtype == np.dtype(np.complex64)
+        assert ds_mf["c128"].dtype == np.dtype(np.complex128)
+        assert ds_mf["c_static"].dtype == np.dtype(np.complex64)
+        np.testing.assert_array_equal(ds_mf["c64"].values, expected_c64)
+        np.testing.assert_array_equal(ds_mf["c128"].values, expected_c128)
+        np.testing.assert_array_equal(ds_mf["c_static"].values, static_c64)
+
+        restored_arr = pickle.loads(pickle.dumps(ds_mf["c64"]._variable._data.array))
+        assert restored_arr.dtype == np.dtype(np.complex64)
+        np.testing.assert_array_equal(
+            restored_arr[xr.core.indexing.BasicIndexer((slice(None),) * restored_arr.ndim)],
+            expected_c64,
+        )
+        restored_static = pickle.loads(pickle.dumps(ds_mf["c_static"]._variable._data.array))
+        assert restored_static.dtype == np.dtype(np.complex64)
+        np.testing.assert_array_equal(
+            restored_static[xr.core.indexing.BasicIndexer((slice(None),) * restored_static.ndim)],
+            static_c64,
+        )
+
+    # Default data_vars="all" fallback path also preserves complex64/complex128 dtypes.
+    with netcdfrust.open_mfdataset(paths, concat_dim="y", combine="nested") as ds_mf_all:
+        assert ds_mf_all["c64"].dtype == np.dtype(np.complex64)
+        assert ds_mf_all["c_static"].dtype == np.dtype(np.complex64)
+        np.testing.assert_array_equal(ds_mf_all["c64"].values, expected_c64)
+        np.testing.assert_array_equal(ds_mf_all["c_static"].values, np.broadcast_to(static_c64, (3, 3)))
+
+    with netcdfrust.open_mfdataset(
+        paths,
+        concat_dim="y",
+        combine="nested",
+        data_vars="minimal",
+        auto_complex=False,
+    ) as ds_mf_raw:
+        assert ds_mf_raw["c64"].dtype == np.dtype(object)
+        assert isinstance(ds_mf_raw["c64"].values[0, 0], dict)
+        restored_raw = pickle.loads(pickle.dumps(ds_mf_raw["c64"]._variable._data.array))
+        assert restored_raw.dtype == np.dtype(object)
+        raw_restored_vals = restored_raw[xr.core.indexing.BasicIndexer((slice(None),) * restored_raw.ndim)]
+        assert isinstance(raw_restored_vals[0, 0], dict)
+
+
 def test_legacyapi_variable_chunking_dtype_and_scalar_writes(tmp_path: pathlib.Path) -> None:
     legacy = compat_h5netcdf.legacyapi
     path = tmp_path / "legacy_variable_compat.nc"

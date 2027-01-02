@@ -1362,17 +1362,176 @@ impl ArrowBatchProducer for GridProducer {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DsgSampleLayout {
+    Ragged1D,
+    OrthogonalElement1D { element_len: usize },
+    OrthogonalInstElem2D { element_len: usize },
+    OrthogonalElemInst2D { element_len: usize },
+}
+
+struct DsgSampleVar {
+    full_path: String,
+    var: NcVariable,
+    coding: VarCoding,
+    layout: DsgSampleLayout,
+}
+
 /// Pure-Rust CF DSG streaming producer with lazy per-batch dictionary encoding.
 struct DsgProducer {
     file: Arc<NcFile>,
     schema: ArrowField,
     instance_vars: Vec<(String, NcVariable, VarCoding, ArrowField)>,
-    sample_vars: Vec<(String, NcVariable, VarCoding)>,
+    sample_vars: Vec<DsgSampleVar>,
     sample_rows: Vec<(usize, u32)>, // (sample_index, instance_id)
     cursor: usize,
     batch_rows: usize,
     nan_as_null: bool,
     stats: Arc<Mutex<PushdownStats>>,
+}
+
+fn slice_1d_or_char(var: &NcVariable, start: usize, end: usize) -> Result<NcSliceInfo, String> {
+    let mut selections = vec![NcSliceInfoElem::Slice {
+        start: u64::try_from(start).map_err(|_| "DSG slice start overflow")?,
+        end: u64::try_from(end).map_err(|_| "DSG slice end overflow")?,
+        step: 1,
+    }];
+    if var.ndim() == 2 && var.dtype == NcType::Char {
+        selections.push(NcSliceInfoElem::Slice {
+            start: 0,
+            end: var.dimensions[1].size,
+            step: 1,
+        });
+    }
+    Ok(NcSliceInfo { selections })
+}
+
+fn slice_2d(
+    r_start: usize,
+    r_end: usize,
+    c_start: usize,
+    c_end: usize,
+) -> Result<NcSliceInfo, String> {
+    Ok(NcSliceInfo {
+        selections: vec![
+            NcSliceInfoElem::Slice {
+                start: u64::try_from(r_start).map_err(|_| "DSG 2-D row slice start overflow")?,
+                end: u64::try_from(r_end).map_err(|_| "DSG 2-D row slice end overflow")?,
+                step: 1,
+            },
+            NcSliceInfoElem::Slice {
+                start: u64::try_from(c_start).map_err(|_| "DSG 2-D col slice start overflow")?,
+                end: u64::try_from(c_end).map_err(|_| "DSG 2-D col slice end overflow")?,
+                step: 1,
+            },
+        ],
+    })
+}
+
+fn read_dsg_sample_window(
+    file: &NcFile,
+    spec: &DsgSampleVar,
+    first_s: usize,
+    last_s: usize,
+    nan_as_null: bool,
+) -> Result<OwnedArrowArray, String> {
+    let read_sel = |sel: &NcSliceInfo| {
+        read_variable_arrow_slice(
+            file,
+            &spec.full_path,
+            &spec.var,
+            sel,
+            &spec.coding,
+            nan_as_null,
+        )
+    };
+    let element_len = match spec.layout {
+        DsgSampleLayout::Ragged1D => {
+            let end_s = last_s
+                .checked_add(1)
+                .ok_or_else(|| "DSG slice end overflow".to_string())?;
+            return read_sel(&slice_1d_or_char(&spec.var, first_s, end_s)?);
+        }
+        DsgSampleLayout::OrthogonalElement1D { element_len }
+        | DsgSampleLayout::OrthogonalInstElem2D { element_len }
+        | DsgSampleLayout::OrthogonalElemInst2D { element_len } => element_len,
+    };
+    if element_len == 0 {
+        return Err("DSG orthogonal element dimension has zero length".into());
+    }
+    let (row_s, col_s, row_e, col_e) = (
+        first_s / element_len,
+        first_s % element_len,
+        last_s / element_len,
+        last_s % element_len,
+    );
+
+    if !matches!(spec.layout, DsgSampleLayout::OrthogonalInstElem2D { .. }) {
+        let is_transposed = matches!(spec.layout, DsgSampleLayout::OrthogonalElemInst2D { .. });
+        let col_slice = |row: usize, c_start: usize, c_end: usize| {
+            if is_transposed {
+                slice_2d(c_start, c_end, row, row + 1)
+            } else {
+                slice_1d_or_char(&spec.var, c_start, c_end)
+            }
+        };
+        if row_s == row_e {
+            return read_sel(&col_slice(row_s, col_s, col_e + 1)?);
+        }
+        if row_e == row_s + 1 && col_e + 1 < col_s {
+            let tail = read_sel(&col_slice(row_s, col_s, element_len)?)?;
+            let head = read_sel(&col_slice(row_e, 0, col_e + 1)?)?;
+            return concat_owned_arrays(&[tail, head]);
+        }
+        let (slab_sel, n_rows) = if is_transposed {
+            (
+                slice_2d(0, element_len, row_s, row_e + 1)?,
+                row_e - row_s + 1,
+            )
+        } else {
+            (slice_1d_or_char(&spec.var, 0, element_len)?, 1)
+        };
+        let slab = read_sel(&slab_sel)?;
+        let gather: Vec<u32> = (first_s..=last_s)
+            .map(|s| {
+                let col = s % element_len;
+                let row_rel = if is_transposed {
+                    (s / element_len) - row_s
+                } else {
+                    0
+                };
+                let idx = col
+                    .checked_mul(n_rows)
+                    .and_then(|v| v.checked_add(row_rel))
+                    .ok_or_else(|| "DSG slab gather index overflow".to_string())?;
+                u32::try_from(idx).map_err(|_| "DSG element index overflows u32".to_string())
+            })
+            .collect::<Result<_, _>>()?;
+        return take_owned_array(&slab, &gather);
+    }
+
+    if row_s == row_e {
+        return read_sel(&slice_2d(row_s, row_s + 1, col_s, col_e + 1)?);
+    }
+    let mut parts = Vec::with_capacity(3);
+    let mid_start = if col_s > 0 {
+        parts.push(read_sel(&slice_2d(row_s, row_s + 1, col_s, element_len)?)?);
+        row_s + 1
+    } else {
+        row_s
+    };
+    let (mid_end, has_tail) = if col_e + 1 < element_len {
+        (row_e, true)
+    } else {
+        (row_e + 1, false)
+    };
+    if mid_start < mid_end {
+        parts.push(read_sel(&slice_2d(mid_start, mid_end, 0, element_len)?)?);
+    }
+    if has_tail {
+        parts.push(read_sel(&slice_2d(row_e, row_e + 1, 0, col_e + 1)?)?);
+    }
+    concat_owned_arrays(&parts)
 }
 
 fn next_contiguous_sample_window(
@@ -1447,20 +1606,12 @@ impl ArrowBatchProducer for DsgProducer {
             )?);
         }
 
-        let sel = NcSliceInfo {
-            selections: vec![NcSliceInfoElem::Slice {
-                start: u64::try_from(first_s).map_err(|_| "DSG slice start overflow")?,
-                end: u64::try_from(last_s + 1).map_err(|_| "DSG slice end overflow")?,
-                step: 1,
-            }],
-        };
-        for (full_path, var, coding) in &self.sample_vars {
-            columns.push(read_variable_arrow_slice(
+        for spec in &self.sample_vars {
+            columns.push(read_dsg_sample_window(
                 &self.file,
-                full_path,
-                var,
-                &sel,
-                coding,
+                spec,
+                first_s,
+                last_s,
                 self.nan_as_null,
             )?);
         }
@@ -1962,7 +2113,7 @@ fn build_dsg_producer(
     cfg: &StreamConfig,
     stats: Arc<Mutex<PushdownStats>>,
 ) -> Result<Box<dyn ArrowBatchProducer>, String> {
-    let (instance_dim, instance_len, sample_dim) = match &layout.storage {
+    let (instance_dim, instance_len, sample_dim, orthogonal_element_len) = match &layout.storage {
         DsgStorageLayout::ContiguousRagged {
             instance_dim,
             instance_len,
@@ -1974,13 +2125,28 @@ fn build_dsg_producer(
             instance_len,
             sample_dim,
             ..
-        } => (instance_dim.clone(), *instance_len, sample_dim.clone()),
+        } => (
+            instance_dim.clone(),
+            *instance_len,
+            sample_dim.clone(),
+            None,
+        ),
         DsgStorageLayout::Orthogonal {
             instance_dim,
             instance_len,
             element_dim,
-            ..
-        } => (instance_dim.clone(), *instance_len, element_dim.clone()),
+            element_len,
+        } => {
+            instance_len
+                .checked_mul(*element_len)
+                .ok_or_else(|| "DSG orthogonal sample count overflows usize".to_string())?;
+            (
+                instance_dim.clone(),
+                *instance_len,
+                element_dim.clone(),
+                Some(*element_len),
+            )
+        }
         DsgStorageLayout::TwoLevel { .. } => {
             return Err("two-level DSG streaming export is not yet supported".into());
         }
@@ -2092,11 +2258,40 @@ fn build_dsg_producer(
             instance_vars.push((vp, v.clone(), coding, f));
             continue;
         }
-        let is_sample = v.ndim() == 1 && v.dimensions[0].name == sample_dim;
-        if is_sample {
+        let sample_layout = if let Some(element_len) = orthogonal_element_len {
             if v.attribute("instance_dimension").is_some() {
-                continue;
+                None
+            } else if (v.ndim() == 1 && v.dimensions[0].name == sample_dim)
+                || (v.ndim() == 2
+                    && v.dtype == NcType::Char
+                    && v.dimensions[0].name == sample_dim
+                    && v.dimensions[1].name != instance_dim)
+            {
+                Some(DsgSampleLayout::OrthogonalElement1D { element_len })
+            } else if v.ndim() == 2
+                && v.dimensions[0].name == instance_dim
+                && v.dimensions[1].name == sample_dim
+                && v.dtype != NcType::Char
+            {
+                Some(DsgSampleLayout::OrthogonalInstElem2D { element_len })
+            } else if v.ndim() == 2
+                && v.dimensions[0].name == sample_dim
+                && v.dimensions[1].name == instance_dim
+                && v.dtype != NcType::Char
+            {
+                Some(DsgSampleLayout::OrthogonalElemInst2D { element_len })
+            } else {
+                None
             }
+        } else if v.ndim() == 1
+            && v.dimensions[0].name == sample_dim
+            && v.attribute("instance_dimension").is_none()
+        {
+            Some(DsgSampleLayout::Ragged1D)
+        } else {
+            None
+        };
+        if let Some(sample_layout) = sample_layout {
             if let Some(ref req) = req_set {
                 if !req.contains(v.name.as_str()) {
                     continue;
@@ -2105,14 +2300,19 @@ fn build_dsg_producer(
             let vp = qualify_var_path(prefix, &v.name);
             let coding = var_coding(v, cfg.mask_fill, cfg.scale_values);
             fields.push(build_var_field(v, &coding)?);
-            sample_vars.push((vp, v.clone(), coding));
+            sample_vars.push(DsgSampleVar {
+                full_path: vp,
+                var: v.clone(),
+                coding,
+                layout: sample_layout,
+            });
         }
     }
 
     if let Some(ref req) = req_set {
         let known_sample: HashSet<&str> = sample_vars
             .iter()
-            .map(|(_, v, _)| v.name.as_str())
+            .map(|spec| spec.var.name.as_str())
             .collect();
         let known_inst: HashSet<&str> = instance_vars
             .iter()
@@ -2136,7 +2336,7 @@ fn build_dsg_producer(
         .saturating_add(
             sample_vars
                 .iter()
-                .map(|(_, v, _)| estimate_var_row_bytes(v))
+                .map(|spec| estimate_var_row_bytes(&spec.var))
                 .sum::<usize>(),
         )
         .max(1);
@@ -2622,5 +2822,376 @@ mod tests {
         let take_utf8 = take_owned_array(&cat_utf8, &[1]).unwrap();
         assert_exported_aligned::<i32>(take_utf8, &[1, 2]);
         assert_exported_aligned::<i32>(cat_utf8, &[1, 2]);
+    }
+
+    fn push_classic_str(buf: &mut Vec<u8>, s: &str) {
+        let bytes = s.as_bytes();
+        let len = u32::try_from(bytes.len()).expect("string len fits u32");
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(bytes);
+        let pad = (4 - (bytes.len() % 4)) % 4;
+        buf.resize(buf.len() + pad, 0);
+    }
+
+    fn push_classic_char_attr(buf: &mut Vec<u8>, name: &str, value: &str) {
+        push_classic_str(buf, name);
+        buf.extend_from_slice(&2u32.to_be_bytes()); // NC_CHAR
+        push_classic_str(buf, value);
+    }
+
+    fn build_orthogonal_classic_dsg(station_len: usize, time_len: usize) -> Vec<u8> {
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(b"CDF\x01");
+        hdr.extend_from_slice(&0u32.to_be_bytes()); // numrecs
+
+        // Dimensions: station, time
+        hdr.extend_from_slice(&0x0000_000Au32.to_be_bytes());
+        hdr.extend_from_slice(&2u32.to_be_bytes());
+        push_classic_str(&mut hdr, "station");
+        hdr.extend_from_slice(&u32::try_from(station_len).unwrap().to_be_bytes());
+        push_classic_str(&mut hdr, "time");
+        hdr.extend_from_slice(&u32::try_from(time_len).unwrap().to_be_bytes());
+
+        // Global attribute: featureType = "timeSeries"
+        hdr.extend_from_slice(&0x0000_000Cu32.to_be_bytes());
+        hdr.extend_from_slice(&1u32.to_be_bytes());
+        push_classic_char_attr(&mut hdr, "featureType", "timeSeries");
+
+        // Variables: station_id(station), lat(station), lon(station), time(time),
+        // temp(station, time), temp_t(time, station)
+        struct VarSpec<'a> {
+            name: &'a str,
+            dims: &'a [u32],
+            nc_type: u32,
+            elem_bytes: usize,
+            attrs: &'a [(&'a str, &'a str)],
+            data: Vec<u8>,
+        }
+
+        let mut sid_data = Vec::new();
+        let mut lat_data = Vec::new();
+        let mut lon_data = Vec::new();
+        for s in 0..station_len {
+            let sid = i32::try_from((s + 1) * 101).unwrap();
+            sid_data.extend_from_slice(&sid.to_be_bytes());
+            let lat_val = [10.0f64, 25.0, 60.0][s % 3];
+            let lon_val = [110.0f64, 120.0, -50.0][s % 3];
+            lat_data.extend_from_slice(&lat_val.to_be_bytes());
+            lon_data.extend_from_slice(&lon_val.to_be_bytes());
+        }
+        let mut time_data = Vec::new();
+        for t in 0..time_len {
+            let tv = f64::from(u32::try_from(t).unwrap());
+            time_data.extend_from_slice(&tv.to_be_bytes());
+        }
+        let mut temp_data = Vec::new();
+        for s in 0..station_len {
+            for t in 0..time_len {
+                let val = f64::from(u32::try_from(s * 100 + t).unwrap());
+                temp_data.extend_from_slice(&val.to_be_bytes());
+            }
+        }
+        let mut temp_t_data = Vec::new();
+        for t in 0..time_len {
+            for s in 0..station_len {
+                let val = f64::from(u32::try_from(s * 100 + t).unwrap()) + 0.5;
+                temp_t_data.extend_from_slice(&val.to_be_bytes());
+            }
+        }
+
+        let specs = [
+            VarSpec {
+                name: "station_id",
+                dims: &[0],
+                nc_type: 4, // NC_INT
+                elem_bytes: 4,
+                attrs: &[("cf_role", "timeseries_id")],
+                data: sid_data,
+            },
+            VarSpec {
+                name: "lat",
+                dims: &[0],
+                nc_type: 6, // NC_DOUBLE
+                elem_bytes: 8,
+                attrs: &[("standard_name", "latitude"), ("units", "degrees_north")],
+                data: lat_data,
+            },
+            VarSpec {
+                name: "lon",
+                dims: &[0],
+                nc_type: 6,
+                elem_bytes: 8,
+                attrs: &[("standard_name", "longitude"), ("units", "degrees_east")],
+                data: lon_data,
+            },
+            VarSpec {
+                name: "time",
+                dims: &[1],
+                nc_type: 6,
+                elem_bytes: 8,
+                attrs: &[("units", "days since 2024-01-01")],
+                data: time_data,
+            },
+            VarSpec {
+                name: "temp",
+                dims: &[0, 1],
+                nc_type: 6,
+                elem_bytes: 8,
+                attrs: &[("units", "K")],
+                data: temp_data,
+            },
+            VarSpec {
+                name: "temp_t",
+                dims: &[1, 0],
+                nc_type: 6,
+                elem_bytes: 8,
+                attrs: &[("units", "K")],
+                data: temp_t_data,
+            },
+        ];
+
+        hdr.extend_from_slice(&0x0000_000Bu32.to_be_bytes());
+        hdr.extend_from_slice(&u32::try_from(specs.len()).unwrap().to_be_bytes());
+        let mut begin_placeholders = Vec::with_capacity(specs.len());
+        let mut vsizes = Vec::with_capacity(specs.len());
+        for spec in &specs {
+            push_classic_str(&mut hdr, spec.name);
+            hdr.extend_from_slice(&u32::try_from(spec.dims.len()).unwrap().to_be_bytes());
+            for &d in spec.dims {
+                hdr.extend_from_slice(&d.to_be_bytes());
+            }
+            if spec.attrs.is_empty() {
+                hdr.extend_from_slice(&0u64.to_be_bytes());
+            } else {
+                hdr.extend_from_slice(&0x0000_000Cu32.to_be_bytes());
+                hdr.extend_from_slice(&u32::try_from(spec.attrs.len()).unwrap().to_be_bytes());
+                for &(k, v) in spec.attrs {
+                    push_classic_char_attr(&mut hdr, k, v);
+                }
+            }
+            hdr.extend_from_slice(&spec.nc_type.to_be_bytes());
+            let raw_bytes = spec
+                .dims
+                .iter()
+                .map(|&d| if d == 0 { station_len } else { time_len })
+                .product::<usize>()
+                * spec.elem_bytes;
+            let vsize = raw_bytes.div_ceil(4) * 4;
+            vsizes.push(vsize);
+            hdr.extend_from_slice(&u32::try_from(vsize).unwrap().to_be_bytes());
+            begin_placeholders.push(hdr.len());
+            hdr.extend_from_slice(&0u32.to_be_bytes());
+        }
+
+        for (idx, spec) in specs.iter().enumerate() {
+            let offset = u32::try_from(hdr.len()).unwrap();
+            let p = begin_placeholders[idx];
+            hdr[p..p + 4].copy_from_slice(&offset.to_be_bytes());
+            hdr.extend_from_slice(&spec.data);
+            hdr.resize(hdr.len() + (vsizes[idx] - spec.data.len()), 0);
+        }
+        hdr
+    }
+
+    fn decode_f64_col(col: &OwnedArrowArray) -> Vec<f64> {
+        let raw = col.buffers[1].as_deref().unwrap();
+        raw.chunks_exact(8)
+            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    }
+
+    fn decode_dict_i32_col(col: &OwnedArrowArray) -> Vec<i32> {
+        let idx_raw = col.buffers[1].as_deref().unwrap();
+        let dict_raw = col.dictionary.as_ref().unwrap().buffers[1]
+            .as_deref()
+            .unwrap();
+        let dict_vals: Vec<i32> = dict_raw
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        idx_raw
+            .chunks_exact(4)
+            .map(|c| {
+                let idx = usize::try_from(u32::from_le_bytes(c.try_into().unwrap())).unwrap();
+                dict_vals[idx]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn orthogonal_dsg_streams_2d_and_transposed_vars_across_row_group_sizes() {
+        let bytes = build_orthogonal_classic_dsg(3, 5);
+        let file = Arc::new(NcFile::from_bytes(&bytes).expect("open orthogonal classic"));
+        let group = file.group("/").unwrap();
+        let layout = file.dsg_layout("/").unwrap().expect("orthogonal DSG");
+        assert!(matches!(
+            layout.storage,
+            DsgStorageLayout::Orthogonal { .. }
+        ));
+
+        for row_group_rows in [2usize, 4, 5, 7, 15, 64] {
+            let cfg = StreamConfig {
+                group_path: "/".to_string(),
+                variables: None,
+                mode: "dsg".to_string(),
+                row_group_rows,
+                max_mem_bytes: None,
+                filters: Vec::new(),
+                bbox: None,
+                time_range: None,
+                mask_fill: true,
+                scale_values: true,
+                nan_as_null: true,
+                include_coords: true,
+                include_geometry: true,
+            };
+            let stats = Arc::new(Mutex::new(PushdownStats::default()));
+            let mut producer =
+                build_dsg_producer(Arc::clone(&file), &group, "", &layout, &cfg, stats).unwrap();
+            let schema = producer.schema();
+            let col_idx = |name: &str| {
+                let ArrowType::Struct(fields) = &schema.dtype else {
+                    panic!("expected struct schema");
+                };
+                fields
+                    .iter()
+                    .position(|f| f.name == name)
+                    .unwrap_or_else(|| panic!("missing column {name}"))
+            };
+            let sid_i = col_idx("station_id");
+            let time_i = col_idx("time");
+            let temp_i = col_idx("temp");
+            let temp_t_i = col_idx("temp_t");
+
+            let mut got_sid = Vec::new();
+            let mut got_time = Vec::new();
+            let mut got_temp = Vec::new();
+            let mut got_temp_t = Vec::new();
+            while let Some(chunk) = producer.next_batch().unwrap() {
+                assert!(chunk.length <= row_group_rows);
+                got_sid.extend(decode_dict_i32_col(&chunk.children[sid_i]));
+                got_time.extend(decode_f64_col(&chunk.children[time_i]));
+                got_temp.extend(decode_f64_col(&chunk.children[temp_i]));
+                got_temp_t.extend(decode_f64_col(&chunk.children[temp_t_i]));
+            }
+
+            let mut exp_sid = Vec::new();
+            let mut exp_time = Vec::new();
+            let mut exp_temp = Vec::new();
+            let mut exp_temp_t = Vec::new();
+            for s in 0..3 {
+                for t in 0..5 {
+                    exp_sid.push(i32::try_from((s + 1) * 101).unwrap());
+                    exp_time.push(f64::from(u32::try_from(t).unwrap()));
+                    let base = f64::from(u32::try_from(s * 100 + t).unwrap());
+                    exp_temp.push(base);
+                    exp_temp_t.push(base + 0.5);
+                }
+            }
+            assert_eq!(got_sid, exp_sid, "row_group_rows={row_group_rows}");
+            assert_eq!(got_time, exp_time, "row_group_rows={row_group_rows}");
+            assert_eq!(got_temp, exp_temp, "row_group_rows={row_group_rows}");
+            assert_eq!(got_temp_t, exp_temp_t, "row_group_rows={row_group_rows}");
+        }
+
+        // BBox pruning middle station (lat=25, lon=120) splits sample ranges into a gap.
+        let bbox_cfg = StreamConfig {
+            group_path: "/".to_string(),
+            variables: Some(vec!["temp".to_string()]),
+            mode: "dsg".to_string(),
+            row_group_rows: 7,
+            max_mem_bytes: None,
+            filters: Vec::new(),
+            bbox: Some((-60.0, 0.0, 115.0, 70.0)),
+            time_range: None,
+            mask_fill: true,
+            scale_values: true,
+            nan_as_null: true,
+            include_coords: true,
+            include_geometry: true,
+        };
+        let bbox_stats = Arc::new(Mutex::new(PushdownStats::default()));
+        let mut bbox_prod = build_dsg_producer(
+            Arc::clone(&file),
+            &group,
+            "",
+            &layout,
+            &bbox_cfg,
+            Arc::clone(&bbox_stats),
+        )
+        .unwrap();
+        let ArrowType::Struct(fields) = bbox_prod.schema().dtype else {
+            panic!("expected struct schema");
+        };
+        assert!(!fields.iter().any(|f| f.name == "time"));
+        assert!(!fields.iter().any(|f| f.name == "temp_t"));
+        let temp_pos = fields.iter().position(|f| f.name == "temp").unwrap();
+        let sid_pos = fields.iter().position(|f| f.name == "station_id").unwrap();
+        let mut kept_sid = Vec::new();
+        let mut kept_temp = Vec::new();
+        while let Some(chunk) = bbox_prod.next_batch().unwrap() {
+            kept_sid.extend(decode_dict_i32_col(&chunk.children[sid_pos]));
+            kept_temp.extend(decode_f64_col(&chunk.children[temp_pos]));
+        }
+        assert_eq!(
+            kept_sid,
+            vec![101, 101, 101, 101, 101, 303, 303, 303, 303, 303]
+        );
+        assert_eq!(
+            kept_temp,
+            vec![0.0, 1.0, 2.0, 3.0, 4.0, 200.0, 201.0, 202.0, 203.0, 204.0]
+        );
+        assert_eq!(bbox_stats.lock().unwrap().skipped_chunks, 1);
+
+        // Zero-length element dimension streams cleanly with 0 rows and overflow returns Err.
+        let zero_bytes = build_orthogonal_classic_dsg(2, 0);
+        let zero_file = Arc::new(NcFile::from_bytes(&zero_bytes).expect("open zero element"));
+        let zero_group = zero_file.group("/").unwrap();
+        let zero_layout = zero_file.dsg_layout("/").unwrap().unwrap();
+        let mut zero_prod = build_dsg_producer(
+            Arc::clone(&zero_file),
+            &zero_group,
+            "",
+            &zero_layout,
+            &StreamConfig {
+                group_path: "/".to_string(),
+                variables: None,
+                mode: "dsg".to_string(),
+                row_group_rows: 4,
+                max_mem_bytes: None,
+                filters: Vec::new(),
+                bbox: None,
+                time_range: None,
+                mask_fill: true,
+                scale_values: true,
+                nan_as_null: true,
+                include_coords: true,
+                include_geometry: true,
+            },
+            Arc::new(Mutex::new(PushdownStats::default())),
+        )
+        .unwrap();
+        assert!(zero_prod.next_batch().unwrap().is_none());
+
+        let overflow_layout = DsgLayout {
+            feature_type: DsgFeatureType::TimeSeries,
+            group_path: "/".to_string(),
+            storage: DsgStorageLayout::Orthogonal {
+                instance_dim: "station".to_string(),
+                instance_len: 2,
+                element_dim: "time".to_string(),
+                element_len: usize::MAX,
+            },
+            id_variables: Vec::new(),
+        };
+        assert!(build_dsg_producer(
+            Arc::clone(&file),
+            &group,
+            "",
+            &overflow_layout,
+            &bbox_cfg,
+            Arc::new(Mutex::new(PushdownStats::default())),
+        )
+        .is_err());
     }
 }

@@ -648,6 +648,9 @@ class NcFileHandle:
         axes: list[tuple[Any, ...]],
         vec_shape: list[int],
         group_path: str | None = None,
+        decode_complex: bool = True,
+        compound_mode: str = "dict",
+        enum_mode: str = "object",
     ) -> Any: ...
     def cf_coordinate_axes(
         self,
@@ -940,11 +943,13 @@ class MfNcStore:
     def chunk_manifests(self) -> list[dict[str, dict[str, Any]]]: ...
     def plan_summary(self) -> dict[str, Any]: ...
     def cf_time_coordinates(self) -> list[list[dict[str, Any]]]: ...
+    def complex_variable_kinds(self) -> dict[str, str]: ...
     def read_file_slice(
         self,
         file_idx: int,
         name: str,
         axes: list[tuple[Any, ...]],
+        decode_complex: bool = True,
     ) -> Any: ...
     def read_concat_slice(
         self,
@@ -952,6 +957,7 @@ class MfNcStore:
         concat_axis: int,
         file_lengths: list[int],
         axes: list[tuple[Any, ...]],
+        decode_complex: bool = True,
     ) -> Any: ...
     def peak_open_file_count(self) -> int: ...
     def discover_tree_metadata(
@@ -965,6 +971,7 @@ class MfNcStore:
         group_path: str | None,
         name: str,
         axes: list[tuple[Any, ...]],
+        decode_complex: bool = True,
     ) -> Any: ...
     def read_group_concat_slice(
         self,
@@ -974,6 +981,7 @@ class MfNcStore:
         concat_axis: int,
         file_lengths: list[int],
         axes: list[tuple[Any, ...]],
+        decode_complex: bool = True,
     ) -> Any: ...
     def read_batch_chunks(
         self,
