@@ -1223,6 +1223,22 @@ fn extract_strided_linear(
         let dst_slice = &mut out[dst_off..dst_off + block_bytes];
         if byte_off.saturating_add(block_bytes as u64) <= avail_bytes {
             read_linear_byte_range(storage, layout, byte_off, dst_slice)?;
+        } else if byte_off < avail_bytes {
+            let avail_tail = avail_bytes - byte_off;
+            let valid_bytes = usize::try_from(avail_tail)
+                .unwrap_or(block_bytes)
+                .min(block_bytes);
+            let aligned_valid = if elem_size > 0 {
+                (valid_bytes / elem_size) * elem_size
+            } else {
+                0
+            };
+            if aligned_valid > 0 {
+                read_linear_byte_range(storage, layout, byte_off, &mut dst_slice[..aligned_valid])?;
+            }
+            if aligned_valid < block_bytes {
+                fill_pattern_buffer(&mut dst_slice[aligned_valid..], fill_pattern);
+            }
         } else {
             fill_pattern_buffer(dst_slice, fill_pattern);
         }
@@ -2586,5 +2602,94 @@ mod tests {
         let err = for_each_range_window(&zc, &[(60, 8)], 16, "hdf4 oob test", |_, _| Ok(()))
             .expect_err("out-of-bounds zero-copy read must error");
         assert!(matches!(err, Error::Hdf5(_)));
+    }
+
+    #[test]
+    fn extract_strided_linear_preserves_valid_prefix_on_truncated_contiguous_and_linked() {
+        let vals: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0, 5.0];
+        let mut payload: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        // Add 2 trailing partial bytes (22 bytes total, 5 whole f32s = 20 bytes) to verify alignment.
+        payload.extend_from_slice(&[0xAA, 0xBB]);
+        let fill_val = -999.0_f32;
+        let fill_pattern = fill_val.to_le_bytes();
+        let axes = vec![
+            ResolvedAxis {
+                start: 0,
+                step: 1,
+                count: 4,
+                indexed: false,
+            },
+            ResolvedAxis {
+                start: 0,
+                step: 1,
+                count: 2,
+                indexed: false,
+            },
+        ];
+
+        // 1. Contiguous layout truncated to 22 bytes (5 whole f32s + 2 partial bytes).
+        let contig_storage = CountingStorage::new(payload.clone());
+        let contig_layout = Hdf4VarLayout::Contiguous {
+            offset: 0,
+            length: payload.len() as u64,
+        };
+        let mut out_contig = vec![0u8; 32];
+        extract_strided_linear(
+            &contig_storage,
+            &contig_layout,
+            payload.len() as u64,
+            &[4, 2],
+            &axes,
+            4,
+            &fill_pattern,
+            &mut out_contig,
+        )
+        .unwrap();
+        let decoded_contig: Vec<f32> = out_contig
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            decoded_contig,
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, fill_val, fill_val, fill_val]
+        );
+
+        // 2. Linked layout truncated to 20 bytes across two spans (12 + 8 bytes).
+        let linked_storage = CountingStorage::new(payload[..20].to_vec());
+        let linked_layout = Hdf4VarLayout::Linked {
+            logical_len: 20,
+            spans: vec![
+                LinkedSpan {
+                    stream_start: 0,
+                    stream_end: 12,
+                    file_offset: 0,
+                },
+                LinkedSpan {
+                    stream_start: 12,
+                    stream_end: 20,
+                    file_offset: 12,
+                },
+            ],
+        };
+        let mut out_linked = vec![0u8; 32];
+        extract_strided_linear(
+            &linked_storage,
+            &linked_layout,
+            20,
+            &[4, 2],
+            &axes,
+            4,
+            &fill_pattern,
+            &mut out_linked,
+        )
+        .unwrap();
+        let decoded_linked: Vec<f32> = out_linked
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            decoded_linked,
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, fill_val, fill_val, fill_val]
+        );
     }
 }

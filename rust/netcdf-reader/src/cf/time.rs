@@ -2312,7 +2312,19 @@ fn month_length(calendar: CfCalendar, year: i128, month: u8) -> u8 {
                 COMMON_MONTH_LENGTHS[index]
             }
         }
-        CfCalendar::Standard | CfCalendar::ProlepticGregorian | CfCalendar::None => {
+        CfCalendar::Standard => {
+            let is_leap = if year <= i128::from(STANDARD_LAST_JULIAN.0) {
+                is_julian_leap_year(year)
+            } else {
+                is_gregorian_leap_year(year)
+            };
+            if is_leap {
+                LEAP_MONTH_LENGTHS[index]
+            } else {
+                COMMON_MONTH_LENGTHS[index]
+            }
+        }
+        CfCalendar::ProlepticGregorian | CfCalendar::None => {
             if is_gregorian_leap_year(year) {
                 LEAP_MONTH_LENGTHS[index]
             } else {
@@ -3024,5 +3036,33 @@ mod tests {
             decode_times_to_epoch(&[120_000.0], &pre_i64, req, false),
             decode_times_i128_to_epoch(&[120_000], &pre_i64, req, false)
         );
+    }
+
+    #[test]
+    fn standard_calendar_accepts_pre_1582_julian_century_leap_days_and_rejects_reform_gap() {
+        for year in [1000i32, 1400, 1500] {
+            let units = format!("days since {year:04}-02-28 00:00:00");
+            let tr = parse_time_units(&units, CfCalendar::Standard).unwrap();
+            let decoded = decode_time_exact(1.0, &tr).unwrap();
+            assert_eq!(decoded.year, year);
+            assert_eq!(decoded.month, 2);
+            assert_eq!(decoded.day, 29);
+
+            // ProlepticGregorian must still reject pre-1582 century leap days.
+            let pg_tr = parse_time_units(&units, CfCalendar::ProlepticGregorian).unwrap();
+            let pg_decoded = decode_time_exact(1.0, &pg_tr).unwrap();
+            assert_eq!(pg_decoded.month, 3);
+            assert_eq!(pg_decoded.day, 1);
+            assert!(validate_date(CfCalendar::ProlepticGregorian, year, 2, 29).is_err());
+        }
+
+        // Post-1582 century non-leap years use Gregorian rules; Oct 5..14, 1582 gap stays rejected.
+        assert!(validate_date(CfCalendar::Standard, 1700, 2, 29).is_err());
+        assert!(validate_date(CfCalendar::Standard, 1900, 2, 29).is_err());
+        assert!(validate_date(CfCalendar::Standard, 1600, 2, 29).is_ok());
+        assert!(validate_date(CfCalendar::Standard, 1582, 10, 5).is_err());
+        assert!(validate_date(CfCalendar::Standard, 1582, 10, 14).is_err());
+        assert!(validate_date(CfCalendar::Standard, 1582, 10, 4).is_ok());
+        assert!(validate_date(CfCalendar::Standard, 1582, 10, 15).is_ok());
     }
 }
