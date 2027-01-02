@@ -4278,10 +4278,6 @@ def to_netcdf(
             flat_only_args.append("profile")
         if verify_on_close is not None:
             flat_only_args.append("verify_on_close")
-        if append_history is not None:
-            flat_only_args.append("append_history")
-        if not atomic:
-            flat_only_args.append("atomic=False")
         if flat_only_args:
             joined = ", ".join(repr(arg) for arg in flat_only_args)
             raise ValueError(
@@ -4303,6 +4299,8 @@ def to_netcdf(
             unlimited_dims=unlimited_dims,
             group=group,
             max_mem_bytes=max_mem_bytes,
+            atomic=atomic,
+            append_history=append_history,
             write_inherited_coords=write_inherited_coords,
             compute=compute,
         )

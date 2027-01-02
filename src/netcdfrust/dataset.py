@@ -1684,13 +1684,21 @@ def open_dataset(filename_or_obj: Any, **kwargs: Any) -> Any:
 
 def open_groups_as_dict(filename_or_obj: Any, **kwargs: Any) -> dict[str, Any]:
     """Open all NetCDF-4 groups in a file into a ``dict[str, xarray.Dataset]``."""
-    from .xarray_plugin import NetcdfRustBackendEntrypoint
+    import xarray as xr
 
-    return NetcdfRustBackendEntrypoint().open_groups_as_dict(filename_or_obj, **kwargs)
+    if "engine" not in kwargs:
+        from .xarray_plugin import NetcdfRustBackendEntrypoint
+
+        kwargs["engine"] = NetcdfRustBackendEntrypoint
+    return xr.open_groups(filename_or_obj, **kwargs)
 
 
 def open_datatree(filename_or_obj: Any, **kwargs: Any) -> Any:
     """Open a hierarchical NetCDF-4 file as an ``xarray.DataTree``."""
-    from .xarray_plugin import NetcdfRustBackendEntrypoint
+    import xarray as xr
 
-    return NetcdfRustBackendEntrypoint().open_datatree(filename_or_obj, **kwargs)
+    if "engine" not in kwargs:
+        from .xarray_plugin import NetcdfRustBackendEntrypoint
+
+        kwargs["engine"] = NetcdfRustBackendEntrypoint
+    return xr.open_datatree(filename_or_obj, **kwargs)

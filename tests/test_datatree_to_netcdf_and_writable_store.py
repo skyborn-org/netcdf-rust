@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import pathlib
+import re
 from typing import Any
 
 import dask.array as da
@@ -117,10 +118,6 @@ def test_to_netcdf_dispatches_datatree_roundtrip_and_modes(tmp_path: pathlib.Pat
         {"file_space_page_size": 4096},
         {"profile": "archival_nc4_classic"},
         {"verify_on_close": True},
-        {"append_history": "note"},
-        {"append_history": True},
-        {"append_history": False},
-        {"atomic": False},
     ],
 )
 def test_to_netcdf_rejects_flat_only_args_for_datatree(
@@ -443,3 +440,204 @@ def test_writable_store_get_variables_reflects_writes_before_close(
         )
     finally:
         store.close()
+
+
+def _make_failing_streaming_datatree(*, with_string: bool = False) -> xr.DataTree:
+    def _boom(_block: np.ndarray) -> np.ndarray:
+        raise RuntimeError("injected mid-write chunk failure")
+
+    arr = da.from_array(np.arange(12, dtype=np.float32).reshape(3, 4), chunks=(1, 4))
+    failing = arr.map_blocks(_boom, dtype=np.float32)
+    root_vars: dict[str, Any] = {"val": (("t", "x"), failing)}
+    if with_string:
+        root_vars["label"] = ("x", np.array(["a", "b", "c", "d"], dtype=object))
+    return xr.DataTree.from_dict(
+        {
+            "/": xr.Dataset(root_vars),
+            "/sub": xr.Dataset({"k": ("x", np.arange(4, dtype=np.int32))}),
+        }
+    )
+
+
+def test_datatree_atomic_preserves_target_on_mid_write_error(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sentinel = b"ORIGINAL-SENTINEL-PAYLOAD"
+
+    # 1. StreamingNcWriter path (numeric Dask array failing mid-write).
+    p_stream = tmp_path / "stream_atomic.nc"
+    p_stream.write_bytes(sentinel)
+    dt_stream_fail = _make_failing_streaming_datatree(with_string=False)
+    with pytest.raises(RuntimeError, match="injected mid-write chunk failure"):
+        to_netcdf(dt_stream_fail, p_stream, atomic=True, max_mem_bytes=256)
+    assert p_stream.read_bytes() == sentinel
+
+    # 2. Mixed Nc4Editor streaming path (Dask array + NC_STRING failing mid-write).
+    p_mixed = tmp_path / "mixed_atomic.nc"
+    p_mixed.write_bytes(sentinel)
+    dt_mixed_fail = _make_failing_streaming_datatree(with_string=True)
+    with pytest.raises(RuntimeError, match="injected mid-write chunk failure"):
+        datatree_to_netcdf(dt_mixed_fail, p_mixed, atomic=True, max_mem_bytes=256)
+    assert p_mixed.read_bytes() == sentinel
+    # No leftover sibling temp files should remain.
+    assert [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")] == []
+
+    # 3. In-memory compat spec path passes atomic=True and atomic=False through.
+    captured_specs: list[dict[str, Any]] = []
+    import netcdfrust.write as write_mod
+
+    orig_emit = write_mod._emit_compat_dataset_spec
+
+    def _spy_emit(spec: Any, *, path: Any | None = None, stream: Any | None = None) -> Any:
+        captured_specs.append(dict(spec))
+        return orig_emit(spec, path=path, stream=stream)
+
+    monkeypatch.setattr(write_mod, "_emit_compat_dataset_spec", _spy_emit)
+    dt = _make_sample_datatree()
+    p_mem_atomic = tmp_path / "mem_atomic.nc"
+    to_netcdf(dt, p_mem_atomic, atomic=True)
+    assert captured_specs[-1]["atomic"] is True
+
+    p_mem_direct = tmp_path / "mem_direct.nc"
+    to_netcdf(dt, p_mem_direct, atomic=False)
+    assert captured_specs[-1]["atomic"] is False
+
+    # Verify in-memory atomic=True preserves target when writer raises mid-write.
+    p_mem_err = tmp_path / "mem_err.nc"
+    p_mem_err.write_bytes(sentinel)
+
+    def _failing_emit(spec: Any, *, path: Any | None = None, stream: Any | None = None) -> Any:
+        assert spec["atomic"] is True
+        raise RuntimeError("injected in-memory write failure")
+
+    monkeypatch.setattr(write_mod, "_emit_compat_dataset_spec", _failing_emit)
+    with pytest.raises(RuntimeError, match="injected in-memory write failure"):
+        to_netcdf(dt, p_mem_err, atomic=True)
+    assert p_mem_err.read_bytes() == sentinel
+
+
+def test_datatree_mode_x_exclusive_atomic_and_direct(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import netcdfrust.write as write_mod
+
+    dt = _make_sample_datatree()
+    dt_dask = xr.DataTree.from_dict(
+        {
+            "/": xr.Dataset(
+                {
+                    "a": (
+                        ("t", "x"),
+                        da.from_array(np.arange(12, dtype=np.float32).reshape(3, 4), chunks=(2, 4)),
+                    )
+                }
+            ),
+            "/sub": xr.Dataset({"b": ("x", np.arange(4, dtype=np.int32))}),
+        }
+    )
+
+    publish_calls: list[tuple[str, str]] = []
+    orig_publish = write_mod._publish_exclusive_atomic
+
+    def _spy_publish(tmp_p: str, dst_p: str) -> None:
+        publish_calls.append((tmp_p, dst_p))
+        orig_publish(tmp_p, dst_p)
+
+    monkeypatch.setattr(write_mod, "_publish_exclusive_atomic", _spy_publish)
+
+    # In-memory mode="x", atomic=True
+    p_mem_x = tmp_path / "mem_x.nc"
+    to_netcdf(dt, p_mem_x, mode="x", atomic=True)
+    assert len(publish_calls) == 1
+    assert publish_calls[-1][1] == str(p_mem_x)
+    with open_datatree(p_mem_x) as got:
+        xr.testing.assert_identical(got, dt)
+    with pytest.raises(FileExistsError):
+        to_netcdf(dt, p_mem_x, mode="x", atomic=True)
+
+    # Streaming mode="x", atomic=True
+    p_stream_x = tmp_path / "stream_x.nc"
+    to_netcdf(dt_dask, p_stream_x, mode="x", atomic=True, max_mem_bytes=256)
+    assert len(publish_calls) == 2
+    assert publish_calls[-1][1] == str(p_stream_x)
+    with open_datatree(p_stream_x) as got_s:
+        xr.testing.assert_identical(got_s, dt_dask.compute())
+    with pytest.raises(FileExistsError):
+        to_netcdf(dt_dask, p_stream_x, mode="x", atomic=True, max_mem_bytes=256)
+
+    # Explicit atomic=False on both in-memory and streaming mode="x" (no temp-file publish).
+    p_mem_x_direct = tmp_path / "mem_x_direct.nc"
+    to_netcdf(dt, p_mem_x_direct, mode="x", atomic=False)
+    p_stream_x_direct = tmp_path / "stream_x_direct.nc"
+    to_netcdf(dt_dask, p_stream_x_direct, mode="x", atomic=False, max_mem_bytes=256)
+    assert len(publish_calls) == 2
+    with pytest.raises(FileExistsError):
+        to_netcdf(dt, p_mem_x_direct, mode="x", atomic=False)
+
+
+def test_datatree_append_history_across_outputs(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dt_plain = _make_sample_datatree()
+    dt_with_hist = xr.DataTree.from_dict(
+        {
+            "/": xr.Dataset(
+                {"a": ("x", np.arange(3, dtype=np.float32))},
+                attrs={"history": "prior-entry"},
+            ),
+            "/child": xr.Dataset({"b": ("x", np.ones(3, dtype=np.float32))}),
+        }
+    )
+
+    # 1. append_history=True prepends timestamped entry and preserves prior history.
+    p_bool = tmp_path / "hist_bool.nc"
+    to_netcdf(dt_with_hist, p_bool, append_history=True)
+    with netCDF4.Dataset(p_bool, "r") as nc:
+        lines = str(nc.getncattr("history")).splitlines()
+        assert len(lines) == 2
+        assert re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z: netcdfrust\.datatree_to_netcdf$", lines[0])
+        assert lines[1] == "prior-entry"
+        assert "history" not in nc.groups["child"].ncattrs()
+
+    # 2. Custom string on disk, bytes (path=None), and BytesIO stream.
+    p_custom = tmp_path / "hist_custom.nc"
+    to_netcdf(dt_plain, p_custom, append_history="custom pipeline v2")
+    with netCDF4.Dataset(p_custom, "r") as nc:
+        assert nc.getncattr("history") == "custom pipeline v2"
+
+    raw = to_netcdf(dt_with_hist, None, append_history="bytes-step")
+    assert isinstance(raw, bytes)
+    with open_datatree(io.BytesIO(raw)) as got_bytes:
+        assert got_bytes.attrs["history"] == "bytes-step\nprior-entry"
+
+    bio = io.BytesIO()
+    assert to_netcdf(dt_with_hist, bio, append_history="stream-step") is None
+    with open_datatree(io.BytesIO(bio.getvalue())) as got_bio:
+        assert got_bio.attrs["history"] == "stream-step\nprior-entry"
+
+    # 3. Streaming Dask path with NETCDFRUST_APPEND_HISTORY=1 and explicit False override.
+    dt_dask = xr.DataTree.from_dict(
+        {
+            "/": xr.Dataset(
+                {"a": (("t", "x"), da.from_array(np.ones((2, 3), dtype=np.float32), chunks=(1, 3)))},
+                attrs={"history": "seed-stream"},
+            ),
+            "/sub": xr.Dataset({"b": ("x", np.arange(3, dtype=np.int32))}),
+        }
+    )
+    monkeypatch.setenv("NETCDFRUST_APPEND_HISTORY", "1")
+    p_env = tmp_path / "hist_env_stream.nc"
+    to_netcdf(dt_dask, p_env, max_mem_bytes=256)
+    with netCDF4.Dataset(p_env, "r") as nc:
+        lines = str(nc.getncattr("history")).splitlines()
+        assert len(lines) == 2
+        assert "netcdfrust.datatree_to_netcdf" in lines[0]
+        assert lines[1] == "seed-stream"
+
+    p_override = tmp_path / "hist_override.nc"
+    to_netcdf(dt_plain, p_override, append_history=False)
+    with netCDF4.Dataset(p_override, "r") as nc:
+        assert "history" not in nc.ncattrs()

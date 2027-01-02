@@ -11,7 +11,7 @@ import itertools
 import math
 import os
 import threading
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 from .budget import active_max_mem
@@ -989,12 +989,18 @@ def _write_datatree_append_mode(
     encoding: Mapping[str, Any] | None,
     unlimited_dims: Iterable[str] | Mapping[str, Iterable[str]] | None,
     max_mem_bytes: int | None,
+    history_entry: str | None = None,
     write_inherited_coords: bool = False,
     np_mod: Any,
     xr_mod: Any,
 ) -> None:
     from .compat import Dataset as CompatDataset
-    from .write import _flatten_string_payload, _is_dask_array, _stream_indexable_slabs
+    from .write import (
+        _flatten_string_payload,
+        _is_dask_array,
+        _prepend_history_attr,
+        _stream_indexable_slabs,
+    )
 
     with CompatDataset(path_str, "a") as nc:
         for node in dt.subtree:
@@ -1020,10 +1026,15 @@ def _write_datatree_append_mode(
             else:
                 node_unlim = set(unlimited_dims or ())
             node_unlim.update(ds.encoding.get("unlimited_dims", ()))
-            for ak, av in ds.attrs.items():
-                if str(ak) == "_NCProperties":
-                    continue
-                grp.setncattr(str(ak), av)
+            node_attrs: dict[str, Any] = {
+                str(ak): av for ak, av in ds.attrs.items() if str(ak) != "_NCProperties"
+            }
+            if history_entry is not None and rel_gpath == "/":
+                if "history" not in node_attrs and "history" in grp.ncattrs():
+                    node_attrs["history"] = grp.getncattr("history")
+                _prepend_history_attr(node_attrs, history_entry)
+            for ak, av in node_attrs.items():
+                grp.setncattr(ak, av)
             for dname, dsize in ds.sizes.items():
                 dn = str(dname)
                 if dn in grp.dimensions:
@@ -1163,6 +1174,45 @@ def _emit_dt_var_slabs(
     )
 
 
+def _write_exclusive_datatree(
+    path_str: str,
+    *,
+    atomic: bool,
+    write_fn: Callable[[str], Any],
+) -> str:
+    from .write import _make_exclusive_temp_path, _publish_exclusive_atomic
+
+    if os.path.exists(path_str):
+        raise FileExistsError(f"File already exists: {path_str!r}")
+    parent = os.path.dirname(os.path.abspath(path_str)) or "."
+    os.makedirs(parent, exist_ok=True)
+    if atomic:
+        tmp_path = _make_exclusive_temp_path(path_str)
+        try:
+            write_fn(tmp_path)
+            _publish_exclusive_atomic(tmp_path, path_str)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            raise
+        return path_str
+    fd = os.open(path_str, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+    os.close(fd)
+    try:
+        write_fn(path_str)
+    except BaseException:
+        if os.path.exists(path_str):
+            try:
+                os.unlink(path_str)
+            except OSError:
+                pass
+        raise
+    return path_str
+
+
 def _stream_datatree_to_netcdf(
     path_str: str,
     format: str,
@@ -1172,6 +1222,9 @@ def _stream_datatree_to_netcdf(
     dt_vars: list[dict[str, Any]],
     max_mem_bytes: int | None,
     np_mod: Any,
+    *,
+    mode: str = "w",
+    atomic: bool = True,
 ) -> str:
     from ._netcdfrust_rs import Nc4Editor, StreamingNcWriter
     from .write import (
@@ -1179,6 +1232,7 @@ def _stream_datatree_to_netcdf(
         _build_compat_var_spec,
         _editor_write_slab,
         _emit_compat_dataset_spec,
+        _make_exclusive_temp_path,
     )
 
     needs_nc4_editor = any(
@@ -1219,22 +1273,32 @@ def _stream_datatree_to_netcdf(
                     "attrs": v["attr_tuples"],
                 }
             )
-        writer = StreamingNcWriter.create(
-            path_str,
-            dims_out,
-            schema_vars,
-            groups=groups_out,
-            attrs=attrs_out,
-            format=format,
-            atomic=True,
-        )
-        try:
-            for v in dt_vars:
-                _emit_dt_var_slabs(v, writer.write_slab_bytes, max_mem_bytes, np_mod)
-            writer.finish()
-        except BaseException:
-            writer.close()
-            raise
+
+        def _run_streaming_writer(target_path: str, *, use_atomic: bool) -> None:
+            writer = StreamingNcWriter.create(
+                target_path,
+                dims_out,
+                schema_vars,
+                groups=groups_out,
+                attrs=attrs_out,
+                format=format,
+                atomic=use_atomic,
+            )
+            try:
+                for v in dt_vars:
+                    _emit_dt_var_slabs(v, writer.write_slab_bytes, max_mem_bytes, np_mod)
+                writer.finish()
+            except BaseException:
+                writer.close()
+                raise
+
+        if mode == "x":
+            return _write_exclusive_datatree(
+                path_str,
+                atomic=atomic,
+                write_fn=lambda target: _run_streaming_writer(target, use_atomic=False),
+            )
+        _run_streaming_writer(path_str, use_atomic=atomic)
         return path_str
 
     # Mixed DataTree with NC_STRING / UDT / subgroup S1: write base spec + stream Dask via Nc4Editor.
@@ -1268,10 +1332,8 @@ def _stream_datatree_to_netcdf(
                     deflate_profile=st["deflate_profile"],
                 )
             )
-    parent = os.path.dirname(os.path.abspath(path_str)) or "."
-    os.makedirs(parent, exist_ok=True)
-    work_path = f"{path_str}.dtstream_{os.getpid()}.tmp"
-    try:
+
+    def _run_nc4_editor(target_path: str) -> None:
         base_spec = {
             "format": format,
             "fill_mode": "fill",
@@ -1281,8 +1343,8 @@ def _stream_datatree_to_netcdf(
             "groups": groups_out,
             "atomic": False,
         }
-        _emit_compat_dataset_spec(base_spec, path=work_path)
-        editor = Nc4Editor.open(work_path)
+        _emit_compat_dataset_spec(base_spec, path=target_path)
+        editor = Nc4Editor.open(target_path)
         try:
             for v in stream_items:
                 _add_nc4_editor_variable(
@@ -1306,11 +1368,24 @@ def _stream_datatree_to_netcdf(
                 )
         finally:
             editor.close()
+
+    if mode == "x":
+        return _write_exclusive_datatree(path_str, atomic=atomic, write_fn=_run_nc4_editor)
+
+    parent = os.path.dirname(os.path.abspath(path_str)) or "."
+    os.makedirs(parent, exist_ok=True)
+    if not atomic:
+        _run_nc4_editor(path_str)
+        return path_str
+
+    work_path = _make_exclusive_temp_path(path_str)
+    try:
+        _run_nc4_editor(work_path)
         os.replace(work_path, path_str)
     except BaseException:
         if os.path.exists(work_path):
             try:
-                os.remove(work_path)
+                os.unlink(work_path)
             except OSError:
                 pass
         raise
@@ -1327,14 +1402,22 @@ def _execute_datatree_to_netcdf(
     unlimited_dims: Iterable[str] | Mapping[str, Iterable[str]] | None = None,
     group: str | None = None,
     max_mem_bytes: int | None = None,
+    atomic: bool = True,
+    append_history: bool | str | None = None,
     write_inherited_coords: bool = False,
 ) -> str | bytes | None:
     import numpy as np  # noqa: TID251
     import xarray as xr  # noqa: TID251
 
     from .compat import _attr_value_and_tag, _qualify_path
-    from .write import _build_compat_var_spec, _emit_compat_dataset_spec
+    from .write import (
+        _build_compat_var_spec,
+        _emit_compat_dataset_spec,
+        _prepend_history_attr,
+        _resolve_append_history,
+    )
 
+    history_entry = _resolve_append_history(append_history, "netcdfrust.datatree_to_netcdf")
     is_stream = (
         path is not None
         and not isinstance(path, (str, bytes, os.PathLike))
@@ -1351,6 +1434,7 @@ def _execute_datatree_to_netcdf(
             encoding=encoding,
             unlimited_dims=unlimited_dims,
             max_mem_bytes=max_mem_bytes,
+            history_entry=history_entry,
             write_inherited_coords=write_inherited_coords,
             np_mod=np,
             xr_mod=xr,
@@ -1411,11 +1495,14 @@ def _execute_datatree_to_netcdf(
                 dims_out.append((qname, sz, is_unlim))
                 dim_map[dn] = qname
 
-        for ak, av in ds.attrs.items():
-            if str(ak) == "_NCProperties":
-                continue
+        node_attrs: dict[str, Any] = {
+            str(ak): av for ak, av in ds.attrs.items() if str(ak) != "_NCProperties"
+        }
+        if history_entry is not None and rel_gpath == "/":
+            _prepend_history_attr(node_attrs, history_entry)
+        for ak, av in node_attrs.items():
             at, aval = _attr_value_and_tag(av)
-            attrs_out.append((full_gpath, str(ak), at, aval))
+            attrs_out.append((full_gpath, ak, at, aval))
 
         for vname in (*ds.coords, *ds.data_vars):
             vn = str(vname)
@@ -1514,6 +1601,8 @@ def _execute_datatree_to_netcdf(
             dt_stream_vars,
             max_mem_bytes,
             np,
+            mode=mode,
+            atomic=atomic,
         )
 
     spec = {
@@ -1523,6 +1612,7 @@ def _execute_datatree_to_netcdf(
         "attrs": attrs_out,
         "vars": vars_out,
         "groups": groups_out,
+        "atomic": atomic,
     }
     if path is None:
         out = _emit_compat_dataset_spec(spec)
@@ -1532,6 +1622,13 @@ def _execute_datatree_to_netcdf(
         _emit_compat_dataset_spec(spec, stream=path)
         return None
     assert path_str is not None
+    if mode == "x":
+        excl_spec = dict(spec, atomic=False)
+        return _write_exclusive_datatree(
+            path_str,
+            atomic=atomic,
+            write_fn=lambda target: _emit_compat_dataset_spec(excl_spec, path=target),
+        )
     out = _emit_compat_dataset_spec(spec, path=path_str)
     assert isinstance(out, str)
     return out
@@ -1547,6 +1644,8 @@ def datatree_to_netcdf(
     unlimited_dims: Iterable[str] | Mapping[str, Iterable[str]] | None = None,
     group: str | None = None,
     max_mem_bytes: int | None = None,
+    atomic: bool = True,
+    append_history: bool | str | None = None,
     write_inherited_coords: bool = False,
     compute: bool = True,
 ) -> Any:
@@ -1556,11 +1655,12 @@ def datatree_to_netcdf(
     dimensions, group/variable attributes, CF time/mask/scale encoding, custom
     compression filters, byte order, quantization, and ``_NCProperties``.
     Supports filesystem paths, writable binary streams, ``path=None``
-    (returning serialized ``bytes``), optional replication of inherited
-    coordinates (``write_inherited_coords=True``), and deferred
-    ``dask.delayed.Delayed`` execution (``compute=False``). Bounded-memory slab
-    streaming is used automatically for Dask-backed variables via
-    ``max_mem_bytes`` or ``resource_budget``.
+    (returning serialized ``bytes``), atomic temp-file publication
+    (``atomic=True``), CF ``history`` provenance (``append_history``), optional
+    replication of inherited coordinates (``write_inherited_coords=True``), and
+    deferred ``dask.delayed.Delayed`` execution (``compute=False``).
+    Bounded-memory slab streaming is used automatically for Dask-backed
+    variables via ``max_mem_bytes`` or ``resource_budget``.
     """
     if mode not in {"w", "x", "a"}:
         raise ValueError(f"unsupported write mode {mode!r}; expected 'w', 'x', or 'a'")
@@ -1575,6 +1675,8 @@ def datatree_to_netcdf(
             unlimited_dims=unlimited_dims,
             group=group,
             max_mem_bytes=max_mem_bytes,
+            atomic=atomic,
+            append_history=append_history,
             write_inherited_coords=write_inherited_coords,
         )
     return _execute_datatree_to_netcdf(
@@ -1586,6 +1688,8 @@ def datatree_to_netcdf(
         unlimited_dims=unlimited_dims,
         group=group,
         max_mem_bytes=max_mem_bytes,
+        atomic=atomic,
+        append_history=append_history,
         write_inherited_coords=write_inherited_coords,
     )
 
