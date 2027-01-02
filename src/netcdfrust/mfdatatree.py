@@ -613,7 +613,7 @@ def open_mfdatatree(
     import xarray as xr  # noqa: TID251
 
     from ._netcdfrust_rs import MfNcStore
-    from .dataset import _resolve_mf_open_kwargs
+    from .dataset import _require_xarray_datatree, _resolve_mf_open_kwargs
     from .xarray_plugin import (
         _decode_cf_dataset,
         _detect_concat_dim,
@@ -623,6 +623,7 @@ def open_mfdatatree(
         _validate_and_collect_lengths,
     )
 
+    _require_xarray_datatree("netcdfrust.open_mfdatatree", require_datatree=True)
     if combine not in ("by_coords", "nested"):
         raise ValueError(f"unsupported combine mode {combine!r}; expected 'by_coords' or 'nested'")
     path_list = _resolve_mf_paths(paths)
@@ -1693,6 +1694,9 @@ def datatree_to_netcdf(
     Bounded-memory slab streaming is used automatically for Dask-backed
     variables via ``max_mem_bytes`` or ``resource_budget``.
     """
+    from .dataset import _require_xarray_datatree
+
+    _require_xarray_datatree("netcdfrust.datatree_to_netcdf", require_datatree=True)
     if mode not in {"w", "x", "a"}:
         raise ValueError(f"unsupported write mode {mode!r}; expected 'w', 'x', or 'a'")
     if not compute:
