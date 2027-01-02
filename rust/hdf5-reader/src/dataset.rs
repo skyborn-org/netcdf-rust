@@ -2278,6 +2278,7 @@ impl Dataset {
                     )));
                 }
 
+                self.prefetch_vlen_global_heaps(&raw[..expected_bytes]);
                 let mut strings = Vec::with_capacity(count);
                 for i in 0..count {
                     let offset = i * ref_size;
@@ -2319,6 +2320,7 @@ impl Dataset {
                     )));
                 }
 
+                self.prefetch_vlen_global_heaps(&raw[..expected_bytes]);
                 let mut strings = Vec::with_capacity(count);
                 for i in 0..count {
                     let offset = i * ref_size;
@@ -2860,6 +2862,65 @@ impl Dataset {
     /// references whose width depends on the file offset size.
     pub fn raw_element_size(&self) -> Result<usize> {
         raw_element_size_for_datatype(&self.datatype, self.vlen_reference_size())
+    }
+
+    /// Prefetch the specified global heap collection addresses into the file's
+    /// cache using a speculative 4 KiB multi-range read.
+    pub fn prefetch_global_heaps(&self, addresses: &[u64]) {
+        self.context.prefetch_global_heaps(addresses);
+    }
+
+    /// Scan a contiguous raw element buffer matching this dataset's datatype for
+    /// top-level variable-length global heap references (including nested compound
+    /// and array datatypes) and prefetch their uncached collections.
+    pub fn prefetch_vlen_global_heaps(&self, raw: &[u8]) {
+        if self.context.storage.is_zero_copy() || !datatype_contains_vlen(&self.datatype) {
+            return;
+        }
+        let Ok(elem_size) = self.raw_element_size() else {
+            return;
+        };
+        if elem_size == 0 || raw.len() < elem_size {
+            return;
+        }
+        let offset_size = self.offset_size();
+        let ref_size = self.vlen_reference_size();
+        let mut addresses = Vec::with_capacity(raw.len() / elem_size);
+        for elem in raw.chunks_exact(elem_size) {
+            collect_vlen_heap_addresses_from_value(
+                &self.datatype,
+                elem,
+                offset_size,
+                ref_size,
+                &mut addresses,
+            );
+        }
+        self.context.prefetch_global_heaps(&addresses);
+    }
+
+    /// Scan an iterator of raw element slices matching this dataset's datatype for
+    /// top-level variable-length global heap references and prefetch their uncached
+    /// collections.
+    pub fn prefetch_vlen_global_heaps_for_elements<'a>(
+        &self,
+        elements: impl IntoIterator<Item = &'a [u8]>,
+    ) {
+        if self.context.storage.is_zero_copy() || !datatype_contains_vlen(&self.datatype) {
+            return;
+        }
+        let offset_size = self.offset_size();
+        let ref_size = self.vlen_reference_size();
+        let mut addresses = Vec::new();
+        for elem in elements {
+            collect_vlen_heap_addresses_from_value(
+                &self.datatype,
+                elem,
+                offset_size,
+                ref_size,
+                &mut addresses,
+            );
+        }
+        self.context.prefetch_global_heaps(&addresses);
     }
 
     /// Resolve one HDF5 variable-length reference into logical element bytes.
@@ -6185,6 +6246,107 @@ fn normalize_layout(layout: DataLayout, dataspace: &DataspaceMessage) -> DataLay
             }
         }
         other => other,
+    }
+}
+
+fn datatype_contains_vlen(dtype: &Datatype) -> bool {
+    match dtype {
+        Datatype::String {
+            size: StringSize::Variable,
+            ..
+        }
+        | Datatype::VarLen { .. } => true,
+        Datatype::Compound { fields, .. } => fields
+            .iter()
+            .any(|field| datatype_contains_vlen(&field.datatype)),
+        Datatype::Array { base, .. } => datatype_contains_vlen(base),
+        _ => false,
+    }
+}
+
+fn collect_vlen_heap_addresses_from_value(
+    dtype: &Datatype,
+    bytes: &[u8],
+    offset_size: u8,
+    ref_size: usize,
+    out: &mut Vec<u64>,
+) {
+    match dtype {
+        Datatype::String {
+            size: StringSize::Variable,
+            ..
+        }
+        | Datatype::VarLen { .. } => {
+            if bytes.len() < ref_size {
+                return;
+            }
+            let mut cursor = Cursor::new(bytes);
+            if cursor.skip(4).is_err() {
+                return;
+            }
+            let Ok(heap_addr) = cursor.read_offset(offset_size) else {
+                return;
+            };
+            let Ok(obj_index) = cursor.read_u32_le() else {
+                return;
+            };
+            if heap_addr != 0
+                && obj_index != 0
+                && !Cursor::is_undefined_offset(heap_addr, offset_size)
+            {
+                out.push(heap_addr);
+            }
+        }
+        Datatype::Compound { fields, .. } => {
+            for field in fields {
+                if !datatype_contains_vlen(&field.datatype) {
+                    continue;
+                }
+                let start = field.byte_offset as usize;
+                let Ok(len) = raw_element_size_for_datatype(&field.datatype, ref_size) else {
+                    continue;
+                };
+                let Some(end) = start.checked_add(len) else {
+                    continue;
+                };
+                if let Some(field_bytes) = bytes.get(start..end) {
+                    collect_vlen_heap_addresses_from_value(
+                        &field.datatype,
+                        field_bytes,
+                        offset_size,
+                        ref_size,
+                        out,
+                    );
+                }
+            }
+        }
+        Datatype::Array { base, dims } => {
+            if !datatype_contains_vlen(base) {
+                return;
+            }
+            let Ok(elem_size) = raw_element_size_for_datatype(base, ref_size) else {
+                return;
+            };
+            if elem_size == 0 {
+                return;
+            }
+            let Ok(count) = dims.iter().try_fold(1usize, |acc, &dim| {
+                let dim = checked_usize(dim, "array datatype dimension")?;
+                checked_mul_usize(acc, dim, "array datatype element count")
+            }) else {
+                return;
+            };
+            for elem_bytes in bytes.chunks_exact(elem_size).take(count) {
+                collect_vlen_heap_addresses_from_value(
+                    base,
+                    elem_bytes,
+                    offset_size,
+                    ref_size,
+                    out,
+                );
+            }
+        }
+        _ => {}
     }
 }
 
