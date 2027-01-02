@@ -44,6 +44,7 @@ CSS_RULE_RE = re.compile(r"([^{}]+)\{([^{}]*)\}")
 RULER_ANCHOR_SEL_RE = re.compile(r"\.ruler-anchor(?![a-zA-Z0-9_-])")
 OPACITY_DECL_RE = re.compile(r"(?:^|[\s;])opacity\s*:\s*([^;]+)", re.IGNORECASE)
 COLOR_TOKEN_RE = re.compile(r"(?:^|[\s;])color\s*:\s*var\(\s*(--[a-zA-Z0-9_-]+)\b")
+COLOR_DECL_RE = re.compile(r"(?:^|[\s;])color\s*:\s*([^;]+)", re.IGNORECASE)
 CONTROL_BORDER_TOKEN_RE = re.compile(
     r"(?:^|[\s;])border(?:-(?:top|right|bottom|left))?(?:-color)?\s*:[^;]*var\(\s*(--line(?:-strong)?)(?![a-zA-Z0-9_-])",
     re.IGNORECASE,
@@ -630,15 +631,49 @@ def _parse_opacity_value(raw_value: str) -> float | None:
         return None
 
 
+def _normalize_selector(selector: str) -> str:
+    """Collapse whitespace and normalize child combinators for ancestor prefix matching."""
+    return re.sub(r"\s*>\s*", " > ", " ".join(selector.split()))
+
+
+def _has_non_inherited_color_override(body: str) -> bool:
+    """Return True if a CSS rule body overrides ``color`` to a non-inherited value."""
+    last_val: str | None = None
+    for match in COLOR_DECL_RE.finditer(body):
+        cleaned = re.sub(r"\s*!important\s*$", "", match.group(1).strip(), flags=re.IGNORECASE).strip()
+        if cleaned:
+            last_val = cleaned.lower()
+    if last_val is None:
+        return False
+    return last_val not in {"inherit", "currentcolor"}
+
+
 def _check_text_opacity_guardrails(source: str, text: str) -> list[ContrastFailure]:
     """Reject opacity < 1 on .ruler-anchor and contrast-checked text token rules."""
     failures: list[ContrastFailure] = []
     clean = COMMENT_RE.sub("", text)
     surface_tokens = frozenset(SURFACE_TEXT_TOKENS)
 
+    parsed_rules: list[tuple[str, list[str], str]] = []
+    inherited_token_selectors: dict[str, str] = {}
+
     for match in CSS_RULE_RE.finditer(clean):
-        selector = " ".join(match.group(1).split())
+        selector_group = " ".join(match.group(1).split())
+        selectors = [
+            _normalize_selector(part)
+            for part in selector_group.split(",")
+            if part.strip() and not part.strip().startswith("@")
+        ]
         body = match.group(2)
+        parsed_rules.append((selector_group, selectors, body))
+
+        color_match = COLOR_TOKEN_RE.search(body)
+        if color_match is not None and color_match.group(1) in surface_tokens:
+            token = color_match.group(1)
+            for sel in selectors:
+                inherited_token_selectors[sel] = token
+
+    for selector, selectors, body in parsed_rules:
         opacity_val: float | None = None
         for op_match in OPACITY_DECL_RE.finditer(body):
             parsed = _parse_opacity_value(op_match.group(1))
@@ -674,6 +709,27 @@ def _check_text_opacity_guardrails(source: str, text: str) -> list[ContrastFailu
                     detail=f"Opacity {opacity_val:g} < 1 paired with color: var({token}) reduces effective contrast",
                 )
             )
+            continue
+
+        if _has_non_inherited_color_override(body):
+            continue
+
+        for sel in selectors:
+            for ancestor, token in inherited_token_selectors.items():
+                if sel.startswith(f"{ancestor} ") or f" {ancestor} " in sel:
+                    failures.append(
+                        ContrastFailure(
+                            source=source,
+                            label=sel[:60],
+                            ratio=0.0,
+                            minimum=NORMAL_TEXT_MIN_RATIO,
+                            detail=(
+                                f"Opacity {opacity_val:g} < 1 on descendant of {ancestor} "
+                                f"inherits color: var({token}) and reduces effective contrast"
+                            ),
+                        )
+                    )
+                    break
 
     return failures
 
@@ -1421,14 +1477,33 @@ def run_self_test() -> int:
     .ruler-anchor { color: var(--muted); opacity: 0.78; }
     html[data-ruler-scrub="on"] .ruler-anchor { opacity: 0.85; }
     .hint-text { color: var(--faint); opacity: 0.8; }
+    .footer-ecosystem__links { color: var(--muted); }
+    .footer-ecosystem__links a span { opacity: 0.72; }
+    .secondary-meta { color: var(--faint); }
+    .secondary-meta > small { opacity: 0.82; }
+    .footer-ecosystem__links .badge { color: var(--invert-fg); opacity: 0.85; }
     html.js-reveal [data-reveal] { opacity: 0; }
+    @keyframes fade-in { 0% { opacity: 0; } 100% { opacity: 1; } }
     .edge-path { opacity: 0.28; }
+    .world.has-focus .edge-path { opacity: 0.08; }
     .ruler-anchor:hover { color: var(--ink-strong); opacity: 1; }
     """
     opacity_failures = _check_text_opacity_guardrails("synthetic-styles.css", bad_opacity_css)
-    if len(opacity_failures) != 3 or not any(f.label == ".ruler-anchor" for f in opacity_failures):
+    expected_opacity_labels = {
+        ".ruler-anchor",
+        'html[data-ruler-scrub="on"] .ruler-anchor',
+        ".hint-text",
+        ".footer-ecosystem__links a span",
+        ".secondary-meta > small",
+    }
+    actual_opacity_labels = {f.label for f in opacity_failures}
+    if (
+        len(opacity_failures) != len(expected_opacity_labels)
+        or actual_opacity_labels != expected_opacity_labels
+    ):
         print(
-            f"SELF-TEST FAIL: expected 3 opacity guardrail failures including .ruler-anchor, got {len(opacity_failures)}",
+            f"SELF-TEST FAIL: expected opacity guardrail failures {sorted(expected_opacity_labels)}, "
+            f"got {sorted(actual_opacity_labels)}",
             file=sys.stderr,
         )
         return 1
