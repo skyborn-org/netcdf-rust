@@ -829,6 +829,7 @@ def _extract_storage_spec(var_name: str, merged_enc: dict[str, Any]) -> dict[str
     endian = _normalize_byte_order_encoding(var_name, merged_enc)
     return {
         "chunks": chunks,
+        "contiguous": contiguous,
         "deflate_level": comp["deflate_level"],
         "deflate_profile": comp["deflate_profile"],
         "shuffle": shuffle,
@@ -1284,6 +1285,9 @@ def _stream_datatree_to_netcdf(
                     fill_value_le=v["fill_le"],
                     attrs=v["attr_tuples"],
                     default_chunks_shape=v["shape"],
+                    stream_source=v["payload"],
+                    max_mem_bytes=max_mem_bytes,
+                    auto_chunk=True,
                 )
                 _emit_dt_var_slabs(
                     v,

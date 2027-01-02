@@ -1577,6 +1577,7 @@ impl Nc4Editor {
         blocksize=None,
         endian=None,
         deflate_profile=None,
+        auto_chunk=false,
     ))]
     #[expect(
         clippy::too_many_arguments,
@@ -1604,6 +1605,7 @@ impl Nc4Editor {
         blocksize: Option<u32>,
         endian: Option<&str>,
         deflate_profile: Option<&Bound<'_, PyAny>>,
+        auto_chunk: bool,
     ) -> PyResult<()> {
         let dtype = parse_dtype_spec(dtype_spec)?;
         let endianness = parse_endianness(endian)?;
@@ -1687,12 +1689,13 @@ impl Nc4Editor {
         let qkey = name.trim_matches('/').to_string();
         let init_slice = init_bytes.as_ref().map(PyBytePayload::as_slice);
         self.with_editor_detached(py, move |app, quantized| {
-            app.add_variable_raw_le_with_deflate_profile(
+            app.add_variable_raw_le_with_auto_chunk(
                 &spec,
                 init_slice,
                 &extra_filters,
                 endianness,
                 parsed_deflate_profile,
+                auto_chunk,
             )
             .map_err(writer_err_to_py)?;
             if let Some(st) = qstate {

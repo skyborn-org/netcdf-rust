@@ -1225,6 +1225,31 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         endianness: NcEndianness,
         deflate_profile: Option<DeflateProfile>,
     ) -> Result<()> {
+        self.add_variable_raw_le_with_auto_chunk(
+            spec,
+            raw_le_bytes,
+            extra_filters,
+            endianness,
+            deflate_profile,
+            false,
+        )
+    }
+
+    /// Add a brand-new variable with explicit control over deferred auto-chunking.
+    ///
+    /// When `auto_chunk` is `true` and `raw_le_bytes` is `None`, non-empty
+    /// fixed-dimension unfiltered variables without explicit chunking select
+    /// chunked layout via [`chunking::choose_chunk_shape`] instead of eagerly
+    /// allocating a full contiguous backing buffer upfront.
+    pub fn add_variable_raw_le_with_auto_chunk(
+        &mut self,
+        spec: &AppendVariableSpec,
+        raw_le_bytes: Option<&[u8]>,
+        extra_filters: &[H5FilterDesc],
+        endianness: NcEndianness,
+        deflate_profile: Option<DeflateProfile>,
+        auto_chunk: bool,
+    ) -> Result<()> {
         let var_key = validate_path_name(spec.name.clone(), "variable")?;
         if self.var_dims.contains_key(&var_key) {
             return Err(Error::InvalidDefinition(format!(
@@ -1309,7 +1334,15 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         } else {
             None
         };
-        let is_contiguous = !has_unlimited && !has_filters && spec.chunk_shape.is_none();
+        let defer_chunked = auto_chunk
+            && raw_le_bytes.is_none()
+            && !has_unlimited
+            && !has_filters
+            && spec.chunk_shape.is_none()
+            && !shape.is_empty()
+            && !shape.contains(&0);
+        let is_contiguous =
+            !has_unlimited && !has_filters && spec.chunk_shape.is_none() && !defer_chunked;
         let ordered_raw = if raw_le_bytes.is_some() || (is_contiguous && !shape.contains(&0)) {
             let expected = require_usize(
                 checked_mul_u64(
@@ -1388,13 +1421,15 @@ impl<F: Read + Write + Seek> Nc4Appender<F> {
         let dim_name_refs: Vec<&str> = resolved_dims.iter().map(String::as_str).collect();
         let chunk_shape = match &spec.chunk_shape {
             Some(cs) => Some(cs.clone()),
-            None if has_unlimited || has_filters => Some(chunking::choose_chunk_shape(
-                &shape,
-                &is_unlim_flags,
-                &dim_name_refs,
-                elem_size,
-                &ChunkingConfig::default(),
-            )?),
+            None if has_unlimited || has_filters || defer_chunked => {
+                Some(chunking::choose_chunk_shape(
+                    &shape,
+                    &is_unlim_flags,
+                    &dim_name_refs,
+                    elem_size,
+                    &ChunkingConfig::default(),
+                )?)
+            }
             None => None,
         };
         if let Some(cs) = chunk_shape {
