@@ -1571,8 +1571,8 @@ mod tests {
         use hdf5_core::sz3::{Sz3Config, Sz3ErrorBoundMode, SZ3_DEFAULT_QUANT_BINS};
         use hdf5_core::zfp::{ZfpConfig, ZfpMode};
         use hdf5_core::{
-            ByteOrder, Datatype, FILTER_BITSHUFFLE, FILTER_BLOSC, FILTER_BLOSC2, FILTER_LZF,
-            FILTER_NBIT, FILTER_SCALEOFFSET, FILTER_SZ3, FILTER_SZIP, FILTER_ZFP,
+            FILTER_BITSHUFFLE, FILTER_BLOSC, FILTER_BLOSC2, FILTER_LZF, FILTER_NBIT,
+            FILTER_SCALEOFFSET, FILTER_SZ3, FILTER_SZIP, FILTER_ZFP,
         };
         use std::io::BufWriter;
 
@@ -1584,15 +1584,8 @@ mod tests {
             let mut sb = Nc4SinkBuilder::new(NcFormat::Nc4);
             let x = sb.add_dim("x", 4, false);
             let y = sb.add_dim("y", 4, false);
-            let f32_le = Datatype::FloatingPoint {
-                size: 4,
-                byte_order: ByteOrder::LittleEndian,
-            };
-            let i32_le = Datatype::Integer {
-                size: 4,
-                signed: true,
-                byte_order: ByteOrder::LittleEndian,
-            };
+            let f32_le = nc_type_to_h5(&NcType::Float).unwrap();
+            let i32_le = nc_type_to_h5(&NcType::Int).unwrap();
             let zfp_cd = ZfpConfig {
                 mode: ZfpMode::Reversible,
             }
@@ -1741,7 +1734,14 @@ mod tests {
         let mean_out = dir.path().join("ens_mean.nc");
         ensemble_mean(&[&f0, &f1], &mean_out, &EnsembleOptions::default()).unwrap();
         let diff_out = dir.path().join("ens_diff.nc");
-        ensemble_diff(&f0, &f1, &diff_out, &EnsembleOptions::default()).unwrap();
+        ensemble_diff(
+            &f0,
+            &f1,
+            &diff_out,
+            EnsembleBinaryOp::Subtract,
+            &EnsembleOptions::default(),
+        )
+        .unwrap();
 
         let nc_mean = NcFile::open(&mean_out).unwrap();
         let nc_diff = NcFile::open(&diff_out).unwrap();
