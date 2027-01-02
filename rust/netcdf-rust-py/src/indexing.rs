@@ -1401,10 +1401,6 @@ pub(crate) fn read_outer_object_with_modes<'py>(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "forwards vectorized selection target together with complex, compound, and enum decode modes"
-)]
 pub(crate) fn read_vectorized_object<'py>(
     py: Python<'py>,
     target: VarReadTarget<'_>,
