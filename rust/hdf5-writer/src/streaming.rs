@@ -172,12 +172,21 @@ impl StreamingDatasetDef {
                         "chunk dimensions must be non-zero".into(),
                     ));
                 }
-                for &dim in chunk_shape {
+                for (axis, &dim) in chunk_shape.iter().enumerate() {
                     u32::try_from(dim).map_err(|_| {
                         Error::InvalidDefinition(
                             "chunk dimension exceeds HDF5 layout message capacity".into(),
                         )
                     })?;
+                    let max_dim = self
+                        .max_shape
+                        .as_ref()
+                        .map_or(self.shape[axis], |ms| ms[axis]);
+                    if max_dim != UNLIMITED && dim > max_dim {
+                        return Err(Error::InvalidDefinition(format!(
+                            "chunk dimension {dim} along axis {axis} exceeds dataset maximum dimension {max_dim}"
+                        )));
+                    }
                 }
             }
         }

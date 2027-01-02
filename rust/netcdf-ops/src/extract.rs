@@ -1289,11 +1289,12 @@ impl Extractor {
 
         let elem_sz = direct.element_size;
         let Some((offset, length, filter_mask)) = index.get(&chunk_coords).copied() else {
-            let fill = direct
+            let raw_fill = direct
                 .fill_value
                 .as_deref()
                 .and_then(|raw| decode_scalar_f64(raw, &direct.dtype, direct.byte_order))
-                .map_or(f64::NAN, |v| apply_cf_decode(v, direct));
+                .unwrap_or(0.0);
+            let fill = apply_cf_decode(raw_fill, direct);
             buf[..elems].fill(fill);
             return Ok(true);
         };
@@ -2184,5 +2185,129 @@ mod tests {
         cfg.nearest_tolerance = None;
         cfg.lon_wrap_period = Some(0.0);
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn sparse_unwritten_chunk_direct_and_fallback_decode_identical_default_fill() {
+        use crate::nc4_sink::{Nc4SinkBuilder, SinkVar};
+        use hdf5_core::{ByteOrder, Datatype, FillTime};
+        use netcdf_core::{NcAttrValue, NcAttribute, NcFormat};
+        use std::io::BufWriter;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sparse_unwritten.nc");
+
+        let mut sb = Nc4SinkBuilder::new(NcFormat::Nc4);
+        let t = sb.add_dim("time", 4, false);
+        let y = sb.add_dim("lat", 8, false);
+        let x = sb.add_dim("lon", 8, false);
+        let f64_le = Datatype::FloatingPoint {
+            size: 8,
+            byte_order: ByteOrder::LittleEndian,
+        };
+        let f32_le = Datatype::FloatingPoint {
+            size: 4,
+            byte_order: ByteOrder::LittleEndian,
+        };
+        sb.add_var(SinkVar {
+            path: "time".into(),
+            datatype: f64_le.clone(),
+            dims: vec![t],
+            shape: vec![4],
+            chunk_shape: None,
+            filters: vec![],
+            fill_value: None,
+            fill_time: None,
+            attributes: vec![],
+        });
+        sb.add_var(SinkVar {
+            path: "lat".into(),
+            datatype: f64_le.clone(),
+            dims: vec![y],
+            shape: vec![8],
+            chunk_shape: None,
+            filters: vec![],
+            fill_value: None,
+            fill_time: None,
+            attributes: vec![NcAttribute {
+                name: "units".into(),
+                value: NcAttrValue::Chars("degrees_north".into()),
+            }],
+        });
+        sb.add_var(SinkVar {
+            path: "lon".into(),
+            datatype: f64_le,
+            dims: vec![x],
+            shape: vec![8],
+            chunk_shape: None,
+            filters: vec![],
+            fill_value: None,
+            fill_time: None,
+            attributes: vec![NcAttribute {
+                name: "units".into(),
+                value: NcAttrValue::Chars("degrees_east".into()),
+            }],
+        });
+        // No fill_value + FillTime::Never -> manifest.fill_value == None and chunk (0,0,1) unwritten.
+        sb.add_var(SinkVar {
+            path: "temp".into(),
+            datatype: f32_le.clone(),
+            dims: vec![t, y, x],
+            shape: vec![4, 8, 8],
+            chunk_shape: Some(vec![1, 4, 4]),
+            filters: vec![],
+            fill_value: None,
+            fill_time: Some(FillTime::Never),
+            attributes: vec![],
+        });
+        sb.add_var(SinkVar {
+            path: "temp_offset".into(),
+            datatype: f32_le,
+            dims: vec![t, y, x],
+            shape: vec![4, 8, 8],
+            chunk_shape: Some(vec![1, 4, 4]),
+            filters: vec![],
+            fill_value: None,
+            fill_time: Some(FillTime::Never),
+            attributes: vec![NcAttribute {
+                name: "add_offset".into(),
+                value: NcAttrValue::Doubles(vec![273.15]),
+            }],
+        });
+
+        {
+            let f = std::fs::File::create(&path).unwrap();
+            let mut bw = BufWriter::new(f);
+            let mut sink = sb.create(&mut bw).unwrap();
+            let t_bytes: Vec<u8> = [0.0f64, 1.0, 2.0, 3.0]
+                .into_iter()
+                .flat_map(f64::to_le_bytes)
+                .collect();
+            let ax_bytes: Vec<u8> = (0..8).flat_map(|i| (i as f64).to_le_bytes()).collect();
+            sink.write_contiguous_at(0, 0, &t_bytes).unwrap();
+            sink.write_contiguous_at(1, 0, &ax_bytes).unwrap();
+            sink.write_contiguous_at(2, 0, &ax_bytes).unwrap();
+            let chunk0: Vec<u8> = (0..16)
+                .flat_map(|i| ((i + 1) as f32).to_le_bytes())
+                .collect();
+            sink.write_chunk(3, &[0, 0, 0], &chunk0).unwrap();
+            sink.write_chunk(4, &[0, 0, 0], &chunk0).unwrap();
+            sink.finish().unwrap();
+        }
+
+        for (var_name, expected_unwritten) in [("temp", 0.0_f64), ("temp_offset", 273.15_f64)] {
+            let mut cfg = ExtractConfig::new(var_name);
+            cfg.method = ExtractMethod::Nearest;
+            cfg.fixed_indices.insert("time".to_string(), 0);
+
+            // Single-chunk hit on unwritten chunk (0, 0, 1) (try_read_single_chunk_direct).
+            let single = extract_points(&path, &cfg, &[0.0], &[5.0]).unwrap();
+            // Multi-chunk box spanning (0, 0, 0)..(0, 0, 2) (fallback read_variable_slice_decoded_into_f64).
+            let multi = extract_points(&path, &cfg, &[0.0, 0.0], &[0.0, 5.0]).unwrap();
+
+            assert_eq!(single.values[0], expected_unwritten);
+            assert_eq!(multi.values[1], expected_unwritten);
+        }
     }
 }

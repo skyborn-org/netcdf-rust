@@ -19,15 +19,15 @@ use netcdf_writer::{NcWriteFormat, NcWriteOptions, StreamingNcSchema, StreamingN
 
 use crate::common::{
     apply_classic_fill_attr, atomic_write_file, build_canonical_filters, check_chunk_nonzero,
-    checked_product_u64, choose_default_nc4_chunk_shape, classic_write_slab_bytes, collect_groups,
-    default_fill_bytes_le, extract_fill_bytes_le, filters_embed_chunk_dims, for_each_box_row,
-    for_each_manifest_chunk_batch, format_label, increment_coords, is_classic_format, is_coord_var,
-    is_little_endian_datatype, is_nc4_write_format, join_path, maybe_append_history_attr,
-    nc_format_to_write, nc_type_to_h5, normalize_rel_path, path_basename, raw_chunk_batch_budget,
-    read_var_all_bytes_le, read_var_slab_bytes_le, refresh_filters_for_chunk_shape,
-    resolve_dim_path_in_ancestors, resolve_h5_dataset, resolve_target_nc_format,
-    schema_add_variable, slice_for_box, split_parent_leaf, validate_attr_for_format,
-    validate_dtype_for_format, ClassicFormatVar,
+    checked_product_u64, choose_default_nc4_chunk_shape, clamp_chunk_shape_to_fixed,
+    classic_write_slab_bytes, collect_groups, default_fill_bytes_le, extract_fill_bytes_le,
+    filters_embed_chunk_dims, for_each_box_row, for_each_manifest_chunk_batch, format_label,
+    increment_coords, is_classic_format, is_coord_var, is_little_endian_datatype,
+    is_nc4_write_format, join_path, maybe_append_history_attr, nc_format_to_write, nc_type_to_h5,
+    normalize_rel_path, path_basename, raw_chunk_batch_budget, read_var_all_bytes_le,
+    read_var_slab_bytes_le, refresh_filters_for_chunk_shape, resolve_dim_path_in_ancestors,
+    resolve_h5_dataset, resolve_target_nc_format, schema_add_variable, slice_for_box,
+    split_parent_leaf, validate_attr_for_format, validate_dtype_for_format, ClassicFormatVar,
 };
 use crate::nc4_sink::{Nc4SinkBuilder, SinkVar};
 use crate::telemetry::{log_message, LogLevel};
@@ -1461,6 +1461,7 @@ fn subset_netcdf_inner(
     for lv in &selected_vars {
         let vdims = resolve_var_dim_paths(lv, &known_dims);
         let out_shape: Vec<u64> = vdims.iter().map(|d| out_dim_map[d].0).collect();
+        let out_is_unlim: Vec<bool> = vdims.iter().map(|d| out_dim_map[d].1).collect();
         let elem_sz = lv.var.dtype.size().unwrap_or(1) as u64;
         let log_b = checked_product_u64(&out_shape)
             .unwrap_or(0)
@@ -1470,7 +1471,14 @@ fn subset_netcdf_inner(
             let ds = resolve_h5_dataset(h5_file, &lv.rel_path)?;
             if let Some(cs) = ds.chunk_shape() {
                 check_chunk_nonzero(cs, &lv.rel_path)?;
-                is_little_endian_datatype(ds.dtype())
+                let clamped = clamp_chunk_shape_to_fixed(
+                    cs,
+                    &out_shape,
+                    &out_is_unlim,
+                    !ds.filters().is_empty(),
+                );
+                clamped.as_deref() == Some(cs)
+                    && is_little_endian_datatype(ds.dtype())
                     && vdims.iter().zip(cs).all(|(dn, &c)| {
                         let (start, _, stride) = dim_slabs[dn];
                         stride == 1 && start % c == 0
@@ -1728,8 +1736,10 @@ fn subset_write_nc4(
     var_raw_flags: &[bool],
     max_mem_bytes: Option<u128>,
 ) -> Result<(u64, u64)> {
-    let out_dim_map: BTreeMap<&str, u64> =
-        out_dims.iter().map(|(n, s, _)| (n.as_str(), *s)).collect();
+    let out_dim_map: BTreeMap<&str, (u64, bool)> = out_dims
+        .iter()
+        .map(|(n, s, u)| (n.as_str(), (*s, *u)))
+        .collect();
     atomic_write_file(output, |writer| {
         let mut sink_builder = Nc4SinkBuilder::new(fmt);
         sink_builder.root_attrs = root_attrs.to_vec();
@@ -1759,16 +1769,27 @@ fn subset_write_nc4(
         for lv in selected_vars {
             let vdims = resolve_var_dim_paths(lv, known_dims);
             let ids: Vec<usize> = vdims.iter().map(|d| dim_ids[d]).collect();
-            let shape: Vec<u64> = vdims.iter().map(|d| out_dim_map[d.as_str()]).collect();
+            let shape: Vec<u64> = vdims.iter().map(|d| out_dim_map[d.as_str()].0).collect();
+            let is_unlim: Vec<bool> = vdims.iter().map(|d| out_dim_map[d.as_str()].1).collect();
             let ds_opt = h5.and_then(|f| resolve_h5_dataset(f, &lv.rel_path).ok());
-            let chunk_shape = ds_opt
-                .as_ref()
-                .and_then(|ds| ds.chunk_shape().map(|c| c.to_vec()));
-            let filters = ds_opt
+            let elem_sz = lv.var.dtype.size().unwrap_or(1);
+            let src_filters = ds_opt
                 .as_ref()
                 .map(|ds| ds.filters().to_vec())
                 .unwrap_or_default();
-            let elem_sz = lv.var.dtype.size().unwrap_or(1);
+            let (chunk_shape, filters) = match ds_opt.as_ref().and_then(|ds| ds.chunk_shape()) {
+                Some(cs) => {
+                    let clamped =
+                        clamp_chunk_shape_to_fixed(cs, &shape, &is_unlim, !src_filters.is_empty());
+                    let refreshed = if clamped.as_deref() != Some(cs) {
+                        refresh_filters_for_chunk_shape(&src_filters, clamped.as_deref(), elem_sz)?
+                    } else {
+                        src_filters
+                    };
+                    (clamped, refreshed)
+                }
+                None => (None, src_filters),
+            };
             let fill_value = extract_fill_bytes_le(&lv.var.attributes, &lv.var.dtype, elem_sz)
                 .or_else(|| default_fill_bytes_le(&lv.var.dtype));
             sink_builder.add_var(SinkVar {

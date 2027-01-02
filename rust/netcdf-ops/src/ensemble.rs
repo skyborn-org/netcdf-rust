@@ -24,12 +24,12 @@ use netcdf_writer::{
 };
 
 use crate::common::{
-    apply_classic_fill_attr, atomic_write_file, build_canonical_filters, checked_product_u64,
-    choose_default_nc4_chunk_shape, classic_write_slab_bytes, default_fill_bytes_le,
-    extract_fill_bytes_le, for_each_box_row, format_label, is_coord_var, is_nc4_write_format,
-    maybe_append_history_attr, nc_format_to_write, nc_type_to_h5, path_basename,
-    resolve_h5_dataset, resolve_target_nc_format, schema_add_variable, slice_for_box,
-    ClassicFormatVar,
+    adapt_filters_for_dtype_and_chunk, apply_classic_fill_attr, atomic_write_file,
+    build_canonical_filters, checked_product_u64, choose_default_nc4_chunk_shape,
+    classic_write_slab_bytes, default_fill_bytes_le, extract_fill_bytes_le, for_each_box_row,
+    format_label, is_coord_var, is_nc4_write_format, maybe_append_history_attr, nc_format_to_write,
+    nc_type_to_h5, path_basename, resolve_h5_dataset, resolve_target_nc_format,
+    schema_add_variable, slice_for_box, ClassicFormatVar,
 };
 use crate::nc4_sink::{Nc4SinkBuilder, SinkVar};
 use crate::ops::{
@@ -821,7 +821,7 @@ fn prepare_reduced_vars(
         } else {
             (None, Vec::new())
         };
-        let mut out_filters = if shape.is_empty() {
+        let canonical_filters = if shape.is_empty() {
             Vec::new()
         } else {
             build_canonical_filters(
@@ -832,11 +832,6 @@ fn prepare_reduced_vars(
                 std::mem::size_of::<f64>(),
             )?
         };
-        for f in &mut out_filters {
-            if f.id == hdf5_core::FILTER_SHUFFLE {
-                f.client_data = vec![u32::try_from(std::mem::size_of::<f64>()).unwrap_or(8)];
-            }
-        }
         let out_cs = if shape.is_empty() || !is_nc4_write_format(write_fmt) {
             None
         } else {
@@ -847,7 +842,7 @@ fn prepare_reduced_vars(
                         .map(|(&c, &s)| if s == 0 { c.max(1) } else { c.clamp(1, s) })
                         .collect(),
                 ),
-                None if !out_filters.is_empty() => {
+                None if !canonical_filters.is_empty() => {
                     let is_unlim: Vec<bool> =
                         lv.var.dimensions().iter().map(|d| d.is_unlimited).collect();
                     Some(choose_default_nc4_chunk_shape(
@@ -858,6 +853,16 @@ fn prepare_reduced_vars(
                 }
                 None => None,
             }
+        };
+        let out_filters = if shape.is_empty() {
+            Vec::new()
+        } else {
+            adapt_filters_for_dtype_and_chunk(
+                &canonical_filters,
+                &lv.var.dtype,
+                &NcType::Double,
+                out_cs.as_deref(),
+            )?
         };
         let plan = session.plan_wavefront(
             &shape,
@@ -1558,5 +1563,210 @@ mod tests {
         };
         let err_off = ensemble_mean(&[&f0], &out, &offline_opts).unwrap_err();
         assert!(matches!(err_off, OpsError::Planner(_)));
+    }
+
+    #[test]
+    fn ensemble_mean_and_diff_adapt_widened_dtype_filters() {
+        use hdf5_core::codec::FloatElemKind;
+        use hdf5_core::sz3::{Sz3Config, Sz3ErrorBoundMode, SZ3_DEFAULT_QUANT_BINS};
+        use hdf5_core::zfp::{ZfpConfig, ZfpMode};
+        use hdf5_core::{
+            FILTER_BITSHUFFLE, FILTER_BLOSC, FILTER_BLOSC2, FILTER_LZF, FILTER_NBIT,
+            FILTER_SCALEOFFSET, FILTER_SZ3, FILTER_SZIP, FILTER_ZFP,
+        };
+        use std::io::BufWriter;
+
+        let dir = tempdir().unwrap();
+        let f0 = dir.path().join("ens_f0.nc");
+        let f1 = dir.path().join("ens_f1.nc");
+
+        let write_member = |path: &Path, offset: f32, i_offset: i32| {
+            let mut sb = Nc4SinkBuilder::new(NcFormat::Nc4);
+            let x = sb.add_dim("x", 4, false);
+            let y = sb.add_dim("y", 4, false);
+            let f32_le = nc_type_to_h5(&NcType::Float).unwrap();
+            let i32_le = nc_type_to_h5(&NcType::Int).unwrap();
+            let zfp_cd = ZfpConfig {
+                mode: ZfpMode::Reversible,
+            }
+            .to_cd_values(FloatElemKind::F32, &[4, 4])
+            .unwrap();
+            let sz3_cd = Sz3Config {
+                eb_mode: Sz3ErrorBoundMode::Abs,
+                abs_bound: 0.0,
+                rel_bound: 0.0,
+                quant_bin_count: SZ3_DEFAULT_QUANT_BINS,
+            }
+            .to_cd_values(FloatElemKind::F32, &[4, 4])
+            .unwrap();
+            let mut so_int_cd = vec![2u32, 0, 16, 0, 4, 1, 0, 0];
+            so_int_cd.resize(20, 0);
+
+            let f32_vars: [(&str, FilterDescription); 5] = [
+                (
+                    "v_zfp",
+                    FilterDescription {
+                        id: FILTER_ZFP,
+                        name: Some("zfp".into()),
+                        client_data: zfp_cd,
+                    },
+                ),
+                (
+                    "v_sz3",
+                    FilterDescription {
+                        id: FILTER_SZ3,
+                        name: Some("sz3".into()),
+                        client_data: sz3_cd,
+                    },
+                ),
+                (
+                    "v_blosc",
+                    FilterDescription {
+                        id: FILTER_BLOSC,
+                        name: Some("blosc".into()),
+                        client_data: vec![2, 1, 4, 0, 5, 1, 5],
+                    },
+                ),
+                (
+                    "v_blosc2",
+                    FilterDescription {
+                        id: FILTER_BLOSC2,
+                        name: Some("blosc2".into()),
+                        client_data: vec![2, 1, 4, 0, 5, 2, 5],
+                    },
+                ),
+                (
+                    "v_bitshuffle",
+                    FilterDescription {
+                        id: FILTER_BITSHUFFLE,
+                        name: Some("bitshuffle".into()),
+                        client_data: vec![0, 0, 4, 0, 0],
+                    },
+                ),
+            ];
+            for (name, flt) in &f32_vars {
+                sb.add_var(SinkVar {
+                    path: (*name).into(),
+                    datatype: f32_le.clone(),
+                    dims: vec![x, y],
+                    shape: vec![4, 4],
+                    chunk_shape: Some(vec![4, 4]),
+                    filters: vec![flt.clone()],
+                    fill_value: None,
+                    fill_time: None,
+                    attributes: vec![],
+                });
+            }
+            sb.add_var(SinkVar {
+                path: "v_lzf".into(),
+                datatype: f32_le,
+                dims: vec![x, y],
+                shape: vec![4, 4],
+                chunk_shape: Some(vec![4, 4]),
+                filters: vec![FilterDescription {
+                    id: FILTER_LZF,
+                    name: Some("lzf".into()),
+                    client_data: vec![],
+                }],
+                fill_value: None,
+                fill_time: None,
+                attributes: vec![],
+            });
+            let i32_vars: [(&str, FilterDescription); 3] = [
+                (
+                    "v_nbit",
+                    FilterDescription {
+                        id: FILTER_NBIT,
+                        name: None,
+                        client_data: vec![8, 0, 16, 1, 4, 0, 12, 0],
+                    },
+                ),
+                (
+                    "v_scaleoffset",
+                    FilterDescription {
+                        id: FILTER_SCALEOFFSET,
+                        name: None,
+                        client_data: so_int_cd,
+                    },
+                ),
+                (
+                    "v_szip",
+                    FilterDescription {
+                        id: FILTER_SZIP,
+                        name: None,
+                        client_data: vec![32 | 8, 16, 32, 16],
+                    },
+                ),
+            ];
+            for (name, flt) in &i32_vars {
+                sb.add_var(SinkVar {
+                    path: (*name).into(),
+                    datatype: i32_le.clone(),
+                    dims: vec![x, y],
+                    shape: vec![4, 4],
+                    chunk_shape: Some(vec![4, 4]),
+                    filters: vec![flt.clone()],
+                    fill_value: None,
+                    fill_time: None,
+                    attributes: vec![],
+                });
+            }
+
+            let f32_bytes: Vec<u8> = (0..16)
+                .flat_map(|i| (i as f32 + offset).to_le_bytes())
+                .collect();
+            let i32_bytes: Vec<u8> = (0..16).flat_map(|i| (i + i_offset).to_le_bytes()).collect();
+            let f = std::fs::File::create(path).unwrap();
+            let mut bw = BufWriter::new(f);
+            let mut sink = sb.create(&mut bw).unwrap();
+            for vidx in 0..6 {
+                sink.write_chunk(vidx, &[0, 0], &f32_bytes).unwrap();
+            }
+            for vidx in 6..9 {
+                sink.write_chunk(vidx, &[0, 0], &i32_bytes).unwrap();
+            }
+            sink.finish().unwrap();
+        };
+
+        write_member(&f0, 1.0, 10);
+        write_member(&f1, 3.0, 20);
+
+        let mean_out = dir.path().join("ens_mean.nc");
+        ensemble_mean(&[&f0, &f1], &mean_out, &EnsembleOptions::default()).unwrap();
+        let diff_out = dir.path().join("ens_diff.nc");
+        ensemble_diff(
+            &f0,
+            &f1,
+            &diff_out,
+            EnsembleBinaryOp::Subtract,
+            &EnsembleOptions::default(),
+        )
+        .unwrap();
+
+        let nc_mean = NcFile::open(&mean_out).unwrap();
+        let nc_diff = NcFile::open(&diff_out).unwrap();
+        for name in [
+            "v_zfp",
+            "v_sz3",
+            "v_blosc",
+            "v_blosc2",
+            "v_bitshuffle",
+            "v_lzf",
+        ] {
+            let m = nc_mean.read_variable::<f64>(name).unwrap();
+            let d = nc_diff.read_variable::<f64>(name).unwrap();
+            for (i, (&mv, &dv)) in m.iter().zip(d.iter()).enumerate() {
+                assert!((mv - (i as f64 + 2.0)).abs() < 1e-12, "{name}[{i}] mean");
+                assert!((dv - (-2.0)).abs() < 1e-12, "{name}[{i}] diff");
+            }
+        }
+        for name in ["v_nbit", "v_scaleoffset", "v_szip"] {
+            let m = nc_mean.read_variable::<f64>(name).unwrap();
+            let d = nc_diff.read_variable::<f64>(name).unwrap();
+            for (i, (&mv, &dv)) in m.iter().zip(d.iter()).enumerate() {
+                assert!((mv - (i as f64 + 15.0)).abs() < 1e-12, "{name}[{i}] mean");
+                assert!((dv - (-10.0)).abs() < 1e-12, "{name}[{i}] diff");
+            }
+        }
     }
 }
