@@ -215,7 +215,7 @@ def test_gen_json_and_dump_mutually_exclusive_flags(
     # dump mutually exclusive flags emit structured JSON error when --json is set
     rc_mutex_json = cli_main(["dump", "-k", "--json", str(out_json)])
     cap_json = capsys.readouterr()
-    assert rc_mutex_json == 1
+    assert rc_mutex_json == 2
     assert cap_json.out == ""
     mutex_payload = json.loads(cap_json.err)
     assert mutex_payload["error"]["type"] == "ValueError"

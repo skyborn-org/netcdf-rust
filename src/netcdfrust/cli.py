@@ -36,8 +36,22 @@ def _wants_json_output(args: argparse.Namespace) -> bool:
     return bool(getattr(args, "json", False) or getattr(args, "format", None) == "json")
 
 
-def _handle_cli_error(args: argparse.Namespace, exc: Exception, *, exit_code: int = 2) -> int:
+def _emit_json_error(exc: Exception) -> None:
+    payload = {"error": {"type": type(exc).__name__, "message": str(exc)}}
+    print(json.dumps(payload), file=sys.stderr)
+
+
+def _handle_cli_error(
+    args: argparse.Namespace,
+    exc: Exception,
+    *,
+    exit_code: int = 2,
+    preserve_exit_code: bool = False,
+) -> int:
     if _wants_json_output(args):
+        if preserve_exit_code:
+            _emit_json_error(exc)
+            return exit_code
         raise exc
     print(f"error: {exc}", file=sys.stderr)
     return exit_code
@@ -2775,7 +2789,12 @@ def _cmd_dump(args: argparse.Namespace) -> int:
 
     mode_flags = sum([bool(args.kind), bool(args.ncml), bool(args.json)])
     if mode_flags > 1:
-        return _handle_cli_error(args, ValueError("-k, -x, and --json are mutually exclusive"))
+        return _handle_cli_error(
+            args,
+            ValueError("-k, -x, and --json are mutually exclusive"),
+            exit_code=2,
+            preserve_exit_code=True,
+        )
     if _is_virtual_target(args.path):
         return _dump_virtual_dataset(args)
     output_format = "kind" if args.kind else "ncml" if args.ncml else "json" if args.json else "cdl"
@@ -2990,8 +3009,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except Exception as exc:
         if wants_json:
-            payload = {"error": {"type": type(exc).__name__, "message": str(exc)}}
-            print(json.dumps(payload), file=sys.stderr)
+            _emit_json_error(exc)
         else:
             print(f"error: {exc}", file=sys.stderr)
         return 1
