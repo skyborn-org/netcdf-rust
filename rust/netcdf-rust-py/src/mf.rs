@@ -22,8 +22,8 @@ use netcdf_reader::scatter::{
     fill_mapped_slots, reverse_axis_in_place, scatter_piece_into_ptr, ScatterScalar,
 };
 use netcdf_reader::{
-    ChunkSlicePlan, Dataset, NcFile, NcReadable, DEFAULT_COALESCE_MAX_GAP_BYTES,
-    DEFAULT_COALESCE_MAX_SPAN_BYTES,
+    complex_compound_kind, ChunkSlicePlan, ComplexKind, Dataset, NcFile, NcReadable,
+    DEFAULT_COALESCE_MAX_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES,
 };
 use numpy::IntoPyArray;
 use pyo3::exceptions::{PyIndexError, PyKeyError, PyRuntimeError, PyValueError};
@@ -37,10 +37,24 @@ use crate::indexing::{
 };
 use crate::planner::{multifile_plan_to_dict, policy_from_py_opt, PlannedSession};
 use crate::{
-    apply_cache_preemption, attrs_to_py_dict, dims_to_py_list, empty_object_array_py, format_str,
-    group_by_path, make_open_options, nc_err_to_py, parse_storage_mode, qualify_var_path,
-    storage_mode_str, validate_num_threads, validate_preemption, var_to_py_tuple, ManifestSummary,
+    apply_cache_preemption, attrs_to_py_dict, bytes_to_numpy_array, complex_kind_tag,
+    dims_to_py_list, empty_object_array_py, empty_udt_array_py, format_str, group_by_path,
+    make_open_options, nc_err_to_py, parse_storage_mode, qualify_var_path, storage_mode_str,
+    validate_num_threads, validate_preemption, var_to_py_tuple, ManifestSummary,
 };
+
+fn complex_kinds_py_dict<'py>(
+    py: Python<'py>,
+    vars: &[NcVariable],
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    for v in vars {
+        if let Some(tag) = complex_kind_tag(&v.dtype) {
+            d.set_item(&v.name, tag)?;
+        }
+    }
+    Ok(d)
+}
 
 struct FileMetadata {
     format: NcFormat,
@@ -1066,6 +1080,7 @@ impl MfNcStore {
         group_path: Option<&str>,
         name: &str,
         axes: Vec<Bound<'py, PyAny>>,
+        decode_complex: bool,
     ) -> PyResult<Py<PyAny>> {
         let full_path = qualify_var_path(group_path.unwrap_or(""), name);
         let file = self.open_or_get_detached(py, file_idx)?;
@@ -1120,7 +1135,7 @@ impl MfNcStore {
             | NcType::Compound { .. }
             | NcType::Opaque { .. }
             | NcType::Array { .. }
-            | NcType::VLen { .. } => crate::indexing::read_outer_object(
+            | NcType::VLen { .. } => crate::indexing::read_outer_object_with_modes(
                 py,
                 crate::indexing::VarReadTarget {
                     file: file.file_arc(),
@@ -1135,6 +1150,9 @@ impl MfNcStore {
                 &dtype,
                 &parsed_axes,
                 &out_shape,
+                decode_complex,
+                "dict",
+                "object",
             ),
         }
     }
@@ -1201,10 +1219,31 @@ impl MfNcStore {
         touched: &[(usize, Vec<(usize, usize)>)],
         out_c_ax: Option<usize>,
         file_indices: Option<&[usize]>,
+        decode_complex: bool,
     ) -> PyResult<Py<PyAny>> {
         let total_out = checked_shape_elems(out_shape)?;
         let out_strides = row_major_strides_checked(out_shape)?;
-        let mut out_items: Vec<Option<Py<PyAny>>> = (0..total_out).map(|_| None).collect();
+        let complex_spec = if decode_complex {
+            complex_compound_kind(dtype).map(|kind| match kind {
+                ComplexKind::C64 => (8usize, "=c8"),
+                ComplexKind::C128 => (16usize, "=c16"),
+            })
+        } else {
+            None
+        };
+        let mut out_complex_raw = if let Some((elem_bytes, _)) = complex_spec {
+            let total_bytes = total_out.checked_mul(elem_bytes).ok_or_else(|| {
+                PyValueError::new_err("complex concat byte count overflows usize")
+            })?;
+            vec![0u8; total_bytes]
+        } else {
+            Vec::new()
+        };
+        let mut out_items: Vec<Option<Py<PyAny>>> = if complex_spec.is_some() {
+            Vec::new()
+        } else {
+            (0..total_out).map(|_| None).collect()
+        };
         for (pos, mapping) in touched {
             let f_idx = file_indices.map_or(*pos, |idxs| idxs[*pos]);
             let file = self.open_or_get_detached(py, f_idx)?;
@@ -1215,7 +1254,7 @@ impl MfNcStore {
             let local_vals: Vec<usize> = mapping.iter().map(|&(_, l)| l).collect();
             let (local_axes, local_out_shape) =
                 build_local_axes(parsed_axes, concat_axis, &local_vals, out_c_ax.is_none());
-            let piece_obj = crate::indexing::read_outer_object(
+            let piece_obj = crate::indexing::read_outer_object_with_modes(
                 py,
                 crate::indexing::VarReadTarget {
                     file: file.file_arc(),
@@ -1230,13 +1269,15 @@ impl MfNcStore {
                 dtype,
                 &local_axes,
                 &local_out_shape,
+                decode_complex,
+                "dict",
+                "object",
             )?;
             let Some(c_ax) = out_c_ax else {
                 return Ok(piece_obj);
             };
-            let flat_piece: Vec<Py<PyAny>> = piece_obj.bind(py).call_method0("ravel")?.extract()?;
             let p_strides = row_major_strides_checked(&local_out_shape)?;
-            for (p_flat, item) in flat_piece.into_iter().enumerate() {
+            let map_o_flat = |p_flat: usize| {
                 let mut rem = p_flat;
                 let mut o_flat = 0usize;
                 for d in 0..local_out_shape.len() {
@@ -1245,8 +1286,43 @@ impl MfNcStore {
                     let o_c = if d == c_ax { mapping[c].0 } else { c };
                     o_flat += o_c * out_strides[d];
                 }
-                out_items[o_flat] = Some(item);
+                o_flat
+            };
+            if let Some((elem_bytes, _)) = complex_spec {
+                let piece_elems = checked_shape_elems(&local_out_shape)?;
+                let expected_bytes = piece_elems
+                    .checked_mul(elem_bytes)
+                    .ok_or_else(|| PyValueError::new_err("complex piece byte length overflow"))?;
+                let piece_bytes: Vec<u8> = piece_obj.bind(py).call_method0("tobytes")?.extract()?;
+                if piece_bytes.len() != expected_bytes {
+                    return Err(PyRuntimeError::new_err(format!(
+                        "unexpected complex piece byte length: expected {expected_bytes}, got {}",
+                        piece_bytes.len()
+                    )));
+                }
+                for p_flat in 0..piece_elems {
+                    let o_flat = map_o_flat(p_flat);
+                    let src = p_flat * elem_bytes;
+                    let dst = o_flat * elem_bytes;
+                    out_complex_raw[dst..dst + elem_bytes]
+                        .copy_from_slice(&piece_bytes[src..src + elem_bytes]);
+                }
+            } else {
+                let flat_piece: Vec<Py<PyAny>> =
+                    piece_obj.bind(py).call_method0("ravel")?.extract()?;
+                for (p_flat, item) in flat_piece.into_iter().enumerate() {
+                    let o_flat = map_o_flat(p_flat);
+                    out_items[o_flat] = Some(item);
+                }
             }
+        }
+        if let Some((_, descr_tag)) = complex_spec {
+            return bytes_to_numpy_array(
+                py,
+                &out_complex_raw,
+                descr_tag.into_pyobject(py)?.into_any().unbind(),
+                out_shape,
+            );
         }
         let final_items: Vec<Py<PyAny>> = out_items
             .into_iter()
@@ -1909,8 +1985,25 @@ impl MfNcStore {
         file_indices: Option<&[usize]>,
         parsed_axes: &[AxisSelection],
         out_shape: &[usize],
+        decode_complex: bool,
     ) -> PyResult<Py<PyAny>> {
         if out_shape.contains(&0) {
+            if !matches!(
+                dtype,
+                NcType::Byte
+                    | NcType::UByte
+                    | NcType::Short
+                    | NcType::UShort
+                    | NcType::Int
+                    | NcType::UInt
+                    | NcType::Int64
+                    | NcType::UInt64
+                    | NcType::Float
+                    | NcType::Double
+                    | NcType::Char
+            ) {
+                return empty_udt_array_py(py, dtype, out_shape, decode_complex, "dict", "object");
+            }
             return empty_typed_array_py(py, dtype, out_shape);
         }
         let ops = match dtype {
@@ -1972,6 +2065,7 @@ impl MfNcStore {
                     &touched,
                     out_c_ax,
                     file_indices,
+                    decode_complex,
                 )
             }
         }
@@ -2510,6 +2604,17 @@ impl MfNcStore {
         Ok(PyList::new(py, out)?.unbind())
     }
 
+    /// Return a map of complex compound variable names to `"c64"` / `"c128"` tags
+    /// from the already-scanned store metadata (zero extra file I/O).
+    #[pyo3(signature = ())]
+    fn complex_variable_kinds<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
+        let guard = lock_unpoisoned(&self.state);
+        if let Some(first) = guard.metas.first() {
+            return Ok(complex_kinds_py_dict(py, &first.variables)?.unbind());
+        }
+        Ok(PyDict::new(py).unbind())
+    }
+
     /// Return single-pass `chunk_manifest` summaries collected per file without payload reads.
     fn chunk_manifests<'py>(&self, py: Python<'py>) -> PyResult<Py<PyList>> {
         let guard = lock_unpoisoned(&self.state);
@@ -2582,20 +2687,28 @@ impl MfNcStore {
 
     /// Read an outer/basic slice of a variable from a single file index via
     /// the bounded LRU handle pool (zero duplicate store open or `os.stat`).
-    #[pyo3(signature = (file_idx, name, axes))]
+    #[pyo3(signature = (file_idx, name, axes, decode_complex=true))]
     fn read_file_slice<'py>(
         &self,
         py: Python<'py>,
         file_idx: usize,
         name: &str,
         axes: Vec<Bound<'py, PyAny>>,
+        decode_complex: bool,
     ) -> PyResult<Py<PyAny>> {
-        self.read_file_slice_in_group(py, file_idx, self.group_path.as_deref(), name, axes)
+        self.read_file_slice_in_group(
+            py,
+            file_idx,
+            self.group_path.as_deref(),
+            name,
+            axes,
+            decode_complex,
+        )
     }
 
     /// Read an outer/basic slice of a variable inside an explicit NetCDF-4
     /// group path using the same shared bounded LRU handle pool.
-    #[pyo3(signature = (file_idx, group_path, name, axes))]
+    #[pyo3(signature = (file_idx, group_path, name, axes, decode_complex=true))]
     fn read_group_file_slice<'py>(
         &self,
         py: Python<'py>,
@@ -2603,8 +2716,9 @@ impl MfNcStore {
         group_path: Option<&str>,
         name: &str,
         axes: Vec<Bound<'py, PyAny>>,
+        decode_complex: bool,
     ) -> PyResult<Py<PyAny>> {
-        self.read_file_slice_in_group(py, file_idx, group_path, name, axes)
+        self.read_file_slice_in_group(py, file_idx, group_path, name, axes, decode_complex)
     }
 
     /// Execute coalesced multi-variable / multi-slice reads against one file
@@ -2817,14 +2931,21 @@ impl MfNcStore {
         let groups_dict = PyDict::new(py);
         let presence_dict = PyDict::new(py);
         let missing_dict = PyDict::new(py);
+        let complex_kinds_dict = PyDict::new(py);
         let group_paths_list = PyList::empty(py);
         for gpath in &all_groups {
             group_paths_list.append(gpath)?;
             let meta_list = PyList::empty(py);
             let pres_list = PyList::empty(py);
             let miss_list = PyList::empty(py);
+            let mut recorded_complex = false;
             for (f_idx, (path, tree)) in scanned.iter().enumerate() {
                 if let Some(meta) = tree.get(gpath) {
+                    if !recorded_complex {
+                        complex_kinds_dict
+                            .set_item(gpath, complex_kinds_py_dict(py, &meta.variables)?)?;
+                        recorded_complex = true;
+                    }
                     let dims = dims_to_py_list(py, &meta.dimensions)?;
                     let vars_vec: Vec<Bound<'py, PyTuple>> = meta
                         .variables
@@ -2862,6 +2983,7 @@ impl MfNcStore {
         out.set_item("groups", groups_dict)?;
         out.set_item("presence", presence_dict)?;
         out.set_item("missing_groups", missing_dict)?;
+        out.set_item("complex_kinds", complex_kinds_dict)?;
         out.set_item("policy", policy)?;
         out.set_item("num_files", scanned.len())?;
         Ok(out.unbind())
@@ -2874,7 +2996,7 @@ impl MfNcStore {
         clippy::too_many_arguments,
         reason = "mirrors public Python read_group_concat_slice signature"
     )]
-    #[pyo3(signature = (group_path, name, file_indices, concat_axis, file_lengths, axes))]
+    #[pyo3(signature = (group_path, name, file_indices, concat_axis, file_lengths, axes, decode_complex=true))]
     fn read_group_concat_slice<'py>(
         &self,
         py: Python<'py>,
@@ -2884,6 +3006,7 @@ impl MfNcStore {
         concat_axis: usize,
         file_lengths: Vec<usize>,
         axes: Vec<Bound<'py, PyAny>>,
+        decode_complex: bool,
     ) -> PyResult<Py<PyAny>> {
         if file_indices.is_empty() || file_indices.len() != file_lengths.len() {
             return Err(PyValueError::new_err(
@@ -2909,11 +3032,12 @@ impl MfNcStore {
             Some(&file_indices),
             &parsed_axes,
             &out_shape,
+            decode_complex,
         )
     }
 
     /// Dispatch a cross-file outer/basic slice directly across overlapping files in Rust.
-    #[pyo3(signature = (name, concat_axis, file_lengths, axes))]
+    #[pyo3(signature = (name, concat_axis, file_lengths, axes, decode_complex=true))]
     fn read_concat_slice<'py>(
         &self,
         py: Python<'py>,
@@ -2921,6 +3045,7 @@ impl MfNcStore {
         concat_axis: usize,
         file_lengths: Vec<usize>,
         axes: Vec<Bound<'py, PyAny>>,
+        decode_complex: bool,
     ) -> PyResult<Py<PyAny>> {
         let (base_shape, dtype) = {
             let guard = lock_unpoisoned(&self.state);
@@ -2948,6 +3073,7 @@ impl MfNcStore {
             None,
             &parsed_axes,
             &out_shape,
+            decode_complex,
         )
     }
 

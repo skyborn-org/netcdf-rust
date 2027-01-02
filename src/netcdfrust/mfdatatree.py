@@ -376,6 +376,8 @@ def build_coalesced_dask_array(
     fusion_group_size: int = 4,
     fusion_max_bytes: int | None = None,
     name: str | None = None,
+    complex_kind: str | None = None,
+    decode_complex: bool = True,
 ) -> tuple[Any, Any]:
     """Create a ``dask.array.Array`` backed by a picklable ``NetcdfRustDaskLayer``.
 
@@ -385,9 +387,15 @@ def build_coalesced_dask_array(
     from dask.highlevelgraph import HighLevelGraph  # noqa: TID251
     import numpy as np  # noqa: TID251
 
-    from .dataset import dtype_from_tag
+    from .dataset import resolve_dtype_from_tag
 
-    dt = np.dtype(dtype_from_tag(dtype_tag))
+    dt = np.dtype(
+        resolve_dtype_from_tag(
+            dtype_tag,
+            complex_kind=complex_kind,
+            decode_complex=decode_complex,
+        )
+    )
     norm_chunks = _normalize_chunks_tuple(shape, chunks)
     layer_name = name or f"ncrust-{_group_slug(group_path)}-{var_name}-{file_idx}"
     cls = make_coalesced_dask_layer_class()
@@ -431,9 +439,11 @@ def _build_group_backend_array_class() -> type[Any]:
             shape: tuple[int, ...],
             dtype_tag: str,
             *,
+            complex_kind: str | None = None,
+            decode_complex: bool = True,
             open_kwargs: dict[str, Any] | None = None,
         ) -> None:
-            from .dataset import dtype_from_tag
+            from .dataset import resolve_dtype_from_tag
 
             self._store = store
             self.group_path = group_path
@@ -443,7 +453,13 @@ def _build_group_backend_array_class() -> type[Any]:
             self.file_lengths = tuple(int(n) for n in file_lengths)
             self.shape = tuple(int(s) for s in shape)
             self.dtype_tag = dtype_tag
-            self.dtype = dtype_from_tag(dtype_tag)
+            self._complex_kind = complex_kind
+            self._decode_complex = bool(decode_complex)
+            self.dtype = resolve_dtype_from_tag(
+                dtype_tag,
+                complex_kind=complex_kind,
+                decode_complex=self._decode_complex,
+            )
             self._open_kwargs = dict(open_kwargs) if open_kwargs is not None else {}
 
         def __reduce__(self) -> Any:
@@ -460,11 +476,13 @@ def _build_group_backend_array_class() -> type[Any]:
                 "file_lengths": self.file_lengths,
                 "shape": self.shape,
                 "dtype_tag": self.dtype_tag,
+                "complex_kind": self._complex_kind,
+                "decode_complex": self._decode_complex,
             }
 
         def __setstate__(self, state: dict[str, Any]) -> None:
             from ._netcdfrust_rs import MfNcStore
-            from .dataset import dtype_from_tag
+            from .dataset import resolve_dtype_from_tag
 
             self._open_kwargs = state["open_kwargs"]
             self._store = MfNcStore.open(
@@ -479,7 +497,13 @@ def _build_group_backend_array_class() -> type[Any]:
             self.file_lengths = state["file_lengths"]
             self.shape = state["shape"]
             self.dtype_tag = state["dtype_tag"]
-            self.dtype = dtype_from_tag(state["dtype_tag"])
+            self._complex_kind = state.get("complex_kind")
+            self._decode_complex = bool(state.get("decode_complex", True))
+            self.dtype = resolve_dtype_from_tag(
+                state["dtype_tag"],
+                complex_kind=self._complex_kind,
+                decode_complex=self._decode_complex,
+            )
 
         def __getitem__(self, key: Any) -> Any:
             import xarray as xr  # noqa: TID251
@@ -502,7 +526,13 @@ def _build_group_backend_array_class() -> type[Any]:
             grp = None if self.group_path == "/" else self.group_path.lstrip("/")
             if self.concat_axis is None:
                 out = np.asarray(
-                    self._store.read_group_file_slice(self.file_indices[0], grp, self.var_name, axes)
+                    self._store.read_group_file_slice(
+                        self.file_indices[0],
+                        grp,
+                        self.var_name,
+                        axes,
+                        decode_complex=self._decode_complex,
+                    )
                 )
             else:
                 out = np.asarray(
@@ -513,6 +543,7 @@ def _build_group_backend_array_class() -> type[Any]:
                         self.concat_axis,
                         list(self.file_lengths),
                         axes,
+                        decode_complex=self._decode_complex,
                     )
                 )
             if self.dtype_tag == "S1":
@@ -569,6 +600,7 @@ def open_mfdatatree(
     security: Any = None,
     config: Any = None,
     storage_options: Mapping[str, Any] | None = None,
+    auto_complex: bool | None = None,
 ) -> Any:
     """Open multiple local or remote nested NetCDF-4 files into one ``xarray.DataTree``.
 
@@ -662,10 +694,13 @@ def open_mfdatatree(
                 file_lengths = _validate_and_collect_lengths(metas, resolved_dim)
 
             total_concat = sum(file_lengths) if file_lengths else 0
+            eff_decode_complex = True if auto_complex is None else bool(auto_complex)
+            group_complex = tree.get("complex_kinds", {}).get(gpath, {})
             vars_dict: dict[Any, xr.Variable] = {}
             for vname, vdims, vshape, vdtype, vattrs, *_extra in group_vars:
                 if vname in dropped:
                     continue
+                v_complex_kind = group_complex.get(vname)
                 s_tuple = tuple(int(s) for s in vshape)
                 if dask_fusion and chunks is not None and len(file_indices) == 1 and vdims:
                     grp_arg = None if gpath == "/" else gpath.lstrip("/")
@@ -688,6 +723,8 @@ def open_mfdatatree(
                         fusion_group_size=fusion_group_size,
                         fusion_max_bytes=fusion_max_bytes,
                         name=f"ncrust-{_group_slug(gpath)}-{vname}-{file_indices[0]}",
+                        complex_kind=v_complex_kind,
+                        decode_complex=eff_decode_complex,
                     )
                     vars_dict[vname] = xr.Variable(vdims, dask_arr, dict(vattrs))
                 elif resolved_dim is not None and resolved_dim in vdims:
@@ -702,6 +739,8 @@ def open_mfdatatree(
                         tuple(file_lengths),
                         v_shape,
                         vdtype,
+                        complex_kind=v_complex_kind,
+                        decode_complex=eff_decode_complex,
                         open_kwargs=open_kwargs,
                     )
                     data: Any = xr.core.indexing.LazilyIndexedArray(backend_arr)
@@ -717,6 +756,8 @@ def open_mfdatatree(
                         (),
                         s_tuple,
                         vdtype,
+                        complex_kind=v_complex_kind,
+                        decode_complex=eff_decode_complex,
                         open_kwargs=open_kwargs,
                     )
                     vars_dict[vname] = xr.Variable(

@@ -213,7 +213,7 @@ def _all_files_var_equal(
     if any(int(s) == 0 for s in shape):
         return True
     ref_vals = _read_store_full_var(store, 0, rel_group, vname, shape)
-    equal_nan = ref_vals.dtype.kind == "f"
+    equal_nan = ref_vals.dtype.kind in {"f", "c"}
     for fidx in range(1, num_files):
         cur_vals = _read_store_full_var(store, fidx, rel_group, vname, shape)
         if cur_vals.dtype != ref_vals.dtype or not np.array_equal(cur_vals, ref_vals, equal_nan=equal_nan):
@@ -319,6 +319,8 @@ def combine_via_xarray_fallback(
     join: str,
     combine_attrs: str | Callable[..., Mapping[Any, Any]],
     attrs_file: str | os.PathLike[str] | None,
+    complex_kinds: Mapping[str, str] | None = None,
+    decode_complex: bool = True,
 ) -> xr.Dataset:
     """Build lazy per-file ``MfNcStore``-backed datasets and combine via xarray."""
     from .xarray_plugin import MfNcFileBackendArray, _normalize_drop_variables
@@ -337,6 +339,8 @@ def combine_via_xarray_fallback(
                 vname,
                 shape_t,
                 vdtype,
+                complex_kind=(complex_kinds.get(vname) if complex_kinds else None),
+                decode_complex=decode_complex,
                 open_kwargs=open_kwargs,
             )
             data: Any = xr.core.indexing.LazilyIndexedArray(file_arr)
