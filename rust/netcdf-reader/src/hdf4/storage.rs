@@ -1231,6 +1231,275 @@ fn extract_strided_linear(
     Ok(())
 }
 
+const MAX_STACK_SCATTER_DIMS: usize = 16;
+
+#[derive(Debug, Clone, Copy)]
+struct AxisScatterPlan {
+    src_start: usize,
+    src_step: usize,
+    dst_start: usize,
+    dst_step: usize,
+    count: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScatterLoopDim {
+    count: usize,
+    src_byte_step: usize,
+    dst_byte_step: usize,
+}
+
+fn build_axis_out_strides(axes: &[ResolvedAxis]) -> Vec<usize> {
+    let out_shape_all: Vec<usize> = axes
+        .iter()
+        .filter(|a| !a.indexed)
+        .map(|a| a.count)
+        .collect();
+    let out_strides_all = crate::scatter::row_major_strides(&out_shape_all);
+    let mut axis_out_stride = vec![0usize; axes.len()];
+    let mut out_dim_idx = 0usize;
+    for (d, ax) in axes.iter().enumerate() {
+        if !ax.indexed {
+            axis_out_stride[d] = out_strides_all[out_dim_idx];
+            out_dim_idx += 1;
+        }
+    }
+    axis_out_stride
+}
+
+fn scatter_outer_fixed<const N: usize>(
+    src: &[u8],
+    dst: &mut [u8],
+    dims: &[ScatterLoopDim],
+    src_base: usize,
+    dst_base: usize,
+) {
+    match dims {
+        [] => {
+            dst[dst_base..dst_base + N].copy_from_slice(&src[src_base..src_base + N]);
+        }
+        [inner] => {
+            let mut s = src_base;
+            let mut d = dst_base;
+            for _ in 0..inner.count {
+                dst[d..d + N].copy_from_slice(&src[s..s + N]);
+                s = s.wrapping_add(inner.src_byte_step);
+                d = d.wrapping_add(inner.dst_byte_step);
+            }
+        }
+        [outer, rest @ ..] => {
+            let mut s = src_base;
+            let mut d = dst_base;
+            for _ in 0..outer.count {
+                scatter_outer_fixed::<N>(src, dst, rest, s, d);
+                s = s.wrapping_add(outer.src_byte_step);
+                d = d.wrapping_add(outer.dst_byte_step);
+            }
+        }
+    }
+}
+
+fn scatter_outer_block(
+    src: &[u8],
+    dst: &mut [u8],
+    dims: &[ScatterLoopDim],
+    src_base: usize,
+    dst_base: usize,
+    block_bytes: usize,
+) {
+    match dims {
+        [] => {
+            dst[dst_base..dst_base + block_bytes]
+                .copy_from_slice(&src[src_base..src_base + block_bytes]);
+        }
+        [inner] => {
+            let mut s = src_base;
+            let mut d = dst_base;
+            for _ in 0..inner.count {
+                dst[d..d + block_bytes].copy_from_slice(&src[s..s + block_bytes]);
+                s = s.wrapping_add(inner.src_byte_step);
+                d = d.wrapping_add(inner.dst_byte_step);
+            }
+        }
+        [outer, rest @ ..] => {
+            let mut s = src_base;
+            let mut d = dst_base;
+            for _ in 0..outer.count {
+                scatter_outer_block(src, dst, rest, s, d, block_bytes);
+                s = s.wrapping_add(outer.src_byte_step);
+                d = d.wrapping_add(outer.dst_byte_step);
+            }
+        }
+    }
+}
+
+/// Shared memory-safe strided-block scatter helper for HDF4 chunked and compressed reads.
+///
+/// Coalesces contiguous trailing unit-stride dimensions into bulk `copy_from_slice`
+/// transfers, hoists outer-dimension byte offsets, and dispatches specialized
+/// 1/2/4/8-byte loops for fixed-width strided transfers with a generic fallback.
+fn scatter_strided_blocks(
+    src: &[u8],
+    dst: &mut [u8],
+    axis_plans: &[AxisScatterPlan],
+    src_strides: &[usize],
+    dst_strides: &[usize],
+    elem_size: usize,
+) -> Result<()> {
+    let ndim = axis_plans.len();
+    if ndim != src_strides.len() || ndim != dst_strides.len() {
+        return Err(Error::InvalidData(
+            "HDF4 scatter axis plan rank does not match stride rank".to_string(),
+        ));
+    }
+    if elem_size == 0 || axis_plans.iter().any(|a| a.count == 0) {
+        return Ok(());
+    }
+
+    let mut src_base = 0usize;
+    let mut dst_base = 0usize;
+    for d in 0..ndim {
+        let ax = axis_plans[d];
+        let src_stride_bytes = src_strides[d]
+            .checked_mul(elem_size)
+            .ok_or_else(|| Error::InvalidData("HDF4 scatter source byte stride overflow".into()))?;
+        let dst_stride_bytes = dst_strides[d]
+            .checked_mul(elem_size)
+            .ok_or_else(|| Error::InvalidData("HDF4 scatter output byte stride overflow".into()))?;
+        let s_off = ax
+            .src_start
+            .checked_mul(src_stride_bytes)
+            .ok_or_else(|| Error::InvalidData("HDF4 scatter source offset overflow".into()))?;
+        let d_off = ax
+            .dst_start
+            .checked_mul(dst_stride_bytes)
+            .ok_or_else(|| Error::InvalidData("HDF4 scatter output offset overflow".into()))?;
+        src_base = src_base
+            .checked_add(s_off)
+            .ok_or_else(|| Error::InvalidData("HDF4 scatter source base overflow".into()))?;
+        dst_base = dst_base
+            .checked_add(d_off)
+            .ok_or_else(|| Error::InvalidData("HDF4 scatter output base overflow".into()))?;
+    }
+
+    let mut block_bytes = elem_size;
+    let mut tail_end = ndim;
+    while tail_end > 0 {
+        let d = tail_end - 1;
+        let ax = axis_plans[d];
+        if ax.count == 1 {
+            tail_end = d;
+            continue;
+        }
+        let src_byte_step = ax
+            .src_step
+            .checked_mul(src_strides[d])
+            .and_then(|v| v.checked_mul(elem_size))
+            .ok_or_else(|| Error::InvalidData("HDF4 scatter source step overflow".into()))?;
+        let dst_byte_step = ax
+            .dst_step
+            .checked_mul(dst_strides[d])
+            .and_then(|v| v.checked_mul(elem_size))
+            .ok_or_else(|| Error::InvalidData("HDF4 scatter output step overflow".into()))?;
+        if src_byte_step == block_bytes && dst_byte_step == block_bytes {
+            let Some(merged) = block_bytes.checked_mul(ax.count) else {
+                break;
+            };
+            block_bytes = merged;
+            tail_end = d;
+        } else {
+            break;
+        }
+    }
+
+    let mut stack_dims = [ScatterLoopDim {
+        count: 0,
+        src_byte_step: 0,
+        dst_byte_step: 0,
+    }; MAX_STACK_SCATTER_DIMS];
+    let mut heap_dims: Vec<ScatterLoopDim> = Vec::new();
+    let mut stack_len = 0usize;
+    let mut max_src_end = src_base
+        .checked_add(block_bytes)
+        .ok_or_else(|| Error::InvalidData("HDF4 scatter source extent overflow".into()))?;
+    let mut max_dst_end = dst_base
+        .checked_add(block_bytes)
+        .ok_or_else(|| Error::InvalidData("HDF4 scatter output extent overflow".into()))?;
+
+    for d in 0..tail_end {
+        let ax = axis_plans[d];
+        if ax.count <= 1 {
+            continue;
+        }
+        let src_byte_step = ax
+            .src_step
+            .checked_mul(src_strides[d])
+            .and_then(|v| v.checked_mul(elem_size))
+            .ok_or_else(|| Error::InvalidData("HDF4 scatter source step overflow".into()))?;
+        let dst_byte_step = ax
+            .dst_step
+            .checked_mul(dst_strides[d])
+            .and_then(|v| v.checked_mul(elem_size))
+            .ok_or_else(|| Error::InvalidData("HDF4 scatter output step overflow".into()))?;
+        let steps = ax.count - 1;
+        let s_span = steps
+            .checked_mul(src_byte_step)
+            .ok_or_else(|| Error::InvalidData("HDF4 scatter source span overflow".into()))?;
+        let d_span = steps
+            .checked_mul(dst_byte_step)
+            .ok_or_else(|| Error::InvalidData("HDF4 scatter output span overflow".into()))?;
+        max_src_end = max_src_end
+            .checked_add(s_span)
+            .ok_or_else(|| Error::InvalidData("HDF4 scatter source extent overflow".into()))?;
+        max_dst_end = max_dst_end
+            .checked_add(d_span)
+            .ok_or_else(|| Error::InvalidData("HDF4 scatter output extent overflow".into()))?;
+
+        let dim = ScatterLoopDim {
+            count: ax.count,
+            src_byte_step,
+            dst_byte_step,
+        };
+        if heap_dims.is_empty() && stack_len < MAX_STACK_SCATTER_DIMS {
+            stack_dims[stack_len] = dim;
+            stack_len += 1;
+        } else {
+            if heap_dims.is_empty() {
+                heap_dims.extend_from_slice(&stack_dims[..stack_len]);
+            }
+            heap_dims.push(dim);
+        }
+    }
+
+    if max_src_end > src.len() {
+        return Err(Error::InvalidData(format!(
+            "HDF4 scatter source read end {max_src_end} exceeds buffer length {}",
+            src.len()
+        )));
+    }
+    if max_dst_end > dst.len() {
+        return Err(Error::InvalidData(format!(
+            "HDF4 scatter destination write end {max_dst_end} exceeds buffer length {}",
+            dst.len()
+        )));
+    }
+
+    let active_dims: &[ScatterLoopDim] = if heap_dims.is_empty() {
+        &stack_dims[..stack_len]
+    } else {
+        &heap_dims
+    };
+
+    match block_bytes {
+        1 => scatter_outer_fixed::<1>(src, dst, active_dims, src_base, dst_base),
+        2 => scatter_outer_fixed::<2>(src, dst, active_dims, src_base, dst_base),
+        4 => scatter_outer_fixed::<4>(src, dst, active_dims, src_base, dst_base),
+        8 => scatter_outer_fixed::<8>(src, dst, active_dims, src_base, dst_base),
+        _ => scatter_outer_block(src, dst, active_dims, src_base, dst_base, block_bytes),
+    }
+    Ok(())
+}
+
 fn scatter_strided_from_slice(
     src: &[u8],
     shape: &[u64],
@@ -1239,38 +1508,49 @@ fn scatter_strided_from_slice(
     out: &mut [u8],
 ) -> Result<()> {
     if shape.is_empty() {
-        out.copy_from_slice(&src[..elem_size]);
-        return Ok(());
+        return scatter_strided_blocks(src, out, &[], &[], &[], elem_size);
     }
-    let strides = row_major_strides_u64(shape)?;
-    let ndim = axes.len();
-    let total_out_elems = out.len() / elem_size;
-    let mut coords = vec![0usize; ndim];
-    for out_idx in 0..total_out_elems {
-        let mut src_elem = 0u64;
-        for d in 0..ndim {
-            let src_c = axes[d].start + (coords[d] as u64) * axes[d].step;
-            src_elem = src_elem.saturating_add(src_c.saturating_mul(strides[d]));
+    let strides_u64 = row_major_strides_u64(shape)?;
+    let src_strides: Vec<usize> = strides_u64
+        .iter()
+        .map(|&s| checked_usize_from_u64(s, "HDF4 compressed stride"))
+        .collect::<Result<_>>()?;
+    let axis_out_stride = build_axis_out_strides(axes);
+    let mut axis_plans = Vec::with_capacity(axes.len());
+    for ax in axes {
+        if ax.count == 0 {
+            return Ok(());
         }
-        let src_off = (src_elem as usize) * elem_size;
-        let dst_off = out_idx * elem_size;
-        out[dst_off..dst_off + elem_size].copy_from_slice(&src[src_off..src_off + elem_size]);
-        for d in (0..ndim).rev() {
-            coords[d] += 1;
-            if coords[d] < axes[d].count {
-                break;
-            }
-            coords[d] = 0;
-        }
+        let src_start = checked_usize_from_u64(ax.start, "HDF4 compressed slice start")?;
+        let src_step = if ax.count > 1 {
+            checked_usize_from_u64(ax.step, "HDF4 compressed slice step")?
+        } else {
+            0
+        };
+        let dst_step = if ax.indexed || ax.count <= 1 { 0 } else { 1 };
+        axis_plans.push(AxisScatterPlan {
+            src_start,
+            src_step,
+            dst_start: 0,
+            dst_step,
+            count: ax.count,
+        });
     }
-    Ok(())
+    scatter_strided_blocks(
+        src,
+        out,
+        &axis_plans,
+        &src_strides,
+        &axis_out_stride,
+        elem_size,
+    )
 }
 
 struct IntersectingChunk {
     chk_tag: u16,
     chk_ref: u16,
     dd: DataDescriptor,
-    axis_hits: Vec<Vec<(usize, usize)>>,
+    plan_start: usize,
 }
 
 struct CompressedChunkTask {
@@ -1286,6 +1566,7 @@ struct ChunkScatterContext<'a> {
     chunk_strides: &'a [usize],
     axis_out_stride: &'a [usize],
     elem_size: usize,
+    ndim: usize,
 }
 
 impl ChunkScatterContext<'_> {
@@ -1294,7 +1575,8 @@ impl ChunkScatterContext<'_> {
         chunk_payload: &[u8],
         chk_tag: u16,
         chk_ref: u16,
-        axis_hits: &[Vec<(usize, usize)>],
+        all_axis_plans: &[AxisScatterPlan],
+        plan_start: usize,
         out: &mut [u8],
     ) -> Result<()> {
         if chunk_payload.len() < self.chunk_bytes {
@@ -1304,36 +1586,17 @@ impl ChunkScatterContext<'_> {
                 self.chunk_bytes
             )));
         }
-
-        let ndim = axis_hits.len();
-        let mut hit_idx = vec![0usize; ndim];
-        loop {
-            let mut src_elem = 0usize;
-            let mut dst_elem = 0usize;
-            for d in 0..ndim {
-                let (lc, oc) = axis_hits[d][hit_idx[d]];
-                src_elem += lc * self.chunk_strides[d];
-                dst_elem += oc * self.axis_out_stride[d];
-            }
-            let src_off = src_elem * self.elem_size;
-            let dst_off = dst_elem * self.elem_size;
-            out[dst_off..dst_off + self.elem_size]
-                .copy_from_slice(&chunk_payload[src_off..src_off + self.elem_size]);
-
-            let mut carry = false;
-            for d in (0..ndim).rev() {
-                hit_idx[d] += 1;
-                if hit_idx[d] < axis_hits[d].len() {
-                    carry = true;
-                    break;
-                }
-                hit_idx[d] = 0;
-            }
-            if !carry {
-                break;
-            }
-        }
-        Ok(())
+        let axis_plans = all_axis_plans
+            .get(plan_start..plan_start + self.ndim)
+            .ok_or_else(|| Error::InvalidData("HDF4 chunk axis plan out of bounds".into()))?;
+        scatter_strided_blocks(
+            chunk_payload,
+            out,
+            axis_plans,
+            self.chunk_strides,
+            self.axis_out_stride,
+            self.elem_size,
+        )
     }
 }
 
@@ -1413,27 +1676,16 @@ fn read_chunked_hyperslab_with_budget(
     let chunk_limit =
         usize::try_from(limits.max_chunk_bytes).map_or(chunk_bytes, |lim| chunk_bytes.min(lim));
     let chunk_strides = crate::scatter::row_major_strides(&chunk_shape_usize);
-
-    let out_shape_all: Vec<usize> = axes
-        .iter()
-        .filter(|a| !a.indexed)
-        .map(|a| a.count)
-        .collect();
-    let out_strides_all = crate::scatter::row_major_strides(&out_shape_all);
-    let mut axis_out_stride = vec![0usize; ndim];
-    let mut out_dim_idx = 0usize;
-    for d in 0..ndim {
-        if !axes[d].indexed {
-            axis_out_stride[d] = out_strides_all[out_dim_idx];
-            out_dim_idx += 1;
-        }
-    }
+    let axis_out_stride = build_axis_out_strides(axes);
+    let mut axis_plans: Vec<AxisScatterPlan> = Vec::with_capacity(ndim);
+    let mut all_axis_plans: Vec<AxisScatterPlan> = Vec::new();
 
     let scatter_ctx = ChunkScatterContext {
         chunk_bytes,
         chunk_strides: &chunk_strides,
         axis_out_stride: &axis_out_stride,
         elem_size,
+        ndim,
     };
 
     // Collect all intersecting written chunk descriptors before issuing I/O.
@@ -1442,8 +1694,7 @@ fn read_chunked_hyperslab_with_budget(
         if entry.origin.len() != ndim {
             continue;
         }
-        // Per-axis intersecting pairs (local_coord_in_chunk, output_coord_along_axis)
-        let mut axis_hits: Vec<Vec<(usize, usize)>> = Vec::with_capacity(ndim);
+        axis_plans.clear();
         let mut intersects = true;
         for d in 0..ndim {
             let chunk_len = spec.dims[d].chunk_length;
@@ -1455,7 +1706,9 @@ fn read_chunked_hyperslab_with_budget(
                 break;
             }
             let ax_first = ax.start;
-            let ax_last = ax.start + ((ax.count as u64 - 1).saturating_mul(ax.step));
+            let ax_last = ax
+                .start
+                .saturating_add((ax.count as u64 - 1).saturating_mul(ax.step));
             if ax_last < c_start || ax_first >= c_end {
                 intersects = false;
                 break;
@@ -1472,14 +1725,26 @@ fn read_chunked_hyperslab_with_budget(
                 intersects = false;
                 break;
             }
-            let mut hits = Vec::with_capacity(k_max_excl - k_min);
-            for k in k_min..k_max_excl {
-                let global_c = ax_first + (k as u64) * ax.step;
-                let local_c = (global_c - c_start) as usize;
-                let out_c = if ax.indexed { 0 } else { k };
-                hits.push((local_c, out_c));
-            }
-            axis_hits.push(hits);
+            let count = k_max_excl - k_min;
+            let global_first = ax_first.saturating_add((k_min as u64).saturating_mul(ax.step));
+            let src_start = checked_usize_from_u64(
+                global_first.saturating_sub(c_start),
+                "HDF4 chunk local coordinate",
+            )?;
+            let src_step = if count > 1 {
+                checked_usize_from_u64(ax.step, "HDF4 chunk slice step")?
+            } else {
+                0
+            };
+            let dst_start = if ax.indexed { 0 } else { k_min };
+            let dst_step = if ax.indexed || count <= 1 { 0 } else { 1 };
+            axis_plans.push(AxisScatterPlan {
+                src_start,
+                src_step,
+                dst_start,
+                dst_step,
+                count,
+            });
         }
         if !intersects {
             continue;
@@ -1495,11 +1760,13 @@ fn read_chunked_hyperslab_with_budget(
             continue;
         }
 
+        let plan_start = all_axis_plans.len();
+        all_axis_plans.extend_from_slice(&axis_plans);
         intersecting.push(IntersectingChunk {
             chk_tag: entry.chk_tag,
             chk_ref: entry.chk_ref,
             dd: *dd,
-            axis_hits,
+            plan_start,
         });
     }
 
@@ -1522,7 +1789,8 @@ fn read_chunked_hyperslab_with_budget(
             &chunk_payload,
             hit.chk_tag,
             hit.chk_ref,
-            &hit.axis_hits,
+            &all_axis_plans,
+            hit.plan_start,
             out,
         );
     }
@@ -1566,7 +1834,14 @@ fn read_chunked_hyperslab_with_budget(
             "HDF4 plain chunk read",
             |idx, payload| {
                 let hit = &plain_chunks[idx];
-                scatter_ctx.scatter(payload, hit.chk_tag, hit.chk_ref, &hit.axis_hits, out)
+                scatter_ctx.scatter(
+                    payload,
+                    hit.chk_tag,
+                    hit.chk_ref,
+                    &all_axis_plans,
+                    hit.plan_start,
+                    out,
+                )
             },
         )?;
     }
@@ -1664,7 +1939,14 @@ fn read_chunked_hyperslab_with_budget(
                     let decoded =
                         decompress_stream(raw_comp, &task.comp, task.expected, chunk_limit)?;
                     let hit = &special_chunks[task.chunk_idx];
-                    scatter_ctx.scatter(&decoded, hit.chk_tag, hit.chk_ref, &hit.axis_hits, out)
+                    scatter_ctx.scatter(
+                        &decoded,
+                        hit.chk_tag,
+                        hit.chk_ref,
+                        &all_axis_plans,
+                        hit.plan_start,
+                        out,
+                    )
                 },
             )?;
         }
@@ -1685,7 +1967,8 @@ fn read_chunked_hyperslab_with_budget(
                 &chunk_payload,
                 hit.chk_tag,
                 hit.chk_ref,
-                &hit.axis_hits,
+                &all_axis_plans,
+                hit.plan_start,
                 out,
             )?;
         }
@@ -2001,5 +2284,254 @@ mod tests {
             .map(|c| i32::from_be_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         assert_eq!(decoded, vec![1, 2, 11, 12, 21, 22, 31, 32]);
+    }
+
+    fn reference_scatter(
+        src: &[u8],
+        dst: &mut [u8],
+        axis_plans: &[AxisScatterPlan],
+        src_strides: &[usize],
+        dst_strides: &[usize],
+        elem_size: usize,
+    ) {
+        if elem_size == 0 || axis_plans.iter().any(|a| a.count == 0) {
+            return;
+        }
+        if axis_plans.is_empty() {
+            dst[..elem_size].copy_from_slice(&src[..elem_size]);
+            return;
+        }
+        let ndim = axis_plans.len();
+        let mut idx = vec![0usize; ndim];
+        loop {
+            let mut s_elem = 0usize;
+            let mut d_elem = 0usize;
+            for d in 0..ndim {
+                s_elem +=
+                    (axis_plans[d].src_start + idx[d] * axis_plans[d].src_step) * src_strides[d];
+                d_elem +=
+                    (axis_plans[d].dst_start + idx[d] * axis_plans[d].dst_step) * dst_strides[d];
+            }
+            let s_off = s_elem * elem_size;
+            let d_off = d_elem * elem_size;
+            dst[d_off..d_off + elem_size].copy_from_slice(&src[s_off..s_off + elem_size]);
+
+            let mut carry = false;
+            for d in (0..ndim).rev() {
+                idx[d] += 1;
+                if idx[d] < axis_plans[d].count {
+                    carry = true;
+                    break;
+                }
+                idx[d] = 0;
+            }
+            if !carry {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn scatter_strided_blocks_matches_reference_across_widths_and_unaligned_slices() {
+        let shape = [3usize, 4, 5, 6];
+        let src_strides = crate::scatter::row_major_strides(&shape);
+        let total_src: usize = shape.iter().product();
+
+        let cases: &[(&[AxisScatterPlan], &[usize])] = &[
+            // Full contiguous 4D
+            (
+                &[
+                    AxisScatterPlan {
+                        src_start: 0,
+                        src_step: 1,
+                        dst_start: 0,
+                        dst_step: 1,
+                        count: 3,
+                    },
+                    AxisScatterPlan {
+                        src_start: 0,
+                        src_step: 1,
+                        dst_start: 0,
+                        dst_step: 1,
+                        count: 4,
+                    },
+                    AxisScatterPlan {
+                        src_start: 0,
+                        src_step: 1,
+                        dst_start: 0,
+                        dst_step: 1,
+                        count: 5,
+                    },
+                    AxisScatterPlan {
+                        src_start: 0,
+                        src_step: 1,
+                        dst_start: 0,
+                        dst_step: 1,
+                        count: 6,
+                    },
+                ],
+                &[120, 30, 6, 1],
+            ),
+            // Strided on all axes
+            (
+                &[
+                    AxisScatterPlan {
+                        src_start: 0,
+                        src_step: 2,
+                        dst_start: 0,
+                        dst_step: 1,
+                        count: 2,
+                    },
+                    AxisScatterPlan {
+                        src_start: 1,
+                        src_step: 2,
+                        dst_start: 0,
+                        dst_step: 1,
+                        count: 2,
+                    },
+                    AxisScatterPlan {
+                        src_start: 0,
+                        src_step: 2,
+                        dst_start: 0,
+                        dst_step: 1,
+                        count: 3,
+                    },
+                    AxisScatterPlan {
+                        src_start: 1,
+                        src_step: 2,
+                        dst_start: 0,
+                        dst_step: 1,
+                        count: 3,
+                    },
+                ],
+                &[18, 9, 3, 1],
+            ),
+            // Chunk-like sub-tile with non-zero dst_start and larger dst_strides
+            (
+                &[
+                    AxisScatterPlan {
+                        src_start: 1,
+                        src_step: 1,
+                        dst_start: 1,
+                        dst_step: 1,
+                        count: 2,
+                    },
+                    AxisScatterPlan {
+                        src_start: 0,
+                        src_step: 1,
+                        dst_start: 2,
+                        dst_step: 1,
+                        count: 3,
+                    },
+                    AxisScatterPlan {
+                        src_start: 1,
+                        src_step: 1,
+                        dst_start: 1,
+                        dst_step: 1,
+                        count: 4,
+                    },
+                    AxisScatterPlan {
+                        src_start: 2,
+                        src_step: 1,
+                        dst_start: 3,
+                        dst_step: 1,
+                        count: 4,
+                    },
+                ],
+                &[280, 56, 8, 1],
+            ),
+            // Indexed middle and trailing axes
+            (
+                &[
+                    AxisScatterPlan {
+                        src_start: 0,
+                        src_step: 1,
+                        dst_start: 0,
+                        dst_step: 1,
+                        count: 3,
+                    },
+                    AxisScatterPlan {
+                        src_start: 2,
+                        src_step: 0,
+                        dst_start: 0,
+                        dst_step: 0,
+                        count: 1,
+                    },
+                    AxisScatterPlan {
+                        src_start: 1,
+                        src_step: 2,
+                        dst_start: 0,
+                        dst_step: 1,
+                        count: 2,
+                    },
+                    AxisScatterPlan {
+                        src_start: 4,
+                        src_step: 0,
+                        dst_start: 0,
+                        dst_step: 0,
+                        count: 1,
+                    },
+                ],
+                &[2, 0, 1, 0],
+            ),
+        ];
+
+        for &elem_size in &[1usize, 2, 3, 4, 5, 6, 8, 12, 16] {
+            // Offset by 1 byte to verify zero alignment assumptions on &[u8] / &mut [u8].
+            let mut src_backing = vec![0u8; total_src * elem_size + 1];
+            for (i, b) in src_backing[1..].iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(131)) ^ (i >> 3)) as u8;
+            }
+            let src = &src_backing[1..];
+
+            for &(plans, dst_strides) in cases {
+                let dst_elems = 4 * 280;
+                let mut got_backing = vec![0xEEu8; dst_elems * elem_size + 1];
+                let mut exp_backing = vec![0xEEu8; dst_elems * elem_size + 1];
+                scatter_strided_blocks(
+                    src,
+                    &mut got_backing[1..],
+                    plans,
+                    &src_strides,
+                    dst_strides,
+                    elem_size,
+                )
+                .unwrap();
+                reference_scatter(
+                    src,
+                    &mut exp_backing[1..],
+                    plans,
+                    &src_strides,
+                    dst_strides,
+                    elem_size,
+                );
+                assert_eq!(
+                    got_backing, exp_backing,
+                    "mismatch for elem_size={elem_size}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scatter_strided_blocks_rejects_out_of_bounds_buffers() {
+        let plans = [AxisScatterPlan {
+            src_start: 0,
+            src_step: 1,
+            dst_start: 0,
+            dst_step: 1,
+            count: 4,
+        }];
+        let src = vec![1u8; 12]; // 3 elements of 4 bytes, too short for count=4
+        let mut dst = vec![0u8; 16];
+        let err = scatter_strided_blocks(&src, &mut dst, &plans, &[1], &[1], 4)
+            .expect_err("short source buffer must error");
+        assert!(matches!(err, Error::InvalidData(_)));
+
+        let src_ok = vec![1u8; 16];
+        let mut dst_short = vec![0u8; 12];
+        let err2 = scatter_strided_blocks(&src_ok, &mut dst_short, &plans, &[1], &[1], 4)
+            .expect_err("short destination buffer must error");
+        assert!(matches!(err2, Error::InvalidData(_)));
     }
 }
