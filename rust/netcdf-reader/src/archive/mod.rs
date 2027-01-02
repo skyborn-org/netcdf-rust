@@ -132,6 +132,21 @@ impl Storage for SubRangeStorage {
         self.inner.read_range_into(abs, dst)
     }
 
+    fn read_ranges_into(&self, ops: &mut [(u64, &mut [u8])]) -> h5_error::Result<()> {
+        match ops {
+            [] => Ok(()),
+            [(offset, dst)] => self.read_range_into(*offset, dst),
+            _ => {
+                let mut shifted: Vec<(u64, &mut [u8])> = Vec::with_capacity(ops.len());
+                for (offset, dst) in ops.iter_mut() {
+                    let abs = self.resolve_abs(*offset, dst.len())?;
+                    shifted.push((abs, dst));
+                }
+                self.inner.read_ranges_into(&mut shifted)
+            }
+        }
+    }
+
     fn prefetch_range(&self, offset: u64, len: usize) {
         if let Ok(abs) = self.resolve_abs(offset, len) {
             self.inner.prefetch_range(abs, len);
