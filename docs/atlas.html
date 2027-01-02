@@ -721,14 +721,15 @@
     }
 
     .wing-head {
-      height: 44px;
-      padding: 0 14px;
+      min-height: 44px;
+      padding: 8px 14px;
       border-bottom: 1px solid var(--line);
       background: color-mix(in srgb, var(--bg) 78%, transparent);
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
+      gap: 6px 10px;
     }
 
     .wing-head__left {
@@ -736,6 +737,7 @@
       align-items: center;
       gap: 8px;
       min-width: 0;
+      flex: 1 1 140px;
     }
 
     .wing-badge {
@@ -753,11 +755,12 @@
       font-family: var(--font-display);
       font-weight: 700;
       font-size: 13.5px;
+      line-height: 1.25;
       letter-spacing: -0.01em;
       color: var(--ink-strong);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
+      min-width: 0;
+      white-space: normal;
+      overflow-wrap: anywhere;
     }
 
     .wing-meter {
@@ -795,6 +798,7 @@
       display: flex;
       flex-direction: column;
       justify-content: space-between;
+      gap: 4px;
       cursor: pointer;
       box-shadow: var(--card-shadow);
       transition: transform 140ms ease, box-shadow 140ms ease, border-color 140ms ease, opacity 160ms ease, background-color 140ms ease;
@@ -841,16 +845,18 @@
 
     .node-top {
       display: flex;
-      align-items: center;
+      align-items: flex-start;
       justify-content: space-between;
       gap: 6px;
     }
 
     .node-badge-row {
-      display: inline-flex;
+      display: flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 4px;
       min-width: 0;
+      flex: 1 1 auto;
     }
 
     .st-chip {
@@ -862,7 +868,9 @@
       font-size: 9.5px;
       font-weight: 600;
       letter-spacing: 0.03em;
-      white-space: nowrap;
+      max-width: 100%;
+      white-space: normal;
+      overflow-wrap: anywhere;
     }
 
     .st-chip[data-status="implemented"] { color: var(--st-implemented); background: var(--st-implemented-bg); }
@@ -879,7 +887,9 @@
       border: 1px solid var(--line);
       color: var(--ink);
       background: var(--bg);
-      white-space: nowrap;
+      max-width: 100%;
+      white-space: normal;
+      overflow-wrap: anywhere;
     }
 
     .wish-star {
@@ -910,10 +920,9 @@
       font-size: 12.5px;
       line-height: 1.24;
       color: var(--ink-strong);
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      margin-top: 3px;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      margin-top: 2px;
     }
 
     .node-sub {
@@ -921,9 +930,8 @@
       font-size: 10px;
       line-height: 1.28;
       color: var(--muted);
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
+      white-space: normal;
+      overflow-wrap: anywhere;
     }
 
     .blueprint-plate {
@@ -969,16 +977,16 @@
 
     .conduit-key {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 6px;
+      gap: 4px 6px;
       margin-top: 6px;
       padding-top: 6px;
       border-top: 1px dashed var(--line);
       font-family: var(--font-mono);
       font-size: 9px;
       color: var(--muted);
-      white-space: nowrap;
     }
 
     .conduit-swatch {
@@ -1003,6 +1011,8 @@
       display: flex;
       flex-direction: column;
       gap: 2px;
+      min-width: 0;
+      overflow-wrap: anywhere;
     }
 
     .seal-val {
@@ -1030,7 +1040,7 @@
       bottom: 14px;
       z-index: 35;
       width: 222px;
-      height: 126px;
+      height: auto;
       border: 1px solid var(--line-strong);
       background: color-mix(in srgb, var(--bg-raised) 88%, transparent);
       backdrop-filter: blur(12px);
@@ -3130,7 +3140,11 @@
     } catch (e) {}
 
     var zoneMap = {};
-    ZONES.forEach(function (z) { zoneMap[z.id] = z; });
+    ZONES.forEach(function (z) {
+      z.baseY = z.y;
+      z.baseH = z.h;
+      zoneMap[z.id] = z;
+    });
 
     var modMap = {};
     var upstreamMap = {};
@@ -3153,6 +3167,14 @@
     var CARD_GAP_Y = 12;
     var WING_PAD_X = 20;
     var WING_PAD_TOP = 56;
+    var WING_HEAD_GAP = 12;
+    var WING_PAD_BOTTOM = 20;
+    var WING_GAP_Y = 60;
+    var PLATE_GAP_Y = 40;
+    var WORLD_PAD_BOTTOM = 44;
+    var mapLayoutDirty = false;
+    var mapLayoutRaf = 0;
+    var mapLayoutObserver = null;
 
     var nodeGeom = {};
     MODULES.forEach(function (m) {
@@ -3417,7 +3439,7 @@
           + '<div class="wing-head">'
           + '  <div class="wing-head__left">'
           + '    <span class="wing-badge">' + z.code + '</span>'
-          + '    <span class="wing-title">' + escapeHtml(zoneTitle(z)) + '</span>'
+          + '    <span class="wing-title" title="' + escapeHtml(zoneTitle(z)) + '">' + escapeHtml(zoneTitle(z)) + '</span>'
           + '  </div>'
           + '  <div class="wing-meter">'
           + '    <div class="wing-meter__bar">'
@@ -3435,7 +3457,7 @@
       }).join('');
 
       platesLayer.innerHTML = ''
-        + '<div class="blueprint-plate" style="left:40px;top:940px;width:296px;height:152px;">'
+        + '<div class="blueprint-plate" style="left:40px;top:940px;width:296px;min-height:152px;">'
         + '  <div class="plate-title"><span>' + escapeHtml(t('plate.legendTitle')) + '</span><span>' + t('plate.legendSub') + '</span></div>'
         + '  <div class="legend-grid">' + legendItems + '</div>'
         + '  <div class="conduit-key">'
@@ -3444,7 +3466,7 @@
         + '    <span><i class="conduit-swatch" style="border-top:1.5px dashed var(--line-strong)"></i>' + escapeHtml(t('plate.plannedEdge')) + '</span>'
         + '  </div>'
         + '</div>'
-        + '<div class="blueprint-plate" style="left:1620px;top:940px;width:552px;height:152px;">'
+        + '<div class="blueprint-plate" style="left:1620px;top:940px;width:552px;min-height:152px;">'
         + '  <div class="plate-title"><span>' + escapeHtml(t('plate.sealTitle')) + '</span><span>' + t('plate.sealSub') + '</span></div>'
         + '  <div class="seal-metrics">'
         + '    <div class="seal-cell"><span class="seal-val seal-val--teal">175/175</span><span class="seal-lbl">' + escapeHtml(t('seal.oracles')) + '</span></div>'
@@ -3528,6 +3550,7 @@
 
       layer.innerHTML = MODULES.map(function (m) {
         var g = nodeGeom[m.id];
+        var z = zoneMap[m.zone];
         var wishBtn = '';
         if (m.status === 'candidate') {
           var added = isWishlisted(m.id);
@@ -3535,7 +3558,7 @@
           wishBtn = '<button type="button" class="wish-star' + (added ? ' is-added' : '') + '" data-wish="' + m.id + '" aria-label="' + escapeHtml(wishLabel) + '" aria-pressed="' + (added ? 'true' : 'false') + '" title="' + escapeHtml(wishLabel) + '">' + (added ? '✓' : '+') + '</button>';
         }
 
-        return '<article class="node-card" id="node-' + m.id + '" data-id="' + m.id + '" data-status="' + m.status + '" style="left:' + g.x + 'px;top:' + g.y + 'px;width:' + g.w + 'px;height:' + g.h + 'px;">'
+        return '<article class="node-card" id="node-' + m.id + '" data-id="' + m.id + '" data-status="' + m.status + '" style="left:' + g.x + 'px;top:' + g.y + 'px;width:' + g.w + 'px;min-height:' + z.cardH + 'px;">'
           + '<div class="node-top">'
           + '  <div class="node-badge-row">'
           + '    <span class="st-chip" data-status="' + m.status + '">' + escapeHtml(statusLabel(m.status, true)) + '</span>'
@@ -3577,13 +3600,184 @@
         })(cards[i]);
       }
 
+      recomputeMapLayout();
+      observeMapLayout();
+    }
+
+    function recomputeMapLayout() {
+      var mapShell = document.getElementById('map-shell');
+      var wingsLayer = document.getElementById('wings-layer');
+      var nodesLayer = document.getElementById('nodes-layer');
+      var platesLayer = document.getElementById('plates-layer');
+      if (!wingsLayer || !nodesLayer) return;
+      if (mapShell && mapShell.hidden) {
+        mapLayoutDirty = true;
+        return;
+      }
+
+      var wingEls = {};
+      var headHeights = {};
+      var wNodes = wingsLayer.querySelectorAll('.wing-box');
+      for (var wi = 0; wi < wNodes.length; wi++) {
+        var wEl = wNodes[wi];
+        var zid = wEl.getAttribute('data-zone');
+        wingEls[zid] = wEl;
+        var hEl = wEl.querySelector('.wing-head');
+        headHeights[zid] = hEl ? Math.max(44, Math.ceil(hEl.offsetHeight)) : 44;
+      }
+
+      var cardEls = {};
+      var cardHeights = {};
+      var cNodes = nodesLayer.querySelectorAll('.node-card');
+      for (var ci = 0; ci < cNodes.length; ci++) {
+        var cEl = cNodes[ci];
+        var cid = cEl.getAttribute('data-id');
+        cardEls[cid] = cEl;
+        cardHeights[cid] = Math.ceil(cEl.offsetHeight);
+      }
+
+      var plateEls = platesLayer ? platesLayer.querySelectorAll('.blueprint-plate') : [];
+      var plateHeights = [];
+      for (var pi = 0; pi < plateEls.length; pi++) {
+        plateHeights.push(Math.ceil(plateEls[pi].offsetHeight));
+      }
+
+      var colKeys = [];
+      var colsMap = {};
+      ZONES.forEach(function (z) {
+        var k = String(z.x);
+        if (!colsMap[k]) {
+          colsMap[k] = [];
+          colKeys.push(k);
+        }
+        colsMap[k].push(z);
+      });
+
+      var maxBottom = 0;
+      colKeys.forEach(function (k) {
+        var colZones = colsMap[k].slice().sort(function (a, b) { return a.baseY - b.baseY; });
+        var cursorY = colZones.length ? colZones[0].baseY : 40;
+        colZones.forEach(function (z) {
+          var headH = headHeights[z.id] || 44;
+          var zMods = MODULES.filter(function (m) { return m.zone === z.id; });
+          var rowMap = {};
+          var rowOrder = [];
+          zMods.forEach(function (m) {
+            if (!rowMap[m.r]) {
+              rowMap[m.r] = [];
+              rowOrder.push(m.r);
+            }
+            rowMap[m.r].push(m);
+          });
+          rowOrder.sort(function (a, b) { return a - b; });
+
+          z.y = cursorY;
+          var rowY = z.y + 1 + headH + WING_HEAD_GAP;
+          rowOrder.forEach(function (r, idx) {
+            var rowMods = rowMap[r];
+            var rowH = z.cardH;
+            rowMods.forEach(function (m) {
+              var ch = cardHeights[m.id] || z.cardH;
+              if (ch > rowH) rowH = ch;
+            });
+            rowMods.forEach(function (m) {
+              var w = m.span === 2 ? (z.cardW * 2 + CARD_GAP_X) : z.cardW;
+              var ch = Math.max(z.cardH, cardHeights[m.id] || z.cardH);
+              var x = z.x + WING_PAD_X + m.c * (z.cardW + CARD_GAP_X);
+              var y = rowY;
+              nodeGeom[m.id] = { x: x, y: y, w: w, h: ch, cx: x + w / 2, cy: y + ch / 2 };
+              var cEl = cardEls[m.id];
+              if (cEl) {
+                cEl.style.left = x + 'px';
+                cEl.style.top = y + 'px';
+              }
+            });
+            rowY += rowH + (idx < rowOrder.length - 1 ? CARD_GAP_Y : 0);
+          });
+
+          z.h = Math.max(z.baseH, Math.ceil((rowY - z.y) + WING_PAD_BOTTOM));
+          var wEl = wingEls[z.id];
+          if (wEl) {
+            wEl.style.top = z.y + 'px';
+            wEl.style.height = z.h + 'px';
+          }
+          if (z.y + z.h > maxBottom) maxBottom = z.y + z.h;
+          cursorY = z.y + z.h + WING_GAP_Y;
+        });
+      });
+
+      for (var pIdx = 0; pIdx < plateEls.length; pIdx++) {
+        var pEl = plateEls[pIdx];
+        var px = parseFloat(pEl.style.left) || 0;
+        var pw = parseFloat(pEl.style.width) || 0;
+        var overlapBottom = 0;
+        ZONES.forEach(function (z) {
+          if (z.x < px + pw && (z.x + z.w) > px) {
+            if (z.y + z.h > overlapBottom) overlapBottom = z.y + z.h;
+          }
+        });
+        var plateTop = overlapBottom + PLATE_GAP_Y;
+        pEl.style.top = plateTop + 'px';
+        var plateBottom = plateTop + (plateHeights[pIdx] || 152);
+        if (plateBottom > maxBottom) maxBottom = plateBottom;
+      }
+
+      WORLD_H = Math.ceil(maxBottom + WORLD_PAD_BOTTOM);
+      mapLayoutDirty = false;
+
+      var worldEl = document.getElementById('world');
+      if (worldEl) {
+        worldEl.style.width = WORLD_W + 'px';
+        worldEl.style.height = WORLD_H + 'px';
+      }
+      var conduitEl = document.getElementById('conduit-svg');
+      if (conduitEl) {
+        conduitEl.style.width = WORLD_W + 'px';
+        conduitEl.style.height = WORLD_H + 'px';
+        conduitEl.setAttribute('viewBox', '0 0 ' + WORLD_W + ' ' + WORLD_H);
+      }
+
+      renderConduits();
       renderMinimapSvg();
       updateFocusHighlight();
+      updateMinimapViewport();
+    }
+
+    function scheduleMapLayoutReflow() {
+      if (mapLayoutRaf) return;
+      mapLayoutRaf = window.requestAnimationFrame(function () {
+        mapLayoutRaf = 0;
+        recomputeMapLayout();
+      });
+    }
+
+    function observeMapLayout() {
+      if (typeof ResizeObserver === 'undefined') return;
+      if (mapLayoutObserver) {
+        mapLayoutObserver.disconnect();
+      } else {
+        mapLayoutObserver = new ResizeObserver(function () {
+          scheduleMapLayoutReflow();
+        });
+      }
+      var targets = document.querySelectorAll('#wings-layer .wing-head, #nodes-layer .node-card, #plates-layer .blueprint-plate');
+      for (var i = 0; i < targets.length; i++) {
+        mapLayoutObserver.observe(targets[i]);
+      }
     }
 
     function renderMinimapSvg() {
       var svg = document.getElementById('minimap-svg');
       if (!svg) return;
+      svg.setAttribute('viewBox', '0 0 ' + WORLD_W + ' ' + WORLD_H);
+      svg.setAttribute('preserveAspectRatio', 'none');
+      var coordsEl = document.getElementById('minimap-coords');
+      if (coordsEl) coordsEl.textContent = WORLD_W + '×' + WORLD_H;
+      var mmBody = document.getElementById('minimap-body');
+      if (mmBody) {
+        var mmH = Math.max(96, Math.min(165, Math.round(220 * WORLD_H / WORLD_W)));
+        mmBody.style.height = mmH + 'px';
+      }
       var parts = [];
       ZONES.forEach(function (z) {
         parts.push('<rect x="' + z.x + '" y="' + z.y + '" width="' + z.w + '" height="' + z.h + '" fill="var(--bg)" stroke="var(--line-strong)" stroke-width="8"/>');
@@ -3784,10 +3978,10 @@
       var vh = vp.clientHeight || 700;
       var pad = 28;
       var s = Math.min((vw - pad * 2) / WORLD_W, (vh - pad * 2) / WORLD_H);
-      s = Math.max(0.28, Math.min(1.15, s));
+      s = Math.max(0.15, Math.min(1.15, s));
       state.scale = s;
       state.tx = (vw - WORLD_W * s) / 2;
-      state.ty = (vh - WORLD_H * s) / 2;
+      state.ty = Math.max(pad, (vh - WORLD_H * s) / 2);
       state.activeWingId = null;
       renderWingTabs();
       applyTransform(animate);
@@ -3800,7 +3994,7 @@
       var cx = clientX !== undefined ? (clientX - rect.left) : rect.width / 2;
       var cy = clientY !== undefined ? (clientY - rect.top) : rect.height / 2;
       var prev = state.scale;
-      var next = Math.max(0.25, Math.min(2.1, prev * factor));
+      var next = Math.max(0.15, Math.min(2.1, prev * factor));
       var wx = (cx - state.tx) / prev;
       var wy = (cy - state.ty) / prev;
       state.scale = next;
@@ -3819,10 +4013,11 @@
       var availW = Math.max(320, vw - rightOffset);
       var pad = 42;
       var s = Math.min((availW - pad * 2) / w, (vh - pad * 2) / h, maxScale || 1.15);
-      s = Math.max(0.45, s);
+      s = Math.max(0.22, s);
       state.scale = s;
       state.tx = (availW - w * s) / 2 - x * s;
-      state.ty = (vh - h * s) / 2 - y * s;
+      var centeredTy = (vh - h * s) / 2 - y * s;
+      state.ty = (h * s > vh - pad * 2) ? (pad - y * s) : centeredTy;
       applyTransform(true);
     }
 
@@ -4334,13 +4529,16 @@
 
       if (state.view === 'matrix') {
         renderMatrixView();
-      } else if (!mapFitted) {
-        if (!skipMinimapRaf) {
-          fitToViewport(false);
-          mapFitted = true;
+      } else {
+        if (mapLayoutDirty) recomputeMapLayout();
+        if (!mapFitted) {
+          if (!skipMinimapRaf) {
+            fitToViewport(false);
+            mapFitted = true;
+          }
+        } else if (!skipMinimapRaf) {
+          window.requestAnimationFrame(function () { updateMinimapViewport(); });
         }
-      } else if (!skipMinimapRaf) {
-        window.requestAnimationFrame(function () { updateMinimapViewport(); });
       }
     }
 
@@ -4419,6 +4617,13 @@
       renderWingTabs();
       renderCanvasNodes();
       applyFiltersAndRender();
+      if (state.view === 'map' && mapFitted) {
+        if (state.activeWingId) {
+          focusWing(state.activeWingId);
+        } else {
+          fitToViewport(false);
+        }
+      }
       if (state.selectedId) {
         var insp = document.getElementById('inspector-drawer');
         if (insp && insp.classList.contains('is-open')) openInspector(modMap[state.selectedId]);
@@ -4429,7 +4634,6 @@
 
     function init() {
       applyTheme(state.theme);
-      renderConduits();
       applyLanguage(state.lang);
       bindCanvasEvents();
       if (isMobileViewport()) {
@@ -4439,6 +4643,18 @@
         switchView(state.view, true);
         fitToViewport(false);
         mapFitted = true;
+      }
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(function () {
+          if (state.view === 'map') {
+            recomputeMapLayout();
+            if (state.activeWingId) {
+              focusWing(state.activeWingId);
+            } else if (mapFitted) {
+              fitToViewport(false);
+            }
+          }
+        });
       }
 
       var viewTabs = [
