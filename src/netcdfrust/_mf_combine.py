@@ -311,6 +311,8 @@ def combine_via_xarray_fallback(
     drop_variables: str | Iterable[str] | None,
     use_cftime: bool | None,
     decode_timedelta: bool | None,
+    decode_cf: bool | None = None,
+    cache: bool | None = None,
     chunks: int | str | dict[str, Any] | None,
     preprocess: Callable[[xr.Dataset], xr.Dataset] | None,
     data_vars: str | Iterable[str] | None,
@@ -321,7 +323,7 @@ def combine_via_xarray_fallback(
     attrs_file: str | os.PathLike[str] | None,
 ) -> xr.Dataset:
     """Build lazy per-file ``MfNcStore``-backed datasets and combine via xarray."""
-    from .xarray_plugin import MfNcFileBackendArray, _normalize_drop_variables
+    from .xarray_plugin import MfNcFileBackendArray, _decode_cf_dataset, _normalize_drop_variables
 
     dropped = _normalize_drop_variables(drop_variables)
     datasets: list[xr.Dataset] = []
@@ -352,7 +354,7 @@ def combine_via_xarray_fallback(
                     encoding["preferred_chunks"] = dict(zip(vdims, chunks_t, strict=True))
             vars_dict[vname] = xr.Variable(vdims, data, dict(vattrs), encoding)
 
-        decoded_vars, decoded_attrs, coord_names = xr.conventions.decode_cf_variables(
+        per_ds = _decode_cf_dataset(
             vars_dict,
             dict(meta[4]),
             mask_and_scale=mask_and_scale,
@@ -362,9 +364,10 @@ def combine_via_xarray_fallback(
             drop_variables=drop_variables,
             use_cftime=use_cftime,
             decode_timedelta=decode_timedelta,
+            decode_cf=decode_cf,
+            cache=cache,
+            chunks=chunks,
         )
-        per_ds = xr.Dataset(decoded_vars, attrs=decoded_attrs)
-        per_ds = per_ds.set_coords(coord_names.intersection(decoded_vars))
         per_ds.encoding["source"] = path
         if chunks is not None:
             per_ds = apply_mf_chunks(per_ds, chunks)

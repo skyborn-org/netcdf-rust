@@ -543,6 +543,8 @@ def open_mfdatatree(
     drop_variables: str | Iterable[str] | None = None,
     use_cftime: bool | None = None,
     decode_timedelta: bool | None = None,
+    decode_cf: bool | None = None,
+    cache: bool | None = None,
     chunks: int | str | dict[str, Any] | None = None,
     dask_fusion: bool = False,
     fusion_group_size: int = 4,
@@ -581,8 +583,10 @@ def open_mfdatatree(
     from ._netcdfrust_rs import MfNcStore
     from .dataset import _resolve_mf_open_kwargs
     from .xarray_plugin import (
+        _decode_cf_dataset,
         _detect_concat_dim,
         _normalize_drop_variables,
+        _resolve_cf_decode_flags,
         _resolve_mf_paths,
         _validate_and_collect_lengths,
     )
@@ -626,6 +630,10 @@ def open_mfdatatree(
             policy=group_policy,
         )
         dropped = _normalize_drop_variables(drop_variables)
+        _, _, eff_concat_characters, _, _ = _resolve_cf_decode_flags(
+            decode_cf=decode_cf,
+            concat_characters=concat_characters,
+        )
         arr_cls = _build_group_backend_array_class()
         groups_dict: dict[str, xr.Dataset] = {}
 
@@ -674,7 +682,7 @@ def open_mfdatatree(
                         s_tuple,
                         chunks,
                         dtype_tag=vdtype,
-                        concat_characters=concat_characters,
+                        concat_characters=eff_concat_characters,
                     )
                     dask_arr, _layer = build_coalesced_dask_array(
                         path_list,
@@ -726,7 +734,13 @@ def open_mfdatatree(
                         {"original_shape": s_tuple, "dtype": inv_arr.dtype},
                     )
 
-            decoded_vars_map, decoded_attrs, coord_names = xr.conventions.decode_cf_variables(
+            def _chunk_fusion_vars(decoded_vars: dict[Any, xr.Variable]) -> None:
+                for vname, var in list(decoded_vars.items()):
+                    if var.chunks is None:
+                        c_tuple = () if var.ndim == 0 else _resolve_fusion_chunks(var.dims, var.shape, chunks)
+                        decoded_vars[vname] = var.chunk(c_tuple)
+
+            ds = _decode_cf_dataset(
                 vars_dict,
                 raw_attrs,
                 mask_and_scale=mask_and_scale,
@@ -736,15 +750,15 @@ def open_mfdatatree(
                 drop_variables=drop_variables,
                 use_cftime=use_cftime,
                 decode_timedelta=decode_timedelta,
+                decode_cf=decode_cf,
+                cache=cache,
+                chunks=chunks,
+                post_decode_vars=(
+                    _chunk_fusion_vars
+                    if (chunks is not None and dask_fusion and len(file_indices) == 1)
+                    else None
+                ),
             )
-            decoded_vars = dict(decoded_vars_map)
-            if chunks is not None and dask_fusion and len(file_indices) == 1:
-                for vname, var in list(decoded_vars.items()):
-                    if var.chunks is None:
-                        c_tuple = () if var.ndim == 0 else _resolve_fusion_chunks(var.dims, var.shape, chunks)
-                        decoded_vars[vname] = var.chunk(c_tuple)
-            ds = xr.Dataset(decoded_vars, attrs=decoded_attrs)
-            ds = ds.set_coords(coord_names.intersection(decoded_vars))
             if chunks is not None and not (dask_fusion and len(file_indices) == 1):
                 ds = ds.chunk(chunks)
             ds.set_close(store.close)
