@@ -2914,7 +2914,8 @@ fn writer_exclusive_paths_reject_existing_without_clobbering() {
     };
     assert!(matches!(
         stream_err,
-        netcdf_writer::Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::AlreadyExists
+        netcdf_writer::Error::Guard(netcdf_writer::GuardError::Io(ref io_err))
+            if io_err.kind() == std::io::ErrorKind::AlreadyExists
     ));
     assert_eq!(std::fs::read(&stream_existing).unwrap(), b"keep-stream");
 

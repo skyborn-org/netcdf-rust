@@ -661,7 +661,11 @@ fn write_dataset_exclusive_non_atomic_rejects_existing_on_streaming_and_sink_pat
         assert!(
             matches!(
                 err,
-                OpsError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::AlreadyExists
+                OpsError::Io(ref io_err)
+                    | OpsError::Writer(netcdf_writer::Error::Guard(netcdf_writer::GuardError::Io(
+                        ref io_err
+                    )))
+                    if io_err.kind() == std::io::ErrorKind::AlreadyExists
             ),
             "{label}: expected AlreadyExists, got {err:?}"
         );

@@ -835,7 +835,8 @@ fn streaming_hdf5_create_path_exclusive_rejects_existing_without_truncating() {
     };
     assert!(matches!(
         err,
-        hdf5_writer::Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::AlreadyExists
+        hdf5_writer::Error::Guard(hdf5_writer::GuardError::Io(ref io_err))
+            if io_err.kind() == std::io::ErrorKind::AlreadyExists
     ));
     assert_eq!(std::fs::read(&existing).unwrap(), b"keep-existing-h5");
 
