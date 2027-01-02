@@ -52,6 +52,121 @@ def _emit_output(text: str, output_path: str | None = None, *, end: str = "\n") 
     sys.stdout.flush()
 
 
+def _normalize_report_payload(report: Any) -> Any:
+    if isinstance(report, dict) and isinstance(report.get("json"), str):
+        return json.loads(report["json"])
+    return report
+
+
+def _format_op_summary(
+    command: str,
+    payload: Any,
+    *,
+    output_path: str | None = None,
+    input_path: str | None = None,
+) -> str:
+    if not isinstance(payload, dict):
+        return str(payload)
+    prefix = "Dry run: " if payload.get("dry_run") else ""
+    out = output_path or payload.get("output_path") or payload.get("output") or ""
+
+    if command == "trace":
+        target = input_path or payload.get("path") or ""
+        read_ops = int(payload.get("read_ops", 0))
+        fetched = _format_byte_size(payload.get("fetched_bytes", 0))
+        logical = _format_byte_size(payload.get("logical_bytes", 0))
+        chunks = int(payload.get("chunks_decoded", 0))
+        read_amp = float(payload.get("read_amplification", 0.0))
+        return (
+            f"Trace {target}: read_ops={read_ops}, fetched={fetched}, "
+            f"logical={logical}, chunks_decoded={chunks}, read_amp={read_amp:.2f}x"
+        )
+
+    if command == "recover":
+        health = payload.get("health")
+        fmt = health.get("format", "unknown") if isinstance(health, dict) else "unknown"
+        intact_raw = int(payload.get("intact_chunks_copied_raw", 0))
+        intact_rec = int(payload.get("intact_chunks_recoded", 0))
+        filled = int(payload.get("filled_chunks", 0))
+        return (
+            f"Recovered {out} (format={fmt}, intact_raw={intact_raw}, "
+            f"intact_recoded={intact_rec}, filled_chunks={filled})"
+        )
+
+    if command == "repack":
+        engine = payload.get("engine", "repack")
+        in_sz = _format_byte_size(payload.get("input_bytes", 0))
+        if payload.get("dry_run"):
+            return f"Dry run: repack ({engine}, input={in_sz}) -> {out}"
+        out_bytes = payload.get("output_bytes")
+        out_sz = _format_byte_size(out_bytes) if out_bytes is not None else "n/a"
+        ratio = payload.get("compression_ratio")
+        ratio_part = f"ratio={ratio}x, " if ratio is not None else ""
+        return f"Repacked {in_sz} -> {out_sz} ({ratio_part}engine={engine}) -> {out}"
+
+    if command in ("ensemble-mean", "ensemble-diff", "anomaly"):
+        op = payload.get("operation", command)
+        n_in = int(payload.get("input_count", 0))
+        vars_list = payload.get("variables")
+        n_vars = len(vars_list) if isinstance(vars_list, list) else 0
+        fmt = payload.get("target_format", "NETCDF4")
+        peak = _format_byte_size(payload.get("peak_working_set_bytes", 0))
+        return f"{prefix}{op}: {n_in} inputs, {n_vars} variables (format={fmt}, peak_mem={peak}) -> {out}"
+
+    if "plans" in payload:
+        plans = payload.get("plans")
+        n_vars = len(plans) if isinstance(plans, dict) else 0
+        stages = int(payload.get("max_stage_count", 1))
+        spills = int(payload.get("spill_files_created", 0))
+        verb = "Rechunked" if command == "rechunk" else "Copied"
+        return f"{prefix}{verb} {n_vars} variables (stages={stages}, spill_files={spills}) -> {out}"
+
+    if "variables" in payload and isinstance(payload["variables"], list):
+        n_vars = len(payload["variables"])
+        fmt = payload.get("format", "NETCDF4")
+        verb = "Subset" if command == "subset" else "Copied"
+        return f"{prefix}{verb} {n_vars} variables (format={fmt}) -> {out}"
+
+    verbs = {
+        "cat": "Concatenated",
+        "subset": "Subset",
+        "convert": "Converted",
+        "copy": "Copied",
+    }
+    verb = verbs.get(command, command.capitalize())
+    n_vars = int(payload.get("variable_count", len(payload.get("entries", []))))
+    fmt = payload.get("target_format", "NETCDF4")
+    raw_chunks = int(payload.get("raw_chunks_copied", 0))
+    recoded = int(payload.get("chunks_recoded", 0))
+    logical = _format_byte_size(payload.get("logical_bytes_total", 0))
+    return (
+        f"{prefix}{verb} {n_vars} variables (format={fmt}, raw_chunks={raw_chunks}, "
+        f"recoded_chunks={recoded}, logical={logical}) -> {out}"
+    )
+
+
+def _emit_command_report(
+    args: argparse.Namespace,
+    report: Any,
+    *,
+    output_path: str | None = None,
+    input_path: str | None = None,
+) -> None:
+    payload = _normalize_report_payload(report)
+    if _wants_json_output(args):
+        _emit_output(json.dumps(payload, indent=2), None)
+    else:
+        _emit_output(
+            _format_op_summary(
+                str(args.command),
+                payload,
+                output_path=output_path,
+                input_path=input_path,
+            ),
+            None,
+        )
+
+
 def _parse_bbox(raw: str | None) -> tuple[float, float, float, float] | None:
     if raw is None:
         return None
@@ -456,6 +571,7 @@ def _add_cf_check_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser
         default="text",
         help="Report output format.",
     )
+    cf_parser.add_argument("--json", action="store_true", help="Alias for --format json.")
     cf_parser.add_argument("--strict", action="store_true", help="Return exit code 1 on warnings.")
     cf_parser.add_argument(
         "--check-coord-monotonic",
@@ -1021,6 +1137,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "-k", "--kind", dest="format", default=None, help="Output format kind (classic, cdf5, netCDF-4, ...)."
     )
     gen_parser.add_argument("-o", "--output", dest="output", default=None, help="Output NetCDF file path.")
+    gen_parser.add_argument("--json", action="store_true", help="Emit JSON report.")
     _add_ops_parsers(sub)
 
     doc_parser = sub.add_parser(
@@ -1105,6 +1222,7 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     cat_p.add_argument(
         "--dry-run", action="store_true", help="Print planned copy-vs-recode report without writing."
     )
+    cat_p.add_argument("--json", action="store_true", help="Emit JSON report.")
     _add_security_args(cat_p)
 
     sub_p = sub.add_parser("subset", help="Subset variables, groups, or hyperslabs (ncks parity).")
@@ -1135,6 +1253,7 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     _add_jobs_arg(sub_p)
     sub_p.add_argument("--no-history", action="store_true", help="Do not append a CF-1.12 history entry.")
     sub_p.add_argument("--dry-run", action="store_true", help="Print plan without writing.")
+    sub_p.add_argument("--json", action="store_true", help="Emit JSON report.")
     _add_security_args(sub_p)
 
     conv_p = sub.add_parser(
@@ -1159,6 +1278,7 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     conv_p.add_argument(
         "--dry-run", action="store_true", help="Print plan and compression ratio without writing."
     )
+    conv_p.add_argument("--json", action="store_true", help="Emit JSON report.")
     _add_security_args(conv_p)
 
     rch_p = sub.add_parser("rechunk", help="Memory-bounded two-stage streaming rechunking and transposition.")
@@ -1173,6 +1293,7 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     rch_p.add_argument("-k", "--kind", dest="format", default=None, help="Target format kind.")
     rch_p.add_argument("--no-history", action="store_true", help="Do not append a CF-1.12 history entry.")
     rch_p.add_argument("--dry-run", action="store_true", help="Print stage plan without writing.")
+    rch_p.add_argument("--json", action="store_true", help="Emit JSON report.")
     _add_security_args(rch_p)
 
     scan_p = sub.add_parser(
@@ -1190,6 +1311,7 @@ def _add_ops_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -
     rec_p.add_argument(
         "--truncate-records", action="store_true", help="Truncate Classic numrecs to intact records."
     )
+    rec_p.add_argument("--json", action="store_true", help="Emit JSON report.")
     _add_security_args(rec_p)
 
     tr_p = sub.add_parser(
@@ -1537,7 +1659,7 @@ def _cmd_ops(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             security=sec,
         )
-        print(rep["json"])
+        _emit_command_report(args, rep, output_path=args.output)
         return 0
     if args.command == "subset":
         slabs = _parse_hyperslab_args(args.hyperslab)
@@ -1552,7 +1674,7 @@ def _cmd_ops(args: argparse.Namespace) -> int:
                 dry_run=args.dry_run,
                 security=sec,
             )
-            print(json.dumps(rep))
+            _emit_command_report(args, rep, output_path=args.output)
             return 0
         rep = subset_netcdf(
             args.input,
@@ -1569,7 +1691,7 @@ def _cmd_ops(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             security=sec,
         )
-        print(rep["json"])
+        _emit_command_report(args, rep, output_path=args.output)
         return 0
     if args.command == "convert":
         rep = convert_netcdf_kind(
@@ -1587,7 +1709,7 @@ def _cmd_ops(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             security=sec,
         )
-        print(rep["json"])
+        _emit_command_report(args, rep, output_path=args.output)
         return 0
     if args.command == "rechunk":
         rep = rechunk_netcdf(
@@ -1605,7 +1727,7 @@ def _cmd_ops(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             security=sec,
         )
-        print(rep["json"])
+        _emit_command_report(args, rep, output_path=args.output)
         return 0
     if args.command == "scan":
         rep = scan_file(args.path, verify_decompress=not args.no_verify_decompress, security=sec)
@@ -1622,7 +1744,7 @@ def _cmd_ops(args: argparse.Namespace) -> int:
             truncate_to_complete_records=args.truncate_records,
             security=sec,
         )
-        print(rep["json"])
+        _emit_command_report(args, rep, output_path=args.output)
         return 0
     rep = profile_netcdf_read(
         args.path,
@@ -1632,7 +1754,7 @@ def _cmd_ops(args: argparse.Namespace) -> int:
     )
     if args.chrome_trace is not None:
         Path(args.chrome_trace).write_text(rep["chrome_trace_jsonl"], encoding="utf-8")
-    print(rep["json"])
+    _emit_command_report(args, rep, input_path=args.path)
     return 0
 
 
@@ -2554,7 +2676,7 @@ def _cmd_copy(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             security=sec,
         )
-        _emit_output(json.dumps(rep), None)
+        _emit_command_report(args, rep, output_path=args.output)
         return 0
     if args.kind is not None:
         rep = convert_netcdf_kind(
@@ -2585,7 +2707,7 @@ def _cmd_copy(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             security=sec,
         )
-    _emit_output(rep["json"], None)
+    _emit_command_report(args, rep, output_path=args.output)
     return 0
 
 
@@ -2711,7 +2833,19 @@ def _cmd_gen(args: argparse.Namespace) -> int:
         default_output = str(in_path.with_suffix(".nc"))
 
     out_path = args.output if args.output is not None else default_output
-    compile_cdl(cdl_text, out_path, format=args.format)
+    written_fmt = compile_cdl(cdl_text, out_path, format=args.format)
+    if getattr(args, "json", False):
+        _emit_output(
+            json.dumps(
+                {
+                    "input_path": args.input,
+                    "output_path": out_path,
+                    "format": written_fmt,
+                },
+                indent=2,
+            ),
+            None,
+        )
     return 0
 
 
@@ -2776,7 +2910,7 @@ def main(argv: list[str] | None = None) -> int:
                 history_entry=getattr(args, "_cli_history_entry", None) if append_hist else None,
                 security=_security_from_args(args),
             )
-            print(json.dumps(rep, indent=2) if args.json else json.dumps(rep))
+            _emit_command_report(args, rep, output_path=args.output)
             return 0
         if args.command == "watch":
             from .cli_watch import WatchConfig, run_watch
@@ -2826,7 +2960,7 @@ def main(argv: list[str] | None = None) -> int:
                 rep = ensemble_mean(args.inputs, args.output, **common_kwargs)
             else:
                 rep = ensemble_diff(args.left, args.right, args.output, op=args.op, **common_kwargs)
-            print(json.dumps(rep, indent=2) if args.json else json.dumps(rep))
+            _emit_command_report(args, rep, output_path=args.output)
             return 0
         if args.command == "extract":
             from .cli_extract import cmd_extract
