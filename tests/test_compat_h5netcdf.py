@@ -1247,13 +1247,13 @@ def test_xarray_vectorized_and_mfdataset_complex_decoding(tmp_path: pathlib.Path
         restored_arr = pickle.loads(pickle.dumps(ds_mf["c64"]._variable._data.array))
         assert restored_arr.dtype == np.dtype(np.complex64)
         np.testing.assert_array_equal(
-            np.asarray(xr.core.indexing.LazilyIndexedArray(restored_arr)[:]),
+            restored_arr[xr.core.indexing.BasicIndexer((slice(None),) * restored_arr.ndim)],
             expected_c64,
         )
         restored_static = pickle.loads(pickle.dumps(ds_mf["c_static"]._variable._data.array))
         assert restored_static.dtype == np.dtype(np.complex64)
         np.testing.assert_array_equal(
-            np.asarray(xr.core.indexing.LazilyIndexedArray(restored_static)[:]),
+            restored_static[xr.core.indexing.BasicIndexer((slice(None),) * restored_static.ndim)],
             static_c64,
         )
 
@@ -1275,5 +1275,5 @@ def test_xarray_vectorized_and_mfdataset_complex_decoding(tmp_path: pathlib.Path
         assert isinstance(ds_mf_raw["c64"].values[0, 0], dict)
         restored_raw = pickle.loads(pickle.dumps(ds_mf_raw["c64"]._variable._data.array))
         assert restored_raw.dtype == np.dtype(object)
-        raw_restored_vals = np.asarray(xr.core.indexing.LazilyIndexedArray(restored_raw)[:])
+        raw_restored_vals = restored_raw[xr.core.indexing.BasicIndexer((slice(None),) * restored_raw.ndim)]
         assert isinstance(raw_restored_vals[0, 0], dict)
