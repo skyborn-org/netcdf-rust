@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import os
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
@@ -215,11 +216,40 @@ def _strip_url_display_label(raw_url: str) -> str:
     return "/" if sep else clean
 
 
-def _strip_chained_url_display_label(raw: str) -> str:
+_CHAIN_TARGET_RE = re.compile(r"(?:[A-Za-z][A-Za-z0-9+_-]*(?://|::)|[/\\]|[A-Za-z]:[/\\])")
+
+
+def _split_chained_uri(raw: str) -> list[str]:
+    """Split an fsspec ``::``-chained URI only at top-level chain boundaries."""
+    parts: list[str] = []
+    start = 0
+    bracket_depth = 0
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "[":
+            bracket_depth += 1
+        elif ch == "]" and bracket_depth > 0:
+            bracket_depth -= 1
+        elif ch in ("?", "#"):
+            break
+        elif bracket_depth == 0 and raw[i : i + 2] == "::":
+            if _CHAIN_TARGET_RE.match(raw, i + 2):
+                parts.append(raw[start:i])
+                i += 2
+                start = i
+                continue
+        i += 1
+    parts.append(raw[start:])
+    return parts
+
+
+def _strip_chained_url_display_label(segments: Sequence[str]) -> str:
     """Return a concise, credential-free display label for chained fsspec URIs."""
     candidates: list[str] = []
     fallbacks: list[str] = []
-    for seg in raw.split("::"):
+    for seg in segments:
         if not seg:
             continue
         if "://" in seg:
@@ -242,7 +272,7 @@ def _strip_chained_url_display_label(raw: str) -> str:
         return candidates[0]
     if fallbacks:
         return fallbacks[-1]
-    return raw.split("?", 1)[0].split("#", 1)[0].rsplit("@", 1)[-1]
+    return ""
 
 
 def display_source_name(path: str | None) -> str | None:
@@ -251,7 +281,9 @@ def display_source_name(path: str | None) -> str | None:
         return None
     clean = path.split("?", 1)[0].split("#", 1)[0]
     if "::" in clean:
-        return _strip_chained_url_display_label(path)
+        segments = _split_chained_uri(path)
+        if len(segments) > 1:
+            return _strip_chained_url_display_label(segments) or None
     if "://" in path:
         return _strip_url_display_label(path)
     base = os.path.basename(clean.rstrip("/"))

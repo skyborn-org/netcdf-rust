@@ -276,7 +276,7 @@ def test_display_source_name_strips_url_userinfo_and_query() -> None:
     ipv6_label = display_source_name("https://user:secret@[::1]:8443/?token=x")
     assert ipv6_label == "[::1]:8443"
     assert "secret" not in ipv6_label
-    assert display_source_name("https://user:secret@[2001:db8::1]/") == "[2001:db8::1]"
+    assert display_source_name("https://user:secret@[2001:db8::1]/?token=x") == "[2001:db8::1]"
 
     # URLs with a non-empty path derive basename while stripping userinfo and query.
     path_label = display_source_name("https://user:secret@example.com/nested/obs.nc?token=x#v")
@@ -323,14 +323,22 @@ def test_display_source_name_strips_url_userinfo_and_query() -> None:
     assert "user" not in chained_malformed and "secret" not in chained_malformed
     assert "token" not in chained_malformed
 
+    chained_ipv6 = display_source_name("simplecache::https://user:secret@[::1]:8443/?token=x")
+    assert chained_ipv6 == "[::1]:8443"
+    assert "secret" not in chained_ipv6
+
+    chained_zip_ipv6 = display_source_name("zip://inner.nc::https://user:secret@[2001:db8::1]/a.zip?token=x")
+    assert chained_zip_ipv6 == "inner.nc"
+
     nested_colon = display_source_name("simplecache:https://user:secret@example.com/?token=x")
     assert nested_colon == "example.com"
 
     query_colons = display_source_name("https://user:secret@example.com/?q=a::/b/c")
     assert query_colons == "example.com"
 
-    # Plain local file paths preserve basename semantics.
+    # Plain local file paths preserve basename semantics (including "::" in filenames).
     assert display_source_name("/var/data/climate/tas_2025.nc") == "tas_2025.nc"
+    assert display_source_name("/var/data/a/b::c.nc") == "b::c.nc"
     assert display_source_name("tas_2025.nc") == "tas_2025.nc"
     assert display_source_name("/") == "/"
 
