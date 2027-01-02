@@ -2043,6 +2043,7 @@ enum WriterState {
 pub(crate) struct NczarrWriterHandle {
     writer: Mutex<WriterState>,
     zip_target: Option<(String, ZipCompression, Arc<MemoryStore>)>,
+    num_threads: Option<usize>,
 }
 
 impl NczarrWriterHandle {
@@ -2074,7 +2075,7 @@ impl NczarrWriterHandle {
         f: impl FnOnce(&mut NczarrWriter) -> netcdf_nczarr::Result<()> + Send,
     ) -> PyResult<()> {
         let mut writer = self.take_writer(WriterState::Busy)?;
-        let (res, writer) = detach_scoped(py, None, move || {
+        let (res, writer) = detach_scoped(py, self.num_threads, move || {
             let r = f(&mut writer);
             (r, writer)
         });
@@ -2122,6 +2123,7 @@ impl NczarrWriterHandle {
         zip_compression="store",
         timeout_s=30.0,
         storage_options=None,
+        num_threads=None,
     ))]
     #[expect(
         clippy::too_many_arguments,
@@ -2136,7 +2138,9 @@ impl NczarrWriterHandle {
         zip_compression: &str,
         timeout_s: f64,
         storage_options: Option<&Bound<'_, PyAny>>,
+        num_threads: Option<usize>,
     ) -> PyResult<Self> {
+        let checked_threads = validate_num_threads(num_threads)?;
         let zfmt = parse_zarr_format(format)?;
         if separator != '.' && separator != '/' {
             return Err(PyValueError::new_err("separator must be '.' or '/'"));
@@ -2179,6 +2183,7 @@ impl NczarrWriterHandle {
             consolidate,
             separator,
             registry: Default::default(),
+            num_threads: checked_threads,
         };
         let (chunk_limits, metadata_limits) = build_http_zarr_limits(None, None);
         let (writer, zip_target) = detach_serial(
@@ -2222,6 +2227,7 @@ impl NczarrWriterHandle {
         Ok(Self {
             writer: Mutex::new(WriterState::Ready(writer)),
             zip_target,
+            num_threads: checked_threads,
         })
     }
 

@@ -13,7 +13,7 @@ use crate::key::{join_key, parse_nczarr_uri, validate_store_prefix, StoreKind};
 use crate::metadata::v2::{self, ZARRAY_KEY, ZATTRS_KEY, ZGROUP_KEY, ZMETADATA_KEY};
 use crate::metadata::v3::{self, ZARR_JSON_KEY};
 use crate::metadata::{ArrayMetadata, ArrayOrder, ChunkKeyEncoding, GroupMetadata, ZarrFormat};
-use crate::sharding::{ShardIndex, ShardingConfig};
+use crate::sharding::{ShardIndex, ShardingConfig, MIN_PARALLEL_INNER_ENCODES};
 use crate::store::{
     ByteRange, DirectoryStore, ZarrStore, ZipStore, MIN_PARALLEL_STORE_KEYS,
     MIN_PARALLEL_STORE_RANGES,
@@ -653,7 +653,54 @@ fn with_configured_threads_if<R: Send>(
     f()
 }
 
-fn map_maybe_parallel<T, U, F>(items: Vec<T>, min_items: usize, f: F) -> Result<Vec<U>>
+pub(crate) fn should_parallelize_count(count: usize, min_items: usize) -> bool {
+    #[cfg(feature = "rayon")]
+    {
+        count >= min_items && netcdf_planner::should_parallelize(count, min_items)
+    }
+    #[cfg(not(feature = "rayon"))]
+    {
+        let _ = (count, min_items);
+        false
+    }
+}
+
+pub(crate) fn for_each_index_maybe_parallel(
+    len: usize,
+    min_items: usize,
+    f: &(dyn Fn(usize) -> Result<()> + Sync),
+) -> Result<()> {
+    #[cfg(feature = "rayon")]
+    {
+        if should_parallelize_count(len, min_items) {
+            return netcdf_parallel::par_try_for_each_index(len, f);
+        }
+    }
+    #[cfg(not(feature = "rayon"))]
+    let _ = min_items;
+    for idx in 0..len {
+        f(idx)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn map_index_maybe_parallel<T, F>(len: usize, min_items: usize, f: F) -> Result<Vec<T>>
+where
+    T: Send,
+    F: Fn(usize) -> Result<T> + Sync,
+{
+    #[cfg(feature = "rayon")]
+    {
+        if should_parallelize_count(len, min_items) {
+            return netcdf_parallel::par_try_map_indexed_safe(len, &f);
+        }
+    }
+    #[cfg(not(feature = "rayon"))]
+    let _ = min_items;
+    (0..len).map(f).collect()
+}
+
+pub(crate) fn map_maybe_parallel<T, U, F>(items: Vec<T>, min_items: usize, f: F) -> Result<Vec<U>>
 where
     T: Send,
     U: Send,
@@ -661,7 +708,7 @@ where
 {
     #[cfg(feature = "rayon")]
     {
-        if items.len() >= min_items && netcdf_planner::should_parallelize(items.len(), min_items) {
+        if should_parallelize_count(items.len(), min_items) {
             return netcdf_parallel::par_try_map_vec(items, &f, &|| {
                 Error::InvalidShape("parallel work slot already consumed".into())
             });
@@ -1620,6 +1667,8 @@ pub struct WriteOptions {
     pub separator: char,
     /// Custom codec registry for non-built-in encoders.
     pub registry: CodecRegistry,
+    /// Optional thread cap forwarded to `netcdf-planner` (requires `rayon` feature).
+    pub num_threads: Option<usize>,
 }
 
 impl Default for WriteOptions {
@@ -1628,6 +1677,7 @@ impl Default for WriteOptions {
             consolidate: true,
             separator: '.',
             registry: CodecRegistry::new(),
+            num_threads: None,
         }
     }
 }
@@ -2031,67 +2081,74 @@ impl NczarrWriter {
         let chunk_strides = row_major_strides(&chunk_usize)?;
         let fill_str = vlen_fill_string(&meta);
         let (array_codecs, bytes_codecs) = split_outer_codecs(&meta.codecs);
+        let apply_raw_f_order = needs_raw_f_order(&meta);
+        let store = &self.store;
+        let registry = &self.options.registry;
+        let may_parallelize = n_outer >= MIN_PARALLEL_UNSHARDED_CHUNKS;
 
-        for flat in 0..n_outer {
-            let coords_usize = unravel_index(flat, &outer_counts);
-            let coords: Vec<u64> = coords_usize.iter().map(|&c| c as u64).collect();
-            let key = meta.key_encoding.chunk_key(&meta.path, &coords);
-            let mut tile = vec![fill_str.clone(); chunk_elems];
-            if ndim == 0 {
-                tile[0] = data[0].clone();
-            } else {
-                let origin: Vec<usize> = (0..ndim)
-                    .map(|d| (coords[d] as usize) * chunk_usize[d])
-                    .collect();
-                let valid: Vec<usize> = (0..ndim)
-                    .map(|d| shape_usize[d].saturating_sub(origin[d]).min(chunk_usize[d]))
-                    .collect();
-                if !valid.contains(&0) {
-                    let valid_total = valid
-                        .iter()
-                        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-                        .ok_or_else(|| Error::InvalidShape("tile valid count overflow".into()))?;
-                    let mut rel = vec![0usize; ndim];
-                    for vflat in 0..valid_total {
-                        let mut src_idx = 0usize;
-                        let mut dst_idx = 0usize;
-                        for d in 0..ndim {
-                            src_idx += (origin[d] + rel[d]) * data_strides[d];
-                            dst_idx += rel[d] * chunk_strides[d];
-                        }
-                        tile[dst_idx] = data[src_idx].clone();
-                        if vflat + 1 < valid_total {
-                            for d in (0..ndim).rev() {
-                                rel[d] += 1;
-                                if rel[d] < valid[d] {
-                                    break;
+        with_configured_threads_if(self.options.num_threads, may_parallelize, || {
+            for_each_index_maybe_parallel(n_outer, MIN_PARALLEL_UNSHARDED_CHUNKS, &|flat| {
+                let coords_usize = unravel_index(flat, &outer_counts);
+                let coords: Vec<u64> = coords_usize.iter().map(|&c| c as u64).collect();
+                let key = meta.key_encoding.chunk_key(&meta.path, &coords);
+                let mut tile = vec![fill_str.clone(); chunk_elems];
+                if ndim == 0 {
+                    tile[0] = data[0].clone();
+                } else {
+                    let origin: Vec<usize> = (0..ndim)
+                        .map(|d| coords_usize[d] * chunk_usize[d])
+                        .collect();
+                    let valid: Vec<usize> = (0..ndim)
+                        .map(|d| shape_usize[d].saturating_sub(origin[d]).min(chunk_usize[d]))
+                        .collect();
+                    if !valid.contains(&0) {
+                        let valid_total = valid
+                            .iter()
+                            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                            .ok_or_else(|| {
+                                Error::InvalidShape("tile valid count overflow".into())
+                            })?;
+                        let mut rel = vec![0usize; ndim];
+                        for vflat in 0..valid_total {
+                            let mut src_idx = 0usize;
+                            let mut dst_idx = 0usize;
+                            for d in 0..ndim {
+                                src_idx += (origin[d] + rel[d]) * data_strides[d];
+                                dst_idx += rel[d] * chunk_strides[d];
+                            }
+                            tile[dst_idx] = data[src_idx].clone();
+                            if vflat + 1 < valid_total {
+                                for d in (0..ndim).rev() {
+                                    rel[d] += 1;
+                                    if rel[d] < valid[d] {
+                                        break;
+                                    }
+                                    rel[d] = 0;
                                 }
-                                rel[d] = 0;
                             }
                         }
                     }
                 }
-            }
-            let mut cur_shape = chunk_usize.clone();
-            for codec in &array_codecs {
-                if let CodecSpec::Transpose { order } = codec {
-                    tile = transpose_string_items(&tile, &cur_shape, order)?;
-                    cur_shape = order.iter().map(|&ax| cur_shape[ax]).collect();
+                let mut cur_shape = chunk_usize.clone();
+                for codec in &array_codecs {
+                    if let CodecSpec::Transpose { order } = codec {
+                        tile = transpose_string_items(&tile, &cur_shape, order)?;
+                        cur_shape = order.iter().map(|&ax| cur_shape[ax]).collect();
+                    }
                 }
-            }
-            if needs_raw_f_order(&meta) && cur_shape.len() > 1 {
-                let rev_perm: Vec<usize> = (0..cur_shape.len()).rev().collect();
-                tile = transpose_string_items(&tile, &cur_shape, &rev_perm)?;
-            }
-            let raw_vlen = encode_vlen_utf8_chunk(&tile)?;
-            let encoded = if bytes_codecs.is_empty() {
-                raw_vlen
-            } else {
-                encode_pipeline(raw_vlen, &bytes_codecs, &[], 1, &self.options.registry)?
-            };
-            self.store.put(&key, &encoded)?;
-        }
-        Ok(())
+                if apply_raw_f_order && cur_shape.len() > 1 {
+                    let rev_perm: Vec<usize> = (0..cur_shape.len()).rev().collect();
+                    tile = transpose_string_items(&tile, &cur_shape, &rev_perm)?;
+                }
+                let raw_vlen = encode_vlen_utf8_chunk(&tile)?;
+                let encoded = if bytes_codecs.is_empty() {
+                    raw_vlen
+                } else {
+                    encode_pipeline(raw_vlen, &bytes_codecs, &[], 1, registry)?
+                };
+                store.put(&key, &encoded)
+            })
+        })
     }
 
     /// Write a full variable buffer (native little-endian C-order bytes), chunking or sharding automatically.
@@ -2114,7 +2171,8 @@ impl NczarrWriter {
         }
 
         let ndim = meta.shape.len();
-        let shape_usize: Vec<usize> = meta.shape.iter().map(|&d| d as usize).collect();
+        let shape_usize = u64_dims_to_usize(&meta.shape, "variable dim")?;
+        let chunk_usize = u64_dims_to_usize(&meta.chunk_shape, "chunk dim")?;
         let data_strides = row_major_strides(&shape_usize)?;
         let outer_counts: Vec<usize> = meta
             .shape
@@ -2127,138 +2185,170 @@ impl NczarrWriter {
             .try_fold(1usize, |acc, &d| acc.checked_mul(d))
             .ok_or_else(|| Error::InvalidShape("outer chunk count overflow".into()))?;
 
-        for flat in 0..n_outer {
-            let coords_usize = unravel_index(flat, &outer_counts);
-            let coords: Vec<u64> = coords_usize.iter().map(|&c| c as u64).collect();
-            let key = meta.key_encoding.chunk_key(&meta.path, &coords);
-            let encoded = if let Some(shard) = &meta.sharding {
-                let (array_codecs, bytes_codecs) = split_outer_codecs(&meta.codecs);
-                let apply_raw_f_order = needs_raw_f_order(&meta);
-                let has_outer_array = !array_codecs.is_empty() || apply_raw_f_order;
-                let (shard_data, physical_shape, physical_strides) = if has_outer_array {
-                    let logical_origin: Vec<u64> = (0..ndim)
-                        .map(|d| coords[d].checked_mul(meta.chunk_shape[d]))
-                        .collect::<Option<Vec<_>>>()
-                        .ok_or_else(|| Error::InvalidShape("shard origin overflow".into()))?;
-                    let logical_tile = extract_tile(
-                        data,
-                        &meta.shape,
-                        &data_strides,
-                        &logical_origin,
-                        &meta.chunk_shape,
-                        &meta.fill_value,
-                        elem_size,
-                    )?;
-                    let (transformed, phys_shape) = apply_outer_array_encode(
-                        logical_tile,
-                        &meta.chunk_shape,
-                        &array_codecs,
-                        apply_raw_f_order,
-                        elem_size,
-                        &self.options.registry,
-                    )?;
-                    let phys_usize = u64_dims_to_usize(&phys_shape, "shard dim")?;
-                    let phys_strides = row_major_strides(&phys_usize)?;
-                    (Some((transformed, phys_strides)), phys_shape, None)
-                } else {
-                    (None, meta.chunk_shape.clone(), Some(&data_strides))
-                };
-                let grid = shard.chunks_per_shard(&physical_shape)?;
-                let n_inner = grid
-                    .iter()
-                    .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-                    .ok_or_else(|| Error::InvalidShape("inner chunk count overflow".into()))?;
-                let mut inner_bufs = Vec::with_capacity(n_inner);
-                for iflat in 0..n_inner {
-                    let icoords = unravel_index(iflat, &grid);
-                    if let Some((ref transformed, ref phys_strides)) = shard_data {
-                        let local_origin: Vec<u64> = (0..ndim)
-                            .map(|d| (icoords[d] as u64).checked_mul(shard.chunk_shape[d]))
+        let (array_codecs, bytes_codecs) = split_outer_codecs(&meta.codecs);
+        let apply_raw_f_order = needs_raw_f_order(&meta);
+        let has_outer_array = !array_codecs.is_empty() || apply_raw_f_order;
+        let (outer_min, may_parallelize) = if let Some(shard) = &meta.sharding {
+            let physical_shape_est = forward_array_shape(&meta.chunk_shape, &array_codecs)?;
+            let n_inner_per_shard =
+                count_grid_chunks(&shard.chunks_per_shard(&physical_shape_est)?)?;
+            let may = n_outer > 0
+                && (n_outer >= MIN_PARALLEL_SHARD_FETCHES
+                    || n_inner_per_shard >= MIN_PARALLEL_INNER_ENCODES);
+            (MIN_PARALLEL_SHARD_FETCHES, may)
+        } else {
+            (
+                MIN_PARALLEL_UNSHARDED_CHUNKS,
+                n_outer >= MIN_PARALLEL_UNSHARDED_CHUNKS,
+            )
+        };
+
+        let store = &self.store;
+        let registry = &self.options.registry;
+
+        with_configured_threads_if(self.options.num_threads, may_parallelize, || {
+            let parallelize_outer = should_parallelize_count(n_outer, outer_min);
+            let encode_and_put = |flat: usize, allow_inner_parallel: bool| -> Result<()> {
+                let coords_usize = unravel_index(flat, &outer_counts);
+                let coords: Vec<u64> = coords_usize.iter().map(|&c| c as u64).collect();
+                let key = meta.key_encoding.chunk_key(&meta.path, &coords);
+                let encoded = if let Some(shard) = &meta.sharding {
+                    let (shard_data, physical_shape, physical_strides) = if has_outer_array {
+                        let logical_origin: Vec<u64> = (0..ndim)
+                            .map(|d| coords[d].checked_mul(meta.chunk_shape[d]))
                             .collect::<Option<Vec<_>>>()
-                            .ok_or_else(|| {
-                                Error::InvalidShape("inner chunk origin overflow".into())
-                            })?;
-                        let tile = extract_tile(
-                            transformed,
-                            &physical_shape,
-                            phys_strides,
-                            &local_origin,
-                            &shard.chunk_shape,
+                            .ok_or_else(|| Error::InvalidShape("shard origin overflow".into()))?;
+                        let logical_tile = extract_tile(
+                            data,
+                            &meta.shape,
+                            &data_strides,
+                            &logical_origin,
+                            &meta.chunk_shape,
                             &meta.fill_value,
                             elem_size,
                         )?;
-                        inner_bufs.push(Some(tile));
+                        let (transformed, phys_shape) = apply_outer_array_encode(
+                            logical_tile,
+                            &meta.chunk_shape,
+                            &array_codecs,
+                            apply_raw_f_order,
+                            elem_size,
+                            registry,
+                        )?;
+                        let phys_usize = u64_dims_to_usize(&phys_shape, "shard dim")?;
+                        let phys_strides = row_major_strides(&phys_usize)?;
+                        (Some((transformed, phys_strides)), phys_shape, None)
                     } else {
-                        let global_origin: Vec<u64> = (0..ndim)
-                            .map(|d| {
-                                let base = coords[d].checked_mul(meta.chunk_shape[d])?;
-                                let off = (icoords[d] as u64).checked_mul(shard.chunk_shape[d])?;
-                                base.checked_add(off)
-                            })
-                            .collect::<Option<Vec<_>>>()
-                            .ok_or_else(|| {
-                                Error::InvalidShape("inner chunk global origin overflow".into())
-                            })?;
-                        let overlaps = (0..ndim).all(|d| global_origin[d] < meta.shape[d]);
-                        if !overlaps {
-                            inner_bufs.push(None);
-                        } else {
-                            let strides = physical_strides.unwrap_or(&data_strides);
+                        (None, meta.chunk_shape.clone(), Some(&data_strides))
+                    };
+                    let grid = shard.chunks_per_shard(&physical_shape)?;
+                    let n_inner = count_grid_chunks(&grid)?;
+                    let extract_inner = |iflat: usize| -> Result<Option<Vec<u8>>> {
+                        let icoords = unravel_index(iflat, &grid);
+                        if let Some((ref transformed, ref phys_strides)) = shard_data {
+                            let local_origin: Vec<u64> = (0..ndim)
+                                .map(|d| (icoords[d] as u64).checked_mul(shard.chunk_shape[d]))
+                                .collect::<Option<Vec<_>>>()
+                                .ok_or_else(|| {
+                                    Error::InvalidShape("inner chunk origin overflow".into())
+                                })?;
                             let tile = extract_tile(
-                                data,
-                                &meta.shape,
-                                strides,
-                                &global_origin,
+                                transformed,
+                                &physical_shape,
+                                phys_strides,
+                                &local_origin,
                                 &shard.chunk_shape,
                                 &meta.fill_value,
                                 elem_size,
                             )?;
-                            inner_bufs.push(Some(tile));
+                            Ok(Some(tile))
+                        } else {
+                            let global_origin: Vec<u64> = (0..ndim)
+                                .map(|d| {
+                                    let base = coords[d].checked_mul(meta.chunk_shape[d])?;
+                                    let off =
+                                        (icoords[d] as u64).checked_mul(shard.chunk_shape[d])?;
+                                    base.checked_add(off)
+                                })
+                                .collect::<Option<Vec<_>>>()
+                                .ok_or_else(|| {
+                                    Error::InvalidShape("inner chunk global origin overflow".into())
+                                })?;
+                            let overlaps = (0..ndim).all(|d| global_origin[d] < meta.shape[d]);
+                            if !overlaps {
+                                Ok(None)
+                            } else {
+                                let strides = physical_strides.unwrap_or(&data_strides);
+                                let tile = extract_tile(
+                                    data,
+                                    &meta.shape,
+                                    strides,
+                                    &global_origin,
+                                    &shard.chunk_shape,
+                                    &meta.fill_value,
+                                    elem_size,
+                                )?;
+                                Ok(Some(tile))
+                            }
                         }
+                    };
+                    let inner_bufs = if allow_inner_parallel {
+                        map_index_maybe_parallel(
+                            n_inner,
+                            MIN_PARALLEL_INNER_ENCODES,
+                            extract_inner,
+                        )?
+                    } else {
+                        (0..n_inner)
+                            .map(extract_inner)
+                            .collect::<Result<Vec<_>>>()?
+                    };
+                    let raw_shard = shard.encode_shard_owned_with_parallelism(
+                        &physical_shape,
+                        inner_bufs,
+                        elem_size,
+                        registry,
+                        allow_inner_parallel,
+                    )?;
+                    if bytes_codecs.is_empty() {
+                        raw_shard
+                    } else {
+                        encode_pipeline(raw_shard, &bytes_codecs, &[], 1, registry)?
                     }
-                }
-                let raw_shard = shard.encode_shard(
-                    &physical_shape,
-                    &inner_bufs,
-                    elem_size,
-                    &self.options.registry,
-                )?;
-                if bytes_codecs.is_empty() {
-                    raw_shard
                 } else {
-                    encode_pipeline(raw_shard, &bytes_codecs, &[], 1, &self.options.registry)?
-                }
-            } else {
-                let global_origin: Vec<u64> = (0..ndim)
-                    .map(|d| coords[d].checked_mul(meta.chunk_shape[d]))
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or_else(|| Error::InvalidShape("chunk origin overflow".into()))?;
-                let mut tile = extract_tile(
-                    data,
-                    &meta.shape,
-                    &data_strides,
-                    &global_origin,
-                    &meta.chunk_shape,
-                    &meta.fill_value,
-                    elem_size,
-                )?;
-                let chunk_usize: Vec<usize> =
-                    meta.chunk_shape.iter().map(|&d| d as usize).collect();
-                if needs_raw_f_order(&meta) && ndim > 1 {
-                    let rev_perm: Vec<usize> = (0..ndim).rev().collect();
-                    tile = transpose_bytes(&tile, &chunk_usize, elem_size, &rev_perm)?;
-                }
-                encode_pipeline(
-                    tile,
-                    &meta.codecs,
-                    &chunk_usize,
-                    elem_size,
-                    &self.options.registry,
-                )?
+                    let global_origin: Vec<u64> = (0..ndim)
+                        .map(|d| coords[d].checked_mul(meta.chunk_shape[d]))
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| Error::InvalidShape("chunk origin overflow".into()))?;
+                    let mut tile = extract_tile(
+                        data,
+                        &meta.shape,
+                        &data_strides,
+                        &global_origin,
+                        &meta.chunk_shape,
+                        &meta.fill_value,
+                        elem_size,
+                    )?;
+                    if apply_raw_f_order && ndim > 1 {
+                        let rev_perm: Vec<usize> = (0..ndim).rev().collect();
+                        tile = transpose_bytes(&tile, &chunk_usize, elem_size, &rev_perm)?;
+                    }
+                    encode_pipeline(tile, &meta.codecs, &chunk_usize, elem_size, registry)?
+                };
+                store.put(&key, &encoded)
             };
-            self.store.put(&key, &encoded)?;
-        }
-        Ok(())
+
+            if parallelize_outer {
+                for_each_index_maybe_parallel(n_outer, outer_min, &|flat| {
+                    encode_and_put(flat, false)
+                })
+            } else {
+                for flat in 0..n_outer {
+                    encode_and_put(flat, true)?;
+                }
+                Ok(())
+            }
+        })
     }
 
     /// Flush all metadata files (`.zgroup`/`.zarray`/`.zattrs`/`.zmetadata` or `zarr.json`).
