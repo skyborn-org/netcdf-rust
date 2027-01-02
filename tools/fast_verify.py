@@ -152,6 +152,15 @@ DOCS_BUILD_GLOBS: tuple[str, ...] = (
     ".github/workflows/ci.yml",
 )
 
+CONTRAST_CHECK_GLOBS: tuple[str, ...] = (
+    "docs/*",
+    "docs/**",
+    "tools/check_*contrast.py",
+    "src/netcdfrust/dataset.py",
+    "src/netcdfrust/compat.py",
+    "src/netcdfrust/compat_h5py.py",
+)
+
 GLOBAL_TRIGGER_GLOBS: tuple[str, ...] = (
     "Cargo.toml",
     "Cargo.lock",
@@ -290,6 +299,7 @@ class VerificationPlan:
     regression_gate: bool
     free_threaded_test: bool
     docs_build: bool
+    contrast_check: bool
     full_ci: bool
     use_full_matrix: bool
     rust_os_matrix: tuple[str, ...]
@@ -335,6 +345,7 @@ class VerificationPlan:
             "regression_gate": self.regression_gate,
             "free_threaded_test": self.free_threaded_test,
             "docs_build": self.docs_build,
+            "contrast_check": self.contrast_check,
             "full_ci": self.full_ci,
             "use_full_matrix": self.use_full_matrix,
             "rust_os_matrix": list(self.rust_os_matrix),
@@ -411,6 +422,7 @@ def build_verification_plan(
             regression_gate=True,
             free_threaded_test=True,
             docs_build=True,
+            contrast_check=True,
             full_ci=full_ci,
             use_full_matrix=use_full_matrix,
             rust_os_matrix=rust_os_matrix,
@@ -435,6 +447,7 @@ def build_verification_plan(
             regression_gate=True,
             free_threaded_test=True,
             docs_build=True,
+            contrast_check=True,
             full_ci=full_ci,
             use_full_matrix=use_full_matrix,
             rust_os_matrix=rust_os_matrix,
@@ -456,12 +469,13 @@ def build_verification_plan(
     docs_build = event_name in {"push", "schedule", "workflow_dispatch"} or (
         event_name == "pull_request" and pr_has_full_ci_label
     )
+    contrast_check = False
     has_non_doc = False
 
     def _enable_all() -> None:
         nonlocal rust_quality, rust_test, standalone_c_abi, standalone_wasm
         nonlocal type_check, python_test, oracle_parity, regression_gate, free_threaded_test
-        nonlocal docs_build
+        nonlocal docs_build, contrast_check
         pure_set.update(PURE_RUST_CRATES)
         clippy_set.update(PURE_RUST_CRATES)
         rust_quality = True
@@ -474,6 +488,7 @@ def build_verification_plan(
         regression_gate = True
         free_threaded_test = True
         docs_build = True
+        contrast_check = True
 
     def _enable_python_suite() -> None:
         nonlocal type_check, python_test, oracle_parity, regression_gate, free_threaded_test
@@ -486,6 +501,8 @@ def build_verification_plan(
     for path in normalized:
         if _matches_any(path, DOCS_BUILD_GLOBS):
             docs_build = True
+        if _matches_any(path, CONTRAST_CHECK_GLOBS):
+            contrast_check = True
         if _matches_any(path, DOCS_ONLY_GLOBS):
             continue
         has_non_doc = True
@@ -573,6 +590,7 @@ def build_verification_plan(
         regression_gate=regression_gate,
         free_threaded_test=free_threaded_test,
         docs_build=docs_build,
+        contrast_check=contrast_check,
         full_ci=full_ci,
         use_full_matrix=use_full_matrix,
         rust_os_matrix=rust_os_matrix,
@@ -1064,6 +1082,9 @@ def build_local_commands(
                     "tests/test_fast_verify.py",
                 ]
             )
+
+    if plan.contrast_check:
+        commands.append([py_exe, "-B", "tools/check_contrast.py"])
 
     if not skip_rust and (plan.rust_quality or plan.rust_test):
         prefix = ["./tools/with_ramdisk.sh"] if use_ramdisk and sys.platform == "darwin" else []
