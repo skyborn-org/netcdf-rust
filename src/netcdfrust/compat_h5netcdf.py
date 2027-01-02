@@ -468,6 +468,16 @@ class Variable:
         for name in ("zstd", "bzip2", "blosc", "szip"):
             if flt.get(name):
                 return name
+        storage = self._var._ensure_storage()
+        if storage is not None:
+            for entry in storage.get("filters") or []:
+                if int(entry.get("id", 0)) == 32000:
+                    return "lzf"
+        elif (
+            self._var._write_spec is not None
+            and str(self._var._write_spec.get("compression") or "").strip().lower() == "lzf"
+        ):
+            return "lzf"
         return None
 
     @property
@@ -804,7 +814,7 @@ class Group(Mapping[str, Any]):
                 complevel = int(compression_opts) if compression_opts is not None else 4
             elif norm_comp not in {"", "none"}:
                 extra_comp = norm_comp
-                if isinstance(compression_opts, int):
+                if isinstance(compression_opts, int) and not isinstance(compression_opts, bool):
                     complevel = int(compression_opts)
                 elif _compression_takes_level(norm_comp):
                     complevel = 4
@@ -1077,11 +1087,14 @@ class File(Group):
             or (mode == "a" and isinstance(path, (str, os.PathLike)) and os.path.exists(os.fspath(path)))
         ):
             detect_target = ds_kwargs.get("memory", path) if mode == "r" else path
-            detected_ub = _detect_hdf5_userblock_size(detect_target)
-            if detected_ub != req_userblock:
-                raise ValueError(
-                    f"userblock_size {req_userblock} does not match existing file userblock_size {detected_ub}"
-                )
+            if not (
+                isinstance(detect_target, (str, os.PathLike)) and not os.path.isfile(os.fspath(detect_target))
+            ):
+                detected_ub = _detect_hdf5_userblock_size(detect_target)
+                if detected_ub != req_userblock:
+                    raise ValueError(
+                        f"userblock_size {req_userblock} does not match existing file userblock_size {detected_ub}"
+                    )
         compat_mode = "x" if mode == "w-" else mode
         ds = _compat.Dataset(
             path,

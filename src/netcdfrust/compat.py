@@ -3416,8 +3416,7 @@ class Dataset(Group):
         if (
             swmr
             and eff_userblock > 0
-            and mode in {"w", "x", "a"}
-            and not (path_str and os.path.exists(path_str))
+            and (mode in {"w", "x"} or (mode == "a" and not (path_str and os.path.exists(path_str))))
         ):
             raise ValueError("SWMR write mode with userblock_size > 0 is not supported at creation time")
         eff_locking = "none" if swmr else file_locking

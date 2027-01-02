@@ -1048,6 +1048,9 @@ def test_legacyapi_compression_opts_and_lzf_no_default_complevel(
         assert ds["v_gzip"].compression == "gzip"
         assert ds["v_gzip"].compression_opts == 9
         assert ds["v_override"].compression_opts == 7
+        assert ds["v_lzf"].compression == "lzf"
+        assert ds["v_lzf"].compression_opts is None
+        assert ds["v_none"].compression is None
         np.testing.assert_array_equal(ds["v_gzip"][:], data)
         np.testing.assert_array_equal(ds["v_lzf"][:], data)
         np.testing.assert_array_equal(ds["v_none"][:], data)
@@ -1099,6 +1102,10 @@ def test_h5netcdf_userblock_and_hdf5_kwarg_forwarding(tmp_path: pathlib.Path) ->
         compat_h5netcdf.File(ub_path, "r", locking="bogus")
     with pytest.raises(ValueError, match="SWMR"):
         compat_h5netcdf.File(tmp_path / "swmr_ub.nc", "w", swmr=True, userblock_size=512)
+    with pytest.raises(ValueError, match="SWMR"):
+        compat_h5netcdf.File(ub_path, "w", swmr=True, userblock_size=512)
+    with pytest.raises(FileNotFoundError):
+        compat_h5netcdf.File(tmp_path / "missing_ub.nc", "r", userblock_size=512)
     with pytest.raises(ValueError, match="SWMR"):
         compat_h5netcdf.File(tmp_path / "swmr_core.nc", "w", swmr=True, driver="core", backing_store=False)
 
