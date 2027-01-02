@@ -166,14 +166,14 @@ dependencies = [
 
 [[package]]
 name = "hdf5-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "hdf5-reader"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "flate2",
  "hdf5-core",
@@ -195,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "hdf5-writer"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "flate2",
  "hdf5-core",
@@ -236,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "io-guard"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "libc",
  "tempfile",
@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "netcdf-cdl"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "netcdf-core",
  "netcdf-reader",
@@ -350,14 +350,14 @@ dependencies = [
 
 [[package]]
 name = "netcdf-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "netcdf-dap"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "netcdf-core",
  "thiserror",
@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "netcdf-nczarr"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "flate2",
  "hdf5-core",
@@ -382,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "netcdf-ops"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "hdf5-core",
  "hdf5-reader",
@@ -397,14 +397,14 @@ dependencies = [
 
 [[package]]
 name = "netcdf-parallel"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "rayon",
 ]
 
 [[package]]
 name = "netcdf-planner"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "io-guard",
  "proptest",
@@ -415,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "netcdf-reader"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "flate2",
  "hdf5-reader",
@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "netcdf-rust-py"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "ndarray",
  "netcdf-cdl",
@@ -451,7 +451,7 @@ dependencies = [
 
 [[package]]
 name = "netcdf-writer"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "hdf5-reader",
  "hdf5-writer",
