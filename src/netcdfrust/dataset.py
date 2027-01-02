@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 
 import numpy as np
 
+from ._formats import SUPPORTED_EXTENSIONS as _NETCDF_FAST_EXTS
 from ._netcdfrust_rs import (
     NcFileHandle,
     clamp_open_limits,
@@ -81,7 +82,6 @@ _SUPPORTED_NUMPY_DTYPES = frozenset(
     {"b1", "i1", "u1", "i2", "u2", "i4", "u4", "i8", "u8", "f4", "f8", "S1", "object"}
 )
 _DTYPE_CACHE: dict[str, np.dtype[Any]] = {t: np.dtype(t) for t in _SUPPORTED_NUMPY_DTYPES}
-_NETCDF_FAST_EXTS = frozenset({".nc", ".nc4", ".cdf", ".h5", ".hdf5", ".he5", ".hdf", ".hdf4"})
 _NCZARR_FAST_SUFFIXES = (".zarr", ".nczarr", ".zarr.zip", ".nczarr.zip", ".zip")
 
 

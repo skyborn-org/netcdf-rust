@@ -16,6 +16,13 @@ import numpy as np
 import xarray as xr
 from xarray.backends.common import AbstractDataStore, BackendArray, BackendEntrypoint, WritableCFDataStore
 
+from ._formats import (
+    ARCHIVE_SUFFIXES as _ARCHIVE_SUFFIXES,
+    COMPRESSED_SUFFIXES as _COMPRESSED_NETCDF_SUFFIXES,
+    HDF5_MAGIC as _HDF5_MAGIC,
+    SUPPORTED_EXTENSIONS as _NETCDF_EXTENSIONS,
+    is_supported_magic as _is_supported_magic,
+)
 from ._netcdfrust_rs import NcFileHandle
 from .budget import coerce_planner_policy, get_active_resource_budget
 from .dataset import (
@@ -34,44 +41,6 @@ from .dataset import (
     read_var_slice,
     read_var_vectorized,
 )
-
-_NETCDF_EXTENSIONS = frozenset({".nc", ".nc4", ".cdf", ".h5", ".hdf5", ".he5"})
-_COMPRESSED_NETCDF_SUFFIXES = (
-    ".nc.gz",
-    ".nc4.gz",
-    ".cdf.gz",
-    ".h5.gz",
-    ".hdf5.gz",
-    ".nc.zst",
-    ".nc4.zst",
-    ".cdf.zst",
-    ".h5.zst",
-    ".hdf5.zst",
-)
-_ARCHIVE_SUFFIXES = (".tar.gz", ".tgz", ".tar.zst", ".tzst", ".zip", ".tar")
-_CDF_MAGICS = (b"CDF\x01", b"CDF\x02", b"CDF\x05")
-_HDF5_MAGIC = b"\x89HDF\r\n\x1a\n"
-_GZIP_MAGIC = b"\x1f\x8b"
-_ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
-_ZIP_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
-
-
-def _is_netcdf_magic(head: bytes) -> bool:
-    return (len(head) >= 4 and head[:4] in _CDF_MAGICS) or (len(head) >= 8 and head[:8] == _HDF5_MAGIC)
-
-
-def _is_archive_magic(head: bytes) -> bool:
-    if len(head) >= 2 and head[:2] == _GZIP_MAGIC:
-        return True
-    if len(head) >= 4 and (head[:4] == _ZSTD_MAGIC or head[:4] in _ZIP_MAGICS):
-        return True
-    if len(head) >= 263 and head[257:263] in (b"ustar\x00", b"ustar "):
-        return True
-    return False
-
-
-def _is_supported_magic(head: bytes) -> bool:
-    return _is_netcdf_magic(head) or _is_archive_magic(head)
 
 
 def _has_hdf5_user_block_magic(total_len: int, read_at: Any) -> bool:
@@ -1702,9 +1671,12 @@ class NetcdfRustDataStore(AbstractDataStore):
 
 
 class NetcdfRustBackendEntrypoint(BackendEntrypoint):
-    """Pure-Rust NetCDF-3/CDF-5 and NetCDF-4 (HDF5) ``xarray.backends.BackendEntrypoint``."""
+    """Pure-Rust NetCDF-3/CDF-5, NetCDF-4 (HDF5), and HDF4-SD ``xarray.backends.BackendEntrypoint``."""
 
-    description = "Open NetCDF/HDF5 files (.nc, .nc4, .cdf, .h5, .hdf5, .he5) in Xarray using netcdf-rust"
+    description = (
+        "Open NetCDF/HDF5/HDF4 files (.nc, .nc4, .cdf, .h5, .hdf5, .he5, .hdf, .hdf4) "
+        "in Xarray using netcdf-rust"
+    )
     url = "https://github.com/skyborn-org/netcdf-rust"
     open_dataset_parameters = (
         "filename_or_obj",
