@@ -66,3 +66,44 @@ def test_static_docs_accessibility_rejects_missing_zh_translation(tmp_path: Path
     )
     with pytest.raises(ValueError, match=r"missing I18N\.zh\['aria\.contrastToggle'\]"):
         build_docs._validate_static_docs_a11y(tmp_path)
+
+
+def test_docs_manifest_includes_compat_h5netcdf_and_passes_parity(tmp_path: Path) -> None:
+    build_docs = _load_build_docs()
+    guide_nav = build_docs._generate_guides(tmp_path)
+    build_docs._generate_api_docs(tmp_path)
+    _, cli_commands, cli_aliases = build_docs._generate_cli_docs(tmp_path, "0.4.0")
+    manifest = build_docs._build_docs_manifest("0.4.0", guide_nav, cli_commands, cli_aliases)
+    assert manifest["counts"]["guides"] == 9
+    assert manifest["counts"]["cli_canonical"] == 25
+    assert manifest["counts"]["cli_aliases"] == 2
+    assert manifest["counts"]["cli_total"] == 27
+    api_modules = {m["module"] for m in manifest["api_modules"]}
+    assert "netcdfrust.compat_h5netcdf" in api_modules
+    build_docs._validate_docs_manifest_parity(manifest, tmp_path, REPO_ROOT / "docs", REPO_ROOT / "src")
+
+
+def test_docs_manifest_parity_fails_fast_on_missing_guide_or_compat(tmp_path: Path) -> None:
+    build_docs = _load_build_docs()
+    docs_root = tmp_path / "stage"
+    guide_nav = build_docs._generate_guides(docs_root)
+    build_docs._generate_api_docs(docs_root)
+    _, cli_commands, cli_aliases = build_docs._generate_cli_docs(docs_root, "0.4.0")
+    manifest = build_docs._build_docs_manifest("0.4.0", guide_nav, cli_commands, cli_aliases)
+    bad_docs = tmp_path / "docs"
+    bad_docs.mkdir()
+    (bad_docs / "index.html").write_text("<html></html>", encoding="utf-8")
+    (bad_docs / "atlas.html").write_text("<html></html>", encoding="utf-8")
+    with pytest.raises(ValueError, match="missing guide link"):
+        build_docs._validate_docs_manifest_parity(manifest, docs_root, bad_docs, REPO_ROOT / "src")
+
+
+def test_theme_overrides_include_portal_return_links(tmp_path: Path) -> None:
+    build_docs = _load_build_docs()
+    overrides = build_docs._stage_theme_overrides(tmp_path)
+    tabs_html = (overrides / "partials" / "tabs.html").read_text(encoding="utf-8")
+    assert "{{ base_url }}/../" in tabs_html
+    assert "{{ base_url }}/../atlas.html" in tabs_html
+    main_html = (overrides / "main.html").read_text(encoding="utf-8")
+    assert "skyborn-portal-prefix" in main_html
+    assert ".__palette" in main_html

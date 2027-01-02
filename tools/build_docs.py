@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import json
 import os
 import re
 import shutil
@@ -48,6 +49,7 @@ API_MODULES: list[tuple[str, str, str]] = [
     ("write", "Streaming NetCDF Writer", "netcdfrust.write"),
     ("compat", "netCDF4-python Compatibility", "netcdfrust.compat"),
     ("compat-h5py", "h5py Compatibility", "netcdfrust.compat_h5py"),
+    ("compat-h5netcdf", "h5netcdf Compatibility", "netcdfrust.compat_h5netcdf"),
     ("xarray-plugin", "xarray Backend Engine", "netcdfrust.xarray_plugin"),
     ("remote", "Remote HTTP/S3/GCS & Async", "netcdfrust.remote"),
     ("budget", "Resource Budgets & Chunk Cache", "netcdfrust.budget"),
@@ -340,7 +342,9 @@ def _render_parser_section(parser: argparse.ArgumentParser, heading_level: int =
     return "\n".join(lines).strip() + "\n"
 
 
-def _generate_cli_docs(docs_root: Path, version: str) -> list[tuple[str, str]]:
+def _generate_cli_docs(
+    docs_root: Path, version: str
+) -> tuple[list[tuple[str, str]], list[dict[str, Any]], list[dict[str, str]]]:
     sys.path.insert(0, str(SRC_DIR))
     if "netcdfrust._netcdfrust_rs" not in sys.modules:
         stub = types.ModuleType("netcdfrust._netcdfrust_rs")
@@ -351,8 +355,19 @@ def _generate_cli_docs(docs_root: Path, version: str) -> list[tuple[str, str]]:
     parser: argparse.ArgumentParser = cli_mod._build_parser()
     sub_action = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
     help_map: dict[str, str] = {}
+    canonical_order: list[str] = []
+    aliases_by_target: dict[str, list[str]] = {}
+    alias_to_target: dict[str, str] = {}
     for choice_action in sub_action._choices_actions:
-        help_map[choice_action.dest] = choice_action.help or ""
+        cmd_dest = choice_action.dest
+        help_map[cmd_dest] = choice_action.help or ""
+        canonical_order.append(cmd_dest)
+        metavar = choice_action.metavar if isinstance(choice_action.metavar, str) else ""
+        alias_match = re.search(r"\(([^)]+)\)", metavar)
+        aliases = [a.strip() for a in alias_match.group(1).split(",") if a.strip()] if alias_match else []
+        aliases_by_target[cmd_dest] = aliases
+        for alias_name in aliases:
+            alias_to_target[alias_name] = cmd_dest
 
     cli_dir = docs_root / "cli"
     cli_dir.mkdir(parents=True, exist_ok=True)
@@ -377,6 +392,9 @@ def _generate_cli_docs(docs_root: Path, version: str) -> list[tuple[str, str]]:
     nav_entries: list[tuple[str, str]] = [("Overview", "cli/index.md")]
     for cmd_name, cmd_parser in sub_action.choices.items():
         summary = _escape_md_cell(help_map.get(cmd_name, cmd_parser.description or ""))
+        if not summary and cmd_name in alias_to_target:
+            target = alias_to_target[cmd_name]
+            summary = f"Alias for `ncx {target}`."
         index_lines.append(f"| [`ncx {cmd_name}`]({cmd_name}.md) | {summary} |")
         page_lines = [
             f"# `ncx {cmd_name}`",
@@ -389,7 +407,25 @@ def _generate_cli_docs(docs_root: Path, version: str) -> list[tuple[str, str]]:
         nav_entries.append((cmd_name, f"cli/{cmd_name}.md"))
 
     (cli_dir / "index.md").write_text("\n".join(index_lines) + "\n", encoding="utf-8")
-    return nav_entries
+
+    cli_commands = [
+        {
+            "name": name,
+            "summary": _escape_md_cell(help_map.get(name, "")),
+            "url": f"reference/cli/{name}/",
+            "aliases": aliases_by_target.get(name, []),
+        }
+        for name in canonical_order
+    ]
+    cli_aliases = [
+        {
+            "name": alias_name,
+            "target": target_name,
+            "url": f"reference/cli/{alias_name}/",
+        }
+        for alias_name, target_name in alias_to_target.items()
+    ]
+    return nav_entries, cli_commands, cli_aliases
 
 
 def _generate_api_docs(docs_root: Path) -> list[tuple[str, str]]:
@@ -503,6 +539,231 @@ def _stage_a11y_assets(docs_root: Path) -> None:
         shutil.copy2(src, dst)
 
 
+def _stage_theme_overrides(stage_dir: Path) -> Path:
+    overrides_dir = stage_dir / "overrides"
+    partials_dir = overrides_dir / "partials"
+    partials_dir.mkdir(parents=True, exist_ok=True)
+
+    main_html = """{% extends "base.html" %}
+{% block extrahead %}
+  {{ super() }}
+  <meta name="skyborn-portal-prefix" content="{{ config.extra.portal_prefix }}">
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,500..800&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
+  <script>
+    (function () {
+      try {
+        var prefix = "{{ config.extra.portal_prefix }}";
+        var savedTheme = localStorage.getItem(prefix + "-theme") || localStorage.getItem(prefix + "-atlas-theme");
+        var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        var theme = (savedTheme === "dark" || savedTheme === "light") ? savedTheme : (prefersDark ? "dark" : "light");
+        document.documentElement.setAttribute("data-theme", theme);
+        var scope = new URL("{{ config.extra.scope | d(base_url) }}", location);
+        if (savedTheme === "dark" || savedTheme === "light") {
+          var isDark = savedTheme === "dark";
+          localStorage.setItem(
+            scope.pathname + ".__palette",
+            JSON.stringify({
+              index: isDark ? 1 : 0,
+              color: {
+                media: isDark ? "(prefers-color-scheme: dark)" : "(prefers-color-scheme: light)",
+                scheme: isDark ? "slate" : "default",
+                primary: "custom",
+                accent: "custom"
+              }
+            })
+          );
+        }
+        var savedContrast = localStorage.getItem(prefix + "-contrast");
+        var prefersMore = window.matchMedia && window.matchMedia("(prefers-contrast: more)").matches;
+        if (savedContrast === "high" || savedContrast === "standard") {
+          document.documentElement.setAttribute("data-contrast", savedContrast);
+        } else if (prefersMore) {
+          document.documentElement.setAttribute("data-contrast", "high");
+        }
+      } catch (e) {}
+    })();
+  </script>
+{% endblock %}
+"""
+    (overrides_dir / "main.html").write_text(main_html, encoding="utf-8")
+
+    tabs_html = """{% import "partials/tabs-item.html" as item with context %}
+<nav class="md-tabs" aria-label="{{ lang.t('tabs') }}" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      {% for nav_item in nav.items %}
+        {{ item.render(nav_item) }}
+      {% endfor %}
+      <li class="md-tabs__item md-tabs__item--portal-start">
+        <a href="{{ base_url }}/../" class="md-tabs__link md-tabs__link--portal">Landing Page</a>
+      </li>
+      <li class="md-tabs__item">
+        <a href="{{ base_url }}/../atlas.html" class="md-tabs__link md-tabs__link--portal">Architecture Atlas</a>
+      </li>
+    </ul>
+  </div>
+</nav>
+"""
+    (partials_dir / "tabs.html").write_text(tabs_html, encoding="utf-8")
+
+    nav_html = """{% import "partials/nav-item.html" as item with context %}
+{% set class = "md-nav md-nav--primary" %}
+{% if "navigation.tabs" in features %}
+  {% set class = class ~ " md-nav--lifted" %}
+{% endif %}
+{% if "toc.integrate" in features %}
+  {% set class = class ~ " md-nav--integrated" %}
+{% endif %}
+<nav class="{{ class }}" aria-label="{{ lang.t('nav') }}" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="{{ config.extra.homepage | d(nav.homepage.url, true) | url }}" title="{{ config.site_name | e }}" class="md-nav__button md-logo" aria-label="{{ config.site_name }}" data-md-component="logo">
+      {% include "partials/logo.html" %}
+    </a>
+    {{ config.site_name }}
+  </label>
+  {% if config.repo_url %}
+    <div class="md-nav__source">
+      {% include "partials/source.html" %}
+    </div>
+  {% endif %}
+  <ul class="md-nav__list" data-md-scrollfix>
+    {% for nav_item in nav.items %}
+      {% set path = "__nav_" ~ loop.index %}
+      {{ item.render(nav_item, path, 1) }}
+    {% endfor %}
+    <li class="md-nav__item">
+      <a href="{{ base_url }}/../" class="md-nav__link">Landing Page</a>
+    </li>
+    <li class="md-nav__item">
+      <a href="{{ base_url }}/../atlas.html" class="md-nav__link">Architecture Atlas</a>
+    </li>
+  </ul>
+</nav>
+"""
+    (partials_dir / "nav.html").write_text(nav_html, encoding="utf-8")
+    return overrides_dir
+
+
+def _build_docs_manifest(
+    version: str,
+    guide_nav: list[tuple[str, str]],
+    cli_commands: list[dict[str, Any]],
+    cli_aliases: list[dict[str, str]],
+) -> dict[str, Any]:
+    guides = [
+        {
+            "slug": Path(path).stem,
+            "title": label,
+            "url": f"reference/guides/{Path(path).stem}/",
+        }
+        for label, path in guide_nav
+    ]
+    api_modules = [
+        {
+            "slug": slug,
+            "title": title,
+            "module": module_path,
+            "url": f"reference/api/{slug}/",
+        }
+        for slug, title, module_path in API_MODULES
+    ]
+    return {
+        "package": "netcdf-rust",
+        "version": version,
+        "guides": guides,
+        "api_modules": api_modules,
+        "cli_commands": cli_commands,
+        "cli_aliases": cli_aliases,
+        "counts": {
+            "guides": len(guides),
+            "api_modules": len(api_modules),
+            "cli_canonical": len(cli_commands),
+            "cli_aliases": len(cli_aliases),
+            "cli_total": len(cli_commands) + len(cli_aliases),
+        },
+    }
+
+
+def _validate_docs_manifest_parity(
+    manifest: dict[str, Any],
+    docs_root: Path,
+    docs_dir: Path = DOCS_DIR,
+    src_dir: Path = SRC_DIR,
+) -> None:
+    """Fail fast if API_MODULES, guides, CLI counts, or landing/atlas links drift."""
+    errors: list[str] = []
+
+    generated_guides = sorted(p.stem for p in (docs_root / "guides").glob("*.md"))
+    expected_guides = sorted(g["slug"] for g in manifest["guides"])
+    if generated_guides != expected_guides or len(generated_guides) != len(GUIDES):
+        errors.append(
+            f"Guide drift: expected {len(GUIDES)} guides ({expected_guides}), generated {generated_guides}"
+        )
+
+    generated_api = sorted(p.stem for p in (docs_root / "api").glob("*.md") if p.stem != "index")
+    expected_api = sorted(a["slug"] for a in manifest["api_modules"])
+    if generated_api != expected_api or len(generated_api) != len(API_MODULES):
+        errors.append(f"API module drift: expected {len(API_MODULES)} pages, generated {len(generated_api)}")
+
+    documented_modules = {m["module"] for m in manifest["api_modules"]}
+    for compat_file in sorted((src_dir / "netcdfrust").glob("compat*.py")):
+        mod_name = f"netcdfrust.{compat_file.stem}"
+        if mod_name not in documented_modules:
+            errors.append(f"Public compatibility module {mod_name!r} is missing from API_MODULES")
+
+    generated_cli = sorted(p.stem for p in (docs_root / "cli").glob("*.md") if p.stem != "index")
+    expected_cli = sorted(
+        [c["name"] for c in manifest["cli_commands"]] + [a["name"] for a in manifest["cli_aliases"]]
+    )
+    if generated_cli != expected_cli or len(generated_cli) != manifest["counts"]["cli_total"]:
+        errors.append(
+            f"CLI page drift: expected {manifest['counts']['cli_total']} pages, generated {len(generated_cli)}"
+        )
+
+    valid_urls = {
+        "reference/",
+        "reference/guides/",
+        "reference/api/",
+        "reference/cli/",
+    }
+    for entry in manifest["guides"]:
+        valid_urls.add(entry["url"])
+    for entry in manifest["api_modules"]:
+        valid_urls.add(entry["url"])
+    for entry in manifest["cli_commands"]:
+        valid_urls.add(entry["url"])
+    for entry in manifest["cli_aliases"]:
+        valid_urls.add(entry["url"])
+
+    index_path = docs_dir / "index.html"
+    if index_path.exists():
+        index_html = index_path.read_text(encoding="utf-8")
+        for guide in manifest["guides"]:
+            if f'href="{guide["url"]}"' not in index_html:
+                errors.append(f"docs/index.html missing guide link {guide['url']!r}")
+        for cmd in manifest["cli_commands"]:
+            if f'href="{cmd["url"]}"' not in index_html:
+                errors.append(f"docs/index.html missing CLI link {cmd['url']!r}")
+        for alias in manifest["cli_aliases"]:
+            if f'href="{alias["url"]}"' not in index_html:
+                errors.append(f"docs/index.html missing CLI alias link {alias['url']!r}")
+
+    atlas_path = docs_dir / "atlas.html"
+    if atlas_path.exists():
+        atlas_html = atlas_path.read_text(encoding="utf-8")
+        if 'href="reference/"' not in atlas_html:
+            errors.append("docs/atlas.html missing topbar Reference link ('reference/')")
+        for match in re.finditer(r"refUrl:\s*['\"]([^'\"]+)['\"]", atlas_html):
+            ref_url = match.group(1)
+            if ref_url not in valid_urls:
+                errors.append(f"docs/atlas.html refUrl {ref_url!r} does not match any generated page")
+
+    if errors:
+        raise ValueError("Docs manifest parity check failed:\n- " + "\n- ".join(errors))
+
+
 def _write_mkdocs_config(
     stage_dir: Path,
     guide_nav: list[tuple[str, str]],
@@ -522,18 +783,20 @@ use_directory_urls: true
 
 theme:
   name: material
+  custom_dir: overrides
+  font: false
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
-      primary: teal
-      accent: deep orange
+      primary: custom
+      accent: custom
       toggle:
         icon: material/brightness-7
         name: Switch to dark mode
     - media: "(prefers-color-scheme: dark)"
       scheme: slate
-      primary: teal
-      accent: deep orange
+      primary: custom
+      accent: custom
       toggle:
         icon: material/brightness-4
         name: Switch to light mode
@@ -545,6 +808,9 @@ theme:
     - search.suggest
     - search.highlight
     - content.code.copy
+
+extra:
+  portal_prefix: netcdf-rust
 
 plugins:
   - search
@@ -608,9 +874,15 @@ def build_docs(output_dir: Path) -> None:
 
         guide_nav = _generate_guides(docs_root)
         api_nav = _generate_api_docs(docs_root)
-        cli_nav = _generate_cli_docs(docs_root, version)
-        _write_home_page(docs_root, version, cli_count=len(cli_nav) - 1)
+        cli_nav, cli_commands, cli_aliases = _generate_cli_docs(docs_root, version)
+        manifest = _build_docs_manifest(version, guide_nav, cli_commands, cli_aliases)
+        _validate_docs_manifest_parity(manifest, docs_root, DOCS_DIR, SRC_DIR)
+        (output_dir / "docs-manifest.json").write_text(
+            json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+        )
+        _write_home_page(docs_root, version, cli_count=len(cli_commands))
         _stage_a11y_assets(docs_root)
+        _stage_theme_overrides(stage_dir)
         cfg_path = _write_mkdocs_config(stage_dir, guide_nav, api_nav, cli_nav)
 
         site_dir = output_dir / "reference"
