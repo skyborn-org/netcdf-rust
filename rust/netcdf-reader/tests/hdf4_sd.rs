@@ -1638,3 +1638,741 @@ fn hdf4_remote_latency_chunk_read_round_trip_reduction() {
         "HDF4 remote-latency benchmark (K={num_chunks}, 2ms/RPC): plain serial={serial_plain_elapsed:?} ({serial_plain_rpcs} RPCs) vs batched={batched_plain_elapsed:?} ({batched_plain_rpcs} RPC); SPECIAL_COMP serial={serial_comp_elapsed:?} ({serial_comp_rpcs} RPCs) vs batched={batched_comp_elapsed:?} ({batched_comp_rpcs} RPCs)"
     );
 }
+
+fn build_chunked_hdf4_sds(
+    name: &str,
+    dfnt_code: u32,
+    elem_size: usize,
+    shape: &[u32],
+    chunk_shape: &[u32],
+    fill_bytes: &[u8],
+    chunks: &[(Vec<u32>, Option<Vec<u8>>)],
+) -> Vec<u8> {
+    assert_eq!(shape.len(), chunk_shape.len());
+    let ndims = shape.len();
+    let mut dds: Vec<(u16, u16, u32, u32, Option<Vec<u8>>)> = Vec::new();
+    dds.push((106, 1, 0, 0, Some(nt_be(dfnt_code))));
+    dds.push((701, 1, 0, 0, Some(make_sdd(shape, 1))));
+
+    let mut vs = Vec::new();
+    for (idx, (origin, payload)) in chunks.iter().enumerate() {
+        assert_eq!(origin.len(), ndims);
+        let chk_ref = u16::try_from(10 + idx).expect("chunk ref fits u16");
+        match payload {
+            Some(bytes) => dds.push((61, chk_ref, 0, 0, Some(bytes.clone()))),
+            None => dds.push((61, chk_ref, u32::MAX, 0, None)),
+        }
+        for &coord in origin {
+            vs.extend_from_slice(&coord.to_be_bytes());
+        }
+        vs.extend_from_slice(&61u16.to_be_bytes());
+        vs.extend_from_slice(&chk_ref.to_be_bytes());
+    }
+
+    let origin_bytes = u16::try_from(ndims * 4).expect("origin bytes");
+    let vsize = origin_bytes + 4;
+    let mut vh = Vec::new();
+    vh.extend_from_slice(&0u16.to_be_bytes()); // FULL_INTERLACE
+    vh.extend_from_slice(&(chunks.len() as u32).to_be_bytes());
+    vh.extend_from_slice(&vsize.to_be_bytes());
+    vh.extend_from_slice(&3u16.to_be_bytes()); // nfields
+    for ft in [25u16, 23, 23] {
+        vh.extend_from_slice(&ft.to_be_bytes());
+    }
+    for sz in [origin_bytes, 2, 2] {
+        vh.extend_from_slice(&sz.to_be_bytes());
+    }
+    for off in [0u16, origin_bytes, origin_bytes + 2] {
+        vh.extend_from_slice(&off.to_be_bytes());
+    }
+    for ord in [u16::try_from(ndims).expect("ndims"), 1, 1] {
+        vh.extend_from_slice(&ord.to_be_bytes());
+    }
+    for fname in ["origin", "chk_tag", "chk_ref"] {
+        vh.extend_from_slice(&(fname.len() as u16).to_be_bytes());
+        vh.extend_from_slice(fname.as_bytes());
+    }
+    let tbl_name = b"_HDF_CHK_TBL_";
+    vh.extend_from_slice(&(tbl_name.len() as u16).to_be_bytes());
+    vh.extend_from_slice(tbl_name);
+    vh.extend_from_slice(&(tbl_name.len() as u16).to_be_bytes());
+    vh.extend_from_slice(tbl_name);
+    dds.push((1962, 5, 0, 0, Some(vh)));
+    dds.push((1963, 5, 0, 0, Some(vs)));
+
+    let logical_len: u32 = shape
+        .iter()
+        .copied()
+        .product::<u32>()
+        .checked_mul(elem_size as u32)
+        .expect("logical_len fits u32");
+    let mut sp_chk = Vec::new();
+    sp_chk.extend_from_slice(&5u16.to_be_bytes()); // SPECIAL_CHUNKED
+    sp_chk.extend_from_slice(&0u8.to_be_bytes()); // version=0
+    sp_chk.extend_from_slice(&0u32.to_be_bytes());
+    sp_chk.extend_from_slice(&0u32.to_be_bytes()); // flag (no comp)
+    sp_chk.extend_from_slice(&logical_len.to_be_bytes());
+    sp_chk.extend_from_slice(&0u64.to_be_bytes());
+    sp_chk.extend_from_slice(&0u16.to_be_bytes());
+    sp_chk.extend_from_slice(&5u16.to_be_bytes()); // chunk_table_ref=5
+    sp_chk.extend_from_slice(&0u32.to_be_bytes());
+    sp_chk.extend_from_slice(&(ndims as u32).to_be_bytes());
+    for (&dim_len, &chk_len) in shape.iter().zip(chunk_shape.iter()) {
+        sp_chk.extend_from_slice(&0u32.to_be_bytes());
+        sp_chk.extend_from_slice(&dim_len.to_be_bytes());
+        sp_chk.extend_from_slice(&chk_len.to_be_bytes());
+    }
+    sp_chk.extend_from_slice(&(fill_bytes.len() as u32).to_be_bytes());
+    sp_chk.extend_from_slice(fill_bytes);
+    dds.push((0x4000 | 702, 1, 0, 0, Some(sp_chk)));
+
+    let mut sdl = Vec::new();
+    sdl.extend_from_slice(name.as_bytes());
+    sdl.push(0);
+    for d in 0..ndims {
+        sdl.extend_from_slice(format!("d{d}").as_bytes());
+        sdl.push(0);
+    }
+    dds.push((704, 1, 0, 0, Some(sdl)));
+
+    let mut ndg = Vec::new();
+    for (t, r) in [(701u16, 1u16), (106, 1), (702, 1), (704, 1)] {
+        ndg.extend_from_slice(&t.to_be_bytes());
+        ndg.extend_from_slice(&r.to_be_bytes());
+    }
+    dds.push((720, 1, 0, 0, Some(ndg)));
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0x0E, 0x03, 0x13, 0x01]);
+    out.extend_from_slice(&(dds.len() as u16).to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    let dd_start = out.len();
+    out.resize(dd_start + dds.len() * 12, 0);
+    for (i, (t, r, un_off, un_len, data_opt)) in dds.into_iter().enumerate() {
+        let (off, len) = if let Some(data) = data_opt {
+            let o = out.len() as u32;
+            let l = data.len() as u32;
+            out.extend_from_slice(&data);
+            (o, l)
+        } else {
+            (un_off, un_len)
+        };
+        let slot = dd_start + i * 12;
+        out[slot..slot + 2].copy_from_slice(&t.to_be_bytes());
+        out[slot + 2..slot + 4].copy_from_slice(&r.to_be_bytes());
+        out[slot + 4..slot + 8].copy_from_slice(&off.to_be_bytes());
+        out[slot + 8..slot + 12].copy_from_slice(&len.to_be_bytes());
+    }
+    out
+}
+
+fn build_deflate_hdf4_sds(name: &str, dfnt_code: u32, shape: &[u32], raw_bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(raw_bytes).expect("zlib write");
+    let compressed = enc.finish().expect("zlib finish");
+
+    let mut b = Hdf4SyntheticBuilder::new();
+    b.add(106, 1, nt_be(dfnt_code));
+    b.add(701, 1, make_sdd(shape, 1));
+    b.add(40, 2, compressed); // DFTAG_COMPRESSED ref=2
+
+    let mut sp_comp = Vec::new();
+    sp_comp.extend_from_slice(&3u16.to_be_bytes()); // SPECIAL_COMP
+    sp_comp.extend_from_slice(&0u16.to_be_bytes()); // version
+    sp_comp.extend_from_slice(&(raw_bytes.len() as u32).to_be_bytes()); // uncomp len
+    sp_comp.extend_from_slice(&2u16.to_be_bytes()); // data ref
+    sp_comp.extend_from_slice(&0u16.to_be_bytes()); // model STDIO
+    sp_comp.extend_from_slice(&4u16.to_be_bytes()); // COMP_CODE_DEFLATE
+    sp_comp.extend_from_slice(&1u32.to_be_bytes()); // deflate level
+    b.add(0x4000 | 702, 1, sp_comp);
+
+    let mut sdl = Vec::new();
+    sdl.extend_from_slice(name.as_bytes());
+    sdl.push(0);
+    for d in 0..shape.len() {
+        sdl.extend_from_slice(format!("d{d}").as_bytes());
+        sdl.push(0);
+    }
+    b.add(704, 1, sdl);
+
+    let mut ndg = Vec::new();
+    for (t, r) in [(701u16, 1u16), (106, 1), (702, 1), (704, 1)] {
+        ndg.extend_from_slice(&t.to_be_bytes());
+        ndg.extend_from_slice(&r.to_be_bytes());
+    }
+    b.add(720, 1, ndg);
+    b.build()
+}
+
+fn pack_chunks_from_flat(
+    full_bytes: &[u8],
+    shape: &[usize],
+    chunk_shape: &[usize],
+    elem_size: usize,
+    unwritten_origin: Option<&[u32]>,
+    missing_origin: Option<&[u32]>,
+) -> Vec<(Vec<u32>, Option<Vec<u8>>)> {
+    let ndim = shape.len();
+    let grid: Vec<usize> = shape
+        .iter()
+        .zip(chunk_shape.iter())
+        .map(|(&s, &c)| s.div_ceil(c))
+        .collect();
+    let total_chunks: usize = grid.iter().product();
+    let mut full_strides = vec![1usize; ndim];
+    for d in (0..ndim.saturating_sub(1)).rev() {
+        full_strides[d] = full_strides[d + 1] * shape[d + 1];
+    }
+    let chunk_elems: usize = chunk_shape.iter().product();
+    let mut out = Vec::new();
+
+    for flat_c in 0..total_chunks {
+        let mut origin = vec![0u32; ndim];
+        let mut rem = flat_c;
+        for d in (0..ndim).rev() {
+            origin[d] = (rem % grid[d]) as u32;
+            rem /= grid[d];
+        }
+        if missing_origin == Some(origin.as_slice()) {
+            continue;
+        }
+        if unwritten_origin == Some(origin.as_slice()) {
+            out.push((origin, None));
+            continue;
+        }
+        let mut buf = vec![0u8; chunk_elems * elem_size];
+        let mut coords = vec![0usize; ndim];
+        for local_idx in 0..chunk_elems {
+            let mut in_bounds = true;
+            let mut full_elem = 0usize;
+            for d in 0..ndim {
+                let g = (origin[d] as usize) * chunk_shape[d] + coords[d];
+                if g >= shape[d] {
+                    in_bounds = false;
+                    break;
+                }
+                full_elem += g * full_strides[d];
+            }
+            if in_bounds {
+                let src_off = full_elem * elem_size;
+                let dst_off = local_idx * elem_size;
+                buf[dst_off..dst_off + elem_size]
+                    .copy_from_slice(&full_bytes[src_off..src_off + elem_size]);
+            }
+            for d in (0..ndim).rev() {
+                coords[d] += 1;
+                if coords[d] < chunk_shape[d] {
+                    break;
+                }
+                coords[d] = 0;
+            }
+        }
+        out.push((origin, Some(buf)));
+    }
+    out
+}
+
+#[test]
+fn hdf4_chunked_and_compressed_scatter_equivalence_1d_to_4d() {
+    // 1D u8 (width 1): shape=[15], chunk=[4], partial boundary + unwritten chunk [2]
+    {
+        let shape = [15usize];
+        let chunk_shape = [4usize];
+        let fill: u8 = 0xAB;
+        let full_src: Vec<u8> = (0..15u8)
+            .map(|i| i.wrapping_mul(7).wrapping_add(3))
+            .collect();
+        let mut expected = full_src.clone();
+        for v in &mut expected[8..12] {
+            *v = fill;
+        }
+        let chunks = pack_chunks_from_flat(&full_src, &shape, &chunk_shape, 1, Some(&[2]), None);
+        let raw_chunked = build_chunked_hdf4_sds(
+            "arr1d",
+            21, // DFNT_UINT8
+            1,
+            &[15],
+            &[4],
+            &[fill],
+            &chunks,
+        );
+        let nc_chk = NcFile::from_bytes(&raw_chunked).unwrap();
+        assert_eq!(
+            nc_chk
+                .read_variable::<u8>("arr1d")
+                .unwrap()
+                .as_slice()
+                .unwrap(),
+            expected.as_slice()
+        );
+        let raw_comp = build_deflate_hdf4_sds("arr1d", 21, &[15], &expected);
+        let nc_cmp = NcFile::from_bytes(&raw_comp).unwrap();
+
+        let slices = vec![
+            NcSliceInfo {
+                selections: vec![NcSliceInfoElem::Slice {
+                    start: 2,
+                    end: 14,
+                    step: 1,
+                }],
+            },
+            NcSliceInfo {
+                selections: vec![NcSliceInfoElem::Slice {
+                    start: 1,
+                    end: 15,
+                    step: 3,
+                }],
+            },
+            NcSliceInfo {
+                selections: vec![NcSliceInfoElem::Index(9)],
+            },
+            NcSliceInfo {
+                selections: vec![NcSliceInfoElem::Index(14)],
+            },
+        ];
+        for sel in &slices {
+            let a = nc_chk.read_variable_slice::<u8>("arr1d", sel).unwrap();
+            let b = nc_cmp.read_variable_slice::<u8>("arr1d", sel).unwrap();
+            assert_eq!(a.shape(), b.shape());
+            assert_eq!(a.as_slice().unwrap(), b.as_slice().unwrap());
+        }
+    }
+
+    // 2D i16 (width 2): shape=[7, 11], chunk=[3, 4], partial boundary + unwritten chunk [1, 1]
+    {
+        let shape = [7usize, 11];
+        let chunk_shape = [3usize, 4];
+        let fill: i16 = -12345;
+        let mut full_vals = vec![0i16; 7 * 11];
+        let mut full_bytes = Vec::with_capacity(7 * 11 * 2);
+        for (i, v) in full_vals.iter_mut().enumerate() {
+            *v = (i as i16) * 17 - 500;
+            full_bytes.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut expected_bytes = full_bytes.clone();
+        for r in 3..6 {
+            for c in 4..8 {
+                let off = (r * 11 + c) * 2;
+                expected_bytes[off..off + 2].copy_from_slice(&fill.to_be_bytes());
+            }
+        }
+        let chunks =
+            pack_chunks_from_flat(&full_bytes, &shape, &chunk_shape, 2, Some(&[1, 1]), None);
+        let raw_chunked = build_chunked_hdf4_sds(
+            "arr2d",
+            22, // DFNT_INT16
+            2,
+            &[7, 11],
+            &[3, 4],
+            &fill.to_be_bytes(),
+            &chunks,
+        );
+        let nc_chk = NcFile::from_bytes(&raw_chunked).unwrap();
+        let raw_comp = build_deflate_hdf4_sds("arr2d", 22, &[7, 11], &expected_bytes);
+        let nc_cmp = NcFile::from_bytes(&raw_comp).unwrap();
+
+        assert_eq!(
+            nc_chk.read_variable::<i16>("arr2d").unwrap(),
+            nc_cmp.read_variable::<i16>("arr2d").unwrap()
+        );
+        let slices = vec![
+            NcSliceInfo {
+                selections: vec![
+                    NcSliceInfoElem::Slice {
+                        start: 1,
+                        end: 6,
+                        step: 1,
+                    },
+                    NcSliceInfoElem::Slice {
+                        start: 2,
+                        end: 10,
+                        step: 1,
+                    },
+                ],
+            },
+            NcSliceInfo {
+                selections: vec![
+                    NcSliceInfoElem::Slice {
+                        start: 0,
+                        end: 7,
+                        step: 2,
+                    },
+                    NcSliceInfoElem::Slice {
+                        start: 1,
+                        end: 11,
+                        step: 3,
+                    },
+                ],
+            },
+            NcSliceInfo {
+                selections: vec![
+                    NcSliceInfoElem::Index(4),
+                    NcSliceInfoElem::Slice {
+                        start: 1,
+                        end: 10,
+                        step: 2,
+                    },
+                ],
+            },
+            NcSliceInfo {
+                selections: vec![
+                    NcSliceInfoElem::Slice {
+                        start: 1,
+                        end: 7,
+                        step: 2,
+                    },
+                    NcSliceInfoElem::Index(5),
+                ],
+            },
+        ];
+        for sel in &slices {
+            assert_eq!(
+                nc_chk.read_variable_slice::<i16>("arr2d", sel).unwrap(),
+                nc_cmp.read_variable_slice::<i16>("arr2d", sel).unwrap()
+            );
+        }
+    }
+
+    // 3D f32 (width 4): shape=[5, 6, 7], chunk=[2, 3, 4], partial boundary + unwritten chunk [1, 0, 1]
+    {
+        let shape = [5usize, 6, 7];
+        let chunk_shape = [2usize, 3, 4];
+        let fill: f32 = -999.25;
+        let mut full_bytes = Vec::with_capacity(5 * 6 * 7 * 4);
+        for i in 0..(5 * 6 * 7) {
+            let v = (i as f32) * 0.5 - 30.0;
+            full_bytes.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut expected_bytes = full_bytes.clone();
+        for z in 2..4 {
+            for y in 0..3 {
+                for x in 4..7 {
+                    let off = ((z * 6 + y) * 7 + x) * 4;
+                    expected_bytes[off..off + 4].copy_from_slice(&fill.to_be_bytes());
+                }
+            }
+        }
+        let chunks =
+            pack_chunks_from_flat(&full_bytes, &shape, &chunk_shape, 4, Some(&[1, 0, 1]), None);
+        let raw_chunked = build_chunked_hdf4_sds(
+            "arr3d",
+            5, // DFNT_FLOAT32
+            4,
+            &[5, 6, 7],
+            &[2, 3, 4],
+            &fill.to_be_bytes(),
+            &chunks,
+        );
+        let nc_chk = NcFile::from_bytes(&raw_chunked).unwrap();
+        let raw_comp = build_deflate_hdf4_sds("arr3d", 5, &[5, 6, 7], &expected_bytes);
+        let nc_cmp = NcFile::from_bytes(&raw_comp).unwrap();
+
+        assert_eq!(
+            nc_chk.read_variable::<f32>("arr3d").unwrap(),
+            nc_cmp.read_variable::<f32>("arr3d").unwrap()
+        );
+        let slices = vec![
+            NcSliceInfo {
+                selections: vec![
+                    NcSliceInfoElem::Slice {
+                        start: 1,
+                        end: 5,
+                        step: 1,
+                    },
+                    NcSliceInfoElem::Slice {
+                        start: 0,
+                        end: 6,
+                        step: 1,
+                    },
+                    NcSliceInfoElem::Slice {
+                        start: 2,
+                        end: 7,
+                        step: 1,
+                    },
+                ],
+            },
+            NcSliceInfo {
+                selections: vec![
+                    NcSliceInfoElem::Slice {
+                        start: 0,
+                        end: 5,
+                        step: 2,
+                    },
+                    NcSliceInfoElem::Slice {
+                        start: 1,
+                        end: 6,
+                        step: 2,
+                    },
+                    NcSliceInfoElem::Slice {
+                        start: 0,
+                        end: 7,
+                        step: 3,
+                    },
+                ],
+            },
+            NcSliceInfo {
+                selections: vec![
+                    NcSliceInfoElem::Slice {
+                        start: 0,
+                        end: 5,
+                        step: 1,
+                    },
+                    NcSliceInfoElem::Index(2),
+                    NcSliceInfoElem::Slice {
+                        start: 1,
+                        end: 7,
+                        step: 2,
+                    },
+                ],
+            },
+            NcSliceInfo {
+                selections: vec![
+                    NcSliceInfoElem::Index(3),
+                    NcSliceInfoElem::Slice {
+                        start: 1,
+                        end: 6,
+                        step: 2,
+                    },
+                    NcSliceInfoElem::Index(5),
+                ],
+            },
+        ];
+        for sel in &slices {
+            assert_eq!(
+                nc_chk.read_variable_slice::<f32>("arr3d", sel).unwrap(),
+                nc_cmp.read_variable_slice::<f32>("arr3d", sel).unwrap()
+            );
+        }
+    }
+
+    // 4D f64 (width 8): shape=[3, 4, 5, 6], chunk=[2, 2, 3, 4], partial boundary + missing sparse chunk [0, 1, 1, 0]
+    {
+        let shape = [3usize, 4, 5, 6];
+        let chunk_shape = [2usize, 2, 3, 4];
+        let fill: f64 = -7777.125;
+        let mut full_bytes = Vec::with_capacity(3 * 4 * 5 * 6 * 8);
+        for i in 0..(3 * 4 * 5 * 6) {
+            let v = (i as f64) * 0.25 - 100.0;
+            full_bytes.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut expected_bytes = full_bytes.clone();
+        for t in 0..2 {
+            for z in 2..4 {
+                for y in 3..5 {
+                    for x in 0..4 {
+                        let off = (((t * 4 + z) * 5 + y) * 6 + x) * 8;
+                        expected_bytes[off..off + 8].copy_from_slice(&fill.to_be_bytes());
+                    }
+                }
+            }
+        }
+        let chunks = pack_chunks_from_flat(
+            &full_bytes,
+            &shape,
+            &chunk_shape,
+            8,
+            None,
+            Some(&[0, 1, 1, 0]),
+        );
+        let raw_chunked = build_chunked_hdf4_sds(
+            "arr4d",
+            6, // DFNT_FLOAT64
+            8,
+            &[3, 4, 5, 6],
+            &[2, 2, 3, 4],
+            &fill.to_be_bytes(),
+            &chunks,
+        );
+        let nc_chk = NcFile::from_bytes(&raw_chunked).unwrap();
+        let raw_comp = build_deflate_hdf4_sds("arr4d", 6, &[3, 4, 5, 6], &expected_bytes);
+        let nc_cmp = NcFile::from_bytes(&raw_comp).unwrap();
+
+        assert_eq!(
+            nc_chk.read_variable::<f64>("arr4d").unwrap(),
+            nc_cmp.read_variable::<f64>("arr4d").unwrap()
+        );
+        let slices = vec![
+            NcSliceInfo {
+                selections: vec![
+                    NcSliceInfoElem::Slice {
+                        start: 0,
+                        end: 3,
+                        step: 1,
+                    },
+                    NcSliceInfoElem::Slice {
+                        start: 1,
+                        end: 4,
+                        step: 1,
+                    },
+                    NcSliceInfoElem::Slice {
+                        start: 0,
+                        end: 5,
+                        step: 1,
+                    },
+                    NcSliceInfoElem::Slice {
+                        start: 2,
+                        end: 6,
+                        step: 1,
+                    },
+                ],
+            },
+            NcSliceInfo {
+                selections: vec![
+                    NcSliceInfoElem::Slice {
+                        start: 0,
+                        end: 3,
+                        step: 2,
+                    },
+                    NcSliceInfoElem::Slice {
+                        start: 0,
+                        end: 4,
+                        step: 2,
+                    },
+                    NcSliceInfoElem::Slice {
+                        start: 1,
+                        end: 5,
+                        step: 2,
+                    },
+                    NcSliceInfoElem::Slice {
+                        start: 0,
+                        end: 6,
+                        step: 3,
+                    },
+                ],
+            },
+            NcSliceInfo {
+                selections: vec![
+                    NcSliceInfoElem::Index(1),
+                    NcSliceInfoElem::Slice {
+                        start: 0,
+                        end: 4,
+                        step: 2,
+                    },
+                    NcSliceInfoElem::Index(3),
+                    NcSliceInfoElem::Slice {
+                        start: 1,
+                        end: 6,
+                        step: 2,
+                    },
+                ],
+            },
+            NcSliceInfo {
+                selections: vec![
+                    NcSliceInfoElem::Slice {
+                        start: 0,
+                        end: 3,
+                        step: 1,
+                    },
+                    NcSliceInfoElem::Index(2),
+                    NcSliceInfoElem::Slice {
+                        start: 1,
+                        end: 5,
+                        step: 1,
+                    },
+                    NcSliceInfoElem::Index(4),
+                ],
+            },
+        ];
+        for sel in &slices {
+            assert_eq!(
+                nc_chk.read_variable_slice::<f64>("arr4d", sel).unwrap(),
+                nc_cmp.read_variable_slice::<f64>("arr4d", sel).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn hdf4_strided_block_scatter_timing() {
+    use std::time::Instant;
+
+    // 4 MiB 3D f32 array: [32, 64, 512] = 1,048,576 elements, chunks [8, 16, 128] (64 chunks)
+    let shape = [32usize, 64, 512];
+    let chunk_shape = [8usize, 16, 128];
+    let total_elems: usize = shape.iter().product();
+    let mut full_bytes = Vec::with_capacity(total_elems * 4);
+    for i in 0..total_elems {
+        let v = (i as u32).wrapping_mul(2654435761) as f32;
+        full_bytes.extend_from_slice(&v.to_be_bytes());
+    }
+    let chunks = pack_chunks_from_flat(&full_bytes, &shape, &chunk_shape, 4, None, None);
+    let raw_chunked = build_chunked_hdf4_sds(
+        "big_chunked",
+        5,
+        4,
+        &[32, 64, 512],
+        &[8, 16, 128],
+        &0.0f32.to_be_bytes(),
+        &chunks,
+    );
+    let raw_comp = build_deflate_hdf4_sds("big_comp", 5, &[32, 64, 512], &full_bytes);
+
+    let nc_chk = NcFile::from_bytes(&raw_chunked).unwrap();
+    let nc_cmp = NcFile::from_bytes(&raw_comp).unwrap();
+
+    let sel_strided = NcSliceInfo {
+        selections: vec![
+            NcSliceInfoElem::Slice {
+                start: 0,
+                end: 32,
+                step: 1,
+            },
+            NcSliceInfoElem::Slice {
+                start: 0,
+                end: 64,
+                step: 2,
+            },
+            NcSliceInfoElem::Slice {
+                start: 1,
+                end: 512,
+                step: 2,
+            },
+        ],
+    };
+
+    let iters: usize = std::env::var("HDF4_BENCH_ITERS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+
+    // Warmup
+    let full_arr = nc_chk.read_variable::<f32>("big_chunked").unwrap();
+    let chk_sub = nc_chk
+        .read_variable_slice::<f32>("big_chunked", &sel_strided)
+        .unwrap();
+    let cmp_sub = nc_cmp
+        .read_variable_slice::<f32>("big_comp", &sel_strided)
+        .unwrap();
+    assert_eq!(full_arr.len(), total_elems);
+    assert_eq!(chk_sub, cmp_sub);
+
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let a = nc_chk.read_variable::<f32>("big_chunked").unwrap();
+        std::hint::black_box(a);
+    }
+    let chunked_full_ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+
+    let t1 = Instant::now();
+    for _ in 0..iters {
+        let a = nc_chk
+            .read_variable_slice::<f32>("big_chunked", &sel_strided)
+            .unwrap();
+        std::hint::black_box(a);
+    }
+    let chunked_strided_ms = t1.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+
+    let t2 = Instant::now();
+    for _ in 0..iters {
+        let a = nc_cmp
+            .read_variable_slice::<f32>("big_comp", &sel_strided)
+            .unwrap();
+        std::hint::black_box(a);
+    }
+    let comp_strided_ms = t2.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+
+    eprintln!(
+        "HDF4_TIMING (iters={iters}): chunked_full={chunked_full_ms:.3}ms chunked_strided={chunked_strided_ms:.3}ms comp_strided={comp_strided_ms:.3}ms"
+    );
+}
