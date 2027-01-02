@@ -1146,7 +1146,7 @@ def test_xarray_vectorized_and_mfdataset_complex_decoding(tmp_path: pathlib.Path
     paths = []
     for fname, arr64, arr128 in (("mf_c_0.nc", c64_a, c128_a), ("mf_c_1.nc", c64_b, c128_b)):
         p = tmp_path / fname
-        with compat_h5netcdf.File(p, "w") as f:
+        with compat_h5netcdf.File(p, "w", invalid_netcdf=True) as f:
             f.dimensions = {"y": None, "x": 3}
             f.resize_dimension("y", arr64.shape[0])
             v64 = f.create_variable("c64", ("y", "x"), dtype=np.complex64)
