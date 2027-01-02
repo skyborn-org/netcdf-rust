@@ -8,10 +8,10 @@ use std::sync::Mutex;
 
 use netcdf_core::{nc_complex128_type, nc_complex64_type, NcAttrValue, NcType};
 use netcdf_ops::writer::{
-    compute_packing_params, pack_f32_to_le_bytes, pack_f64_to_le_bytes, replace_file_with_retry,
-    AtomicReplacePolicy, CfPackingConfig, DimensionId, NcArchivalProfile, NcWriteFormat,
-    NcWriteOptions, QuantizeConfig, QuantizeMode, StreamingNcSchema, StreamingNetcdfWriter,
-    VariableId,
+    compute_packing_params, pack_f32_to_le_bytes, pack_f64_to_le_bytes,
+    publish_exclusive_temp_file, replace_file_with_retry, AtomicReplacePolicy, CfPackingConfig,
+    DimensionId, NcArchivalProfile, NcWriteFormat, NcWriteOptions, QuantizeConfig, QuantizeMode,
+    StreamingNcSchema, StreamingNetcdfWriter, VariableId,
 };
 use netcdf_ops::{common_parse_format, unique_temp_path, OpsError};
 use pyo3::exceptions::{PyIOError, PyRuntimeError, PyTypeError, PyValueError};
@@ -248,6 +248,8 @@ struct WriterState {
     vars: BTreeMap<String, StreamVarEntry>,
     final_path: PathBuf,
     tmp_path: Option<PathBuf>,
+    exclusive: bool,
+    cleanup_final_on_abort: bool,
     file_space_page_size: Option<u64>,
     verify_on_close: bool,
     committed: bool,
@@ -260,6 +262,8 @@ impl Drop for WriterState {
         if !self.committed {
             if let Some(ref tmp) = self.tmp_path {
                 let _ = std::fs::remove_file(tmp);
+            } else if self.cleanup_final_on_abort {
+                let _ = std::fs::remove_file(&self.final_path);
             }
         }
     }
@@ -290,6 +294,7 @@ impl StreamingNcWriter {
         profile=None,
         verify_on_close=None,
         atomic=true,
+        exclusive=false,
     ))]
     #[expect(
         clippy::too_many_arguments,
@@ -310,6 +315,7 @@ impl StreamingNcWriter {
         profile: Option<&str>,
         verify_on_close: Option<bool>,
         atomic: bool,
+        exclusive: bool,
     ) -> PyResult<Self> {
         let parsed_format = parse_format_alias(format)?;
         let mut schema = StreamingNcSchema::new();
@@ -597,15 +603,17 @@ impl StreamingNcWriter {
             None
         };
         let open_path = tmp_path.as_ref().unwrap_or(&final_path).clone();
+        let create_exclusive_direct = exclusive && !atomic;
         let writer = detach_serial(py, move || {
             std::fs::create_dir_all(&parent).map_err(|e| PyIOError::new_err(e.to_string()))?;
-            StreamingNetcdfWriter::create_path(
-                &open_path,
-                schema,
-                NcWriteOptions {
-                    format: parsed_format,
-                },
-            )
+            let write_opts = NcWriteOptions {
+                format: parsed_format,
+            };
+            if create_exclusive_direct {
+                StreamingNetcdfWriter::create_path_exclusive(&open_path, schema, write_opts)
+            } else {
+                StreamingNetcdfWriter::create_path(&open_path, schema, write_opts)
+            }
             .map_err(writer_err_to_py)
         })?;
 
@@ -615,6 +623,8 @@ impl StreamingNcWriter {
                 vars: var_entries,
                 final_path,
                 tmp_path,
+                exclusive,
+                cleanup_final_on_abort: create_exclusive_direct,
                 file_space_page_size,
                 verify_on_close: eff_verify,
                 committed: false,
@@ -695,8 +705,13 @@ impl StreamingNcWriter {
             drop(file);
             if let Some(ref tmp) = state.tmp_path {
                 crate::batch_manifest::invalidate_shared_cache_path(&state.final_path);
-                replace_file_with_retry(tmp, &state.final_path, AtomicReplacePolicy::default())
-                    .map_err(|e| PyIOError::new_err(e.to_string()))?;
+                if state.exclusive {
+                    publish_exclusive_temp_file(tmp, &state.final_path)
+                        .map_err(|e| io_err_to_py(&e, e.to_string()))?;
+                } else {
+                    replace_file_with_retry(tmp, &state.final_path, AtomicReplacePolicy::default())
+                        .map_err(|e| io_err_to_py(&e, e.to_string()))?;
+                }
             }
             crate::batch_manifest::invalidate_shared_cache_path(&state.final_path);
             state.committed = true;

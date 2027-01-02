@@ -14,11 +14,11 @@ use netcdf_core::{
 use netcdf_ops::parse_compression_spec;
 use netcdf_ops::unique_temp_path;
 use netcdf_ops::writer::{
-    quantize_slab_le_in_place, replace_file_with_retry, AppendVarSlice, AppendVariableSpec,
-    AtomicReplacePolicy, DeflateProfile, DimensionId, H5FilterDescription, LinkBuilder,
-    Nc4Appender, Nc4SwmrWriter, NcArchivalProfile, NcEndianness, NcFileBuilder, NcFillMode,
-    NcWriteFormat, NcWriteOptions, QuantizeConfig, QuantizeFloatType, QuantizeMode, VariableId,
-    H5_FILTER_DEFLATE, H5_FILTER_SZIP,
+    publish_exclusive_temp_file, quantize_slab_le_in_place, replace_file_with_retry,
+    AppendVarSlice, AppendVariableSpec, AtomicReplacePolicy, DeflateProfile, DimensionId,
+    H5FilterDescription, LinkBuilder, Nc4Appender, Nc4SwmrWriter, NcArchivalProfile, NcEndianness,
+    NcFileBuilder, NcFillMode, NcWriteFormat, NcWriteOptions, QuantizeConfig, QuantizeFloatType,
+    QuantizeMode, VariableId, H5_FILTER_DEFLATE, H5_FILTER_SZIP,
 };
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -964,6 +964,12 @@ fn write_nc_dataset_spec<'py>(
         .map(|o| o.extract())
         .transpose()?
         .unwrap_or(true);
+    let exclusive: bool = spec
+        .get_item("exclusive")?
+        .filter(|o| !o.is_none())
+        .map(|o| o.extract())
+        .transpose()?
+        .unwrap_or(false);
     let cloud_optimized: bool = spec
         .get_item("cloud_optimized")?
         .filter(|o| !o.is_none())
@@ -1043,7 +1049,11 @@ fn write_nc_dataset_spec<'py>(
         detach_scoped(py, None, move || -> netcdf_ops::writer::Result<()> {
             let target = std::path::Path::new(&out_path);
             crate::batch_manifest::invalidate_shared_cache_path(target);
-            let _ = builder.write_path(&out_path, opts, atomic)?;
+            if exclusive {
+                let _ = builder.write_path_exclusive(&out_path, opts, atomic)?;
+            } else {
+                let _ = builder.write_path(&out_path, opts, atomic)?;
+            }
             crate::batch_manifest::invalidate_shared_cache_path(target);
             Ok(())
         })
@@ -1061,7 +1071,19 @@ fn write_nc_dataset_spec<'py>(
         let verify = builder.effective_verify_on_close();
         if !atomic {
             crate::batch_manifest::invalidate_shared_cache_path(target);
-            let file = File::create(target)?;
+            let mut open_opts = std::fs::OpenOptions::new();
+            open_opts.read(true).write(true);
+            if exclusive {
+                open_opts.create_new(true);
+            } else {
+                open_opts.create(true).truncate(true);
+            }
+            let file = open_opts.open(target)?;
+            let mut excl_guard = if exclusive {
+                Some(FileCleanupGuard::new(target))
+            } else {
+                None
+            };
             let _written = builder.write_seek(file, opts)?;
             if is_nc4 {
                 let mut app = Nc4Appender::open_path(target)?;
@@ -1073,6 +1095,9 @@ fn write_nc_dataset_spec<'py>(
                 } else {
                     let _ = app.finish()?;
                 }
+            }
+            if let Some(ref mut g) = excl_guard {
+                g.committed = true;
             }
             crate::batch_manifest::invalidate_shared_cache_path(target);
             return Ok(());
@@ -1105,7 +1130,11 @@ fn write_nc_dataset_spec<'py>(
         drop(synced);
 
         crate::batch_manifest::invalidate_shared_cache_path(target);
-        replace_file_with_retry(&tmp_path, target, AtomicReplacePolicy::default())?;
+        if exclusive {
+            publish_exclusive_temp_file(&tmp_path, target)?;
+        } else {
+            replace_file_with_retry(&tmp_path, target, AtomicReplacePolicy::default())?;
+        }
         crate::batch_manifest::invalidate_shared_cache_path(target);
         guard.committed = true;
         Ok(())

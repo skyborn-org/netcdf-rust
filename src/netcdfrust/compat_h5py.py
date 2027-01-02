@@ -2392,6 +2392,7 @@ class File(Group):
         self._dim_seq = 0
         self._used_dims: set[str] = set()
         self._memory_bytes: bytes | None = None
+        self._exclusive_pending = mode in {"w-", "x"}
 
         if mode == "r":
             detected_ub = _detect_hdf5_userblock_size(name)
@@ -2604,7 +2605,10 @@ class File(Group):
                         pass
             return
 
+        if self._exclusive_pending:
+            spec["exclusive"] = True
         write_nc_dataset_spec(self._filename, spec, diskless_bytes=False)
+        self._exclusive_pending = False
         if reopen_editor:
             self._clear_staged_buffers(self)
             self._editor = Nc4Editor.open(self._filename, swmr=self._swmr)

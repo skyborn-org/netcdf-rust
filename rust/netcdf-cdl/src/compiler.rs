@@ -2,7 +2,6 @@
 //! via `netcdf-writer`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
@@ -62,9 +61,61 @@ pub fn compile_cdl_to_file(
     output_path: impl AsRef<Path>,
     format_override: Option<NcWriteFormat>,
 ) -> Result<NcFormat> {
-    let mut writer = BufWriter::new(File::create(output_path)?);
-    let written = compile_cdl_to_writer(cdl, format_override, &mut writer)?;
+    compile_cdl_to_file_with_mode(cdl, output_path.as_ref(), format_override, false)
+}
+
+/// Compile CDL text directly to `output_path` using exclusive creation
+/// (`create_new(true)`), failing with [`std::io::ErrorKind::AlreadyExists`]
+/// if `output_path` already exists.
+pub fn compile_cdl_to_file_exclusive(
+    cdl: &str,
+    output_path: impl AsRef<Path>,
+    format_override: Option<NcWriteFormat>,
+) -> Result<NcFormat> {
+    compile_cdl_to_file_with_mode(cdl, output_path.as_ref(), format_override, true)
+}
+
+fn compile_cdl_to_file_with_mode(
+    cdl: &str,
+    output_path: &Path,
+    format_override: Option<NcWriteFormat>,
+    exclusive: bool,
+) -> Result<NcFormat> {
+    let ast = parse_cdl(cdl)?;
+    let (builder, format) = build_nc_file(&ast, format_override)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    if exclusive {
+        opts.create_new(true);
+    } else {
+        opts.create(true).truncate(true);
+    }
+    let file = opts.open(output_path)?;
+    struct ExclusiveCleanup<'a> {
+        path: &'a Path,
+        active: bool,
+        committed: bool,
+    }
+    impl Drop for ExclusiveCleanup<'_> {
+        fn drop(&mut self) {
+            if self.active && !self.committed {
+                let _ = std::fs::remove_file(self.path);
+            }
+        }
+    }
+    let mut cleanup = ExclusiveCleanup {
+        path: output_path,
+        active: exclusive,
+        committed: false,
+    };
+    let mut writer = BufWriter::new(file);
+    let written = builder.write(&mut writer, NcWriteOptions { format })?;
     writer.flush()?;
+    let inner = writer
+        .into_inner()
+        .map_err(|e| CdlError::Io(e.into_error()))?;
+    inner.sync_all()?;
+    cleanup.committed = true;
     Ok(written)
 }
 

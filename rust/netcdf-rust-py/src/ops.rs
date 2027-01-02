@@ -340,7 +340,7 @@ fn write_netcdf_with_encoding(
 
 fn ops_err_to_py(err: OpsError) -> PyErr {
     match &err {
-        OpsError::Io(_) => PyIOError::new_err(err.to_string()),
+        OpsError::Io(io_err) => crate::exceptions::io_err_to_py(io_err, err.to_string()),
         OpsError::Reader(nc_err) => {
             let msg = err.to_string();
             crate::exceptions::resource_limit_override(nc_err, &msg)
@@ -1864,10 +1864,11 @@ fn write_netcdf_dataset<'py>(
 ) -> PyResult<Py<PyDict>> {
     let write_mode = match mode.trim().to_ascii_lowercase().as_str() {
         "w" | "write" | "overwrite" => WriteDatasetMode::Overwrite,
+        "x" | "exclusive" => WriteDatasetMode::Exclusive,
         "a" | "append" => WriteDatasetMode::Append,
         other => {
             return Err(PyValueError::new_err(format!(
-                "unsupported write mode '{other}'; expected 'w' or 'a'"
+                "unsupported write mode '{other}'; expected 'w', 'x', or 'a'"
             )));
         }
     };

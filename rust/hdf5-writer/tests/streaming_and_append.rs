@@ -815,3 +815,53 @@ fn appender_commits_shared_enum_datatype_and_rejects_conflicts() {
         vec![1_u8, 0, 0, 1]
     );
 }
+
+#[test]
+fn streaming_hdf5_create_path_exclusive_rejects_existing_without_truncating() {
+    let dir = tempfile::tempdir().unwrap();
+    let existing = dir.path().join("existing.h5");
+    std::fs::write(&existing, b"keep-existing-h5").unwrap();
+
+    let ds = StreamingDatasetDef::typed::<i32>("v", vec![2]);
+    let err = match StreamingHdf5Writer::create_path_exclusive(
+        &existing,
+        vec![ds.clone()],
+        Vec::new(),
+        Vec::new(),
+        WriteOptions::default(),
+    ) {
+        Ok(_) => panic!("expected AlreadyExists error"),
+        Err(e) => e,
+    };
+    assert!(matches!(
+        err,
+        hdf5_writer::Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::AlreadyExists
+    ));
+    assert_eq!(std::fs::read(&existing).unwrap(), b"keep-existing-h5");
+
+    let fresh = dir.path().join("fresh.h5");
+    let mut writer = StreamingHdf5Writer::create_path_exclusive(
+        &fresh,
+        vec![ds],
+        Vec::new(),
+        Vec::new(),
+        WriteOptions::default(),
+    )
+    .unwrap();
+    let id = writer.dataset_id("v").unwrap();
+    writer
+        .write_slab(
+            id,
+            &[0],
+            &[2],
+            &[1_i32.to_le_bytes(), 2_i32.to_le_bytes()].concat(),
+        )
+        .unwrap();
+    writer.finish().unwrap();
+
+    let h5 = Hdf5File::open(&fresh).unwrap();
+    assert_eq!(
+        h5.dataset("/v").unwrap().read_raw_bytes().unwrap(),
+        [1_i32.to_le_bytes(), 2_i32.to_le_bytes()].concat()
+    );
+}

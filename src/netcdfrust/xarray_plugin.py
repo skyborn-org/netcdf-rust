@@ -2356,6 +2356,7 @@ class NetcdfRustWritableDataStore(WritableCFDataStore):
         if eff_mode == "r+" and not os.path.exists(path_str):
             raise FileNotFoundError(f"No such file: {path_str!r}")
 
+        created_exclusively = False
         if eff_mode in {"w", "x"} or (eff_mode == "a" and not os.path.exists(path_str)):
             parent = os.path.dirname(os.path.abspath(path_str)) or "."
             os.makedirs(parent, exist_ok=True)
@@ -2369,43 +2370,53 @@ class NetcdfRustWritableDataStore(WritableCFDataStore):
                     "vars": [],
                     "groups": [],
                     "atomic": False,
+                    "exclusive": eff_mode == "x",
                 },
                 diskless_bytes=False,
             )
+            created_exclusively = eff_mode == "x"
 
         initial_dims: dict[str, dict[str, int]] = {"/": {}}
         initial_attrs: dict[str, dict[str, Any]] = {"/": {}}
         initial_vars_raw: dict[str, list[Any]] = {"/": []}
         initial_enumtypes: dict[str, dict[str, tuple[str, dict[str, int]]]] = {"/": {}}
-        if eff_mode in {"a", "r+"} and os.path.exists(path_str):
-            fh = NcFileHandle.open(path_str)
-            try:
-                has_committed = bool(getattr(fh, "has_committed_types", False))
-                for gpath, gdims, gvars, gattrs, _sub in fh.walk_groups_metadata(schema_version=2):
-                    norm_g = "/" if not gpath or gpath == "/" else "/" + gpath.strip("/")
-                    initial_dims[norm_g] = {str(dn): int(dsz) for dn, dsz, _u in gdims}
-                    initial_attrs[norm_g] = dict(gattrs)
-                    initial_vars_raw[norm_g] = list(gvars)
-                    grp_enums: dict[str, tuple[str, dict[str, int]]] = {}
-                    if has_committed:
-                        rel_g = None if norm_g == "/" else norm_g.lstrip("/")
-                        raw_udt = fh.group_udt_types(group_path=rel_g)
-                        for entry in raw_udt.get("enum", ()):
-                            if (
-                                isinstance(entry, Mapping)
-                                and isinstance(entry.get("name"), str)
-                                and isinstance(entry.get("base"), str)
-                                and isinstance(entry.get("members"), Mapping)
-                            ):
-                                grp_enums[entry["name"]] = (
-                                    entry["base"],
-                                    {str(k): int(v) for k, v in entry["members"].items()},
-                                )
-                    initial_enumtypes[norm_g] = grp_enums
-            finally:
-                del fh
+        try:
+            if eff_mode in {"a", "r+"} and os.path.exists(path_str):
+                fh = NcFileHandle.open(path_str)
+                try:
+                    has_committed = bool(getattr(fh, "has_committed_types", False))
+                    for gpath, gdims, gvars, gattrs, _sub in fh.walk_groups_metadata(schema_version=2):
+                        norm_g = "/" if not gpath or gpath == "/" else "/" + gpath.strip("/")
+                        initial_dims[norm_g] = {str(dn): int(dsz) for dn, dsz, _u in gdims}
+                        initial_attrs[norm_g] = dict(gattrs)
+                        initial_vars_raw[norm_g] = list(gvars)
+                        grp_enums: dict[str, tuple[str, dict[str, int]]] = {}
+                        if has_committed:
+                            rel_g = None if norm_g == "/" else norm_g.lstrip("/")
+                            raw_udt = fh.group_udt_types(group_path=rel_g)
+                            for entry in raw_udt.get("enum", ()):
+                                if (
+                                    isinstance(entry, Mapping)
+                                    and isinstance(entry.get("name"), str)
+                                    and isinstance(entry.get("base"), str)
+                                    and isinstance(entry.get("members"), Mapping)
+                                ):
+                                    grp_enums[entry["name"]] = (
+                                        entry["base"],
+                                        {str(k): int(v) for k, v in entry["members"].items()},
+                                    )
+                        initial_enumtypes[norm_g] = grp_enums
+                finally:
+                    del fh
 
-        editor = Nc4Editor.open(path_str)
+            editor = Nc4Editor.open(path_str)
+        except BaseException:
+            if created_exclusively and os.path.exists(path_str):
+                try:
+                    os.unlink(path_str)
+                except OSError:
+                    pass
+            raise
         state = _WritableStoreState(
             path_str, editor, mode=eff_mode, format=eff_fmt, autoclose=autoclose, lock=lock
         )

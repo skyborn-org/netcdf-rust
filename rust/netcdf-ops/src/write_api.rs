@@ -79,6 +79,7 @@ pub enum WriteDatasetMode {
     #[default]
     Overwrite,
     Append,
+    Exclusive,
 }
 
 /// Half-open slice specification `[start, stop)` along one named dimension.
@@ -948,8 +949,10 @@ pub fn write_dataset_refs_ext<'a>(
             "append_dim and region are mutually exclusive".into(),
         ));
     }
-    if options.mode == WriteDatasetMode::Overwrite
-        && (options.append_dim.is_some() || options.region.is_some())
+    if matches!(
+        options.mode,
+        WriteDatasetMode::Overwrite | WriteDatasetMode::Exclusive
+    ) && (options.append_dim.is_some() || options.region.is_some())
     {
         return Err(OpsError::InvalidOption(
             "append_dim and region require mode='a'".into(),
@@ -2026,6 +2029,7 @@ fn write_new_streaming_file(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("output");
+    let exclusive = options.mode == WriteDatasetMode::Exclusive;
     let target_path = if options.atomic {
         unique_temp_path(parent, stem, ".tmp")
     } else {
@@ -2050,21 +2054,38 @@ fn write_new_streaming_file(
         committed: false,
     };
 
+    let open_exclusive_direct = exclusive && !options.atomic;
     let (actual_fmt, windows_written) = if use_custom_nc4_sink {
-        write_nc4_sink_file(&target_path, dims, &prepared, format, options, &session)?
-    } else {
-        write_classic_or_default_nc4(&target_path, dims, &prepared, format, options, &session)?
-    };
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&target_path)?
-        .sync_all()?;
-    if options.atomic {
-        netcdf_writer::replace_file_with_retry(
+        write_nc4_sink_file(
             &target_path,
-            path,
-            netcdf_writer::AtomicReplacePolicy::default(),
-        )?;
+            dims,
+            &prepared,
+            format,
+            options,
+            &session,
+            open_exclusive_direct,
+        )?
+    } else {
+        write_classic_or_default_nc4(
+            &target_path,
+            dims,
+            &prepared,
+            format,
+            options,
+            &session,
+            open_exclusive_direct,
+        )?
+    };
+    if options.atomic {
+        if exclusive {
+            netcdf_writer::publish_exclusive_temp_file(&target_path, path)?;
+        } else {
+            netcdf_writer::replace_file_with_retry(
+                &target_path,
+                path,
+                netcdf_writer::AtomicReplacePolicy::default(),
+            )?;
+        }
     }
     guard.committed = true;
     Ok(WriteDatasetReport {
@@ -2084,12 +2105,42 @@ fn write_nc4_sink_file(
     format: NcWriteFormat,
     options: &WriteDatasetOptions,
     session: &PlannedSession,
+    exclusive: bool,
 ) -> Result<(NcFormat, usize)> {
-    let file = std::fs::File::create(target_path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    if exclusive {
+        opts.create_new(true);
+    } else {
+        opts.create(true).truncate(true);
+    }
+    let file = opts.open(target_path)?;
+    struct ExclusiveCleanup<'a> {
+        path: &'a Path,
+        active: bool,
+        committed: bool,
+    }
+    impl Drop for ExclusiveCleanup<'_> {
+        fn drop(&mut self) {
+            if self.active && !self.committed {
+                let _ = std::fs::remove_file(self.path);
+            }
+        }
+    }
+    let mut cleanup = ExclusiveCleanup {
+        path: target_path,
+        active: exclusive,
+        committed: false,
+    };
     let mut writer = std::io::BufWriter::new(file);
     let (actual_fmt, windows) =
         write_nc4_sink_to_writer(&mut writer, dims, prepared, format, options, session)?;
     std::io::Write::flush(&mut writer)?;
+    let inner = writer
+        .into_inner()
+        .map_err(|e| OpsError::Io(e.into_error()))?;
+    inner.sync_all()?;
+    cleanup.committed = true;
     Ok((actual_fmt, windows))
 }
 
@@ -2756,6 +2807,7 @@ fn write_classic_or_default_nc4(
     format: NcWriteFormat,
     options: &WriteDatasetOptions,
     session: &PlannedSession,
+    exclusive: bool,
 ) -> Result<(NcFormat, usize)> {
     let mut schema = StreamingNcSchema::new();
     if let Some(ps) = options.file_space.page_size() {
@@ -2829,13 +2881,31 @@ fn write_classic_or_default_nc4(
     {
         effective_format = NcWriteFormat::Cdf5;
     }
-    let mut writer = StreamingNetcdfWriter::create_path(
-        target_path,
-        schema,
-        NcWriteOptions {
-            format: effective_format,
-        },
-    )?;
+    let write_opts = NcWriteOptions {
+        format: effective_format,
+    };
+    let mut writer = if exclusive {
+        StreamingNetcdfWriter::create_path_exclusive(target_path, schema, write_opts)?
+    } else {
+        StreamingNetcdfWriter::create_path(target_path, schema, write_opts)?
+    };
+    struct ExclusiveCleanup<'a> {
+        path: &'a Path,
+        active: bool,
+        committed: bool,
+    }
+    impl Drop for ExclusiveCleanup<'_> {
+        fn drop(&mut self) {
+            if self.active && !self.committed {
+                let _ = std::fs::remove_file(self.path);
+            }
+        }
+    }
+    let mut cleanup = ExclusiveCleanup {
+        path: target_path,
+        active: exclusive,
+        committed: false,
+    };
     let mut windows_written = 0usize;
     for (p, &vid) in prepared.iter().zip(&var_ids) {
         if p.data_le.is_empty() {
@@ -2862,6 +2932,8 @@ fn write_classic_or_default_nc4(
         windows_written += 1;
     }
     let actual_fmt = writer.format();
-    writer.finish()?;
+    let file = writer.finish()?;
+    file.sync_all()?;
+    cleanup.committed = true;
     Ok((actual_fmt, windows_written))
 }

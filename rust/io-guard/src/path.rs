@@ -370,6 +370,32 @@ pub fn replace_file_with_retry(
     )
 }
 
+/// Atomically publish `tmp_path` to `target` only if `target` does not already exist.
+///
+/// Uses `hard_link` (atomic `EEXIST` without overwriting) and removes `tmp_path` on
+/// success. If `hard_link` is unsupported by the filesystem, falls back to checking
+/// existence before `replace_file_with_retry`.
+pub fn publish_exclusive_temp_file(tmp_path: &Path, target: &Path) -> io::Result<()> {
+    let norm_tmp = normalize_open_path(tmp_path);
+    let norm_dst = normalize_open_path(target);
+    match std::fs::hard_link(&norm_tmp, &norm_dst) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&norm_tmp);
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(err),
+        Err(_) => {
+            if norm_dst.exists() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("File already exists: '{}'", target.display()),
+                ));
+            }
+            replace_file_with_retry(tmp_path, target, AtomicReplacePolicy::default())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

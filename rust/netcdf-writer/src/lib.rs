@@ -23,7 +23,7 @@ pub use classic_lifecycle::{
     ClassicEditOutcome, ClassicEditorConfig, ClassicEnddefParams, ClassicFileEditor,
     ClassicRecordSlice, ClassicVarEntry, DEFAULT_CLASSIC_COPY_BUFFER_BYTES,
 };
-pub use io_guard::{replace_file_with_retry, AtomicReplacePolicy};
+pub use io_guard::{publish_exclusive_temp_file, replace_file_with_retry, AtomicReplacePolicy};
 pub use layout::{LayoutHints, LayoutPaddingReport};
 pub use packing::{
     cf_packed_bounds, compute_packing_params, compute_packing_params_f32, pack_f32_to_le_bytes,
@@ -2329,28 +2329,72 @@ impl NcFileBuilder {
         options: NcWriteOptions,
         atomic: bool,
     ) -> Result<NcFormat> {
+        self.write_path_with_mode(path.as_ref(), options, atomic, false)
+    }
+
+    /// Write to `path` exclusively (`create_new(true)` when `atomic=false`,
+    /// non-overwriting publish when `atomic=true`), failing with
+    /// [`std::io::ErrorKind::AlreadyExists`] if `path` already exists.
+    pub fn write_path_exclusive(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        options: NcWriteOptions,
+        atomic: bool,
+    ) -> Result<NcFormat> {
+        self.write_path_with_mode(path.as_ref(), options, atomic, true)
+    }
+
+    fn write_path_with_mode(
+        &self,
+        target: &std::path::Path,
+        options: NcWriteOptions,
+        atomic: bool,
+        exclusive: bool,
+    ) -> Result<NcFormat> {
         use std::fs::OpenOptions;
 
-        let target = path.as_ref();
         if let Some(parent) = target.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
         }
         let verify = self.effective_verify_on_close();
+        struct RemoveGuard<'a> {
+            path: &'a std::path::Path,
+            active: bool,
+            committed: bool,
+        }
+        impl Drop for RemoveGuard<'_> {
+            fn drop(&mut self) {
+                if self.active && !self.committed {
+                    let _ = std::fs::remove_file(self.path);
+                }
+            }
+        }
+
         if !atomic {
-            let mut file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(target)?;
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true);
+            if exclusive {
+                opts.create_new(true);
+            } else {
+                opts.create(true).truncate(true);
+            }
+            let mut file = opts.open(target)?;
+            // Arm cleanup only after `create_new(true)` succeeds so a pre-existing
+            // target on `AlreadyExists` is never unlinked.
+            let mut guard = RemoveGuard {
+                path: target,
+                active: exclusive,
+                committed: false,
+            };
             let format = self.write_seek_streaming_file(&mut file, options)?;
             file.flush()?;
             if verify {
                 self.verify_written_file(&mut file, format)?;
             }
             file.sync_all()?;
+            guard.committed = true;
             return Ok(format);
         }
 
@@ -2363,19 +2407,9 @@ impl NcFileBuilder {
             .and_then(|s| s.to_str())
             .unwrap_or("output");
         let tmp_path = crate::classic_lifecycle::unique_sibling_temp_path(parent, stem);
-        struct RemoveGuard<'a> {
-            path: &'a std::path::Path,
-            committed: bool,
-        }
-        impl Drop for RemoveGuard<'_> {
-            fn drop(&mut self) {
-                if !self.committed {
-                    let _ = std::fs::remove_file(self.path);
-                }
-            }
-        }
         let mut guard = RemoveGuard {
             path: &tmp_path,
+            active: true,
             committed: false,
         };
         let mut tmp_file = OpenOptions::new()
@@ -2390,7 +2424,11 @@ impl NcFileBuilder {
         }
         tmp_file.sync_all()?;
         drop(tmp_file);
-        replace_file_with_retry(&tmp_path, target, AtomicReplacePolicy::default())?;
+        if exclusive {
+            publish_exclusive_temp_file(&tmp_path, target)?;
+        } else {
+            replace_file_with_retry(&tmp_path, target, AtomicReplacePolicy::default())?;
+        }
         guard.committed = true;
         Ok(format)
     }

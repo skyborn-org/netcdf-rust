@@ -2407,34 +2407,26 @@ def _write_exclusive_path(
     atomic: bool,
     write_fn: Callable[[str], _ExclusiveT],
 ) -> _ExclusiveT:
+    if not atomic:
+        raise ValueError(
+            "_write_exclusive_path requires atomic=True; non-atomic exclusive writes use create_new"
+        )
     if os.path.exists(path_str):
         raise FileExistsError(f"File already exists: {path_str!r}")
     parent = os.path.dirname(os.path.abspath(path_str)) or "."
     os.makedirs(parent, exist_ok=True)
-    if atomic:
-        tmp_path = _make_exclusive_temp_path(path_str)
-        try:
-            res = write_fn(tmp_path)
-            _publish_exclusive_atomic(tmp_path, path_str)
-        except BaseException:
-            if os.path.exists(tmp_path):
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-            raise
-        return res
-    fd = os.open(path_str, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
-    os.close(fd)
+    tmp_path = _make_exclusive_temp_path(path_str)
     try:
-        return write_fn(path_str)
+        res = write_fn(tmp_path)
+        _publish_exclusive_atomic(tmp_path, path_str)
     except BaseException:
-        if os.path.exists(path_str):
+        if os.path.exists(tmp_path):
             try:
-                os.unlink(path_str)
+                os.unlink(tmp_path)
             except OSError:
                 pass
         raise
+    return res
 
 
 def _qualify_var_spec(raw_vs: dict[str, Any], norm_group: str) -> dict[str, Any]:
@@ -2461,6 +2453,7 @@ def _write_via_compat_spec(
     profile: str | None = None,
     verify_on_close: bool | None = None,
     atomic: bool = True,
+    exclusive: bool = False,
     cloud_optimized: bool = False,
     file_space_page_size: int | None = None,
     require_nc4_for_strings: bool = False,
@@ -2497,6 +2490,7 @@ def _write_via_compat_spec(
         "profile": profile,
         "verify_on_close": verify_on_close,
         "atomic": atomic,
+        "exclusive": exclusive,
         "cloud_optimized": cloud_optimized,
         "file_space_page_size": file_space_page_size,
     }
@@ -3218,6 +3212,7 @@ def _stream_into_nc4_editor_from_base(
     unlim_list: Sequence[str],
     group: str | None = None,
     atomic: bool,
+    exclusive: bool = False,
     cloud_optimized: bool,
     file_space_page_size: int | None,
     profile: str | None,
@@ -3291,6 +3286,7 @@ def _stream_into_nc4_editor_from_base(
     parent = os.path.dirname(os.path.abspath(path_str)) or "."
     os.makedirs(parent, exist_ok=True)
     work_path = f"{path_str}.stream_{os.getpid()}.tmp" if atomic else path_str
+    created_exclusively = False
     try:
         base_spec: dict[str, Any] = {
             "format": fmt_norm,
@@ -3304,12 +3300,14 @@ def _stream_into_nc4_editor_from_base(
             "profile": profile,
             "verify_on_close": verify_on_close,
             "atomic": False,
+            "exclusive": bool(exclusive and not atomic),
             "cloud_optimized": cloud_optimized,
             "file_space_page_size": file_space_page_size,
         }
         if committed_types:
             base_spec["committed_types"] = committed_types
         _emit_compat_dataset_spec(base_spec, path=work_path)
+        created_exclusively = bool(exclusive and not atomic)
         windows = len(non_stream_vars)
         editor = Nc4Editor.open(work_path)
         try:
@@ -3360,7 +3358,7 @@ def _stream_into_nc4_editor_from_base(
         if atomic:
             os.replace(work_path, path_str)
     except BaseException:
-        if atomic and os.path.exists(work_path):
+        if (atomic or created_exclusively) and os.path.exists(work_path):
             try:
                 os.remove(work_path)
             except OSError:
@@ -3388,6 +3386,7 @@ def _execute_streaming_write(
     file_space_page_size: int | None,
     max_mem_bytes: int | None,
     atomic: bool,
+    exclusive: bool = False,
     append_history: bool | str | None,
     profile: str | None,
     verify_on_close: bool,
@@ -3434,6 +3433,7 @@ def _execute_streaming_write(
             file_space_page_size=file_space_page_size,
             max_mem_bytes=max_mem_bytes,
             atomic=atomic,
+            exclusive=exclusive,
             profile=profile,
             verify_on_close=verify_on_close,
             np_mod=np,
@@ -3448,6 +3448,7 @@ def _execute_streaming_write(
             group=norm_group,
             unlim_list=unlim_list,
             atomic=atomic,
+            exclusive=exclusive,
             cloud_optimized=cloud_optimized,
             file_space_page_size=file_space_page_size,
             profile=profile,
@@ -3505,6 +3506,7 @@ def _execute_streaming_write(
         profile=profile,
         verify_on_close=verify_on_close,
         atomic=atomic,
+        exclusive=exclusive,
     )
     try:
         if norm_group == "/":
@@ -3536,6 +3538,7 @@ def _execute_write_materialized_fallback(
     file_space_page_size: int | None,
     max_mem_bytes: int | None,
     atomic: bool,
+    exclusive: bool = False,
     profile: str | None,
     verify_on_close: bool,
     np_mod: Any,
@@ -3604,6 +3607,7 @@ def _execute_write_materialized_fallback(
             profile=profile,
             verify_on_close=verify_on_close,
             atomic=atomic,
+            exclusive=exclusive,
             cloud_optimized=cloud_optimized,
             file_space_page_size=file_space_page_size,
         )
@@ -3613,7 +3617,7 @@ def _execute_write_materialized_fallback(
         path_str,
         dims_out,
         vars_out,
-        mode="w",
+        mode="x" if exclusive else "w",
         format=format,
         unlimited_dims=list(unlim_list) or None,
         global_attrs=dict(global_attrs) or None,
@@ -4157,6 +4161,7 @@ def _execute_write_to_disk(
         if _detect_classic_magic(path_str):
             eff_format = "NETCDF3_CLASSIC"
 
+    is_exclusive = mode_norm == "x"
     if _has_streaming_inputs(obj):
         if mode_norm in {"a", "append"}:
             if not os.path.exists(path_str) and region is None:
@@ -4200,6 +4205,7 @@ def _execute_write_to_disk(
             file_space_page_size=file_space_page_size,
             max_mem_bytes=max_mem_bytes,
             atomic=atomic,
+            exclusive=is_exclusive,
             append_history=append_history,
             profile=eff_profile,
             verify_on_close=eff_verify,
@@ -4271,6 +4277,7 @@ def _execute_write_to_disk(
             profile=eff_profile,
             verify_on_close=eff_verify,
             atomic=atomic,
+            exclusive=is_exclusive,
             cloud_optimized=cloud_optimized,
             file_space_page_size=file_space_page_size,
             require_nc4_for_strings=has_nc_string,
@@ -4283,7 +4290,7 @@ def _execute_write_to_disk(
         path_str,
         dims_out,
         vars_out,
-        mode="a" if is_append else "w",
+        mode="x" if is_exclusive else ("a" if is_append else "w"),
         format=eff_format,
         unlimited_dims=unlim,
         append_dim=append_dim,
@@ -4433,13 +4440,7 @@ def _execute_write(
             )
             rep["output_path"] = path_str
             return rep
-        return _write_exclusive_path(
-            path_str,
-            atomic=False,
-            write_fn=lambda target: _execute_write_to_disk(
-                obj, target, mode_norm="w", atomic=False, **disk_kwargs
-            ),
-        )
+        return _execute_write_to_disk(obj, path_str, mode_norm="x", atomic=False, **disk_kwargs)
 
     return _execute_write_to_disk(obj, path_str, mode_norm=mode_norm, atomic=atomic, **disk_kwargs)
 

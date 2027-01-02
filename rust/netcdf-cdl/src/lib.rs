@@ -35,7 +35,10 @@ pub use ast::{
     CdlEnumMember, CdlFile, CdlGroup, CdlScalar, CdlTypeDef, CdlTypeRef, CdlVarDef, Span,
 };
 #[cfg(feature = "compiler")]
-pub use compiler::{compile_cdl, compile_cdl_to_bytes, compile_cdl_to_file, compile_cdl_to_writer};
+pub use compiler::{
+    compile_cdl, compile_cdl_to_bytes, compile_cdl_to_file, compile_cdl_to_file_exclusive,
+    compile_cdl_to_writer,
+};
 pub use dump::{DumpFormat, DumpOptions, IndexStyle};
 pub use format_value::{format_cdl_ident, format_cdl_string, format_f64_cdl};
 #[cfg(feature = "parser")]

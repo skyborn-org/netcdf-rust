@@ -3787,6 +3787,7 @@ class Dataset(Group):
                 "_dirty": False,
                 "_fill_mode": NC_FILL,
                 "_memory_bytes": None,
+                "_exclusive_pending": bool(mode == "x" or (mode == "w" and not clobber)),
             }
         )
 
@@ -4088,7 +4089,12 @@ class Dataset(Group):
             raise FileExistsError(f"File already exists: {nc_path!r}")
         with open(cdl_path, encoding="utf-8") as fh:
             cdl_text = fh.read()
-        compile_cdl(cdl_text, nc_path, format=_CDL_COMPILE_FORMATS[fmt_norm])
+        compile_cdl(
+            cdl_text,
+            nc_path,
+            format=_CDL_COMPILE_FORMATS[fmt_norm],
+            exclusive=(mode == "x"),
+        )
         reopen_mode = "a" if mode in {"w", "x"} else mode
         return cls(nc_path, mode=reopen_mode)
 
@@ -4128,7 +4134,10 @@ class Dataset(Group):
             object.__setattr__(self, "_memory_bytes", raw)
             return raw
         _validate_parent_dir(self._filename, mkdir_parents=self._mkdir_parents)
+        if self.__dict__.get("_exclusive_pending"):
+            spec["exclusive"] = True
         write_nc_dataset_spec(self._filename, spec, diskless_bytes=False)
+        object.__setattr__(self, "_exclusive_pending", False)
         return None
 
     def sync(self) -> None:

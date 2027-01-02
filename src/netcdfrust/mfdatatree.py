@@ -1296,7 +1296,7 @@ def _stream_datatree_to_netcdf(
                 }
             )
 
-        def _run_streaming_writer(target_path: str, *, use_atomic: bool) -> None:
+        def _run_streaming_writer(target_path: str, *, use_atomic: bool, exclusive: bool = False) -> None:
             writer = StreamingNcWriter.create(
                 target_path,
                 dims_out,
@@ -1305,6 +1305,7 @@ def _stream_datatree_to_netcdf(
                 attrs=attrs_out,
                 format=format,
                 atomic=use_atomic,
+                exclusive=exclusive,
             )
             try:
                 for v in dt_vars:
@@ -1314,16 +1315,16 @@ def _stream_datatree_to_netcdf(
                 writer.close()
                 raise
 
-        if mode == "x":
+        if mode == "x" and atomic:
             from .write import _write_exclusive_path
 
             _write_exclusive_path(
                 path_str,
-                atomic=atomic,
+                atomic=True,
                 write_fn=lambda target: _run_streaming_writer(target, use_atomic=False),
             )
             return path_str
-        _run_streaming_writer(path_str, use_atomic=atomic)
+        _run_streaming_writer(path_str, use_atomic=atomic, exclusive=(mode == "x" and not atomic))
         return path_str
 
     # Mixed DataTree with NC_STRING / UDT / subgroup S1: write base spec + stream Dask via Nc4Editor.
@@ -1358,7 +1359,7 @@ def _stream_datatree_to_netcdf(
                 )
             )
 
-    def _run_nc4_editor(target_path: str) -> None:
+    def _run_nc4_editor(target_path: str, *, exclusive: bool = False) -> None:
         base_spec = {
             "format": format,
             "fill_mode": "fill",
@@ -1367,43 +1368,54 @@ def _stream_datatree_to_netcdf(
             "vars": non_stream_specs,
             "groups": groups_out,
             "atomic": False,
+            "exclusive": exclusive,
         }
-        _emit_compat_dataset_spec(base_spec, path=target_path)
-        editor = Nc4Editor.open(target_path)
+        created_exclusively = False
         try:
-            for v in stream_items:
-                _add_nc4_editor_variable(
-                    editor,
-                    v["qpath"],
-                    v["resolved_dim_paths"],
-                    v["dtype_spec"],
-                    v["storage"],
-                    fill_value_le=v["fill_le"],
-                    attrs=v["attr_tuples"],
-                    default_chunks_shape=v["shape"],
-                    stream_source=v["payload"],
-                    max_mem_bytes=max_mem_bytes,
-                    auto_chunk=True,
-                )
-                _emit_dt_var_slabs(
-                    v,
-                    lambda vn, orig, sh, dt, pl: _editor_write_slab(editor, vn, orig, sh, dt, pl),
-                    max_mem_bytes,
-                    np_mod,
-                )
-        finally:
-            editor.close()
+            _emit_compat_dataset_spec(base_spec, path=target_path)
+            created_exclusively = exclusive
+            editor = Nc4Editor.open(target_path)
+            try:
+                for v in stream_items:
+                    _add_nc4_editor_variable(
+                        editor,
+                        v["qpath"],
+                        v["resolved_dim_paths"],
+                        v["dtype_spec"],
+                        v["storage"],
+                        fill_value_le=v["fill_le"],
+                        attrs=v["attr_tuples"],
+                        default_chunks_shape=v["shape"],
+                        stream_source=v["payload"],
+                        max_mem_bytes=max_mem_bytes,
+                        auto_chunk=True,
+                    )
+                    _emit_dt_var_slabs(
+                        v,
+                        lambda vn, orig, sh, dt, pl: _editor_write_slab(editor, vn, orig, sh, dt, pl),
+                        max_mem_bytes,
+                        np_mod,
+                    )
+            finally:
+                editor.close()
+        except BaseException:
+            if created_exclusively and os.path.exists(target_path):
+                try:
+                    os.unlink(target_path)
+                except OSError:
+                    pass
+            raise
 
-    if mode == "x":
+    if mode == "x" and atomic:
         from .write import _write_exclusive_path
 
-        _write_exclusive_path(path_str, atomic=atomic, write_fn=_run_nc4_editor)
+        _write_exclusive_path(path_str, atomic=True, write_fn=_run_nc4_editor)
         return path_str
 
     parent = os.path.dirname(os.path.abspath(path_str)) or "."
     os.makedirs(parent, exist_ok=True)
     if not atomic:
-        _run_nc4_editor(path_str)
+        _run_nc4_editor(path_str, exclusive=(mode == "x"))
         return path_str
 
     work_path = _make_exclusive_temp_path(path_str)
@@ -1650,15 +1662,19 @@ def _execute_datatree_to_netcdf(
         _emit_compat_dataset_spec(spec, stream=path)
         return None
     assert path_str is not None
-    if mode == "x":
+    if mode == "x" and atomic:
         from .write import _write_exclusive_path
 
         excl_spec = dict(spec, atomic=False)
         _write_exclusive_path(
             path_str,
-            atomic=atomic,
+            atomic=True,
             write_fn=lambda target: _emit_compat_dataset_spec(excl_spec, path=target),
         )
+        return path_str
+    if mode == "x":
+        excl_spec = dict(spec, atomic=False, exclusive=True)
+        _emit_compat_dataset_spec(excl_spec, path=path_str)
         return path_str
     out = _emit_compat_dataset_spec(spec, path=path_str)
     assert isinstance(out, str)
