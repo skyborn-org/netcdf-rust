@@ -658,8 +658,9 @@ def test_external_links_blocked_by_default_and_untrusted_opt_in_allowed(tmp_path
     ):
         handle = NcFileHandle.open(str(main_path), **kwargs)
         try:
-            assert "local" in handle.variable_names()
-            assert "ext_link" not in handle.variable_names()
+            var_names = {v[0] for v in handle.group_metadata()[1]}
+            assert "local" in var_names
+            assert "ext_link" not in var_names
             with pytest.raises(KeyError):
                 handle.read_variable("ext_link")
         finally:
@@ -686,7 +687,7 @@ def test_external_links_blocked_by_default_and_untrusted_opt_in_allowed(tmp_path
     ):
         mem_handle = NcFileHandle.from_bytes(raw, **kwargs)
         try:
-            assert "ext_link" not in mem_handle.variable_names()
+            assert "ext_link" not in {v[0] for v in mem_handle.group_metadata()[1]}
             with pytest.raises(KeyError):
                 mem_handle.read_variable("ext_link")
         finally:
@@ -695,14 +696,14 @@ def test_external_links_blocked_by_default_and_untrusted_opt_in_allowed(tmp_path
     # Explicit opt-in allows external link resolution within the confined base directory.
     opt_in = NcFileHandle.open(str(main_path), allow_external_links=True)
     try:
-        assert "ext_link" in opt_in.variable_names()
+        assert "ext_link" in {v[0] for v in opt_in.group_metadata()[1]}
         np.testing.assert_array_equal(np.asarray(opt_in.read_variable("ext_link")), secret)
     finally:
         del opt_in
 
     mem_opt_in = NcFileHandle.from_bytes(raw, allow_external_links=True, external_base_dir=str(tmp_path))
     try:
-        assert "ext_link" in mem_opt_in.variable_names()
+        assert "ext_link" in {v[0] for v in mem_opt_in.group_metadata()[1]}
         np.testing.assert_array_equal(np.asarray(mem_opt_in.read_variable("ext_link")), secret)
     finally:
         del mem_opt_in
