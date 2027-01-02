@@ -8,8 +8,8 @@ use netcdf_core::{
 };
 use netcdf_reader::{
     complex_compound_kind, CfDecodedArray, ChunkManifest, ComplexKind, ConsistencyPolicy,
-    FileLockingMode, FilesystemExternalLinkResolver, IoRetryPolicy, ManifestLayout, NcByteOrder,
-    NcFile, NcMetadataMode, NcOpenOptions, NcReadable, NcVariableStorageMeta,
+    FileLockingMode, IoRetryPolicy, ManifestLayout, NcByteOrder, NcFile, NcMetadataMode,
+    NcOpenOptions, NcReadable, NcVariableStorageMeta,
 };
 use numpy::{IntoPyArray, PyArray1, PyArrayDescrMethods};
 use pyo3::buffer::PyBuffer;
@@ -2154,14 +2154,6 @@ impl NcFileHandle {
         }
         opts.archive_member = member.map(str::to_string);
         opts.max_archive_bytes = max_archive_bytes;
-        if opts.external_link_resolver.is_none() {
-            let parent = std::path::Path::new(&path_owned)
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| std::path::Path::new("."));
-            opts.external_link_resolver =
-                Some(Arc::new(FilesystemExternalLinkResolver::new(parent)));
-        }
         let offline_policy = parsed_policy.offline_storage_policy;
         let file = detach_serial(py, move || {
             NcFile::open_with_offline_policy(path_owned, opts, offline_policy)
