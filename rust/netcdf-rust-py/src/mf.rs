@@ -2629,17 +2629,6 @@ impl MfNcStore {
         Ok(PyList::new(py, out)?.unbind())
     }
 
-    /// Return a map of complex compound variable names to `"c64"` / `"c128"` tags
-    /// from the already-scanned store metadata (zero extra file I/O).
-    #[pyo3(signature = ())]
-    fn complex_variable_kinds<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
-        let guard = lock_unpoisoned(&self.state);
-        if let Some(first) = guard.metas.first() {
-            return Ok(complex_kinds_py_dict(py, &first.variables)?.unbind());
-        }
-        Ok(PyDict::new(py).unbind())
-    }
-
     /// Return active planner decisions and runtime multi-file telemetry.
     fn plan_summary<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
         let plan_obj = multifile_plan_to_dict(py, &self.plan)?;
@@ -2694,17 +2683,6 @@ impl MfNcStore {
             out.push(PyList::new(py, file_times)?);
         }
         Ok(PyList::new(py, out)?.unbind())
-    }
-
-    /// Return a map of complex compound variable names to `"c64"` / `"c128"` tags
-    /// from the already-scanned store metadata (zero extra file I/O).
-    #[pyo3(signature = ())]
-    fn complex_variable_kinds<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
-        let guard = lock_unpoisoned(&self.state);
-        if let Some(first) = guard.metas.first() {
-            return Ok(complex_kinds_py_dict(py, &first.variables)?.unbind());
-        }
-        Ok(PyDict::new(py).unbind())
     }
 
     /// Read an outer/basic slice of a variable from a single file index via
