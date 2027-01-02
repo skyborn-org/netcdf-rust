@@ -20,6 +20,7 @@ use hdf5_core::{
 };
 use hdf5_reader::btree_v1;
 use hdf5_reader::btree_v2::{self, BTreeV2Header, BTreeV2Record};
+use hdf5_reader::chunk_index;
 use hdf5_reader::extensible_array::collect_extensible_array_chunk_entries_storage;
 use hdf5_reader::fixed_array::collect_fixed_array_chunk_entries_storage;
 use hdf5_reader::io::Cursor;
@@ -1997,188 +1998,25 @@ fn audit_dataset(
             ..
         } => {
             let mut chunks = Vec::new();
-            match chunk_indexing {
-                None => {
-                    let mut visited = HashSet::new();
-                    walk_btree_v1_chunks(
-                        storage,
-                        sb_off,
-                        off_sz,
-                        len_sz,
-                        *address,
-                        dims.len(),
-                        chunk_dims,
-                        var_name,
-                        opts,
-                        &mut visited,
-                        0,
-                        &mut chunks,
-                        report,
-                    );
-                }
-                Some(ChunkIndexing::BTreeV2) => {
-                    let view = OffsetStorage {
-                        inner: storage,
-                        base: sb_off,
-                    };
-                    match BTreeV2Header::parse_at_storage(&view, *address, off_sz, len_sz) {
-                        Ok(bthd) => {
-                            let nd = u32::try_from(dims.len()).ok();
-                            match btree_v2::collect_btree_v2_records_storage(
-                                &view, &bthd, off_sz, len_sz, nd, chunk_dims, None,
-                            ) {
-                                Ok(records) => {
-                                    for rec in records {
-                                        match rec {
-                                            BTreeV2Record::ChunkedNonFiltered {
-                                                address: caddr,
-                                                offsets,
-                                            } => {
-                                                let coords = offsets
-                                                    .iter()
-                                                    .zip(chunk_dims)
-                                                    .map(|(&o, &cs)| o / u64::from(cs.max(1)))
-                                                    .collect();
-                                                chunks.push(ScannedChunk {
-                                                    coords,
-                                                    address: caddr,
-                                                    size: 0,
-                                                    filter_mask: 0,
-                                                });
-                                            }
-                                            BTreeV2Record::ChunkedFiltered {
-                                                address: caddr,
-                                                chunk_size,
-                                                filter_mask,
-                                                offsets,
-                                            } => {
-                                                let coords = offsets
-                                                    .iter()
-                                                    .zip(chunk_dims)
-                                                    .map(|(&o, &cs)| o / u64::from(cs.max(1)))
-                                                    .collect();
-                                                chunks.push(ScannedChunk {
-                                                    coords,
-                                                    address: caddr,
-                                                    size: chunk_size,
-                                                    filter_mask,
-                                                });
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                                Err(err) => push_event(
-                                    report,
-                                    opts,
-                                    DamageEvent {
-                                        variable: Some(var_name.to_string()),
-                                        kind: DamageKind::IndexChecksumMismatch,
-                                        offset: sb_off.saturating_add(*address),
-                                        length: 0,
-                                        expected_checksum: None,
-                                        actual_checksum: None,
-                                        chunk_coords: None,
-                                        record_index: None,
-                                        message: format!("B-tree v2 chunk walk failed: {err}"),
-                                    },
-                                ),
-                            }
-                        }
-                        Err(err) => push_event(
-                            report,
-                            opts,
-                            DamageEvent {
-                                variable: Some(var_name.to_string()),
-                                kind: DamageKind::IndexChecksumMismatch,
-                                offset: sb_off.saturating_add(*address),
-                                length: 0,
-                                expected_checksum: None,
-                                actual_checksum: None,
-                                chunk_coords: None,
-                                record_index: None,
-                                message: format!("B-tree v2 header invalid: {err}"),
-                            },
-                        ),
-                    }
-                }
-                Some(ChunkIndexing::FixedArray { .. })
-                | Some(ChunkIndexing::ExtensibleArray { .. }) => {
-                    let view = OffsetStorage {
-                        inner: storage,
-                        base: sb_off,
-                    };
-                    let (label, res) =
-                        if matches!(chunk_indexing, Some(ChunkIndexing::FixedArray { .. })) {
-                            (
-                                "Fixed Array",
-                                collect_fixed_array_chunk_entries_storage(
-                                    &view, *address, off_sz, len_sz, dims, None, chunk_dims, None,
-                                ),
-                            )
-                        } else {
-                            (
-                                "Extensible Array",
-                                collect_extensible_array_chunk_entries_storage(
-                                    &view, *address, off_sz, len_sz, dims, None, chunk_dims, None,
-                                ),
-                            )
-                        };
-                    match res {
-                        Ok(entries) => {
-                            for entry in entries {
-                                let coords = entry
-                                    .offsets
-                                    .iter()
-                                    .zip(chunk_dims)
-                                    .map(|(&o, &cs)| o / u64::from(cs.max(1)))
-                                    .collect();
-                                chunks.push(ScannedChunk {
-                                    coords,
-                                    address: entry.address,
-                                    size: entry.size,
-                                    filter_mask: entry.filter_mask,
-                                });
-                            }
-                        }
-                        Err(err) => push_event(
-                            report,
-                            opts,
-                            DamageEvent {
-                                variable: Some(var_name.to_string()),
-                                kind: DamageKind::IndexChecksumMismatch,
-                                offset: sb_off.saturating_add(*address),
-                                length: 0,
-                                expected_checksum: None,
-                                actual_checksum: None,
-                                chunk_coords: None,
-                                record_index: None,
-                                message: format!("{label} index audit failed: {err}"),
-                            },
-                        ),
-                    }
-                }
-                Some(ChunkIndexing::SingleChunk {
-                    filtered_size,
-                    filters: filter_mask,
-                }) => {
-                    let raw_bytes = if *filtered_size > 0 {
-                        *filtered_size
-                    } else {
-                        chunk_dims
-                            .iter()
-                            .fold(elem_sz as u64, |acc, &d| acc.saturating_mul(u64::from(d)))
-                    };
-                    chunks.push(ScannedChunk {
-                        coords: vec![0; dims.len()],
-                        address: *address,
-                        size: raw_bytes,
-                        filter_mask: *filter_mask,
-                    });
-                }
-                Some(ChunkIndexing::Implicit) => {
-                    vh.total_units = 0;
-                }
+            let walk_implicit = !matches!(chunk_indexing.as_ref(), Some(ChunkIndexing::Implicit));
+            collect_chunk_entries_for_layout(
+                storage,
+                sb_off,
+                off_sz,
+                len_sz,
+                *address,
+                dims,
+                chunk_dims,
+                chunk_indexing.as_ref(),
+                elem_sz,
+                var_name,
+                opts,
+                Some(report),
+                walk_implicit,
+                &mut chunks,
+            );
+            if matches!(chunk_indexing.as_ref(), Some(ChunkIndexing::Implicit)) {
+                vh.total_units = 0;
             }
             let default_chunk_len = chunk_dims
                 .iter()
@@ -3004,10 +2842,15 @@ fn recover_hdf5(
                         let chunk_bytes = checked_bytes_usize(&cs, rv.elem_sz)?;
                         let fill_buf = make_filled_buffer(chunk_bytes, &rv.fill_pat);
                         for c in chunks {
+                            let byte_len = if c.size > 0 {
+                                c.size
+                            } else {
+                                chunk_bytes as u64
+                            };
                             let faddr = sb_off.saturating_add(c.address);
-                            let blen = usize::try_from(c.size).unwrap_or(0);
-                            let intact = if faddr.saturating_add(c.size) <= storage.len()
-                                && c.size <= opts.scan.max_chunk_bytes as u64
+                            let blen = usize::try_from(byte_len).unwrap_or(0);
+                            let intact = if faddr.saturating_add(byte_len) <= storage.len()
+                                && byte_len <= opts.scan.max_chunk_bytes as u64
                             {
                                 storage.read_range(faddr, blen).ok().filter(|buf| {
                                     verify_chunk_integrity(
@@ -3346,6 +3189,238 @@ struct RawSalvageDataset {
     layout: RawSalvageLayout,
 }
 
+fn push_chunk_entries(
+    chunks: &mut Vec<ScannedChunk>,
+    chunk_dims: &[u32],
+    entries: Vec<chunk_index::ChunkEntry>,
+) {
+    for entry in entries {
+        let coords = entry
+            .offsets
+            .iter()
+            .zip(chunk_dims)
+            .map(|(&o, &cs)| o / u64::from(cs.max(1)))
+            .collect();
+        chunks.push(ScannedChunk {
+            coords,
+            address: entry.address,
+            size: entry.size,
+            filter_mask: entry.filter_mask,
+        });
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared non-destructive chunk-index walker across B-tree v1 and v1.10+ indexes"
+)]
+fn collect_chunk_entries_for_layout(
+    storage: &dyn Storage,
+    sb_off: u64,
+    off_sz: u8,
+    len_sz: u8,
+    address: u64,
+    dims: &[u64],
+    chunk_dims: &[u32],
+    chunk_indexing: Option<&ChunkIndexing>,
+    elem_sz: usize,
+    var_name: &str,
+    opts: &ScanOptions,
+    mut report: Option<&mut HealthReport>,
+    walk_implicit: bool,
+    chunks: &mut Vec<ScannedChunk>,
+) {
+    let mut scratch = HealthReport::default();
+    match chunk_indexing {
+        None => {
+            let mut visited = HashSet::new();
+            let target_report = report.as_deref_mut().unwrap_or(&mut scratch);
+            walk_btree_v1_chunks(
+                storage,
+                sb_off,
+                off_sz,
+                len_sz,
+                address,
+                dims.len(),
+                chunk_dims,
+                var_name,
+                opts,
+                &mut visited,
+                0,
+                chunks,
+                target_report,
+            );
+        }
+        Some(ChunkIndexing::BTreeV2) => {
+            let view = OffsetStorage {
+                inner: storage,
+                base: sb_off,
+            };
+            match BTreeV2Header::parse_at_storage(&view, address, off_sz, len_sz) {
+                Ok(bthd) => {
+                    let nd = u32::try_from(dims.len()).ok();
+                    match btree_v2::collect_btree_v2_records_storage(
+                        &view, &bthd, off_sz, len_sz, nd, chunk_dims, None,
+                    ) {
+                        Ok(records) => {
+                            for rec in records {
+                                match rec {
+                                    BTreeV2Record::ChunkedNonFiltered {
+                                        address: caddr,
+                                        offsets,
+                                    } => {
+                                        let coords = offsets
+                                            .iter()
+                                            .zip(chunk_dims)
+                                            .map(|(&o, &cs)| o / u64::from(cs.max(1)))
+                                            .collect();
+                                        chunks.push(ScannedChunk {
+                                            coords,
+                                            address: caddr,
+                                            size: 0,
+                                            filter_mask: 0,
+                                        });
+                                    }
+                                    BTreeV2Record::ChunkedFiltered {
+                                        address: caddr,
+                                        chunk_size,
+                                        filter_mask,
+                                        offsets,
+                                    } => {
+                                        let coords = offsets
+                                            .iter()
+                                            .zip(chunk_dims)
+                                            .map(|(&o, &cs)| o / u64::from(cs.max(1)))
+                                            .collect();
+                                        chunks.push(ScannedChunk {
+                                            coords,
+                                            address: caddr,
+                                            size: chunk_size,
+                                            filter_mask,
+                                        });
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(rep) = report {
+                                push_event(
+                                    rep,
+                                    opts,
+                                    DamageEvent {
+                                        variable: Some(var_name.to_string()),
+                                        kind: DamageKind::IndexChecksumMismatch,
+                                        offset: sb_off.saturating_add(address),
+                                        length: 0,
+                                        expected_checksum: None,
+                                        actual_checksum: None,
+                                        chunk_coords: None,
+                                        record_index: None,
+                                        message: format!("B-tree v2 chunk walk failed: {err}"),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    if let Some(rep) = report {
+                        push_event(
+                            rep,
+                            opts,
+                            DamageEvent {
+                                variable: Some(var_name.to_string()),
+                                kind: DamageKind::IndexChecksumMismatch,
+                                offset: sb_off.saturating_add(address),
+                                length: 0,
+                                expected_checksum: None,
+                                actual_checksum: None,
+                                chunk_coords: None,
+                                record_index: None,
+                                message: format!("B-tree v2 header invalid: {err}"),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        Some(ChunkIndexing::FixedArray { .. }) | Some(ChunkIndexing::ExtensibleArray { .. }) => {
+            let view = OffsetStorage {
+                inner: storage,
+                base: sb_off,
+            };
+            let (label, res) = if matches!(chunk_indexing, Some(ChunkIndexing::FixedArray { .. })) {
+                (
+                    "Fixed Array",
+                    collect_fixed_array_chunk_entries_storage(
+                        &view, address, off_sz, len_sz, dims, None, chunk_dims, None,
+                    ),
+                )
+            } else {
+                (
+                    "Extensible Array",
+                    collect_extensible_array_chunk_entries_storage(
+                        &view, address, off_sz, len_sz, dims, None, chunk_dims, None,
+                    ),
+                )
+            };
+            match res {
+                Ok(entries) => push_chunk_entries(chunks, chunk_dims, entries),
+                Err(err) => {
+                    if let Some(rep) = report {
+                        push_event(
+                            rep,
+                            opts,
+                            DamageEvent {
+                                variable: Some(var_name.to_string()),
+                                kind: DamageKind::IndexChecksumMismatch,
+                                offset: sb_off.saturating_add(address),
+                                length: 0,
+                                expected_checksum: None,
+                                actual_checksum: None,
+                                chunk_coords: None,
+                                record_index: None,
+                                message: format!("{label} index audit failed: {err}"),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        Some(ChunkIndexing::SingleChunk {
+            filtered_size,
+            filters: filter_mask,
+        }) => {
+            if !is_undef(address, off_sz) {
+                let raw_bytes = if *filtered_size > 0 {
+                    *filtered_size
+                } else {
+                    chunk_dims
+                        .iter()
+                        .fold(elem_sz as u64, |acc, &d| acc.saturating_mul(u64::from(d)))
+                };
+                chunks.push(ScannedChunk {
+                    coords: vec![0; dims.len()],
+                    address,
+                    size: raw_bytes,
+                    filter_mask: *filter_mask,
+                });
+            }
+        }
+        Some(ChunkIndexing::Implicit) => {
+            if walk_implicit && !is_undef(address, off_sz) {
+                let view_len = storage.len().saturating_sub(sb_off);
+                if let Ok(entries) = chunk_index::collect_implicit_chunk_entries(
+                    address, dims, chunk_dims, elem_sz, None, view_len,
+                ) {
+                    push_chunk_entries(chunks, chunk_dims, entries);
+                }
+            }
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "fallback raw HDF5 dataset collector used when strict open fails"
@@ -3441,24 +3516,25 @@ fn collect_raw_datasets(
                 DataLayout::Chunked {
                     address,
                     dims: chunk_dims,
+                    chunk_indexing,
                     ..
                 } => {
                     let mut chunks = Vec::new();
-                    let mut btree_vis = HashSet::new();
-                    walk_btree_v1_chunks(
+                    collect_chunk_entries_for_layout(
                         storage,
                         sb_off,
                         off_sz,
                         len_sz,
                         *address,
-                        ds.dims.len(),
+                        &ds.dims,
                         chunk_dims,
+                        chunk_indexing.as_ref(),
+                        elem_sz,
                         path,
                         opts,
-                        &mut btree_vis,
-                        0,
+                        None,
+                        true,
                         &mut chunks,
-                        &mut scratch,
                     );
                     Some(RawSalvageLayout::Chunked {
                         chunk_dims: chunk_dims.clone(),
@@ -3589,6 +3665,102 @@ mod tests {
                 assert_eq!(&got_slice[s..s + 8], &[fill_val; 8]);
             } else {
                 assert_eq!(&got_slice[s..s + 8], &values[s..s + 8]);
+            }
+        }
+    }
+
+    #[test]
+    fn collect_raw_datasets_walks_all_chunk_indexing_variants_and_recovers_v4_btree_v2() {
+        use hdf5_writer::{
+            ChunkIndexFormat, DatasetBuilder, Hdf5Builder, Hdf5Writer, WriteOptions,
+        };
+        use std::io::Cursor;
+
+        let dir = TempDir::new().unwrap();
+        let formats = [
+            (ChunkIndexFormat::V3BTree, vec![16u64], 4usize),
+            (ChunkIndexFormat::V4SingleChunk, vec![4u64], 1usize),
+            (ChunkIndexFormat::V4Implicit, vec![16u64], 4usize),
+            (ChunkIndexFormat::V4FixedArray, vec![16u64], 4usize),
+            (ChunkIndexFormat::V4ExtensibleArray, vec![16u64], 4usize),
+            (ChunkIndexFormat::V4BTreeV2, vec![16u64], 4usize),
+        ];
+
+        for (idx_fmt, shape, expected_chunks) in formats {
+            let total = shape[0] as usize;
+            let payload: Vec<f32> = (0..total).map(|i| (i + 1) as f32).collect();
+            let ds = DatasetBuilder::typed_data("arr", shape.clone(), &payload)
+                .unwrap()
+                .chunked(vec![4])
+                .chunk_index_format(idx_fmt);
+            let plan = Hdf5Builder::new().dataset(ds).into_plan().unwrap();
+            let bytes = Hdf5Writer::new(
+                Cursor::new(Vec::new()),
+                WriteOptions::default().with_chunk_index_format(idx_fmt),
+            )
+            .finish(plan)
+            .unwrap()
+            .into_inner();
+
+            let storage = BytesStorage::new(bytes.clone());
+            let opts = ScanOptions::default();
+            let mut scratch = HealthReport::default();
+            let sb = parse_sb_non_destructive(&storage, 0, &opts, &mut scratch).unwrap();
+            let mut visited = HashSet::new();
+            let mut raw_vars = Vec::new();
+            let mut raw_groups = Vec::new();
+            collect_raw_datasets(
+                &storage,
+                0,
+                sb.offset_size,
+                sb.length_size,
+                sb.root_ohdr_addr,
+                "/",
+                &opts,
+                &mut visited,
+                0,
+                &mut raw_vars,
+                &mut raw_groups,
+            )
+            .unwrap();
+            assert_eq!(raw_vars.len(), 1, "{idx_fmt:?}: expected 1 raw dataset");
+            let RawSalvageLayout::Chunked { chunks, .. } = &raw_vars[0].layout else {
+                panic!("{idx_fmt:?}: expected Chunked raw layout");
+            };
+            assert_eq!(
+                chunks.len(),
+                expected_chunks,
+                "{idx_fmt:?}: expected {expected_chunks} chunks, got {}",
+                chunks.len()
+            );
+
+            // Force strict Hdf5File::open failure via v2/v3 superblock checksum flip so
+            // recover_hdf5 executes the collect_raw_datasets fallback end-to-end.
+            if matches!(idx_fmt, ChunkIndexFormat::V4BTreeV2) {
+                let mut dmg = bytes;
+                dmg[44] ^= 0xff;
+                let dmg_path = dir.path().join("v4_btree_v2_dmg.nc");
+                let rec_path = dir.path().join("v4_btree_v2_rec.nc");
+                fs::write(&dmg_path, &dmg).unwrap();
+
+                let rep = recover_hdf5(
+                    &dmg_path,
+                    &rec_path,
+                    HealthReport::default(),
+                    &RecoveryOptions::default(),
+                )
+                .unwrap();
+                assert_eq!(rep.intact_chunks_copied_raw, expected_chunks);
+
+                let rec_nc = netcdf_reader::NcFile::open(&rec_path).unwrap();
+                assert_eq!(
+                    rec_nc
+                        .read_variable::<f32>("arr")
+                        .unwrap()
+                        .as_slice()
+                        .unwrap(),
+                    payload.as_slice()
+                );
             }
         }
     }

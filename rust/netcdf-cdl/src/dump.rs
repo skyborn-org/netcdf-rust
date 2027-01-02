@@ -8,11 +8,12 @@ use netcdf_reader::NcFile;
 #[cfg(feature = "netcdf4")]
 use crate::format_value::format_nc_value_cdl;
 use crate::format_value::{
-    default_fill_i128, for_each_variable_batch, format_attr_value_cdl, format_cdl_char_bytes,
-    format_cdl_ident, format_cdl_string, format_f32_cdl, format_f64_cdl, format_index_comment,
-    format_int_value, include_group, include_variable, include_variable_data, join_path,
-    special_var_attrs, split_char_rows, subtree_matches_group_filter, try_decode_cf_time_strings,
-    value_is_fill_f32, value_is_fill_f64, value_is_fill_i128, TypeRegistry, VariableBatch,
+    default_fill_i128, for_each_variable_batch, format_attr_value_cdl, format_cdl_attr_type_prefix,
+    format_cdl_char_bytes, format_cdl_ident, format_cdl_string, format_f32_cdl, format_f64_cdl,
+    format_index_comment, format_int_value, include_group, include_variable, include_variable_data,
+    join_path, special_var_attrs, split_char_rows, subtree_matches_group_filter,
+    try_decode_cf_time_strings, value_is_fill_f32, value_is_fill_f64, value_is_fill_i128,
+    TypeRegistry, VariableBatch,
 };
 use crate::{format_kind_name, Result};
 
@@ -150,9 +151,10 @@ fn dump_group_cdl(
                 )?;
                 for attr in &var.attributes {
                     let formatted = format_var_attr_cdl(file, &var_path, attr, options.precision);
+                    let prefix = format_cdl_attr_type_prefix(&attr.value, &type_registry);
                     writeln!(
                         out,
-                        "{inner_indent}\t{}:{} = {formatted} ;",
+                        "{inner_indent}\t{prefix}{}:{} = {formatted} ;",
                         format_cdl_ident(&var.name),
                         format_cdl_ident(&attr.name),
                     )?;
@@ -183,9 +185,10 @@ fn dump_group_cdl(
             }
             for attr in &group.attributes {
                 let formatted = format_group_attr_cdl(file, group_path, attr, options.precision);
+                let prefix = format_cdl_attr_type_prefix(&attr.value, &type_registry);
                 writeln!(
                     out,
-                    "{inner_indent}\t:{} = {formatted} ;",
+                    "{inner_indent}\t{prefix}:{} = {formatted} ;",
                     format_cdl_ident(&attr.name),
                 )?;
             }

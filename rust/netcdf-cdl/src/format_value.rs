@@ -646,6 +646,17 @@ pub(crate) fn format_attr_value_cdl(
     }
 }
 
+/// Return the explicit CDL attribute type prefix when untyped literals would be ambiguous or invalid.
+pub(crate) fn format_cdl_attr_type_prefix(value: &NcAttrValue, registry: &TypeRegistry) -> String {
+    match value {
+        NcAttrValue::Strings(_) => "string ".to_string(),
+        NcAttrValue::UserDefined { dtype, .. } => {
+            format!("{} ", format_cdl_ident(&registry.type_name(dtype)))
+        }
+        _ => String::new(),
+    }
+}
+
 /// Format an [`NcAttrValue`] as a JSON value literal.
 #[cfg(feature = "json")]
 pub(crate) fn format_attr_value_json(

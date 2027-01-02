@@ -7,10 +7,11 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use netcdf_core::{
-    checked_shape_elements, NcAttrMeta, NcAttrValue, NcCompoundField, NcEnumMember, NcFormat,
-    NcIntegerValue, NcSliceInfo, NcSliceInfoElem, NcType, NcValue, NC_FILL_BYTE, NC_FILL_CHAR,
-    NC_FILL_DOUBLE, NC_FILL_FLOAT, NC_FILL_INT, NC_FILL_INT64, NC_FILL_SHORT, NC_FILL_UBYTE,
-    NC_FILL_UINT, NC_FILL_UINT64, NC_FILL_USHORT,
+    checked_shape_elements, NcArrayValue, NcAttrMeta, NcAttrValue, NcCompoundField,
+    NcCompoundValueField, NcEnumMember, NcEnumValue, NcFormat, NcIntegerValue, NcSliceInfo,
+    NcSliceInfoElem, NcType, NcValue, NC_FILL_BYTE, NC_FILL_CHAR, NC_FILL_DOUBLE, NC_FILL_FLOAT,
+    NC_FILL_INT, NC_FILL_INT64, NC_FILL_SHORT, NC_FILL_UBYTE, NC_FILL_UINT, NC_FILL_UINT64,
+    NC_FILL_USHORT,
 };
 use netcdf_writer::{DimensionId, NcFileBuilder, NcWriteFormat, NcWriteOptions, VariableId};
 
@@ -1180,14 +1181,180 @@ fn compile_attr_value_for_type_with_raw(
             }
             NcAttrValue::Strings(out)
         }
-        other => {
-            return Err(sem_err(
-                attr.span,
-                format!("attribute type {other:?} is not yet supported by compiler"),
-            ));
+        NcType::Enum { .. }
+        | NcType::Opaque { .. }
+        | NcType::Compound { .. }
+        | NcType::Array { .. }
+        | NcType::VLen { .. } => {
+            let mut values = Vec::with_capacity(attr.values.len());
+            for item in &attr.values {
+                let dv = attr_value_to_data_value(item, attr.span);
+                values.push(compile_udt_attr_value(&dv, dtype, &attr.name, attr.span)?);
+            }
+            NcAttrValue::UserDefined {
+                dtype: dtype.clone(),
+                values,
+            }
         }
     };
     Ok((val, None))
+}
+
+fn attr_value_to_data_value(val: &CdlAttrValue, fallback_span: Span) -> CdlDataValue {
+    match val {
+        CdlAttrValue::Scalar(s) => CdlDataValue::Scalar(s.clone()),
+        CdlAttrValue::Compound(items) => CdlDataValue::Braced(items.clone(), fallback_span),
+    }
+}
+
+fn compile_udt_attr_value(
+    val: &CdlDataValue,
+    dtype: &NcType,
+    attr_name: &str,
+    fallback_span: Span,
+) -> Result<NcValue> {
+    match dtype {
+        NcType::Compound { fields, .. } => {
+            let CdlDataValue::Braced(items, sp) = val else {
+                return Err(sem_err(
+                    fallback_span,
+                    format!("compound attribute '{attr_name}' value must be enclosed in '{{...}}'"),
+                ));
+            };
+            if items.len() != fields.len() {
+                return Err(sem_err(
+                    *sp,
+                    format!(
+                        "compound attribute '{attr_name}' expects {} fields, got {}",
+                        fields.len(),
+                        items.len()
+                    ),
+                ));
+            }
+            let mut out = Vec::with_capacity(fields.len());
+            for (field, item) in fields.iter().zip(items.iter()) {
+                out.push(NcCompoundValueField {
+                    name: field.name.clone(),
+                    value: compile_udt_attr_value(item, &field.dtype, attr_name, *sp)?,
+                });
+            }
+            Ok(NcValue::Compound(out))
+        }
+        NcType::Array { base, dims } => {
+            let total_elems = checked_shape_elements(dims, "array attribute element count")?;
+            let expected = usize::try_from(total_elems).map_err(|_| {
+                sem_err(fallback_span, "array attribute element count exceeds usize")
+            })?;
+            let mut flat: Vec<&CdlDataValue> = Vec::with_capacity(expected);
+            flatten_data_values(val, &mut flat);
+            if flat.len() != expected {
+                return Err(sem_err(
+                    fallback_span,
+                    format!(
+                        "array attribute '{attr_name}' expects {expected} elements, got {}",
+                        flat.len()
+                    ),
+                ));
+            }
+            let mut values = Vec::with_capacity(expected);
+            for item in flat {
+                values.push(compile_udt_attr_value(
+                    item,
+                    base,
+                    attr_name,
+                    fallback_span,
+                )?);
+            }
+            Ok(NcValue::Array(NcArrayValue {
+                dims: dims.clone(),
+                values,
+            }))
+        }
+        NcType::VLen { base } => {
+            let CdlDataValue::Braced(items, sp) = val else {
+                return Err(sem_err(
+                    fallback_span,
+                    format!("vlen attribute '{attr_name}' value must be enclosed in '{{...}}'"),
+                ));
+            };
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                values.push(compile_udt_attr_value(item, base, attr_name, *sp)?);
+            }
+            Ok(NcValue::VLen(values))
+        }
+        NcType::Opaque { size, .. } => {
+            let expected = usize::try_from(*size)
+                .map_err(|_| sem_err(fallback_span, "opaque attribute size exceeds usize"))?;
+            match val {
+                CdlDataValue::Scalar(CdlScalar::OpaqueHex(bytes, sp)) => {
+                    if bytes.len() != expected {
+                        return Err(sem_err(
+                            *sp,
+                            format!(
+                                "opaque literal length {} does not match size {expected} in attribute '{attr_name}'",
+                                bytes.len()
+                            ),
+                        ));
+                    }
+                    Ok(NcValue::Opaque(bytes.clone()))
+                }
+                _ => Err(sem_err(
+                    fallback_span,
+                    format!("expected opaque hex literal in attribute '{attr_name}'"),
+                )),
+            }
+        }
+        NcType::Enum { base, members } => {
+            let CdlDataValue::Scalar(s) = val else {
+                return Err(sem_err(
+                    fallback_span,
+                    format!("expected scalar enum value in attribute '{attr_name}'"),
+                ));
+            };
+            let value = encode_enum_scalar(s, base, members, None)?;
+            let member = members
+                .iter()
+                .find(|m| m.value == value)
+                .map(|m| m.name.clone());
+            Ok(NcValue::Enum(NcEnumValue { value, member }))
+        }
+        prim => {
+            let CdlDataValue::Scalar(s) = val else {
+                return Err(sem_err(
+                    fallback_span,
+                    format!("expected scalar value in attribute '{attr_name}'"),
+                ));
+            };
+            match prim {
+                NcType::Byte => Ok(NcValue::Byte(scalar_to_i8(s, None)?)),
+                NcType::UByte => Ok(NcValue::UByte(scalar_to_u8(s, None)?)),
+                NcType::Char => match s {
+                    CdlScalar::Char(b, _) => Ok(NcValue::Char(*b)),
+                    other => Ok(NcValue::Char(scalar_to_u8(other, None)?)),
+                },
+                NcType::Short => Ok(NcValue::Short(scalar_to_i16(s, None)?)),
+                NcType::UShort => Ok(NcValue::UShort(scalar_to_u16(s, None)?)),
+                NcType::Int => Ok(NcValue::Int(scalar_to_i32(s, None)?)),
+                NcType::UInt => Ok(NcValue::UInt(scalar_to_u32(s, None)?)),
+                NcType::Int64 => Ok(NcValue::Int64(scalar_to_i64(s, None)?)),
+                NcType::UInt64 => Ok(NcValue::UInt64(scalar_to_u64_fill(s, None)?)),
+                NcType::Float => Ok(NcValue::Float(scalar_to_f32(s, None)?)),
+                NcType::Double => Ok(NcValue::Double(scalar_to_f64(s, None)?)),
+                NcType::String => match s {
+                    CdlScalar::Str(st, _) => Ok(NcValue::String(st.clone())),
+                    other => Err(sem_err(
+                        other.span(),
+                        format!("expected string literal in attribute '{attr_name}'"),
+                    )),
+                },
+                other => Err(sem_err(
+                    fallback_span,
+                    format!("unsupported attribute element type {other:?}"),
+                )),
+            }
+        }
+    }
 }
 
 fn finalize_unlimited_variables(
