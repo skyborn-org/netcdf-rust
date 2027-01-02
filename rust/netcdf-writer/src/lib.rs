@@ -526,6 +526,26 @@ struct VariableDef {
     buffered_shape: Option<Vec<u64>>,
 }
 
+impl VariableDef {
+    fn clear_vlen_payloads(&mut self) {
+        self.vlen_values = None;
+        self.vlen_nested_strings = None;
+        self.vlen_nested_sequences = None;
+    }
+
+    fn reset_for_hdf5_vlen_write(&mut self) {
+        self.data.clear();
+        self.data_encoding = VariableDataEncoding::Hdf5Native;
+        self.string_values = None;
+        self.clear_vlen_payloads();
+        self.buffered_shape = None;
+    }
+}
+
+fn nested_row_count(len: usize, what: &str) -> Result<u64> {
+    u64::try_from(len).map_err(|_| Error::InvalidDefinition(format!("{what} exceeds u64 capacity")))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VariableDataEncoding {
     ClassicBigEndian,
@@ -1199,9 +1219,7 @@ impl NcFileBuilder {
         variable: VariableId,
         rows: &[Vec<S>],
     ) -> Result<()> {
-        let row_count = u64::try_from(rows.len()).map_err(|_| {
-            Error::InvalidDefinition("vlen string sequence count exceeds u64 capacity".into())
-        })?;
+        let row_count = nested_row_count(rows.len(), "vlen string sequence count")?;
         {
             let var = self.variable_mut(variable)?;
             let NcType::VLen { base } = &var.dtype else {
@@ -1220,13 +1238,8 @@ impl NcFileBuilder {
             for row in rows {
                 owned.push(row.iter().map(|s| s.as_ref().to_string()).collect());
             }
-            var.data.clear();
-            var.data_encoding = VariableDataEncoding::Hdf5Native;
-            var.string_values = None;
-            var.vlen_values = None;
+            var.reset_for_hdf5_vlen_write();
             var.vlen_nested_strings = Some(owned);
-            var.vlen_nested_sequences = None;
-            var.buffered_shape = None;
         }
         self.update_unlimited_extents_from_element_count(variable, row_count)
     }
@@ -1237,9 +1250,7 @@ impl NcFileBuilder {
         variable: VariableId,
         rows: Vec<Vec<Vec<u8>>>,
     ) -> Result<()> {
-        let row_count = u64::try_from(rows.len()).map_err(|_| {
-            Error::InvalidDefinition("vlen nested sequence count exceeds u64 capacity".into())
-        })?;
+        let row_count = nested_row_count(rows.len(), "vlen nested sequence count")?;
         {
             let var = self.variable_mut(variable)?;
             let NcType::VLen { base } = &var.dtype else {
@@ -1254,13 +1265,8 @@ impl NcFileBuilder {
                     actual: format!("{:?}", var.dtype),
                 });
             }
-            var.data.clear();
-            var.data_encoding = VariableDataEncoding::Hdf5Native;
-            var.string_values = None;
-            var.vlen_values = None;
-            var.vlen_nested_strings = None;
+            var.reset_for_hdf5_vlen_write();
             var.vlen_nested_sequences = Some(rows);
-            var.buffered_shape = None;
         }
         self.update_unlimited_extents_from_element_count(variable, row_count)
     }
@@ -1991,14 +1997,11 @@ impl NcFileBuilder {
                 }
                 sequences.push(value.to_vec());
             }
-            variable.data.clear();
-            variable.data_encoding = VariableDataEncoding::Hdf5Native;
-            variable.string_values = None;
+            variable.reset_for_hdf5_vlen_write();
             variable.vlen_values = Some(sequences);
-            variable.vlen_nested_strings = None;
-            variable.vlen_nested_sequences = None;
         }
-        self.update_unlimited_extents_from_element_count(variable, values.len() as u64)
+        let row_count = nested_row_count(values.len(), "vlen sequence count")?;
+        self.update_unlimited_extents_from_element_count(variable, row_count)
     }
 
     pub fn write_vlen_variable<T: NcWriteType>(
@@ -2028,14 +2031,11 @@ impl NcFileBuilder {
                 T::write_slice_le(sequence.as_slice(), &mut bytes);
                 sequences.push(bytes);
             }
-            variable_def.data.clear();
-            variable_def.data_encoding = VariableDataEncoding::Hdf5Native;
-            variable_def.string_values = None;
+            variable_def.reset_for_hdf5_vlen_write();
             variable_def.vlen_values = Some(sequences);
-            variable_def.vlen_nested_strings = None;
-            variable_def.vlen_nested_sequences = None;
         }
-        self.update_unlimited_extents_from_element_count(variable, values.len() as u64)
+        let row_count = nested_row_count(values.len(), "vlen sequence count")?;
+        self.update_unlimited_extents_from_element_count(variable, row_count)
     }
 
     pub fn write_vlen_variable_slice_bytes<S: AsRef<[u8]>>(
@@ -5291,7 +5291,7 @@ fn ensure_variable_byte_slice_buffer(
 
     variable.data_encoding = encoding;
     variable.string_values = None;
-    variable.vlen_values = None;
+    variable.clear_vlen_payloads();
     Ok(())
 }
 
@@ -5372,7 +5372,7 @@ fn ensure_variable_string_slice_buffer(
 
     variable.data.clear();
     variable.data_encoding = VariableDataEncoding::Hdf5Native;
-    variable.vlen_values = None;
+    variable.clear_vlen_payloads();
     Ok(())
 }
 

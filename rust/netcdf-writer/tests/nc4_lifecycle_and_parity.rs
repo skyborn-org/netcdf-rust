@@ -1208,7 +1208,25 @@ fn nc4_appender_preserves_scalar_without_dimlist_and_resolves_scoped_coords() {
             .unwrap()
             .attribute(H5AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
             .attribute(H5AttributeBuilder::fixed_string("NAME", "sc"))
-            .attribute(H5AttributeBuilder::scalar("_Netcdf4Dimid", 0_i32).unwrap())
+            .attribute(H5AttributeBuilder::scalar("_Netcdf4Dimid", 2_i32).unwrap())
+            .attribute(H5AttributeBuilder::vector("_Netcdf4Coordinates", &[0_i32, 0]).unwrap()),
+    );
+    h5b = h5b.dataset(
+        H5DatasetBuilder::typed_data("g1/local/x", vec![5], &[0.0_f64; 5])
+            .unwrap()
+            .attribute(H5AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
+            .attribute(H5AttributeBuilder::fixed_string(
+                "NAME",
+                "This is a netCDF dimension: g1/local/x",
+            ))
+            .attribute(H5AttributeBuilder::scalar("_Netcdf4Dimid", 0_i32).unwrap()),
+    );
+    h5b = h5b.dataset(
+        H5DatasetBuilder::typed_data("g1/local/c", vec![5, 5], &[0.0_f64; 25])
+            .unwrap()
+            .attribute(H5AttributeBuilder::fixed_string("CLASS", "DIMENSION_SCALE"))
+            .attribute(H5AttributeBuilder::fixed_string("NAME", "lc"))
+            .attribute(H5AttributeBuilder::scalar("_Netcdf4Dimid", 1_i32).unwrap())
             .attribute(H5AttributeBuilder::vector("_Netcdf4Coordinates", &[0_i32, 0]).unwrap()),
     );
     h5b = h5b.dataset(
@@ -1250,6 +1268,10 @@ fn nc4_appender_preserves_scalar_without_dimlist_and_resolves_scoped_coords() {
     assert_eq!(
         app.variable_dimensions("g1/sub/sc").unwrap(),
         vec!["g1/x", "g1/x"]
+    );
+    assert_eq!(
+        app.variable_dimensions("g1/local/c").unwrap(),
+        vec!["g1/local/x", "g1/local/x"]
     );
     assert_eq!(
         app.variable_dimensions("g2/d").unwrap(),
