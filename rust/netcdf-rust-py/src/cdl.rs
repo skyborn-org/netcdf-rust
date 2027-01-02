@@ -1,10 +1,14 @@
 //! PyO3 bindings for pure-Rust `netcdf-cdl` (`dump_cdl` and `compile_cdl`).
 
+use std::fs::File;
+use std::io::{BufWriter, Write};
+
 use netcdf_cdl::{
     compile_cdl_to_bytes, compile_cdl_to_file, dump_file_to_path_with_options,
-    dump_file_to_string_with_options, format_kind_name, parse_format_kind, CdlError, DumpFormat,
-    DumpOptions, IndexStyle,
+    dump_file_to_string_with_options, dump_nc_file, dump_to_string, format_kind_name,
+    parse_format_kind, CdlError, DumpFormat, DumpOptions, IndexStyle,
 };
+use netcdf_reader::NcFile;
 use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -49,6 +53,48 @@ fn parse_index_style(raw: Option<&str>, flag: &str) -> PyResult<IndexStyle> {
                 "invalid {flag} index style '{other}'; expected 'c' or 'fortran'"
             ))),
         },
+    }
+}
+
+pub(crate) fn dump_nc_file_py(
+    py: Python<'_>,
+    file: std::sync::Arc<NcFile>,
+    output_format: &str,
+    header_only: bool,
+    coord_data_only: bool,
+    dataset_name: Option<&str>,
+    location: Option<&str>,
+    output_path: Option<&str>,
+) -> PyResult<Option<String>> {
+    let options = DumpOptions {
+        format: parse_dump_format(output_format)?,
+        header_only,
+        coord_data_only,
+        special_attrs: false,
+        iso_times: false,
+        variables: None,
+        groups: None,
+        precision: None,
+        line_length: 80,
+        brief_annotation: IndexStyle::None,
+        full_annotation: IndexStyle::None,
+        dataset_name: dataset_name.map(str::to_string),
+        location: location.map(str::to_string),
+    };
+    if let Some(out) = output_path {
+        let out_owned = out.to_string();
+        detach_scoped(py, None, move || {
+            let mut writer = BufWriter::new(File::create(&out_owned)?);
+            dump_nc_file(&file, &options, &mut writer)?;
+            writer.flush()?;
+            Ok::<_, CdlError>(())
+        })
+        .map_err(cdl_err_to_py)?;
+        Ok(None)
+    } else {
+        let text = detach_scoped(py, None, move || dump_to_string(&file, &options))
+            .map_err(cdl_err_to_py)?;
+        Ok(Some(text))
     }
 }
 

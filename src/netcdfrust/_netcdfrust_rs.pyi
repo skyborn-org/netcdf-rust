@@ -518,6 +518,28 @@ class NcFileHandle:
     def single_file_decoupled_runs(self) -> int: ...
     @property
     def file_locking(self) -> str: ...
+    @overload
+    def dump_cdl(
+        self,
+        *,
+        output_format: str = "cdl",
+        header_only: bool = False,
+        coord_data_only: bool = False,
+        dataset_name: str | None = None,
+        location: str | None = None,
+        output_path: None = None,
+    ) -> str: ...
+    @overload
+    def dump_cdl(
+        self,
+        *,
+        output_format: str = "cdl",
+        header_only: bool = False,
+        coord_data_only: bool = False,
+        dataset_name: str | None = None,
+        location: str | None = None,
+        output_path: str,
+    ) -> None: ...
     def variable_filters(
         self,
         name: str,

@@ -1286,25 +1286,42 @@ def test_compat_fromcdl_write_exclusive_modes_and_readonly_memory_tocdl(tmp_path
         assert ds_mem.tocdl(data=True, outfile=out_cdl) is None
         assert out_cdl.read_text(encoding="utf-8") == cdl_full
 
-    # Closing read-only in-memory dataset clears retained buffer
+    # Closing read-only in-memory dataset rejects subsequent tocdl()
     assert ds_mem._memory_bytes is None
+    with pytest.raises(RuntimeError, match="closed"):
+        ds_mem.tocdl()
 
-    # Direct bytearray and memoryview sources support tocdl without eager copying
+    # Mutated bytearray after open keeps original Rust snapshot parity in tocdl()
     ba = bytearray(raw_bytes)
     with netcdfrust.Dataset(ba, mode="r") as ds_ba:
-        assert ds_ba._memory_bytes is ba
+        assert ds_ba._memory_bytes is None
+        ba[:] = b"\x00" * len(ba)
+        ba.clear()
         cdl_ba = ds_ba.tocdl(data=True)
         assert isinstance(cdl_ba, str)
         assert "temp = 280.f, 285.f, 290.f" in cdl_ba
-    assert ds_ba._memory_bytes is None
 
-    mv = memoryview(raw_bytes)
-    with netcdfrust.Dataset(mv, mode="r") as ds_mv:
-        assert ds_mv._memory_bytes is mv
-        cdl_mv = ds_mv.tocdl(data=True)
-        assert isinstance(cdl_mv, str)
-        assert "temp = 280.f, 285.f, 290.f" in cdl_mv
-    assert ds_mv._memory_bytes is None
+    # Released memoryview while open still supports tocdl()
+    ba_rel = bytearray(raw_bytes)
+    mv_rel = memoryview(ba_rel)
+    with netcdfrust.Dataset(mv_rel, mode="r") as ds_rel:
+        assert ds_rel._memory_bytes is None
+        mv_rel.release()
+        ba_rel.clear()
+        cdl_rel = ds_rel.tocdl(data=True)
+        assert isinstance(cdl_rel, str)
+        assert "temp = 280.f, 285.f, 290.f" in cdl_rel
+
+    # Non-contiguous memoryview supports tocdl() without BufferError
+    interleaved = bytearray(len(raw_bytes) * 2)
+    interleaved[::2] = raw_bytes
+    mv_nc = memoryview(interleaved)[::2]
+    assert not mv_nc.c_contiguous
+    with netcdfrust.Dataset(mv_nc, mode="r") as ds_nc:
+        assert ds_nc._memory_bytes is None
+        cdl_nc = ds_nc.tocdl(data=True)
+        assert isinstance(cdl_nc, str)
+        assert "temp = 280.f, 285.f, 290.f" in cdl_nc
 
     # Memory dataset must dump its own bytes even if a file with the same label exists
     other_nc = tmp_path / "shadow.nc"

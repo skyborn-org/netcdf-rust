@@ -3456,8 +3456,6 @@ class Dataset(Group):
             )
             if resolved_path is not None:
                 self.__dict__["_filename"] = resolved_path
-            elif isinstance(src, (bytes, bytearray, memoryview)):
-                self.__dict__["_memory_bytes"] = src
             self.__dict__["_handle"] = handle
             self.__dict__["_format"] = data_model_from_format(handle.format)
             self.__dict__["_disk_format"] = disk_format_from_format(handle.format)
@@ -3643,12 +3641,16 @@ class Dataset(Group):
             raise RuntimeError("Dataset is closed")
         header_only = not data and not coordvars
         coord_data_only = not data and bool(coordvars)
-        if self._mode == "r" and self._memory_bytes is not None:
-            return self._dump_cdl_bytes(
-                self._memory_bytes,
+        if self._mode == "r" and self._handle is not None:
+            stem = os.path.splitext(os.path.basename(self._filename))[0] if self._filename else "memory"
+            if not stem or stem in {".", ".."}:
+                stem = "memory"
+            return self._handle.dump_cdl(
                 header_only=header_only,
                 coord_data_only=coord_data_only,
-                outfile=outfile,
+                dataset_name=stem,
+                location=self._filename or None,
+                output_path=os.fspath(outfile) if outfile is not None else None,
             )
         if self._mode != "r" and self._diskless and not self._persist:
             raw = self._write_spec()
@@ -3785,8 +3787,6 @@ class Dataset(Group):
             elif self._dirty or self._mode in {"w", "x"}:
                 mem_out = self._write_spec()
         object.__setattr__(self, "_handle", None)
-        if self._mode == "r":
-            object.__setattr__(self, "_memory_bytes", None)
         object.__setattr__(self, "_closed", True)
         object.__setattr__(self, "_dirty", False)
         return memoryview(mem_out) if mem_out is not None else None
