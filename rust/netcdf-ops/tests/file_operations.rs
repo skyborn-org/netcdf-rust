@@ -1147,3 +1147,137 @@ fn subset_groups_filter_excludes_unselected_groups_and_attrs() {
         "/sibling must be excluded"
     );
 }
+
+#[test]
+fn subset_clamps_chunk_shape_to_fixed_out_shape_and_refreshes_filters() {
+    use hdf5_core::zfp::{ZfpConfig, ZfpMode};
+    use hdf5_core::{FilterDescription, FloatElemKind, FILTER_ZFP};
+    use hdf5_writer::{DatasetBuilder, Hdf5Builder, WriteOptions};
+
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("fixed_large_chunk.nc");
+    let out = dir.path().join("fixed_clamped_subset.nc");
+
+    let mut b = NcFileBuilder::new();
+    let x = b.add_dimension("x", 100).unwrap();
+    let u = b.add_unlimited_dimension("t").unwrap();
+    let vf = b.add_variable::<f32>("v_fixed", &[x]).unwrap();
+    b.set_variable_chunking(vf, vec![40]).unwrap();
+    b.set_variable_deflate(vf, Some(3), true).unwrap();
+    let vu = b.add_variable::<f32>("v_unlim", &[u]).unwrap();
+    b.set_variable_chunking(vu, vec![40]).unwrap();
+    let vals: Vec<f32> = (0..100).map(|i| i as f32).collect();
+    b.write_variable(vf, &vals).unwrap();
+    b.write_variable(vu, &vals).unwrap();
+    b.write(
+        std::fs::File::create(&src).unwrap(),
+        NcWriteOptions {
+            format: NcWriteFormat::Nc4,
+        },
+    )
+    .unwrap();
+
+    let sub_opts = SubsetOptions {
+        hyperslab: BTreeMap::from([
+            (
+                "x".into(),
+                SlabSpec {
+                    start: Some(0),
+                    stop: Some(10),
+                    stride: 1,
+                },
+            ),
+            (
+                "t".into(),
+                SlabSpec {
+                    start: Some(0),
+                    stop: Some(10),
+                    stride: 1,
+                },
+            ),
+        ]),
+        ..SubsetOptions::default()
+    };
+    let rep = subset_netcdf(&src, &out, &sub_opts).unwrap();
+    assert_eq!(
+        rep.plan
+            .entries
+            .iter()
+            .find(|e| e.variable == "v_fixed")
+            .unwrap()
+            .mode,
+        CopyMode::Recode
+    );
+
+    let out_h5 = Hdf5File::open(&out).unwrap();
+    let ds_fixed = out_h5.dataset("/v_fixed").unwrap();
+    assert_eq!(ds_fixed.shape(), &[10]);
+    assert_eq!(ds_fixed.chunk_shape(), Some(&[10][..]));
+    let ds_unlim = out_h5.dataset("/v_unlim").unwrap();
+    assert_eq!(ds_unlim.shape(), &[10]);
+    assert_eq!(ds_unlim.chunk_shape(), Some(&[40][..]));
+
+    let out_nc = NcFile::open(&out).unwrap();
+    assert_eq!(
+        out_nc
+            .read_variable::<f32>("v_fixed")
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &vals[..10]
+    );
+
+    // Also verify chunk-bound ZFP filter cd_values refresh cleanly when chunk_shape is clamped.
+    let src_zfp = dir.path().join("fixed_zfp.nc");
+    let out_zfp = dir.path().join("fixed_zfp_subset.nc");
+    let zfp_cd = ZfpConfig {
+        mode: ZfpMode::Reversible,
+    }
+    .to_cd_values(FloatElemKind::F32, &[40])
+    .unwrap();
+    let h5_bytes = Hdf5Builder::new()
+        .dataset(
+            DatasetBuilder::typed_data("v_zfp", vec![100], &vals)
+                .unwrap()
+                .chunked(vec![40])
+                .filter(FilterDescription {
+                    id: FILTER_ZFP,
+                    name: Some("zfp".into()),
+                    client_data: zfp_cd,
+                }),
+        )
+        .into_plan()
+        .unwrap()
+        .encode(WriteOptions::default())
+        .unwrap();
+    std::fs::write(&src_zfp, h5_bytes).unwrap();
+
+    let zfp_dim_name = NcFile::open(&src_zfp)
+        .unwrap()
+        .variable("v_zfp")
+        .unwrap()
+        .dimensions()[0]
+        .name
+        .clone();
+    let zfp_sub = SubsetOptions {
+        hyperslab: BTreeMap::from([(
+            zfp_dim_name,
+            SlabSpec {
+                start: Some(0),
+                stop: Some(10),
+                stride: 1,
+            },
+        )]),
+        ..SubsetOptions::default()
+    };
+    let zfp_rep = subset_netcdf(&src_zfp, &out_zfp, &zfp_sub).unwrap();
+    assert_eq!(zfp_rep.raw_chunks_copied, 0);
+    let out_zfp_h5 = Hdf5File::open(&out_zfp).unwrap();
+    let zfp_ds = out_zfp_h5.dataset("/v_zfp").unwrap();
+    assert_eq!(zfp_ds.shape(), &[10]);
+    assert_eq!(zfp_ds.chunk_shape(), Some(&[10][..]));
+    assert_eq!(
+        zfp_ds.read_array::<f32>().unwrap().as_slice().unwrap(),
+        &vals[..10]
+    );
+}

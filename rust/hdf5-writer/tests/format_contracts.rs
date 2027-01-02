@@ -1212,3 +1212,21 @@ fn archival_profile_locks_hdf5_writer_streaming_appender_swmr_and_onion() {
         .is_err());
     let _ = app.finish_verified().unwrap();
 }
+
+#[test]
+fn streaming_dataset_def_enforces_chunk_within_fixed_max_dim() {
+    assert!(StreamingDatasetDef::typed::<f32>("bad", vec![10])
+        .chunked(vec![40])
+        .validate()
+        .is_err());
+    assert!(StreamingDatasetDef::typed::<f32>("bad_explicit", vec![10])
+        .max_shape(vec![20])
+        .chunked(vec![40])
+        .validate()
+        .is_err());
+    assert!(StreamingDatasetDef::typed::<f32>("ok_unlim", vec![10])
+        .max_shape(vec![UNLIMITED])
+        .chunked(vec![40])
+        .validate()
+        .is_ok());
+}

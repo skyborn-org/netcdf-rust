@@ -6,9 +6,11 @@ use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use hdf5_core::codec::FloatElemKind;
 use hdf5_core::{
-    ByteOrder, Datatype, FilterDescription, FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_LZF,
-    FILTER_NBIT, FILTER_SCALEOFFSET, FILTER_SHUFFLE, FILTER_SZ3, FILTER_SZIP, FILTER_ZFP,
+    ByteOrder, Datatype, FilterDescription, FILTER_BITSHUFFLE, FILTER_BLOSC, FILTER_BLOSC2,
+    FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_LZF, FILTER_NBIT, FILTER_SCALEOFFSET, FILTER_SHUFFLE,
+    FILTER_SZ3, FILTER_SZIP, FILTER_ZFP,
 };
 use hdf5_writer::AttributeBuilder as H5AttrBuilder;
 use netcdf_core::{
@@ -502,6 +504,95 @@ fn chunk_dims_u32(cs: &[u64], codec: &str) -> Result<Vec<u32>> {
     Ok(dims)
 }
 
+/// Clamp a chunk shape to fixed (non-unlimited) dimension extents.
+///
+/// When any fixed dimension has size `0`, returns `None` for unfiltered
+/// datasets so they fall back to contiguous 0-byte layout, or preserves `cs`
+/// for filtered datasets so `StreamingDatasetDef::validate` rejects invalid
+/// filtered 0-length fixed dimensions.
+pub(crate) fn clamp_chunk_shape_to_fixed(
+    cs: &[u64],
+    shape: &[u64],
+    is_unlimited: &[bool],
+    has_filters: bool,
+) -> Option<Vec<u64>> {
+    if cs.len() != shape.len() || cs.len() != is_unlimited.len() {
+        return Some(cs.to_vec());
+    }
+    if shape
+        .iter()
+        .zip(is_unlimited)
+        .any(|(&s, &unlim)| !unlim && s == 0)
+    {
+        return if has_filters { Some(cs.to_vec()) } else { None };
+    }
+    Some(
+        cs.iter()
+            .zip(shape)
+            .zip(is_unlimited)
+            .map(|((&c, &s), &unlim)| if unlim { c } else { c.clamp(1, s) })
+            .collect(),
+    )
+}
+
+fn refresh_chunk_bound_filter(
+    f: &FilterDescription,
+    cs: &[u64],
+    chunk_elems: u64,
+    chunk_bytes: u64,
+) -> Result<FilterDescription> {
+    let mut refreshed = f.clone();
+    match f.id {
+        FILTER_LZF => {
+            if refreshed.client_data.len() >= 3 {
+                refreshed.client_data[2] = 0;
+            }
+            refreshed.client_data =
+                hdf5_core::lzf::normalize_cd_values(&refreshed.client_data, chunk_bytes)
+                    .map_err(|e| OpsError::InvalidOption(e.to_string()))?;
+        }
+        FILTER_ZFP => {
+            let (cfg, kind, _old_dims) = hdf5_core::zfp::ZfpConfig::from_cd_values(&f.client_data)
+                .map_err(|e| OpsError::InvalidOption(e.to_string()))?;
+            let dims_u32 = chunk_dims_u32(cs, "ZFP")?;
+            refreshed.client_data = cfg
+                .to_cd_values(kind, &dims_u32)
+                .map_err(|e| OpsError::InvalidOption(e.to_string()))?;
+        }
+        FILTER_SZ3 => {
+            let (cfg, kind, _old_dims) = hdf5_core::sz3::Sz3Config::from_cd_values(&f.client_data)
+                .map_err(|e| OpsError::InvalidOption(e.to_string()))?;
+            let dims_u32 = chunk_dims_u32(cs, "SZ3")?;
+            refreshed.client_data = cfg
+                .to_cd_values(kind, &dims_u32)
+                .map_err(|e| OpsError::InvalidOption(e.to_string()))?;
+        }
+        FILTER_NBIT | FILTER_SCALEOFFSET => {
+            if refreshed.client_data.len() >= 3 {
+                let count = u32::try_from(chunk_elems).map_err(|_| {
+                    OpsError::InvalidOption(format!(
+                        "packed filter chunk element count {chunk_elems} exceeds u32::MAX"
+                    ))
+                })?;
+                refreshed.client_data[2] = count;
+            }
+        }
+        FILTER_SZIP => {
+            if refreshed.client_data.len() == 4 {
+                if let Some(&last_chunk) = cs.last() {
+                    let ppb = refreshed.client_data[1].max(1);
+                    let scanline = u32::try_from(last_chunk)
+                        .unwrap_or(ppb.saturating_mul(4096))
+                        .clamp(ppb, ppb.saturating_mul(4096));
+                    refreshed.client_data[3] = scanline;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(refreshed)
+}
+
 /// Recompute chunk-geometry-dependent filter `client_data` for `chunk_shape`.
 pub(crate) fn refresh_filters_for_chunk_shape(
     filters: &[FilterDescription],
@@ -521,58 +612,108 @@ pub(crate) fn refresh_filters_for_chunk_shape(
 
     let mut out = Vec::with_capacity(filters.len());
     for f in filters {
-        let mut refreshed = f.clone();
+        out.push(refresh_chunk_bound_filter(f, cs, chunk_elems, chunk_bytes)?);
+    }
+    Ok(out)
+}
+
+/// Adapt an HDF5 filter pipeline for a target NetCDF datatype (such as widened
+/// `NcType::Double`) and target `chunk_shape`, refreshing dtype-/chunk-bound
+/// codec parameters or stripping codecs that cannot safely convert across dtypes.
+pub(crate) fn adapt_filters_for_dtype_and_chunk(
+    filters: &[FilterDescription],
+    src_dtype: &NcType,
+    dst_dtype: &NcType,
+    chunk_shape: Option<&[u64]>,
+) -> Result<Vec<FilterDescription>> {
+    let Some(cs) = chunk_shape else {
+        return Ok(Vec::new());
+    };
+    if cs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dst_elem_size = dst_dtype.size().unwrap_or(1);
+    let dst_elem_u32 = u32::try_from(dst_elem_size.max(1)).unwrap_or(1);
+    let widened = src_dtype != dst_dtype;
+    let chunk_elems = netcdf_core::checked_shape_elements(cs, "chunk element count")?;
+    let chunk_bytes = chunk_elems
+        .checked_mul(u64::try_from(dst_elem_size.max(1)).unwrap_or(1))
+        .unwrap_or(0);
+    let target_float_kind = match dst_dtype {
+        NcType::Float => Some(FloatElemKind::F32),
+        NcType::Double => Some(FloatElemKind::F64),
+        _ => None,
+    };
+
+    let mut out = Vec::with_capacity(filters.len());
+    for f in filters {
         match f.id {
-            FILTER_LZF => {
-                if refreshed.client_data.len() >= 3 {
-                    refreshed.client_data[2] = 0;
-                }
-                refreshed.client_data =
-                    hdf5_core::lzf::normalize_cd_values(&refreshed.client_data, chunk_bytes)
-                        .map_err(|e| OpsError::InvalidOption(e.to_string()))?;
+            FILTER_SHUFFLE => {
+                let mut refreshed = f.clone();
+                refreshed.client_data = vec![dst_elem_u32];
+                out.push(refreshed);
             }
             FILTER_ZFP => {
-                let (cfg, kind, _old_dims) =
-                    hdf5_core::zfp::ZfpConfig::from_cd_values(&f.client_data)
-                        .map_err(|e| OpsError::InvalidOption(e.to_string()))?;
-                let dims_u32 = chunk_dims_u32(cs, "ZFP")?;
-                refreshed.client_data = cfg
-                    .to_cd_values(kind, &dims_u32)
-                    .map_err(|e| OpsError::InvalidOption(e.to_string()))?;
-            }
-            FILTER_SZ3 => {
-                let (cfg, kind, _old_dims) =
-                    hdf5_core::sz3::Sz3Config::from_cd_values(&f.client_data)
-                        .map_err(|e| OpsError::InvalidOption(e.to_string()))?;
-                let dims_u32 = chunk_dims_u32(cs, "SZ3")?;
-                refreshed.client_data = cfg
-                    .to_cd_values(kind, &dims_u32)
-                    .map_err(|e| OpsError::InvalidOption(e.to_string()))?;
-            }
-            FILTER_NBIT | FILTER_SCALEOFFSET => {
-                if refreshed.client_data.len() >= 3 {
-                    let count = u32::try_from(chunk_elems).map_err(|_| {
-                        OpsError::InvalidOption(format!(
-                            "packed filter chunk element count {chunk_elems} exceeds u32::MAX"
-                        ))
-                    })?;
-                    refreshed.client_data[2] = count;
-                }
-            }
-            FILTER_SZIP => {
-                if refreshed.client_data.len() == 4 {
-                    if let Some(&last_chunk) = cs.last() {
-                        let ppb = refreshed.client_data[1].max(1);
-                        let scanline = u32::try_from(last_chunk)
-                            .unwrap_or(ppb.saturating_mul(4096))
-                            .clamp(ppb, ppb.saturating_mul(4096));
-                        refreshed.client_data[3] = scanline;
+                let Some(kind) = target_float_kind else {
+                    continue;
+                };
+                if let (Ok((cfg, _, _)), Ok(dims_u32)) = (
+                    hdf5_core::zfp::ZfpConfig::from_cd_values(&f.client_data),
+                    chunk_dims_u32(cs, "ZFP"),
+                ) {
+                    if let Ok(cd) = cfg.to_cd_values(kind, &dims_u32) {
+                        let mut refreshed = f.clone();
+                        refreshed.client_data = cd;
+                        out.push(refreshed);
                     }
                 }
             }
-            _ => {}
+            FILTER_SZ3 => {
+                let Some(kind) = target_float_kind else {
+                    continue;
+                };
+                if let (Ok((cfg, _, _)), Ok(dims_u32)) = (
+                    hdf5_core::sz3::Sz3Config::from_cd_values(&f.client_data),
+                    chunk_dims_u32(cs, "SZ3"),
+                ) {
+                    if let Ok(cd) = cfg.to_cd_values(kind, &dims_u32) {
+                        let mut refreshed = f.clone();
+                        refreshed.client_data = cd;
+                        out.push(refreshed);
+                    }
+                }
+            }
+            FILTER_BLOSC | FILTER_BLOSC2 => {
+                let mut refreshed = f.clone();
+                if widened {
+                    if refreshed.client_data.len() < 7 {
+                        refreshed.client_data.resize(7, 0);
+                    }
+                    refreshed.client_data[2] = dst_elem_u32;
+                    refreshed.client_data[3] = u32::try_from(chunk_bytes).unwrap_or(0);
+                }
+                out.push(refreshed);
+            }
+            FILTER_BITSHUFFLE => {
+                let mut refreshed = f.clone();
+                if widened {
+                    if refreshed.client_data.len() < 5 {
+                        refreshed.client_data.resize(5, 0);
+                    }
+                    refreshed.client_data[2] = dst_elem_u32;
+                    refreshed.client_data[3] = 0;
+                }
+                out.push(refreshed);
+            }
+            FILTER_NBIT | FILTER_SCALEOFFSET | FILTER_SZIP => {
+                if !widened {
+                    out.push(refresh_chunk_bound_filter(f, cs, chunk_elems, chunk_bytes)?);
+                }
+            }
+            _ => {
+                out.push(refresh_chunk_bound_filter(f, cs, chunk_elems, chunk_bytes)?);
+            }
         }
-        out.push(refreshed);
     }
     Ok(out)
 }

@@ -287,10 +287,26 @@ impl Nc4SinkBuilder {
                 .map(|&d| self.dims[d].is_unlimited)
                 .collect();
             let has_unlimited = is_unlim.iter().any(|&u| u);
+            let elem_size = hdf5_writer::datatype_element_size(&var.datatype)?;
+            let mut effective_filters = var.filters.clone();
             let effective_chunk = match &var.chunk_shape {
-                Some(cs) => Some(cs.clone()),
+                Some(cs) => {
+                    let clamped = crate::common::clamp_chunk_shape_to_fixed(
+                        cs,
+                        &var.shape,
+                        &is_unlim,
+                        !effective_filters.is_empty(),
+                    );
+                    if clamped.as_deref() != Some(cs.as_slice()) {
+                        effective_filters = crate::common::refresh_filters_for_chunk_shape(
+                            &effective_filters,
+                            clamped.as_deref(),
+                            elem_size,
+                        )?;
+                    }
+                    clamped
+                }
                 None if !var.shape.is_empty() && (has_unlimited || !var.filters.is_empty()) => {
-                    let elem_size = hdf5_writer::datatype_element_size(&var.datatype)?;
                     Some(crate::common::choose_default_nc4_chunk_shape(
                         &var.shape, &is_unlim, elem_size,
                     )?)
@@ -300,7 +316,7 @@ impl Nc4SinkBuilder {
             if let Some(cs) = &effective_chunk {
                 def = def.chunked(cs.clone());
             }
-            for filter in &var.filters {
+            for filter in &effective_filters {
                 def = def.filter(filter.clone());
             }
             if let Some(&dp) = self.var_deflate_profiles.get(&vidx) {
