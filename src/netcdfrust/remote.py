@@ -21,6 +21,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+from ._formats import SUPPORTED_EXTENSIONS as _NETCDF_FAST_EXTS
 from .write import _is_dask_array
 
 REMOTE_SCHEMES = frozenset({"http", "https", "dap2", "dap4", "s3", "gs", "gcs", "az", "abfs", "abfss"})
@@ -28,7 +29,6 @@ _DAP_SCHEMES = frozenset({"dap2", "dap4"})
 _DAP_SUFFIXES = (".dds", ".das", ".dods", ".dmr", ".dap", ".nc.html", ".nc4.html", ".cdf.html")
 _DAP_PATH_MARKERS = ("/thredds/dodsc/", "/opendap/", "/dods/", "/erddap/griddap/", "/erddap/tabledap/")
 _NCZARR_SUFFIXES = (".zarr", ".nczarr", ".zarr.zip", ".nczarr.zip")
-_NETCDF_FAST_EXTS = frozenset({".nc", ".nc4", ".cdf", ".h5", ".hdf5", ".he5"})
 _RETRYABLE_HTTP_STATUS = frozenset({429, 502, 503, 504})
 _SAFE_CROSS_ORIGIN_HEADERS = frozenset(
     {"accept", "accept-encoding", "accept-language", "cache-control", "pragma", "range", "if-range"}

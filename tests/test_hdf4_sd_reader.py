@@ -1,16 +1,23 @@
 from __future__ import annotations
 
 import gzip
+import io
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
 import xarray as xr
 
 import netcdfrust
+from netcdfrust import _formats, dataset, remote, xarray_plugin
 from netcdfrust.cli import main as cli_main
 from netcdfrust.compat import Dataset
+from netcdfrust.xarray_plugin import NetcdfRustBackendEntrypoint, NetcdfRustDataStore
 
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "hdf4"
 
@@ -208,3 +215,183 @@ def test_hdf4_partial_axis_slices(tmp_path: Path) -> None:
         np.testing.assert_array_equal(ds["unlim_a"][:, 1:4], full[:, 1:4])
         np.testing.assert_array_equal(ds["unlim_a"][1:3, :], full[1:3, :])
         np.testing.assert_array_equal(ds["unlim_a"][:, ::2], full[:, ::2])
+
+
+class _SeekableBytesStream:
+    def __init__(self, payload: bytes) -> None:
+        self._buf = io.BytesIO(payload)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._buf.read(size)
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        return self._buf.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self._buf.tell()
+
+
+class _MockFsspecFs:
+    def __init__(self, blobs: dict[str, bytes]) -> None:
+        self._blobs = blobs
+
+    def cat_file(self, path: str, start: int | None = None, end: int | None = None) -> bytes:
+        return self._blobs[path][start:end]
+
+
+class _MockFsspecFile:
+    def __init__(self, fs: _MockFsspecFs, path: str, size: int) -> None:
+        self.fs = fs
+        self.path = path
+        self.size = size
+
+
+def test_hdf4_xarray_zero_config_open_and_mfdataset(tmp_path: Path) -> None:
+    p1 = _unpack_fixture(tmp_path, "ceres_like")
+    p2 = tmp_path / "ceres_copy.hdf4"
+    p2.write_bytes(p1.read_bytes())
+
+    with xr.open_dataset(p1, engine="netcdf-rust") as expected, xr.open_dataset(p1) as xds:
+        assert xds["toa_lw"].shape == (4, 6)
+        xr.testing.assert_identical(xds, expected)
+
+    with xr.open_dataset(p2) as xds4:
+        assert xds4["toa_lw"].shape == (4, 6)
+
+    gz_path = FIXTURE_DIR / "ceres_like.hdf.gz"
+    with xr.open_dataset(gz_path) as xds_gz:
+        assert xds_gz["toa_lw"].shape == (4, 6)
+
+    with xr.open_mfdataset([p1, p2], concat_dim="ens", combine="nested") as mf:
+        assert mf["toa_lw"].shape == (2, 4, 6)
+
+
+def test_hdf4_guess_can_open_paths_urls_streams_and_negatives(tmp_path: Path) -> None:
+    ep = NetcdfRustBackendEntrypoint()
+    raw = _unpack_fixture(tmp_path, "ceres_like").read_bytes()
+    assert raw[:4] == _formats.HDF4_MAGIC == b"\x0e\x03\x13\x01"
+
+    for suffix in (".hdf", ".hdf4", ".hdf.gz", ".hdf4.gz", ".hdf.zst", ".hdf4.zst"):
+        local_path = tmp_path / f"sample{suffix}"
+        assert ep.guess_can_open(local_path) is True
+        assert ep.guess_can_open(str(local_path)) is True
+        assert ep.guess_can_open(f"https://example.org/data/sample{suffix}") is True
+        assert ep.guess_can_open(f"https://example.org/data/sample{suffix}?token=abc#frag") is True
+        assert ep.guess_can_open(f"s3://bucket/prefix/sample{suffix}") is True
+
+    assert ep.guess_can_open(raw) is True
+    assert ep.guess_can_open(bytearray(raw)) is True
+    assert ep.guess_can_open(memoryview(raw)) is True
+    assert ep.guess_can_open(io.BytesIO(raw)) is True
+
+    stream = _SeekableBytesStream(raw)
+    assert ep.guess_can_open(stream) is True
+    assert stream.tell() == 0
+
+    fs = _MockFsspecFs({"bucket/ceres_like": raw})
+    fsspec_file = _MockFsspecFile(fs, "bucket/ceres_like", len(raw))
+    assert ep.guess_can_open(fsspec_file) is True
+
+    extensionless = tmp_path / "ceres_no_ext"
+    extensionless.write_bytes(raw)
+    assert ep.guess_can_open(extensionless) is True
+
+    bad_file = tmp_path / "unknown.bin"
+    bad_file.write_bytes(b"NOT_A_SUPPORTED_FORMAT_PAYLOAD")
+    assert ep.guess_can_open(bad_file) is False
+    assert ep.guess_can_open(b"NOT_HDF4_MAGIC") is False
+    assert ep.guess_can_open(io.BytesIO(b"NOT_HDF4_MAGIC")) is False
+    assert ep.guess_can_open("https://example.org/data/readme.txt") is False
+
+
+def test_hdf4_compressed_archive_routing_in_datastore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gz_path = FIXTURE_DIR / "ceres_like.hdf.gz"
+    store = NetcdfRustDataStore(gz_path)
+    try:
+        assert store._source_path is None
+        assert store._source_spec is not None
+        assert store._source_spec[0] == "archive"
+    finally:
+        store.close()
+
+    routed_paths: list[str] = []
+
+    class _DummyHandle:
+        format = "HDF4"
+
+        def group_metadata(self, **_kwargs: Any) -> tuple[list[Any], list[Any], dict[str, Any], list[Any]]:
+            return [], [], {}, []
+
+        def close(self) -> None:
+            pass
+
+    def _fake_open_handle_resolved(filename_or_obj: Any, **_kwargs: Any) -> tuple[_DummyHandle, None]:
+        routed_paths.append(os.fspath(filename_or_obj))
+        return _DummyHandle(), None
+
+    def _fail_acquire_pinned(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Compressed HDF4 path must route through archive path, not FileHandlePool")
+
+    monkeypatch.setattr(xarray_plugin, "_open_handle_resolved", _fake_open_handle_resolved)
+    monkeypatch.setattr(xarray_plugin._POOL, "acquire_pinned", _fail_acquire_pinned)
+
+    for suffix in (".hdf.gz", ".hdf4.gz", ".hdf.zst", ".hdf4.zst"):
+        candidate = tmp_path / f"sample{suffix}"
+        ds_store = NetcdfRustDataStore(candidate)
+        assert ds_store._source_path is None
+        assert ds_store._source_spec is not None
+        assert ds_store._source_spec[0] == "archive"
+        ds_store.close()
+
+    assert len(routed_paths) == 4
+
+
+def test_hdf4_remote_nczarr_fast_path_skips_os_path_exists(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _fail_exists(_path: Any) -> bool:
+        raise AssertionError("os.path.exists should not be called for .hdf/.hdf4 fast-path")
+
+    monkeypatch.setattr(os.path, "exists", _fail_exists)
+    assert remote.is_nczarr_uri_or_path("/nonexistent/ceres_like.hdf") is False
+    assert remote.is_nczarr_uri_or_path("/nonexistent/ceres_like.hdf4") is False
+    assert remote.is_nczarr_uri_or_path(Path("/nonexistent/CERES_LIKE.HDF4")) is False
+
+
+def test_format_registry_parity_description_and_lazy_imports() -> None:
+    expected = frozenset({".nc", ".nc4", ".cdf", ".h5", ".hdf5", ".he5", ".hdf", ".hdf4"})
+    assert _formats.SUPPORTED_EXTENSIONS == expected
+    assert dataset._NETCDF_FAST_EXTS == expected
+    assert remote._NETCDF_FAST_EXTS == expected
+    assert xarray_plugin._NETCDF_EXTENSIONS == expected
+    assert dataset._NETCDF_FAST_EXTS is _formats.SUPPORTED_EXTENSIONS
+    assert remote._NETCDF_FAST_EXTS is _formats.SUPPORTED_EXTENSIONS
+    assert xarray_plugin._NETCDF_EXTENSIONS is _formats.SUPPORTED_EXTENSIONS
+
+    for suffix in (".hdf.gz", ".hdf4.gz", ".hdf.zst", ".hdf4.zst"):
+        assert suffix in _formats.COMPRESSED_SUFFIXES
+        assert suffix in xarray_plugin._COMPRESSED_NETCDF_SUFFIXES
+
+    desc = NetcdfRustBackendEntrypoint.description
+    assert "HDF4" in desc
+    assert ".hdf" in desc
+    assert ".hdf4" in desc
+
+    res = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            (
+                "import sys, netcdfrust._formats as f; "
+                "forbidden = {'numpy', 'xarray', 'asyncio', 'urllib', 'fsspec', 'obstore'}; "
+                "loaded = sorted(m for m in forbidden if m in sys.modules); "
+                "assert not loaded, f'unexpected imports: {loaded}'; "
+                "assert f.HDF4_MAGIC == b'\\x0e\\x03\\x13\\x01'"
+            ),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0
