@@ -229,6 +229,19 @@ impl Dataset {
                     block,
                 } = &mapping.virtual_selection
                 {
+                    let rank = vshape.len();
+                    if start.len() != rank
+                        || stride.len() != rank
+                        || count.len() != rank
+                        || block.len() != rank
+                        || unlim_axis >= rank
+                        || resolved.dims.len() != rank
+                    {
+                        return Err(Error::InvalidData(format!(
+                            "VDS UNLIMITED hyperslab rank ({}) does not match virtual dataspace rank ({rank})",
+                            start.len()
+                        )));
+                    }
                     let mut block_idx = 0u64;
                     while let Some(offset) = block_idx.checked_mul(stride[unlim_axis]) {
                         let Some(v_start) = start[unlim_axis].checked_add(offset) else {
@@ -732,7 +745,11 @@ fn expand_selection(sel: &VirtualSelection, shape: &[u64]) -> Result<ExpandedSel
             count,
             block,
         } => {
-            if start.len() != shape.len() {
+            if start.len() != shape.len()
+                || stride.len() != shape.len()
+                || count.len() != shape.len()
+                || block.len() != shape.len()
+            {
                 return Err(Error::InvalidData(
                     "VDS selection rank does not match dataspace rank".into(),
                 ));
@@ -762,6 +779,28 @@ fn copy_strided_block(
     elem_size: usize,
 ) -> Result<()> {
     let rank = copy_shape.len();
+    if rank == 0 {
+        let s0 = linear_index(src_start, src_strides)?
+            .checked_mul(elem_size)
+            .ok_or_else(|| Error::InvalidData("VDS source offset overflow".into()))?;
+        let s0_end = s0
+            .checked_add(elem_size)
+            .ok_or_else(|| Error::InvalidData("VDS source end overflow".into()))?;
+        let d0 = linear_index(dst_start, dst_strides)?
+            .checked_mul(elem_size)
+            .ok_or_else(|| Error::InvalidData("VDS target offset overflow".into()))?;
+        let d0_end = d0
+            .checked_add(elem_size)
+            .ok_or_else(|| Error::InvalidData("VDS target end overflow".into()))?;
+        let sb = src
+            .get(s0..s0_end)
+            .ok_or_else(|| Error::InvalidData("VDS source byte range out of bounds".into()))?;
+        let db = dst
+            .get_mut(d0..d0_end)
+            .ok_or_else(|| Error::InvalidData("VDS target byte range out of bounds".into()))?;
+        db.copy_from_slice(sb);
+        return Ok(());
+    }
     let row_elems = usize::try_from(copy_shape[rank - 1])
         .map_err(|_| Error::InvalidData("VDS row width overflows usize".into()))?;
     let row_bytes = row_elems
@@ -1158,5 +1197,181 @@ mod tests {
             .read_virtual_slice_raw_bytes(0, 1, &resolved_hi)
             .unwrap_err();
         assert!(err.is_resource_limit(), "expected ResourceLimit, got {err}");
+    }
+
+    fn build_gcol_with_vds_mappings(mappings: &[VirtualMapping]) -> Vec<u8> {
+        let payload = hdf5_core::encode_virtual_mappings(mappings).unwrap();
+        let mut gcol = Vec::new();
+        gcol.extend_from_slice(b"GCOL");
+        gcol.push(1); // version
+        gcol.extend_from_slice(&[0u8; 3]); // reserved
+        gcol.extend_from_slice(&0u64.to_le_bytes()); // collection_size placeholder
+        gcol.extend_from_slice(&1u16.to_le_bytes()); // object index 1
+        gcol.extend_from_slice(&1u16.to_le_bytes()); // reference count
+        gcol.extend_from_slice(&[0u8; 4]); // reserved
+        gcol.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        gcol.extend_from_slice(&payload);
+        let pad = (8 - (payload.len() % 8)) % 8;
+        gcol.resize(gcol.len() + pad, 0);
+        // Free-space sentinel object (index 0).
+        gcol.resize(gcol.len() + 16, 0);
+        let total_len = gcol.len() as u64;
+        gcol[8..16].copy_from_slice(&total_len.to_le_bytes());
+        gcol
+    }
+
+    fn is_invalid_data_error(err: &Error) -> bool {
+        match err {
+            Error::InvalidData(_) => true,
+            Error::Context { source, .. } => is_invalid_data_error(source),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn scalar_vds_reads_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("scalar_src.h5");
+        std::fs::write(
+            &src_path,
+            include_bytes!("../../../testdata/hdf5/scalar_dataset.h5"),
+        )
+        .unwrap();
+
+        let mappings = vec![VirtualMapping {
+            source_file: "scalar_src.h5".to_string(),
+            source_dataset: "/value".to_string(),
+            source_selection: VirtualSelection::All,
+            virtual_selection: VirtualSelection::All,
+        }];
+        let gcol = build_gcol_with_vds_mappings(&mappings);
+        let mut ctx =
+            crate::FileContext::new_for_test(Arc::new(crate::storage::BytesStorage::new(gcol)), 8);
+        Arc::get_mut(&mut ctx).unwrap().base_dir = Some(dir.path().to_path_buf());
+        let vds_ds = Dataset::new_for_test(
+            ctx,
+            "scalar_v",
+            crate::messages::datatype::Datatype::FloatingPoint {
+                size: 8,
+                byte_order: crate::error::ByteOrder::LittleEndian,
+            },
+            vec![],
+            crate::messages::layout::DataLayout::Virtual {
+                heap_address: 0,
+                heap_index: 1,
+            },
+        );
+
+        let src_h5 = Hdf5File::open(&src_path).unwrap();
+        let src_arr = src_h5
+            .dataset("/value")
+            .unwrap()
+            .read_array::<f64>()
+            .unwrap();
+        let raw = vds_ds.read_raw_bytes().unwrap();
+        assert_eq!(raw, src_arr[[]].to_le_bytes());
+
+        let arr = vds_ds.read_array::<f64>().unwrap();
+        assert!(arr.shape().is_empty());
+        assert_eq!(arr[[]].to_bits(), src_arr[[]].to_bits());
+
+        // Bounds checks in rank-0 copy_strided_block reject truncated buffers.
+        let mut small_dst = [0u8; 4];
+        let err_dst =
+            copy_strided_block(&[0u8; 8], &[], &[], &mut small_dst, &[], &[], &[], 8).unwrap_err();
+        assert!(is_invalid_data_error(&err_dst));
+        let mut full_dst = [0u8; 8];
+        let err_src =
+            copy_strided_block(&[0u8; 4], &[], &[], &mut full_dst, &[], &[], &[], 8).unwrap_err();
+        assert!(is_invalid_data_error(&err_src));
+    }
+
+    #[test]
+    fn unlimited_vds_mapping_with_mismatched_rank_returns_invalid_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_vds = |vshape: Vec<u64>, mappings: Vec<VirtualMapping>| {
+            let gcol = build_gcol_with_vds_mappings(&mappings);
+            let mut ctx = crate::FileContext::new_for_test(
+                Arc::new(crate::storage::BytesStorage::new(gcol)),
+                8,
+            );
+            Arc::get_mut(&mut ctx).unwrap().base_dir = Some(dir.path().to_path_buf());
+            Dataset::new_for_test(
+                ctx,
+                "bad_unlim_vds",
+                crate::messages::datatype::Datatype::FloatingPoint {
+                    size: 8,
+                    byte_order: crate::error::ByteOrder::LittleEndian,
+                },
+                vshape,
+                crate::messages::layout::DataLayout::Virtual {
+                    heap_address: 0,
+                    heap_index: 1,
+                },
+            )
+        };
+
+        // 1-D virtual dataset with 2-D UNLIMITED mapping (unlim_axis = 1 >= vshape.len()).
+        let ds_1d_with_2d = make_vds(
+            vec![10],
+            vec![VirtualMapping {
+                source_file: "part_%b.h5".to_string(),
+                source_dataset: "/data".to_string(),
+                source_selection: VirtualSelection::All,
+                virtual_selection: VirtualSelection::Hyperslab {
+                    start: vec![0, 0],
+                    stride: vec![1, 1],
+                    count: vec![1, UNLIMITED],
+                    block: vec![1, 2],
+                },
+            }],
+        );
+        let err = ds_1d_with_2d.read_raw_bytes().unwrap_err();
+        assert!(
+            is_invalid_data_error(&err),
+            "expected InvalidData, got {err}"
+        );
+
+        // 2-D virtual dataset with 1-D UNLIMITED mapping (start.len() < vshape.len()).
+        let ds_2d_with_1d = make_vds(
+            vec![10, 4],
+            vec![VirtualMapping {
+                source_file: "part_%b.h5".to_string(),
+                source_dataset: "/data".to_string(),
+                source_selection: VirtualSelection::All,
+                virtual_selection: VirtualSelection::Hyperslab {
+                    start: vec![0],
+                    stride: vec![1],
+                    count: vec![UNLIMITED],
+                    block: vec![2],
+                },
+            }],
+        );
+        let err = ds_2d_with_1d.read_raw_bytes().unwrap_err();
+        assert!(
+            is_invalid_data_error(&err),
+            "expected InvalidData, got {err}"
+        );
+
+        // Scalar rank-0 virtual dataset with 1-D UNLIMITED mapping.
+        let ds_scalar_with_1d = make_vds(
+            vec![],
+            vec![VirtualMapping {
+                source_file: "part_%b.h5".to_string(),
+                source_dataset: "/data".to_string(),
+                source_selection: VirtualSelection::All,
+                virtual_selection: VirtualSelection::Hyperslab {
+                    start: vec![0],
+                    stride: vec![1],
+                    count: vec![UNLIMITED],
+                    block: vec![1],
+                },
+            }],
+        );
+        let err = ds_scalar_with_1d.read_raw_bytes().unwrap_err();
+        assert!(
+            is_invalid_data_error(&err),
+            "expected InvalidData, got {err}"
+        );
     }
 }
