@@ -34,6 +34,29 @@ const GCOL_SIGNATURE: [u8; 4] = *b"GCOL";
 /// Bytes of object data a [`GlobalHeapCache`] holds before it evicts.
 const GLOBAL_HEAP_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
+/// Speculative initial read window for batched global heap prefetching (4 KiB,
+/// matching HDF5's default minimum global heap collection size).
+pub(crate) const SPECULATIVE_GCOL_WINDOW_BYTES: usize = 4096;
+
+/// Configuration for batched speculative global heap prefetching.
+pub(crate) struct GlobalHeapPrefetchConfig<'a> {
+    pub(crate) offset_size: u8,
+    pub(crate) length_size: u8,
+    pub(crate) max_read_bytes: usize,
+    pub(crate) max_cache_bytes: usize,
+    pub(crate) security_limits: Option<&'a SecurityLimits>,
+    pub(crate) security_state: Option<&'a SecurityState>,
+}
+
+/// Pending tail read for an oversized global heap collection (`collection_len > window_len`).
+struct OversizedGcolTail {
+    address: u64,
+    window_start: usize,
+    window_len: usize,
+    tail_offset: u64,
+    collection_len: usize,
+}
+
 /// A single object within a global heap collection.
 #[derive(Debug, Clone)]
 pub struct GlobalHeapObject {
@@ -170,25 +193,15 @@ impl GlobalHeapCollection {
         )
     }
 
-    /// Parse a global heap collection from random-access storage while enforcing
-    /// `max_read_bytes` and optional [`SecurityLimits`] / [`SecurityState`].
-    pub(crate) fn parse_at_storage_with_security(
-        storage: &dyn Storage,
-        address: u64,
-        offset_size: u8,
-        length_size: u8,
-        max_read_bytes: usize,
-        security_limits: Option<&SecurityLimits>,
-        security_state: Option<&SecurityState>,
-    ) -> Result<Self> {
-        let header_len = 8usize.saturating_add(usize::from(length_size));
-        if header_len > max_read_bytes {
-            return Err(Error::ResourceLimit(format!(
-                "global heap header ({header_len} bytes) exceeds max_read_bytes ({max_read_bytes})"
-            )));
-        }
-        let header = storage.read_range(address, header_len)?;
-        let mut cursor = Cursor::new(header.as_ref());
+    /// Byte length of the fixed GCOL header (`GCOL` + version + reserved + collection size).
+    pub(crate) fn header_len(length_size: u8) -> usize {
+        8usize.saturating_add(usize::from(length_size))
+    }
+
+    /// Parse and validate a GCOL header from `bytes`, returning the total
+    /// `collection_len` in bytes.
+    pub(crate) fn parse_header_collection_len(bytes: &[u8], length_size: u8) -> Result<usize> {
+        let mut cursor = Cursor::new(bytes);
         let sig = cursor.read_bytes(4)?;
         if sig != GCOL_SIGNATURE {
             return Err(Error::InvalidGlobalHeapSignature);
@@ -201,9 +214,30 @@ impl GlobalHeapCollection {
 
         cursor.skip(3)?;
         let collection_size = cursor.read_length(length_size)?;
-        let collection_len = usize::try_from(collection_size).map_err(|_| {
+        usize::try_from(collection_size).map_err(|_| {
             Error::InvalidData("global heap collection exceeds platform usize capacity".into())
-        })?;
+        })
+    }
+
+    /// Parse a global heap collection from random-access storage while enforcing
+    /// `max_read_bytes` and optional [`SecurityLimits`] / [`SecurityState`].
+    pub(crate) fn parse_at_storage_with_security(
+        storage: &dyn Storage,
+        address: u64,
+        offset_size: u8,
+        length_size: u8,
+        max_read_bytes: usize,
+        security_limits: Option<&SecurityLimits>,
+        security_state: Option<&SecurityState>,
+    ) -> Result<Self> {
+        let header_len = Self::header_len(length_size);
+        if header_len > max_read_bytes {
+            return Err(Error::ResourceLimit(format!(
+                "global heap header ({header_len} bytes) exceeds max_read_bytes ({max_read_bytes})"
+            )));
+        }
+        let header = storage.read_range(address, header_len)?;
+        let collection_len = Self::parse_header_collection_len(header.as_ref(), length_size)?;
         if collection_len > max_read_bytes {
             return Err(Error::ResourceLimit(format!(
                 "global heap collection ({collection_len} bytes) exceeds max_read_bytes ({max_read_bytes})"
@@ -217,6 +251,208 @@ impl GlobalHeapCollection {
         let bytes = storage.read_range(address, collection_len)?;
         let mut full_cursor = Cursor::new(bytes.as_ref());
         Self::parse(&mut full_cursor, offset_size, length_size)
+    }
+
+    /// Speculatively prefetch a sorted, deduplicated slice of uncached global heap
+    /// addresses using one 4 KiB initial `Storage::read_ranges_into` pass and at
+    /// most one batched overflow `Storage::read_ranges_into` pass for collections
+    /// larger than 4 KiB.
+    ///
+    /// Malformed, out-of-bounds, or limit-exceeding entries are skipped rather than
+    /// returning an error so per-element resolution preserves exact error reporting
+    /// in element order.
+    pub(crate) fn prefetch_from_storage_with_security(
+        storage: &dyn Storage,
+        addresses: &[u64],
+        config: &GlobalHeapPrefetchConfig<'_>,
+    ) -> Vec<(u64, Arc<Self>)> {
+        let offset_size = config.offset_size;
+        let length_size = config.length_size;
+        let max_read_bytes = config.max_read_bytes;
+        let max_cache_bytes = config.max_cache_bytes;
+        let security_limits = config.security_limits;
+        let security_state = config.security_state;
+        if storage.is_zero_copy() || addresses.len() < 2 || max_cache_bytes == 0 {
+            return Vec::new();
+        }
+        let header_len = Self::header_len(length_size);
+        if header_len > max_read_bytes {
+            return Vec::new();
+        }
+        let file_len = storage.len();
+        let max_window = SPECULATIVE_GCOL_WINDOW_BYTES.min(max_read_bytes);
+
+        let mut planned: Vec<(u64, usize, usize)> = Vec::with_capacity(addresses.len());
+        let mut total_window_bytes = 0usize;
+        for &address in addresses {
+            let available = file_len.saturating_sub(address);
+            let available_usize = usize::try_from(available).unwrap_or(usize::MAX);
+            let window_len = max_window.min(available_usize);
+            if window_len < header_len {
+                continue;
+            }
+            let Some(next_total) = total_window_bytes.checked_add(window_len) else {
+                break;
+            };
+            if next_total > max_cache_bytes {
+                break;
+            }
+            planned.push((address, total_window_bytes, window_len));
+            total_window_bytes = next_total;
+        }
+        if planned.len() < 2 {
+            return Vec::new();
+        }
+
+        if let (Some(limits), Some(state)) = (security_limits, security_state) {
+            if state.try_reserve_alloc(total_window_bytes, limits).is_err() {
+                return Vec::new();
+            }
+        }
+
+        let mut initial_buf = Vec::new();
+        if initial_buf.try_reserve_exact(total_window_bytes).is_err() {
+            return Vec::new();
+        }
+        initial_buf.resize(total_window_bytes, 0);
+
+        {
+            let mut ops = Vec::with_capacity(planned.len());
+            let mut rest = initial_buf.as_mut_slice();
+            for &(address, _, window_len) in &planned {
+                let Some((head, tail)) = rest.split_at_mut_checked(window_len) else {
+                    return Vec::new();
+                };
+                ops.push((address, head));
+                rest = tail;
+            }
+            if storage.read_ranges_into(&mut ops).is_err() {
+                return Vec::new();
+            }
+        }
+
+        let mut parsed: Vec<(u64, Arc<Self>)> = Vec::with_capacity(planned.len());
+        let mut cached_bytes = 0usize;
+        let mut oversized: Vec<OversizedGcolTail> = Vec::new();
+        let mut pending_oversized_bytes = 0usize;
+
+        for &(address, window_start, window_len) in &planned {
+            let Some(window_end) = window_start.checked_add(window_len) else {
+                continue;
+            };
+            let Some(window) = initial_buf.get(window_start..window_end) else {
+                continue;
+            };
+            let Ok(collection_len) = Self::parse_header_collection_len(window, length_size) else {
+                continue;
+            };
+            if collection_len < header_len || collection_len > max_read_bytes {
+                continue;
+            }
+            let Ok(collection_len_u64) = u64::try_from(collection_len) else {
+                continue;
+            };
+            let Some(collection_end) = address.checked_add(collection_len_u64) else {
+                continue;
+            };
+            if collection_end > file_len {
+                continue;
+            }
+
+            if collection_len <= window_len {
+                let Some(col_bytes) = window.get(..collection_len) else {
+                    continue;
+                };
+                let mut cursor = Cursor::new(col_bytes);
+                let Ok(col) = Self::parse(&mut cursor, offset_size, length_size) else {
+                    continue;
+                };
+                let obj_bytes = col.data_bytes();
+                let Some(next_cached) = cached_bytes.checked_add(obj_bytes) else {
+                    continue;
+                };
+                if next_cached <= max_cache_bytes {
+                    cached_bytes = next_cached;
+                    parsed.push((address, Arc::new(col)));
+                }
+            } else {
+                let remaining_budget = max_cache_bytes
+                    .saturating_sub(cached_bytes)
+                    .saturating_sub(pending_oversized_bytes);
+                if collection_len > remaining_budget {
+                    continue;
+                }
+                let Ok(window_len_u64) = u64::try_from(window_len) else {
+                    continue;
+                };
+                let Some(tail_offset) = address.checked_add(window_len_u64) else {
+                    continue;
+                };
+                if let (Some(limits), Some(state)) = (security_limits, security_state) {
+                    if state.try_reserve_alloc(collection_len, limits).is_err() {
+                        continue;
+                    }
+                }
+                pending_oversized_bytes = pending_oversized_bytes.saturating_add(collection_len);
+                oversized.push(OversizedGcolTail {
+                    address,
+                    window_start,
+                    window_len,
+                    tail_offset,
+                    collection_len,
+                });
+            }
+        }
+
+        if !oversized.is_empty() {
+            let mut stitched: Vec<(u64, usize, u64, Vec<u8>)> = Vec::with_capacity(oversized.len());
+            for req in oversized {
+                let Some(window_end) = req.window_start.checked_add(req.window_len) else {
+                    continue;
+                };
+                let Some(prefix) = initial_buf.get(req.window_start..window_end) else {
+                    continue;
+                };
+                let mut buf = Vec::new();
+                if buf.try_reserve_exact(req.collection_len).is_err() {
+                    continue;
+                }
+                buf.extend_from_slice(prefix);
+                buf.resize(req.collection_len, 0);
+                stitched.push((req.address, req.window_len, req.tail_offset, buf));
+            }
+
+            if !stitched.is_empty() {
+                let tail_ok = {
+                    let mut tail_ops = Vec::with_capacity(stitched.len());
+                    for (_, window_len, tail_offset, buf) in &mut stitched {
+                        if let Some(tail) = buf.get_mut(*window_len..) {
+                            tail_ops.push((*tail_offset, tail));
+                        }
+                    }
+                    !tail_ops.is_empty() && storage.read_ranges_into(&mut tail_ops).is_ok()
+                };
+
+                if tail_ok {
+                    for (address, _, _, buf) in stitched {
+                        let mut cursor = Cursor::new(buf.as_slice());
+                        let Ok(col) = Self::parse(&mut cursor, offset_size, length_size) else {
+                            continue;
+                        };
+                        let obj_bytes = col.data_bytes();
+                        let Some(next_cached) = cached_bytes.checked_add(obj_bytes) else {
+                            continue;
+                        };
+                        if next_cached <= max_cache_bytes {
+                            cached_bytes = next_cached;
+                            parsed.push((address, Arc::new(col)));
+                        }
+                    }
+                }
+            }
+        }
+
+        parsed
     }
 
     /// Look up an object by its index within this collection.
@@ -261,6 +497,14 @@ impl GlobalHeapCache {
 
     pub(crate) fn get(&mut self, address: u64) -> Option<Arc<GlobalHeapCollection>> {
         self.collections.get(&address).cloned()
+    }
+
+    pub(crate) fn contains(&self, address: u64) -> bool {
+        self.collections.contains(&address)
+    }
+
+    pub(crate) fn max_bytes(&self) -> usize {
+        self.max_bytes
     }
 
     /// Cache `collection`, evicting the least recently used entries once over
@@ -510,5 +754,246 @@ mod tests {
             Some(&state),
         );
         assert!(matches!(err, Err(Error::ResourceLimit(_))));
+    }
+
+    fn build_padded_gcol(
+        objects: &[(u16, u16, &[u8])],
+        length_size: u8,
+        min_size: usize,
+    ) -> Vec<u8> {
+        let mut raw = build_gcol(objects, length_size);
+        if raw.len() < min_size {
+            let new_len = min_size;
+            raw.resize(new_len, 0);
+            match length_size {
+                4 => raw[8..12].copy_from_slice(&(new_len as u32).to_le_bytes()),
+                8 => raw[8..16].copy_from_slice(&(new_len as u64).to_le_bytes()),
+                _ => panic!("test only supports 4/8"),
+            }
+        }
+        raw
+    }
+
+    #[test]
+    fn prefetch_twenty_standard_collections_uses_single_multi_range_read() {
+        let mut file_bytes = Vec::new();
+        let mut addresses = Vec::new();
+        for i in 0..20usize {
+            let payload = format!("item-{i:02}");
+            let gcol = build_padded_gcol(&[(1, 1, payload.as_bytes())], 8, 4096);
+            assert_eq!(gcol.len(), 4096);
+            addresses.push(file_bytes.len() as u64);
+            file_bytes.extend_from_slice(&gcol);
+        }
+
+        let spy = crate::io::tests::SpyStorage::new(file_bytes);
+        let config = GlobalHeapPrefetchConfig {
+            offset_size: 8,
+            length_size: 8,
+            max_read_bytes: usize::MAX,
+            max_cache_bytes: GLOBAL_HEAP_CACHE_MAX_BYTES,
+            security_limits: None,
+            security_state: None,
+        };
+        let fetched =
+            GlobalHeapCollection::prefetch_from_storage_with_security(&spy, &addresses, &config);
+
+        assert_eq!(fetched.len(), 20);
+        assert_eq!(*spy.read_range_calls.lock().unwrap(), 0);
+        assert_eq!(*spy.read_range_into_calls.lock().unwrap(), 0);
+        assert_eq!(*spy.read_ranges_into_sizes.lock().unwrap(), vec![20]);
+        for (i, (addr, col)) in fetched.iter().enumerate() {
+            assert_eq!(*addr, addresses[i]);
+            let expected = format!("item-{i:02}");
+            assert_eq!(col.get_object(1).unwrap().data, expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn prefetch_mixed_standard_and_oversized_collections_uses_two_multi_range_reads() {
+        let mut file_bytes = Vec::new();
+        let mut addresses = Vec::new();
+        let mut expected_payloads = Vec::new();
+        for i in 0..10usize {
+            let (payload, target_size) = if i % 3 == 0 {
+                (vec![b'L'; 12 * 1024], 16 * 1024)
+            } else {
+                (format!("small-{i:02}").into_bytes(), 4096)
+            };
+            let gcol = build_padded_gcol(&[(1, 1, &payload)], 8, target_size);
+            assert_eq!(gcol.len(), target_size);
+            addresses.push(file_bytes.len() as u64);
+            expected_payloads.push(payload);
+            file_bytes.extend_from_slice(&gcol);
+        }
+
+        let spy = crate::io::tests::SpyStorage::new(file_bytes);
+        let config = GlobalHeapPrefetchConfig {
+            offset_size: 8,
+            length_size: 8,
+            max_read_bytes: usize::MAX,
+            max_cache_bytes: GLOBAL_HEAP_CACHE_MAX_BYTES,
+            security_limits: None,
+            security_state: None,
+        };
+        let fetched =
+            GlobalHeapCollection::prefetch_from_storage_with_security(&spy, &addresses, &config);
+
+        assert_eq!(fetched.len(), 10);
+        assert_eq!(*spy.read_range_calls.lock().unwrap(), 0);
+        assert_eq!(*spy.read_range_into_calls.lock().unwrap(), 0);
+        // 10 in the initial 4 KiB pass, 4 oversized (indices 0, 3, 6, 9) in the tail pass.
+        assert_eq!(*spy.read_ranges_into_sizes.lock().unwrap(), vec![10, 4]);
+
+        let by_addr: std::collections::HashMap<u64, Arc<GlobalHeapCollection>> =
+            fetched.into_iter().collect();
+        for (i, addr) in addresses.iter().enumerate() {
+            let col = by_addr.get(addr).expect("collection cached");
+            assert_eq!(col.get_object(1).unwrap().data, expected_payloads[i]);
+        }
+    }
+
+    #[test]
+    fn prefetch_clamps_near_eof_collection_without_unexpected_eof() {
+        let first = build_padded_gcol(&[(1, 1, b"first")], 8, 4096);
+        let tail_small = build_gcol(&[(1, 1, b"near-eof")], 8);
+        assert!(tail_small.len() < 4096);
+
+        let mut file_bytes = Vec::new();
+        let addr0 = 0u64;
+        file_bytes.extend_from_slice(&first);
+        let addr1 = file_bytes.len() as u64;
+        file_bytes.extend_from_slice(&tail_small);
+
+        let spy = crate::io::tests::SpyStorage::new(file_bytes);
+        let config = GlobalHeapPrefetchConfig {
+            offset_size: 8,
+            length_size: 8,
+            max_read_bytes: usize::MAX,
+            max_cache_bytes: GLOBAL_HEAP_CACHE_MAX_BYTES,
+            security_limits: None,
+            security_state: None,
+        };
+        let fetched = GlobalHeapCollection::prefetch_from_storage_with_security(
+            &spy,
+            &[addr0, addr1],
+            &config,
+        );
+
+        assert_eq!(fetched.len(), 2);
+        assert_eq!(*spy.read_ranges_into_sizes.lock().unwrap(), vec![2]);
+        assert_eq!(fetched[0].1.get_object(1).unwrap().data, b"first");
+        assert_eq!(fetched[1].1.get_object(1).unwrap().data, b"near-eof");
+    }
+
+    #[test]
+    fn prefetch_skips_malformed_and_limit_exceeding_entries() {
+        let good = build_padded_gcol(&[(1, 1, b"good")], 8, 4096);
+        let mut bad_sig = build_padded_gcol(&[(1, 1, b"bad")], 8, 4096);
+        bad_sig[0] = b'X';
+        let oversized = build_padded_gcol(&[(1, 1, &[b'z'; 6000])], 8, 8192);
+
+        let mut file_bytes = Vec::new();
+        let addr_good = 0u64;
+        file_bytes.extend_from_slice(&good);
+        let addr_bad = file_bytes.len() as u64;
+        file_bytes.extend_from_slice(&bad_sig);
+        let addr_over = file_bytes.len() as u64;
+        file_bytes.extend_from_slice(&oversized);
+
+        let spy = crate::io::tests::SpyStorage::new(file_bytes);
+        let config = GlobalHeapPrefetchConfig {
+            offset_size: 8,
+            length_size: 8,
+            max_read_bytes: 5000,
+            max_cache_bytes: GLOBAL_HEAP_CACHE_MAX_BYTES,
+            security_limits: None,
+            security_state: None,
+        };
+        let fetched = GlobalHeapCollection::prefetch_from_storage_with_security(
+            &spy,
+            &[addr_good, addr_bad, addr_over],
+            &config,
+        );
+
+        // Only the valid collection is cached; bad_sig and oversized are deferred.
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched[0].0, addr_good);
+        assert_eq!(fetched[0].1.get_object(1).unwrap().data, b"good");
+        assert_eq!(*spy.read_ranges_into_sizes.lock().unwrap(), vec![3]);
+
+        // Fallback single-address parsing reports the exact expected errors.
+        assert!(matches!(
+            GlobalHeapCollection::parse_at_storage_with_security(
+                &spy, addr_bad, 8, 8, 5000, None, None
+            ),
+            Err(Error::InvalidGlobalHeapSignature)
+        ));
+        assert!(matches!(
+            GlobalHeapCollection::parse_at_storage_with_security(
+                &spy, addr_over, 8, 8, 5000, None, None
+            ),
+            Err(Error::ResourceLimit(_))
+        ));
+    }
+
+    #[test]
+    fn prefetch_skips_zero_copy_storage_and_single_address() {
+        let mut file_bytes = Vec::new();
+        let g0 = build_padded_gcol(&[(1, 1, b"a")], 8, 4096);
+        let g1 = build_padded_gcol(&[(1, 1, b"b")], 8, 4096);
+        let a0 = 0u64;
+        file_bytes.extend_from_slice(&g0);
+        let a1 = file_bytes.len() as u64;
+        file_bytes.extend_from_slice(&g1);
+
+        let zero_copy = crate::storage::BytesStorage::new(file_bytes.clone());
+        let config = GlobalHeapPrefetchConfig {
+            offset_size: 8,
+            length_size: 8,
+            max_read_bytes: usize::MAX,
+            max_cache_bytes: GLOBAL_HEAP_CACHE_MAX_BYTES,
+            security_limits: None,
+            security_state: None,
+        };
+        assert!(GlobalHeapCollection::prefetch_from_storage_with_security(
+            &zero_copy,
+            &[a0, a1],
+            &config,
+        )
+        .is_empty());
+
+        let spy = crate::io::tests::SpyStorage::new(file_bytes);
+        assert!(
+            GlobalHeapCollection::prefetch_from_storage_with_security(&spy, &[a0], &config,)
+                .is_empty()
+        );
+        assert_eq!(spy.total_round_trips(), 0);
+    }
+
+    #[test]
+    fn prefetch_respects_cache_byte_budget() {
+        let mut file_bytes = Vec::new();
+        let mut addresses = Vec::new();
+        for i in 0..5usize {
+            let gcol = build_padded_gcol(&[(1, 1, &[i as u8; 2048])], 8, 4096);
+            addresses.push(file_bytes.len() as u64);
+            file_bytes.extend_from_slice(&gcol);
+        }
+
+        let spy = crate::io::tests::SpyStorage::new(file_bytes);
+        let config = GlobalHeapPrefetchConfig {
+            offset_size: 8,
+            length_size: 8,
+            max_read_bytes: usize::MAX,
+            // Fits only 2 x 4 KiB windows.
+            max_cache_bytes: 8192,
+            security_limits: None,
+            security_state: None,
+        };
+        let fetched =
+            GlobalHeapCollection::prefetch_from_storage_with_security(&spy, &addresses, &config);
+        assert_eq!(fetched.len(), 2);
+        assert_eq!(*spy.read_ranges_into_sizes.lock().unwrap(), vec![2]);
     }
 }

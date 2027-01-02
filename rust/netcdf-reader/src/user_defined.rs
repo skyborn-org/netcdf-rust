@@ -297,6 +297,7 @@ where
     let elem_size = value_size(ValueSource::Dataset(dataset), dataset.dtype())?;
     let total = checked_mul_usize(count, elem_size, "NetCDF-4 variable byte size")?;
     require_len(&raw, total, "NetCDF-4 variable data")?;
+    dataset.prefetch_vlen_global_heaps(&raw[..total]);
 
     let mut values = Vec::with_capacity(count);
     for index in 0..count {
@@ -438,6 +439,8 @@ where
     F: FnMut(NcValueView<'_>) -> Result<T>,
 {
     let raw_elements = dataset.read_slice::<RawElement>(selection)?;
+    dataset
+        .prefetch_vlen_global_heaps_for_elements(raw_elements.iter().map(|elem| elem.0.as_slice()));
     let shape = raw_elements.shape().to_vec();
     let mut values = Vec::with_capacity(raw_elements.len());
     for elem in &raw_elements {
