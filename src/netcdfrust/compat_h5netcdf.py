@@ -25,6 +25,21 @@ from .compat_h5py import _BOOL_ENUM_SPEC, check_string_dtype
 from .dataset import encode_vlen_strings_as_bytes
 
 _VALID_FILE_MODES = frozenset({"r", "r+", "w", "w-", "x", "a"})
+_SUPPORTED_DRIVERS = frozenset({"sec2", "core"})
+_COMPAT_DATASET_KWARGS = frozenset(
+    {
+        "diskless",
+        "persist",
+        "memory",
+        "mkdir_parents",
+        "filter_registry",
+        "chunk_cache_bytes",
+        "chunk_cache_slots",
+        "lossy_metadata",
+        "security",
+        "append_history",
+    }
+)
 _BOOL_ENUM_MEMBERS: dict[str, int] = dict(_BOOL_ENUM_SPEC["members"])
 _COMPLEX_FIELD_PAIRS: tuple[tuple[str, str], ...] = (
     ("r", "i"),
@@ -192,7 +207,7 @@ class Attributes(MutableMapping[str, Any]):
             return False, None
         udt = getattr(self._target, "_udt_info", None)
         is_bool = _is_bool_enum_udt(udt)
-        complex_dt = _complex_dtype_from_udt(udt)
+        complex_dt = _complex_dtype_from_udt(udt) if self._root._should_auto_complex() else None
         if not is_bool and complex_dt is None:
             return False, None
         cached = getattr(self._target, "_h5nc_udt_fill_cache", None)
@@ -257,9 +272,10 @@ class Attributes(MutableMapping[str, Any]):
             udt = getattr(self._target, "_udt_info", None)
             if _is_bool_enum_udt(udt):
                 return np.bool_(bool(raw))
-            complex_dt = _complex_dtype_from_udt(udt)
-            if complex_dt is not None:
-                return _compound_to_complex(raw, complex_dt)
+            if self._root._should_auto_complex():
+                complex_dt = _complex_dtype_from_udt(udt)
+                if complex_dt is not None:
+                    return _compound_to_complex(raw, complex_dt)
         return raw
 
     def __setitem__(self, key: str, value: Any) -> None:
@@ -329,7 +345,7 @@ class Dimensions(MutableMapping[str, Dimension]):
 
     def __getitem__(self, key: str) -> Dimension:
         raw = self._group._group.dimensions[key]
-        return Dimension(self._group, raw)
+        return self._group._dimension_cls(self._group, raw)
 
     def __setitem__(self, key: str, size: int | Dimension | None) -> None:
         if isinstance(size, Dimension):
@@ -380,6 +396,10 @@ class Variable:
         return f"{prefix}/{self._var.name}"
 
     @property
+    def parent(self) -> Group:
+        return self._parent
+
+    @property
     def dimensions(self) -> tuple[str, ...]:
         return tuple(self._var.dimensions)
 
@@ -400,9 +420,10 @@ class Variable:
         udt = getattr(self._var, "_udt_info", None)
         if _is_bool_enum_udt(udt):
             return np.dtype(np.bool_)
-        complex_dt = _complex_dtype_from_udt(udt)
-        if complex_dt is not None:
-            return complex_dt
+        if self._parent._root._should_auto_complex():
+            complex_dt = _complex_dtype_from_udt(udt)
+            if complex_dt is not None:
+                return complex_dt
         return np.dtype(self._var.dtype)
 
     @property
@@ -460,9 +481,10 @@ class Variable:
         if _is_bool_enum_udt(udt):
             arr = np.asarray(raw).astype(np.bool_, copy=False)
             return arr.item() if np.ndim(raw) == 0 else arr
-        complex_dt = _complex_dtype_from_udt(udt)
-        if complex_dt is not None:
-            return _compound_to_complex(raw, complex_dt)
+        if self._parent._root._should_auto_complex():
+            complex_dt = _complex_dtype_from_udt(udt)
+            if complex_dt is not None:
+                return _compound_to_complex(raw, complex_dt)
         if _is_vlen_string_var(self._var):
             if self.ndim == 0 and isinstance(raw, np.ndarray) and raw.ndim == 0:
                 raw = raw.item()
@@ -558,6 +580,10 @@ def _normalize_create_var_dtype(
 class Group(Mapping[str, Any]):
     """``h5netcdf.Group`` wrapper over a pure-Rust NetCDF-4 group."""
 
+    _group_cls: type[Group]
+    _variable_cls: type[Variable] = Variable
+    _dimension_cls: type[Dimension] = Dimension
+
     def __init__(self, parent: Group | None, group: _compat.Group, root: File) -> None:
         self._parent = parent
         self._group = group
@@ -591,11 +617,11 @@ class Group(Mapping[str, Any]):
 
     @property
     def variables(self) -> Mapping[str, Variable]:
-        return {name: Variable(self, var) for name, var in self._group.variables.items()}
+        return {name: self._variable_cls(self, var) for name, var in self._group.variables.items()}
 
     @property
     def groups(self) -> Mapping[str, Group]:
-        return {name: Group(self, sub, self._root) for name, sub in self._group.groups.items()}
+        return {name: self._group_cls(self, sub, self._root) for name, sub in self._group.groups.items()}
 
     @property
     def cmptypes(self) -> dict[str, _compat.CompoundType]:
@@ -637,7 +663,7 @@ class Group(Mapping[str, Any]):
             if part not in cur._group.groups:
                 cur = cur.create_group(part)
             else:
-                cur = Group(cur, cur._group.groups[part], self._root)
+                cur = self._group_cls(cur, cur._group.groups[part], self._root)
         return cur, parts[-1]
 
     def create_group(self, name: str) -> Group:
@@ -653,7 +679,7 @@ class Group(Mapping[str, Any]):
             return cur
         for part in parts:
             sub_raw = cur._group.createGroup(part)
-            cur = Group(cur, sub_raw, self._root)
+            cur = self._group_cls(cur, sub_raw, self._root)
         return cur
 
     def create_variable(
@@ -778,7 +804,7 @@ class Group(Mapping[str, Any]):
             udt["complex_kind"] = special_kind
             object.__setattr__(raw_var, "_udt_info", udt)
 
-        wrapped = Variable(self, raw_var)
+        wrapped = self._variable_cls(self, raw_var)
         if data is not None:
             wrapped[...] = data
         return wrapped
@@ -808,11 +834,11 @@ class Group(Mapping[str, Any]):
         for idx, part in enumerate(parts):
             is_last = idx == len(parts) - 1
             if part in cur._group.groups:
-                cur = Group(cur, cur._group.groups[part], self._root)
+                cur = self._group_cls(cur, cur._group.groups[part], self._root)
                 if is_last:
                     return cur
             elif is_last and part in cur._group.variables:
-                return Variable(cur, cur._group.variables[part])
+                return self._variable_cls(cur, cur._group.variables[part])
             else:
                 raise KeyError(key)
         return cur
@@ -844,6 +870,105 @@ class Group(Mapping[str, Any]):
         )
 
 
+Group._group_cls = Group
+
+
+def _validate_non_negative_int(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int or None, got {type(value).__name__}")
+    if value < 0:
+        raise ValueError(f"{name} must be non-negative, got {value!r}")
+    return value
+
+
+def _translate_file_kwargs(kwargs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Translate HDF5/h5netcdf keyword arguments into ``_compat.Dataset`` kwargs and hints."""
+    rem = dict(kwargs)
+    ds_kwargs: dict[str, Any] = {}
+    for key in _COMPAT_DATASET_KWARGS:
+        if key in rem:
+            ds_kwargs[key] = rem.pop(key)
+
+    rdcc_nbytes = rem.pop("rdcc_nbytes", None)
+    if rdcc_nbytes is not None:
+        ds_kwargs["chunk_cache_bytes"] = _validate_non_negative_int("rdcc_nbytes", rdcc_nbytes)
+
+    rdcc_nslots = rem.pop("rdcc_nslots", None)
+    if rdcc_nslots is not None:
+        ds_kwargs["chunk_cache_slots"] = _validate_non_negative_int("rdcc_nslots", rdcc_nslots)
+
+    rdcc_w0 = rem.pop("rdcc_w0", None)
+    if rdcc_w0 is not None:
+        if isinstance(rdcc_w0, bool) or not isinstance(rdcc_w0, (int, float)):
+            raise TypeError(f"rdcc_w0 must be a float or None, got {type(rdcc_w0).__name__}")
+        rdcc_w0 = float(rdcc_w0)
+        if not 0.0 <= rdcc_w0 <= 1.0:
+            raise ValueError(f"rdcc_w0 must be between 0.0 and 1.0, got {rdcc_w0!r}")
+
+    driver = rem.pop("driver", None)
+    if driver is not None:
+        if not isinstance(driver, str):
+            raise TypeError(f"driver must be a str or None, got {type(driver).__name__}")
+        if driver not in _SUPPORTED_DRIVERS:
+            raise ValueError(
+                f"Unsupported HDF5 driver {driver!r}; supported drivers are None, 'sec2', and 'core'"
+            )
+
+    backing_store = rem.pop("backing_store", None)
+    if backing_store is not None and not isinstance(backing_store, bool):
+        raise TypeError(f"backing_store must be a bool or None, got {type(backing_store).__name__}")
+
+    if driver == "core":
+        ds_kwargs["diskless"] = True
+        if backing_store is not None:
+            ds_kwargs["persist"] = backing_store
+
+    locking = rem.pop("locking", None)
+    if locking is not None and not isinstance(locking, (bool, str)):
+        raise TypeError(f"locking must be a bool, str, or None, got {type(locking).__name__}")
+
+    track_order = rem.pop("track_order", None)
+    if track_order is not None and not isinstance(track_order, bool):
+        raise TypeError(f"track_order must be a bool or None, got {type(track_order).__name__}")
+
+    swmr = rem.pop("swmr", False)
+    if not isinstance(swmr, bool):
+        raise TypeError(f"swmr must be a bool, got {type(swmr).__name__}")
+
+    libver = rem.pop("libver", None)
+    if libver is not None:
+        if isinstance(libver, str):
+            pass
+        elif isinstance(libver, tuple) and len(libver) == 2 and all(isinstance(v, str) for v in libver):
+            pass
+        else:
+            raise TypeError(f"libver must be a str, a 2-tuple of str, or None, got {type(libver).__name__}")
+
+    userblock_size = rem.pop("userblock_size", None)
+    if userblock_size is not None:
+        _validate_non_negative_int("userblock_size", userblock_size)
+
+    auto_complex = rem.pop("auto_complex", None)
+    if auto_complex is not None and not isinstance(auto_complex, bool):
+        raise TypeError(f"auto_complex must be a bool or None, got {type(auto_complex).__name__}")
+
+    if rem:
+        unexpected = ", ".join(repr(k) for k in sorted(rem))
+        raise TypeError(f"File() got unexpected keyword argument(s): {unexpected}")
+
+    hints: dict[str, Any] = {
+        "auto_complex": auto_complex,
+        "driver": driver,
+        "locking": locking,
+        "track_order": track_order,
+        "rdcc_w0": rdcc_w0,
+        "swmr": swmr,
+        "libver": libver,
+        "userblock_size": userblock_size,
+    }
+    return ds_kwargs, hints
+
+
 class File(Group):
     """``h5netcdf.File`` compatible container backed by pure-Rust NetCDF-4 reader/writer."""
 
@@ -867,20 +992,36 @@ class File(Group):
         if not isinstance(decode_vlen_strings, bool):
             raise TypeError(f"decode_vlen_strings must be a bool, got {type(decode_vlen_strings).__name__}")
 
+        ds_kwargs, hints = _translate_file_kwargs(kwargs)
         compat_mode = "x" if mode == "w-" else mode
         ds = _compat.Dataset(
             path,
             mode=compat_mode,
             format=format,
             phony_dims=phony_dims,
-            **kwargs,
+            **ds_kwargs,
         )
         ds.set_auto_maskandscale(False)
         self._ds = ds
         self._mode = mode
         self._invalid_netcdf = invalid_netcdf
         self._decode_vlen_strings = decode_vlen_strings
+        self._auto_complex: bool | None = hints["auto_complex"]
+        self._driver: str | None = hints["driver"]
+        self._locking: bool | str | None = hints["locking"]
+        self._track_order: bool | None = hints["track_order"]
+        self._rdcc_w0: float | None = hints["rdcc_w0"]
+        self._swmr: bool = hints["swmr"]
+        self._libver: str | tuple[str, str] | None = hints["libver"]
+        self._userblock_size: int | None = hints["userblock_size"]
         super().__init__(None, ds, self)
+
+    def _should_auto_complex(self) -> bool:
+        return self._auto_complex is not False
+
+    @property
+    def auto_complex(self) -> bool | None:
+        return self._auto_complex
 
     @property
     def filename(self) -> str:
@@ -932,12 +1073,193 @@ class File(Group):
         return f"<netcdfrust.compat_h5netcdf.File {self.filename!r} (mode={self._mode!r}, {status})>"
 
 
+class HasAttributesMixin:
+    """NetCDF4-style attribute accessors backed by ``self.attrs``."""
+
+    if TYPE_CHECKING:
+
+        @property
+        def attrs(self) -> Attributes: ...
+
+    def ncattrs(self) -> list[str]:
+        return list(self.attrs.keys())
+
+    def getncattr(self, name: str) -> Any:
+        try:
+            return self.attrs[name]
+        except KeyError as exc:
+            raise AttributeError(f"NetCDF: Attribute not found: {name!r}") from exc
+
+    def setncattr(self, name: str, value: Any) -> None:
+        self.attrs[name] = value
+
+    def setncatts(self, attdict: Mapping[str, Any]) -> None:
+        for k, v in attdict.items():
+            self.attrs[str(k)] = v
+
+    def delncattr(self, name: str) -> None:
+        try:
+            del self.attrs[name]
+        except KeyError as exc:
+            raise AttributeError(f"NetCDF: Attribute not found: {name!r}") from exc
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_") and name != "_FillValue":
+            raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+        try:
+            attrs = object.__getattribute__(self, "attrs")
+        except AttributeError:
+            raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}") from None
+        try:
+            return attrs[name]
+        except KeyError:
+            raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}") from None
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name.startswith("_") or any(name in cls.__dict__ for cls in type(self).__mro__):
+            object.__setattr__(self, name, value)
+            return
+        self.attrs[name] = value
+
+    def __delattr__(self, name: str) -> None:
+        if name.startswith("_") or any(name in cls.__dict__ for cls in type(self).__mro__):
+            object.__delattr__(self, name)
+            return
+        self.delncattr(name)
+
+
+class _LegacyDimension(Dimension):
+    """``h5netcdf.legacyapi.Dimension`` subclassing ``compat_h5netcdf.Dimension``."""
+
+
+class _LegacyVariable(Variable, HasAttributesMixin):
+    """``h5netcdf.legacyapi.Variable`` subclassing ``compat_h5netcdf.Variable``."""
+
+
+class _LegacyGroup(Group, HasAttributesMixin):
+    """``h5netcdf.legacyapi.Group`` subclassing ``compat_h5netcdf.Group``."""
+
+    _group_cls: type[Group]
+    _variable_cls: type[Variable] = _LegacyVariable
+    _dimension_cls: type[Dimension] = _LegacyDimension
+
+    def createDimension(self, dimname: str, size: int | None = None) -> _LegacyDimension:
+        raw = self._group.createDimension(dimname, size)
+        return _LegacyDimension(self, raw)
+
+    def createGroup(self, groupname: str) -> _LegacyGroup:
+        grp = self.create_group(groupname)
+        assert isinstance(grp, _LegacyGroup)
+        return grp
+
+    def createCompoundType(self, datatype: Any, datatype_name: str) -> _compat.CompoundType:
+        return self.create_cmptype(datatype, datatype_name)
+
+    def createEnumType(
+        self,
+        datatype: Any,
+        datatype_name: str,
+        enum_dict: Mapping[str, int],
+    ) -> _compat.EnumType:
+        return self.create_enumtype(datatype, datatype_name, enum_dict)
+
+    def createVLType(self, datatype: Any, datatype_name: str) -> _compat.VLType:
+        return self.create_vltype(datatype, datatype_name)
+
+    def createVariable(
+        self,
+        varname: str,
+        datatype: Any,
+        dimensions: str | Sequence[str] = (),
+        zlib: bool = False,
+        complevel: int = 4,
+        shuffle: bool = True,
+        fletcher32: bool = False,
+        contiguous: bool = False,
+        chunksizes: Sequence[int] | None = None,
+        endian: str = "native",
+        least_significant_digit: int | None = None,
+        significant_digits: int | None = None,
+        quantize_mode: str | None = None,
+        fill_value: Any = None,
+        compression: str | None = None,
+        chunking_heuristic: Any = None,
+        **kwargs: Any,
+    ) -> _LegacyVariable:
+        _ = (endian, least_significant_digit, significant_digits, quantize_mode)
+        if contiguous and chunksizes is not None:
+            raise ValueError("cannot specify both contiguous=True and chunksizes")
+        eff_compression = compression
+        eff_compression_opts: Any = None
+        if eff_compression is None and zlib:
+            eff_compression = "gzip"
+            eff_compression_opts = complevel
+        elif eff_compression is not None:
+            eff_compression_opts = complevel
+        eff_shuffle = bool(shuffle) and eff_compression is not None
+        eff_chunks: tuple[int, ...] | bool | None = (
+            False if contiguous else (tuple(int(c) for c in chunksizes) if chunksizes is not None else None)
+        )
+        eff_fillvalue = None if fill_value is False else fill_value
+        var = self.create_variable(
+            varname,
+            dimensions=dimensions,
+            dtype=datatype,
+            fillvalue=eff_fillvalue,
+            chunks=eff_chunks,
+            chunking_heuristic=chunking_heuristic,
+            compression=eff_compression,
+            compression_opts=eff_compression_opts,
+            shuffle=eff_shuffle,
+            fletcher32=bool(fletcher32),
+            **kwargs,
+        )
+        assert isinstance(var, _LegacyVariable)
+        return var
+
+
+_LegacyGroup._group_cls = _LegacyGroup
+
+
+class _LegacyDataset(File, _LegacyGroup):
+    """``h5netcdf.legacyapi.Dataset`` subclassing ``compat_h5netcdf.File`` and ``legacyapi.Group``."""
+
+    def __init__(
+        self,
+        path: Any,
+        mode: str = "r",
+        clobber: bool = True,
+        format: str = "NETCDF4",
+        **kwargs: Any,
+    ) -> None:
+        if not isinstance(clobber, bool):
+            raise TypeError(f"clobber must be a bool, got {type(clobber).__name__}")
+        if mode == "w" and not clobber:
+            mode = "w-"
+        super().__init__(path, mode=mode, format=format, **kwargs)
+
+    def filepath(self) -> str:
+        return self.filename
+
+
+_LegacyDimension.__name__ = "Dimension"
+_LegacyDimension.__qualname__ = "Dimension"
+_LegacyVariable.__name__ = "Variable"
+_LegacyVariable.__qualname__ = "Variable"
+_LegacyGroup.__name__ = "Group"
+_LegacyGroup.__qualname__ = "Group"
+_LegacyDataset.__name__ = "Dataset"
+_LegacyDataset.__qualname__ = "Dataset"
+
 legacyapi = types.ModuleType("netcdfrust.compat_h5netcdf.legacyapi")
-legacyapi.__doc__ = "Pure-Rust ``h5netcdf.legacyapi`` compatibility shim backed by ``netcdfrust.compat``."
-legacyapi.Dataset = _compat.Dataset  # type: ignore[attr-defined]
-legacyapi.Group = _compat.Group  # type: ignore[attr-defined]
-legacyapi.Variable = _compat.Variable  # type: ignore[attr-defined]
-legacyapi.Dimension = _compat.Dimension  # type: ignore[attr-defined]
+legacyapi.__doc__ = (
+    "Pure-Rust ``h5netcdf.legacyapi`` compatibility shim subclassing ``netcdfrust.compat_h5netcdf``."
+)
+legacyapi.Dataset = _LegacyDataset  # type: ignore[attr-defined]
+legacyapi.Group = _LegacyGroup  # type: ignore[attr-defined]
+legacyapi.Variable = _LegacyVariable  # type: ignore[attr-defined]
+legacyapi.Dimension = _LegacyDimension  # type: ignore[attr-defined]
+legacyapi.HasAttributesMixin = HasAttributesMixin  # type: ignore[attr-defined]
 legacyapi.CompoundType = _compat.CompoundType  # type: ignore[attr-defined]
 legacyapi.EnumType = _compat.EnumType  # type: ignore[attr-defined]
 legacyapi.VLType = _compat.VLType  # type: ignore[attr-defined]
@@ -948,6 +1270,7 @@ legacyapi.__all__ = [  # type: ignore[attr-defined]
     "Dimension",
     "EnumType",
     "Group",
+    "HasAttributesMixin",
     "VLType",
     "Variable",
     "default_fillvals",
@@ -962,6 +1285,7 @@ __all__ = [
     "Dimensions",
     "File",
     "Group",
+    "HasAttributesMixin",
     "Variable",
     "legacyapi",
 ]
