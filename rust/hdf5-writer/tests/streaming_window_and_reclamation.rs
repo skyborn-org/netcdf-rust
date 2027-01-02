@@ -797,3 +797,141 @@ fn v4_in_place_indexed_refuses_stale_nonzero_filter_mask() {
         "expected UnsupportedFeature for non-zero filter_mask, got {err:?}"
     );
 }
+
+#[test]
+fn v4_extensible_array_and_fixed_array_roundtrip_with_max_shape() {
+    use hdf5_reader::{SliceInfo, SliceInfoElem};
+    use hdf5_writer::ChunkIndexFormat;
+
+    // 1. Extensible Array with non-axis-0 unlimited dimension: shape=[4, 6], max_shape=[4, UNLIMITED], chunk=[2, 2].
+    let vals_non_axis0: Vec<f64> = (0..24).map(|i| i as f64 + 0.5).collect();
+    let mut b1 = Hdf5Builder::new();
+    b1 = b1.dataset(
+        DatasetBuilder::typed_data("non_axis0", vec![4, 6], &vals_non_axis0)
+            .unwrap()
+            .chunked(vec![2, 2])
+            .max_shape(vec![4, UNLIMITED])
+            .chunk_index_format(ChunkIndexFormat::V4ExtensibleArray),
+    );
+    let bytes1 = Hdf5Writer::new(Cursor::new(Vec::new()), WriteOptions::default())
+        .finish(b1.into_plan().unwrap())
+        .unwrap()
+        .into_inner();
+    let h5_1 = Hdf5File::from_bytes(&bytes1).unwrap();
+    let ds_1 = h5_1.dataset("/non_axis0").unwrap();
+    let got_1: Vec<f64> = ds_1.read_array::<f64>().unwrap().iter().copied().collect();
+    assert_eq!(got_1, vals_non_axis0);
+    let slice_1 = ds_1
+        .read_slice::<f64>(&SliceInfo {
+            selections: vec![
+                SliceInfoElem::Slice {
+                    start: 2,
+                    end: 4,
+                    step: 1,
+                },
+                SliceInfoElem::Slice {
+                    start: 2,
+                    end: 6,
+                    step: 1,
+                },
+            ],
+        })
+        .unwrap();
+    let expected_slice_1: Vec<f64> = (2..4)
+        .flat_map(|r| (2..6).map(move |c| vals_non_axis0[r * 6 + c]))
+        .collect();
+    assert_eq!(
+        slice_1.iter().copied().collect::<Vec<_>>(),
+        expected_slice_1
+    );
+
+    // 2. Streaming Extensible Array with max_shape[1] > shape[1]: shape=[4, 4], max_shape=[UNLIMITED, 8], chunk=[2, 2].
+    let vals_ea_max: Vec<f64> = (0..16).map(|i| (i as f64) * 2.0).collect();
+    let raw_ea_max: Vec<u8> = vals_ea_max.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let def_ea = StreamingDatasetDef::typed::<f64>("ea_max", vec![4, 4])
+        .chunked(vec![2, 2])
+        .max_shape(vec![UNLIMITED, 8]);
+    let mut sw = StreamingHdf5Writer::create(
+        Cursor::new(Vec::new()),
+        vec![def_ea],
+        vec![],
+        vec![],
+        WriteOptions::default().with_chunk_index_format(ChunkIndexFormat::V4ExtensibleArray),
+    )
+    .unwrap();
+    let sid = sw.dataset_id("ea_max").unwrap();
+    sw.write_slab(sid, &[0, 0], &[4, 4], &raw_ea_max).unwrap();
+    let bytes2 = sw.finish().unwrap().into_inner();
+    let h5_2 = Hdf5File::from_bytes(&bytes2).unwrap();
+    let ds_2 = h5_2.dataset("/ea_max").unwrap();
+    let got_2: Vec<f64> = ds_2.read_array::<f64>().unwrap().iter().copied().collect();
+    assert_eq!(got_2, vals_ea_max);
+
+    // 3. Fixed Array with max_shape > shape: shape=[4, 4], max_shape=[8, 8], chunk=[2, 2],
+    //    plus Hdf5Appender::write_slab on chunk (1, 0) (`origin=[2, 0], shape=[2, 2]`).
+    let mut vals_fa: Vec<f64> = (0..16).map(|i| i as f64 + 10.0).collect();
+    let mut b3 = Hdf5Builder::new();
+    b3 = b3.dataset(
+        DatasetBuilder::typed_data("fa_max", vec![4, 4], &vals_fa)
+            .unwrap()
+            .chunked(vec![2, 2])
+            .max_shape(vec![8, 8])
+            .chunk_index_format(ChunkIndexFormat::V4FixedArray),
+    );
+    let bytes3 = Hdf5Writer::new(Cursor::new(Vec::new()), WriteOptions::default())
+        .finish(b3.into_plan().unwrap())
+        .unwrap()
+        .into_inner();
+
+    let h5_3 = Hdf5File::from_bytes(&bytes3).unwrap();
+    let ds_3 = h5_3.dataset("/fa_max").unwrap();
+    assert_eq!(
+        ds_3.read_array::<f64>()
+            .unwrap()
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        vals_fa
+    );
+    let slice_3 = ds_3
+        .read_slice::<f64>(&SliceInfo {
+            selections: vec![
+                SliceInfoElem::Slice {
+                    start: 2,
+                    end: 4,
+                    step: 1,
+                },
+                SliceInfoElem::Slice {
+                    start: 0,
+                    end: 2,
+                    step: 1,
+                },
+            ],
+        })
+        .unwrap();
+    assert_eq!(
+        slice_3.iter().copied().collect::<Vec<_>>(),
+        vec![vals_fa[8], vals_fa[9], vals_fa[12], vals_fa[13]]
+    );
+
+    let mut app = Hdf5Appender::open(Cursor::new(bytes3)).unwrap();
+    let patch_vals = [100.0_f64, 101.0, 102.0, 103.0];
+    let patch_bytes: Vec<u8> = patch_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    app.write_slab("/fa_max", &[2, 0], &[2, 2], &patch_bytes)
+        .unwrap();
+    let updated_bytes = app.finish().unwrap().into_inner();
+    vals_fa[8] = 100.0;
+    vals_fa[9] = 101.0;
+    vals_fa[12] = 102.0;
+    vals_fa[13] = 103.0;
+    let h5_updated = Hdf5File::from_bytes(&updated_bytes).unwrap();
+    let got_updated: Vec<f64> = h5_updated
+        .dataset("/fa_max")
+        .unwrap()
+        .read_array::<f64>()
+        .unwrap()
+        .iter()
+        .copied()
+        .collect();
+    assert_eq!(got_updated, vals_fa);
+}

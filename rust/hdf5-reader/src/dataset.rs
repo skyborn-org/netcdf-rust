@@ -3691,6 +3691,7 @@ impl Dataset {
                     self.offset_size(),
                     self.length_size(),
                     storage_shape,
+                    self.dataspace.max_dims.as_deref(),
                     chunk_dims,
                     selection.chunk_bounds,
                 )
@@ -3805,6 +3806,7 @@ impl Dataset {
                     self.offset_size(),
                     self.length_size(),
                     storage_shape,
+                    self.dataspace.max_dims.as_deref(),
                     chunk_dims,
                     set,
                 )

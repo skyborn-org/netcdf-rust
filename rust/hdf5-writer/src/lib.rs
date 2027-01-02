@@ -5233,6 +5233,7 @@ fn compute_chunk_index_byte_size(
             let bytes = layout_v4::encode_fixed_array_index(
                 &placeholders,
                 &prepared.dataset.shape,
+                prepared.dataset.max_shape.as_deref(),
                 chunk_shape,
                 is_filtered,
                 format.chunk_size_len(),
@@ -5244,6 +5245,7 @@ fn compute_chunk_index_byte_size(
             let (_, bytes) = layout_v4::encode_extensible_array_index(
                 &placeholders,
                 &prepared.dataset.shape,
+                prepared.dataset.max_shape.as_deref(),
                 chunk_shape,
                 is_filtered,
                 format.chunk_size_len(),
@@ -5291,6 +5293,7 @@ fn encode_chunk_index_with_format(
             layout_v4::encode_fixed_array_index(
                 &relocated,
                 &prepared.dataset.shape,
+                prepared.dataset.max_shape.as_deref(),
                 chunk_shape,
                 is_filtered,
                 format.chunk_size_len(),
@@ -5301,6 +5304,7 @@ fn encode_chunk_index_with_format(
             let (_, bytes) = layout_v4::encode_extensible_array_index(
                 &relocated,
                 &prepared.dataset.shape,
+                prepared.dataset.max_shape.as_deref(),
                 chunk_shape,
                 is_filtered,
                 format.chunk_size_len(),
@@ -5690,6 +5694,7 @@ pub(crate) fn encode_dataset_header_core(
                     chunk_index_format,
                     chunk_shape,
                     shape,
+                    max_shape,
                     ext_params,
                 );
                 layout_v4::encode_chunked_layout_v4_v5(
