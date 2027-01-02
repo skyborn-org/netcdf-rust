@@ -1435,6 +1435,37 @@ class _LegacyVariable(Variable, HasAttributesMixin):
 
     _repr_title: str = "netcdfrust.compat_h5netcdf.legacyapi.Variable"
 
+    def chunking(self) -> str | tuple[int, ...]:
+        chunks = self.chunks
+        if chunks is None:
+            return "contiguous"
+        return chunks
+
+    @property
+    def dtype(self) -> np.dtype[Any] | type[str]:  # type: ignore[override]
+        if _is_vlen_string_var(self._var):
+            return str
+        return super().dtype
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        if self.ndim == 0:
+            if isinstance(key, slice) and key == slice(None):
+                key = ()
+            elif (
+                isinstance(key, tuple)
+                and len(key) == 1
+                and isinstance(key[0], slice)
+                and key[0] == slice(None)
+            ):
+                key = ()
+            elif key is Ellipsis or (isinstance(key, tuple) and len(key) == 1 and key[0] is Ellipsis):
+                pass
+            elif isinstance(key, tuple) and len(key) == 0:
+                pass
+            else:
+                raise IndexError(f"invalid index for 0-dimensional variable: {key!r}")
+        super().__setitem__(key, value)
+
 
 class _LegacyGroup(Group, HasAttributesMixin):
     """``h5netcdf.legacyapi.Group`` subclassing ``compat_h5netcdf.Group``."""

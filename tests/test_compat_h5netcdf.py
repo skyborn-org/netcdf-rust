@@ -1128,3 +1128,117 @@ def test_h5netcdf_userblock_and_hdf5_kwarg_forwarding(tmp_path: pathlib.Path) ->
         assert r._ds._file_locking == "none"
         assert r._ds._consistency_policy == "ignore"
         np.testing.assert_array_equal(r["series"][:], np.array([[1.0, 2.0]], dtype=np.float32))
+
+
+def test_legacyapi_variable_chunking_dtype_and_scalar_writes(tmp_path: pathlib.Path) -> None:
+    legacy = compat_h5netcdf.legacyapi
+    path = tmp_path / "legacy_variable_compat.nc"
+
+    with legacy.Dataset(path, "w", invalid_netcdf=True) as ds:
+        ds.createDimension("x", 4)
+
+        # chunking(): contiguous, chunked, and 0-D
+        v_contig = ds.createVariable("v_contig", "f4", ("x",), contiguous=True)
+        v_chunked = ds.createVariable("v_chunked", "f4", ("x",), chunksizes=(2,))
+        v_scalar = ds.createVariable("v_scalar", "i4", ())
+
+        assert v_contig.chunking() == "contiguous"
+        assert v_chunked.chunking() == (2,)
+        assert v_scalar.chunking() == "contiguous"
+
+        v_contig[:] = np.arange(4, dtype=np.float32)
+        v_chunked[:] = np.arange(4, dtype=np.float32) * 2.0
+
+        # dtype: Python str for vlen strings vs numpy dtypes for numeric / fixed-length / UDTs
+        v_vlen = ds.createVariable("v_vlen", str, ("x",))
+        v_vlen_scalar = ds.createVariable("v_vlen_scalar", str, ())
+        v_fixed = ds.createVariable("v_fixed", "S1", ("x",))
+        v_bool = ds.createVariable("v_bool", np.bool_, ())
+        v_cplx = ds.createVariable("v_cplx", np.complex64, ())
+
+        assert v_vlen.dtype is str
+        assert v_vlen_scalar.dtype is str
+        assert v_contig.dtype == np.dtype(np.float32)
+        assert v_scalar.dtype == np.dtype(np.int32)
+        assert v_fixed.dtype == np.dtype("S1")
+        assert v_bool.dtype == np.dtype(np.bool_)
+        assert v_cplx.dtype == np.dtype(np.complex64)
+
+        # repr / HTML repr continue working when dtype returns Python str
+        assert "v_vlen" in repr(v_vlen)
+        assert "v_vlen" in v_vlen._repr_html_()
+
+        # HasAttributesMixin remains intact
+        v_scalar.units = "1"
+        assert v_scalar.units == "1"
+        assert v_scalar.getncattr("units") == "1"
+
+        v_vlen[:] = ["alpha", "beta", "gamma", "delta"]
+        v_fixed[:] = np.array([b"a", b"b", b"c", b"d"], dtype="S1")
+
+        # 0-D scalar writes via [:], [()], [...], [(...,)], and [(slice(None),)]
+        v_scalar[:] = 10
+        assert int(v_scalar[()]) == 10
+        v_scalar[()] = 20
+        assert int(v_scalar[()]) == 20
+        v_scalar[...] = 30
+        assert int(v_scalar[()]) == 30
+        v_scalar[(...,)] = 40
+        assert int(v_scalar[()]) == 40
+        v_scalar[(slice(None),)] = 42
+        assert int(v_scalar[()]) == 42
+
+        # 0-D scalar writes preserve vlen string, bool, and complex conversions
+        v_vlen_scalar[:] = b"hello"
+        v_bool[:] = True
+        v_cplx[:] = np.complex64(1.5 - 2.5j)
+
+        # Invalid 0-D keys raise IndexError
+        for bad_key in (
+            0,
+            np.int64(0),
+            (0,),
+            (np.int32(0),),
+            slice(0, 1),
+            np.array([0]),
+            (slice(None), slice(None)),
+        ):
+            with pytest.raises(IndexError):
+                v_scalar[bad_key] = 99
+
+    # Reopen via legacyapi and verify persisted values, chunking(), and dtype
+    with legacy.Dataset(path, "r") as ds:
+        assert ds["v_contig"].chunking() == "contiguous"
+        assert ds["v_chunked"].chunking() == (2,)
+        assert ds["v_scalar"].chunking() == "contiguous"
+
+        assert ds["v_vlen"].dtype is str
+        assert ds["v_vlen_scalar"].dtype is str
+        assert ds["v_contig"].dtype == np.dtype(np.float32)
+        assert ds["v_scalar"].dtype == np.dtype(np.int32)
+        assert ds["v_fixed"].dtype == np.dtype("S1")
+        assert ds["v_bool"].dtype == np.dtype(np.bool_)
+        assert ds["v_cplx"].dtype == np.dtype(np.complex64)
+
+        assert int(ds["v_scalar"][()]) == 42
+        assert ds["v_vlen_scalar"][()] == "hello"
+        assert bool(ds["v_bool"][()]) is True
+        assert complex(ds["v_cplx"][()]) == pytest.approx(1.5 - 2.5j)
+        assert list(ds["v_vlen"][:]) == ["alpha", "beta", "gamma", "delta"]
+
+    # In-place r+ 0-D scalar write via [:] and invalid key rejection
+    with legacy.Dataset(path, "r+") as ds:
+        ds["v_scalar"][:] = 77
+        with pytest.raises(IndexError):
+            ds["v_scalar"][0] = 88
+
+    with legacy.Dataset(path, "r") as ds:
+        assert int(ds["v_scalar"][()]) == 77
+
+    # Modern compat_h5netcdf.Variable.dtype remains a numpy dtype (not Python str)
+    with compat_h5netcdf.File(path, "r") as f:
+        assert isinstance(f["v_vlen"].dtype, np.dtype)
+        assert f["v_vlen"].dtype is not str
+        assert isinstance(f["v_vlen_scalar"].dtype, np.dtype)
+        assert f["v_vlen_scalar"].dtype is not str
+        assert not hasattr(f["v_chunked"], "chunking")
