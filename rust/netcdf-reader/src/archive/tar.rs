@@ -290,11 +290,8 @@ impl TarHeaderCursor {
                 b'6' => "FIFO",
                 _ => "non-regular entry",
             };
-            Ok(TarAction::Disallowed {
-                name: raw_name,
-                kind,
-                padded,
-            })
+            let name = raw_name.strip_prefix("./").unwrap_or(&raw_name).to_string();
+            Ok(TarAction::Disallowed { name, kind, padded })
         }
     }
 
@@ -517,11 +514,16 @@ fn walk_tar_stream<R: Read>(
                 if wanted.is_none() && is_nc {
                     nc_count += 1;
                 }
+                let within_member_limit =
+                    size <= u64::try_from(max_member_bytes).unwrap_or(u64::MAX);
                 let should_capture = capture_data
                     && (is_wanted
                         || (wanted.is_none()
                             && ((is_nc && nc_count == 1)
-                                || (!is_nc && nc_count == 0 && members.len() == 1))));
+                                || (!is_nc
+                                    && nc_count == 0
+                                    && members.len() == 1
+                                    && within_member_limit))));
                 let should_clear = capture_data
                     && wanted.is_none()
                     && ((is_nc && nc_count == 2) || (nc_count == 0 && members.len() == 2));
@@ -568,6 +570,14 @@ pub fn open_tar_stream_member_storage<R: Read>(
     let (members, captured) = walk_tar_stream(reader, member, max_bytes, true)?;
     let selected = select_archive_member(&members, member)?;
     let Some(bytes) = captured else {
+        if let Some(size) = selected
+            .size
+            .filter(|&s| s > u64::try_from(max_bytes).unwrap_or(u64::MAX))
+        {
+            return Err(Error::InvalidData(format!(
+                "TAR member size ({size} bytes) exceeds max archive limit ({max_bytes} bytes)"
+            )));
+        }
         return Err(Error::InvalidData(format!(
             "TAR archive contains multiple members ({}); specify member='{}' explicitly",
             members.len(),

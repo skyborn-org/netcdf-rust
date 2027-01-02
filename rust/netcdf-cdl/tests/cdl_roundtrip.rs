@@ -1708,3 +1708,220 @@ data:
         );
     }
 }
+
+#[cfg(feature = "netcdf4")]
+#[test]
+fn cdl_dump_and_compile_preserves_string_and_user_defined_attributes() {
+    use netcdf_core::{
+        NcArrayValue, NcCompoundField, NcCompoundValueField, NcEnumMember, NcEnumValue,
+        NcIntegerValue, NcType,
+    };
+    use netcdf_writer::{NcFileBuilder, NcWriteOptions};
+
+    let enum_ty = NcType::Enum {
+        base: Box::new(NcType::Byte),
+        members: vec![
+            NcEnumMember {
+                name: "OFF".into(),
+                value: NcIntegerValue::I8(0),
+            },
+            NcEnumMember {
+                name: "ON".into(),
+                value: NcIntegerValue::I8(1),
+            },
+        ],
+    };
+    let opaque_ty = NcType::Opaque {
+        size: 3,
+        tag: "tag_opaque".into(),
+    };
+    let inner_compound_ty = NcType::Compound {
+        size: 5,
+        fields: vec![
+            NcCompoundField {
+                name: "id".into(),
+                offset: 0,
+                dtype: NcType::Int,
+            },
+            NcCompoundField {
+                name: "code".into(),
+                offset: 4,
+                dtype: enum_ty.clone(),
+            },
+        ],
+    };
+    let compound_ty = NcType::Compound {
+        size: 10,
+        fields: vec![NcCompoundField {
+            name: "pts".into(),
+            offset: 0,
+            dtype: NcType::Array {
+                base: Box::new(inner_compound_ty.clone()),
+                dims: vec![2],
+            },
+        }],
+    };
+
+    let enum_val = NcValue::Enum(NcEnumValue {
+        value: NcIntegerValue::I8(1),
+        member: Some("ON".into()),
+    });
+    let enum_off_val = NcValue::Enum(NcEnumValue {
+        value: NcIntegerValue::I8(0),
+        member: Some("OFF".into()),
+    });
+    let opaque_val = NcValue::Opaque(vec![0xDE, 0xAD, 0xBE]);
+    let compound_val = NcValue::Compound(vec![NcCompoundValueField {
+        name: "pts".into(),
+        value: NcValue::Array(NcArrayValue {
+            dims: vec![2],
+            values: vec![
+                NcValue::Compound(vec![
+                    NcCompoundValueField {
+                        name: "id".into(),
+                        value: NcValue::Int(42),
+                    },
+                    NcCompoundValueField {
+                        name: "code".into(),
+                        value: enum_val.clone(),
+                    },
+                ]),
+                NcValue::Compound(vec![
+                    NcCompoundValueField {
+                        name: "id".into(),
+                        value: NcValue::Int(7),
+                    },
+                    NcCompoundValueField {
+                        name: "code".into(),
+                        value: enum_off_val,
+                    },
+                ]),
+            ],
+        }),
+    }]);
+
+    let mut b = NcFileBuilder::new();
+    let x = b.add_dimension("x", 2).unwrap();
+    let v = b.add_variable::<i32>("vals", &[x]).unwrap();
+    b.write_variable_native(v, &[10_i32, 20]).unwrap();
+    b.add_attribute("title", NcAttrValue::Strings(vec!["hello".into()]))
+        .unwrap();
+    b.add_attribute(
+        "mode",
+        NcAttrValue::UserDefined {
+            dtype: enum_ty.clone(),
+            values: vec![enum_val.clone()],
+        },
+    )
+    .unwrap();
+    b.add_attribute(
+        "sig",
+        NcAttrValue::UserDefined {
+            dtype: opaque_ty.clone(),
+            values: vec![opaque_val.clone()],
+        },
+    )
+    .unwrap();
+    b.add_attribute(
+        "meta",
+        NcAttrValue::UserDefined {
+            dtype: compound_ty.clone(),
+            values: vec![compound_val.clone()],
+        },
+    )
+    .unwrap();
+    b.add_variable_attribute(v, "units", NcAttrValue::Chars("K".into()))
+        .unwrap();
+    b.add_variable_attribute(v, "note", NcAttrValue::Strings(vec!["vnote".into()]))
+        .unwrap();
+    b.add_variable_attribute(
+        v,
+        "vmode",
+        NcAttrValue::UserDefined {
+            dtype: enum_ty.clone(),
+            values: vec![enum_val.clone()],
+        },
+    )
+    .unwrap();
+
+    let (_, bytes) = b
+        .to_vec(NcWriteOptions {
+            format: NcWriteFormat::Nc4,
+        })
+        .unwrap();
+    let nc = NcFile::from_bytes(&bytes).unwrap();
+    let dumped = dump_to_string(&nc, &DumpOptions::default()).unwrap();
+
+    assert!(dumped.contains("\tstring :title = \"hello\" ;"), "{dumped}");
+    assert!(
+        dumped.contains("\tstring vals:note = \"vnote\" ;"),
+        "{dumped}"
+    );
+    assert!(dumped.contains("\tvals:units = \"K\" ;"), "{dumped}");
+    assert!(dumped.contains("code_enum :mode = ON ;"), "{dumped}");
+    assert!(dumped.contains("sig_opaque :sig = 0XDEADBE ;"), "{dumped}");
+    assert!(
+        dumped.contains("meta_t :meta = {{{42, ON}, {7, OFF}}} ;"),
+        "{dumped}"
+    );
+    assert!(dumped.contains("code_enum vals:vmode = ON ;"), "{dumped}");
+
+    let (_, recompiled_bytes) = compile_cdl_to_bytes(&dumped, Some(NcWriteFormat::Nc4)).unwrap();
+    let rt = NcFile::from_bytes(&recompiled_bytes).unwrap();
+    let root = rt.root_group().unwrap();
+    assert_eq!(
+        root.attribute("title").unwrap().value,
+        NcAttrValue::Strings(vec!["hello".into()])
+    );
+    assert_eq!(
+        root.variable("vals")
+            .unwrap()
+            .attribute("units")
+            .unwrap()
+            .value,
+        NcAttrValue::Chars("K".into())
+    );
+    assert_eq!(
+        root.variable("vals")
+            .unwrap()
+            .attribute("note")
+            .unwrap()
+            .value,
+        NcAttrValue::Strings(vec!["vnote".into()])
+    );
+    assert_eq!(
+        root.attribute("mode").unwrap().value,
+        NcAttrValue::Bytes(vec![1])
+    );
+    assert_eq!(
+        rt.global_attribute_meta("mode").unwrap().unwrap().raw_type,
+        Some(enum_ty.clone())
+    );
+    assert!(matches!(
+        &root.attribute("sig").unwrap().value,
+        NcAttrValue::UserDefined { values, .. } if values == &[opaque_val]
+    ));
+    assert!(matches!(
+        &root.attribute("meta").unwrap().value,
+        NcAttrValue::UserDefined { values, .. } if values == &[compound_val]
+    ));
+    assert_eq!(
+        root.variable("vals")
+            .unwrap()
+            .attribute("vmode")
+            .unwrap()
+            .value,
+        NcAttrValue::Bytes(vec![1])
+    );
+    assert_eq!(
+        rt.variable_attribute_meta("vals", "vmode")
+            .unwrap()
+            .unwrap()
+            .raw_type,
+        Some(enum_ty)
+    );
+    assert_eq!(
+        dump_to_string(&rt, &DumpOptions::default()).unwrap(),
+        dumped
+    );
+}

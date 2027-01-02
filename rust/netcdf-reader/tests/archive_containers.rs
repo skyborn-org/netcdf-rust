@@ -1049,3 +1049,51 @@ fn seekable_zstd_bounds_frame_windows_and_validates_errors() {
         .unwrap_err();
     assert!(matches!(err_bad, hdf5_reader::error::Error::InvalidData(_)));
 }
+
+#[test]
+fn tar_stream_skips_oversized_leading_non_nc_member_and_rejects_dot_slash_symlink() {
+    use std::io::Cursor;
+
+    use netcdf_reader::archive::tar::open_tar_stream_member_storage;
+
+    let raw = build_cdf1_fixture(77.0);
+    let oversized = vec![0xAAu8; 2048];
+
+    // 1. Oversized leading non-NetCDF member (> max_bytes=1024) must not abort
+    //    auto-selection before reaching a small unique NetCDF member.
+    let mut tar = Vec::new();
+    push_tar_entry(&mut tar, "README.bin", "", b'0', &oversized);
+    push_tar_entry(&mut tar, "data.nc", "", b'0', &raw);
+    finish_tar(&mut tar);
+
+    let selected = open_tar_stream_member_storage(&mut Cursor::new(&tar), None, 1024).unwrap();
+    let nc = NcFile::from_storage(selected).unwrap();
+    assert_eq!(
+        nc.read_variable::<f32>("temp").unwrap().as_slice().unwrap(),
+        &[77.0, 78.0, 79.0, 80.0]
+    );
+
+    // 2. When an oversized non-NetCDF member is the sole member, report size limit error.
+    let mut sole_big = Vec::new();
+    push_tar_entry(&mut sole_big, "README.bin", "", b'0', &oversized);
+    finish_tar(&mut sole_big);
+    let err = open_tar_stream_member_storage(&mut Cursor::new(&sole_big), None, 1024)
+        .err()
+        .expect("sole oversized member must fail");
+    assert!(
+        err.to_string().contains("exceeds max archive limit"),
+        "unexpected error: {err}"
+    );
+
+    // 3. Disallowed symlink stored with leading `./` must still be rejected when requested without `./`.
+    let mut sym_tar = Vec::new();
+    push_tar_entry(&mut sym_tar, "./link.nc", "", b'2', b"");
+    finish_tar(&mut sym_tar);
+    let sym_err = open_tar_stream_member_storage(&mut Cursor::new(&sym_tar), Some("link.nc"), 4096)
+        .err()
+        .expect("disallowed ./link.nc requested as link.nc must fail");
+    assert!(
+        sym_err.to_string().contains("symlink") && sym_err.to_string().contains("link.nc"),
+        "unexpected symlink error: {sym_err}"
+    );
+}

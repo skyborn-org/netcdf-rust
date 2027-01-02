@@ -887,6 +887,7 @@ mod macos_probe {
     const _: () = assert!(core::mem::size_of::<MachTaskBasicInfo>() == 48);
 
     extern "C" {
+        static mach_task_self_: u32;
         fn sysctlbyname(
             name: *const c_char,
             oldp: *mut c_void,
@@ -895,6 +896,7 @@ mod macos_probe {
             newlen: usize,
         ) -> i32;
         fn mach_host_self() -> u32;
+        fn mach_port_deallocate(task: u32, name: u32) -> i32;
         fn host_page_size(host: u32, out_page_size: *mut usize) -> i32;
         fn host_statistics64(
             host: u32,
@@ -902,7 +904,6 @@ mod macos_probe {
             host_info64_out: *mut i32,
             host_info64_out_cnt: *mut u32,
         ) -> i32;
-        fn mach_task_self() -> u32;
         fn task_info(
             target_task: u32,
             flavor: i32,
@@ -911,14 +912,29 @@ mod macos_probe {
         ) -> i32;
     }
 
+    struct MachPortGuard(u32);
+
+    impl Drop for MachPortGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                // SAFETY: `mach_task_self_` is initialized by libsystem_kernel and `self.0`
+                // is an owned Mach host port send right acquired via `mach_host_self()`.
+                unsafe {
+                    let _ = mach_port_deallocate(mach_task_self_, self.0);
+                }
+            }
+        }
+    }
+
     pub fn probe_rss() -> u64 {
         let mut tinfo = MachTaskBasicInfo::default();
         let mut tcount =
             (core::mem::size_of::<MachTaskBasicInfo>() / core::mem::size_of::<i32>()) as u32;
-        // SAFETY: `tinfo` is a valid repr(C) buffer whose size in `i32` words is `tcount`.
+        // SAFETY: `mach_task_self_` is initialized by libsystem_kernel and `tinfo` is a valid
+        // repr(C) buffer whose size in `i32` words is `tcount`.
         let ok = unsafe {
             task_info(
-                mach_task_self(),
+                mach_task_self_,
                 MACH_TASK_BASIC_INFO,
                 (&mut tinfo as *mut MachTaskBasicInfo).cast::<i32>(),
                 &mut tcount,
@@ -950,11 +966,12 @@ mod macos_probe {
             return fallback_memory_info(logical_cpus, allocation_cpus);
         }
 
-        // SAFETY: Mach host port query and page-size write into a valid stack `usize`.
-        let host = unsafe { mach_host_self() };
+        // SAFETY: `mach_host_self()` returns a host name port send right whose lifetime is
+        // tied to `host` so `mach_port_deallocate` runs on every return path.
+        let host = MachPortGuard(unsafe { mach_host_self() });
         let mut page_size: usize = 0;
         // SAFETY: `page_size` is a valid writable stack `usize`.
-        let page_ok = unsafe { host_page_size(host, &mut page_size) == 0 };
+        let page_ok = unsafe { host_page_size(host.0, &mut page_size) == 0 };
         if !page_ok || page_size == 0 {
             page_size = MIN_PAGE_SIZE_BYTES as usize;
         }
@@ -965,7 +982,7 @@ mod macos_probe {
         // SAFETY: `vm_stat` is a valid repr(C) buffer whose size in `i32` words is `vm_count`.
         let vm_ok = unsafe {
             host_statistics64(
-                host,
+                host.0,
                 HOST_VM_INFO64,
                 (&mut vm_stat as *mut VmStatistics64Rev1).cast::<i32>(),
                 &mut vm_count,
@@ -1023,6 +1040,28 @@ mod macos_probe {
             numa_nodes: 1,
             compressed_bytes: Some(compressed_bytes),
             probe_source: "macos_mach_vm".to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn mach_host_port_guard_releases_repeated_probes_cleanly() {
+            let null_guard = MachPortGuard(0);
+            drop(null_guard);
+
+            // SAFETY: `mach_host_self()` returns a Mach send right owned by `guard`.
+            let guard = MachPortGuard(unsafe { mach_host_self() });
+            assert_ne!(guard.0, 0);
+            drop(guard);
+
+            for _ in 0..32 {
+                let info = probe();
+                assert!(info.total_bytes > 0);
+                assert!(probe_rss() > 0);
+            }
         }
     }
 }

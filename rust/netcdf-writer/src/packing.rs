@@ -215,21 +215,26 @@ pub fn compute_packing_params(
         // All-NaN array: identity parameters preserve fill mapping.
         return Ok(cfg);
     }
-    if vmax == vmin {
-        cfg.scale_factor = 1.0;
-        cfg.add_offset = vmin - (lo as f64);
-        return Ok(cfg);
-    }
-    let span = vmax - vmin;
-    let qspan = (hi as i128 - lo as i128) as f64;
-    let scale = span / qspan;
-    if !scale.is_finite() || scale == 0.0 {
+    let (scale, add_offset) = if vmax == vmin {
+        (1.0, vmin - (lo as f64))
+    } else {
+        let span = vmax - vmin;
+        let qspan = (hi as i128 - lo as i128) as f64;
+        let scale = span / qspan;
+        if !scale.is_finite() || scale == 0.0 {
+            return Err(Error::InvalidDefinition(
+                "computed CF scale_factor is not finite or non-zero".into(),
+            ));
+        }
+        (scale, vmin - (lo as f64) * scale)
+    };
+    if !add_offset.is_finite() {
         return Err(Error::InvalidDefinition(
-            "computed CF scale_factor is not finite or non-zero".into(),
+            "computed CF add_offset is not finite".into(),
         ));
     }
     cfg.scale_factor = scale;
-    cfg.add_offset = vmin - (lo as f64) * scale;
+    cfg.add_offset = add_offset;
     Ok(cfg)
 }
 
@@ -786,5 +791,24 @@ mod tests {
         // Fill-value collision (-32767 * 0.1 = -3276.7) triggers error when allow_saturate=false.
         let fill_vals = [1.0, -3276.7, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
         assert!(pack_f64_to_le_bytes(&fill_vals, &cfg).is_err());
+    }
+
+    #[test]
+    fn compute_packing_params_rejects_non_finite_add_offset() {
+        // Signed range [1.5e308, 1.7e308] keeps add_offset inside [vmin, vmax] and finite.
+        let ok_cfg = compute_packing_params(&[1.5e308, 1.7e308], NcType::Short, None).unwrap();
+        assert!(ok_cfg.scale_factor.is_finite());
+        assert!(ok_cfg.add_offset.is_finite());
+
+        // Unsigned range with lo = 1 (`fill = 0`) and finite span overflows `vmin - lo * scale`.
+        let err =
+            compute_packing_params(&[-1.797e308, -1.0e308], NcType::UByte, Some(0)).unwrap_err();
+        assert!(
+            err.to_string().contains("add_offset"),
+            "unexpected error for overflowing add_offset: {err}"
+        );
+
+        // Spanning across +/-1.5e308 overflows `span = vmax - vmin` into non-finite scale_factor.
+        assert!(compute_packing_params(&[-1.5e308, 1.5e308], NcType::Short, None).is_err());
     }
 }
