@@ -426,12 +426,14 @@ impl SeekableZstdStorage {
                 {
                     break;
                 }
-                window.push((
-                    *frame_idx,
-                    span_range.clone(),
-                    frame.comp_offset,
-                    vec![0u8; comp_len],
-                ));
+                let mut raw = Vec::new();
+                raw.try_reserve_exact(comp_len).map_err(|_| {
+                    h5_error::Error::InvalidData(format!(
+                        "Zstd seekable frame {frame_idx} compressed buffer allocation failed ({comp_len} bytes)"
+                    ))
+                })?;
+                raw.resize(comp_len, 0u8);
+                window.push((*frame_idx, span_range.clone(), frame.comp_offset, raw));
                 window_bytes = window_bytes.saturating_add(frame_bytes);
                 cursor_idx += 1;
             }
@@ -460,6 +462,41 @@ impl SeekableZstdStorage {
     }
 
     fn read_into_inner(&self, offset: u64, dst: &mut [u8]) -> h5_error::Result<()> {
+        self.check_read_bounds(offset, dst.len())?;
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let needed =
+            u64::try_from(dst.len()).map_err(|_| h5_error::Error::OffsetOutOfBounds(offset))?;
+        let end = offset
+            .checked_add(needed)
+            .ok_or(h5_error::Error::OffsetOutOfBounds(offset))?;
+        let mut frame_idx = self
+            .frames
+            .partition_point(|f| f.decomp_offset.saturating_add(f.decomp_size) <= offset);
+        while let Some(frame) = self.frames.get(frame_idx) {
+            if frame.decomp_size == 0 {
+                frame_idx += 1;
+                continue;
+            }
+            let frame_end = frame.decomp_offset.saturating_add(frame.decomp_size);
+            if end <= frame_end {
+                let rel_start = usize::try_from(offset.saturating_sub(frame.decomp_offset))
+                    .map_err(|_| h5_error::Error::OffsetOutOfBounds(offset))?;
+                let cached = self.cache.lock().ok().and_then(|mut g| g.get(frame_idx));
+                if let Some(data) = cached {
+                    let src_end = rel_start
+                        .checked_add(dst.len())
+                        .ok_or(h5_error::Error::OffsetOutOfBounds(offset))?;
+                    let src = data.get(rel_start..src_end).ok_or_else(|| {
+                        h5_error::Error::InvalidData("Zstd frame cache slice out of bounds".into())
+                    })?;
+                    dst.copy_from_slice(src);
+                    return Ok(());
+                }
+            }
+            break;
+        }
         let mut single = [(offset, dst)];
         self.read_ranges_inner(&mut single)
     }
@@ -482,6 +519,10 @@ impl Storage for SeekableZstdStorage {
     }
 
     fn read_ranges_into(&self, ops: &mut [(u64, &mut [u8])]) -> h5_error::Result<()> {
-        self.read_ranges_inner(ops)
+        match ops {
+            [] => Ok(()),
+            [(offset, dst)] => self.read_into_inner(*offset, dst),
+            _ => self.read_ranges_inner(ops),
+        }
     }
 }
