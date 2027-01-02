@@ -2830,6 +2830,20 @@ mod tests {
                 NC_ENOMEM
             );
 
+            let mut ok_byte = 42u8;
+            let ok_vl = nc_vlen_t {
+                len: 1,
+                p: (&mut ok_byte as *mut u8).cast::<c_void>(),
+            };
+            assert_eq!(
+                nc_put_var(
+                    ncid,
+                    vlen_var,
+                    (&ok_vl as *const nc_vlen_t).cast::<c_void>()
+                ),
+                NC_NOERR
+            );
+
             let init_vals = [10i32, 20i32];
             assert_eq!(
                 nc_put_var(ncid, init_var, init_vals.as_ptr().cast::<c_void>()),
