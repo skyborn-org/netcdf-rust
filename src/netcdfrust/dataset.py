@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import io
 import os
 import sys
@@ -1718,10 +1719,62 @@ def open_dataset(filename_or_obj: Any, **kwargs: Any) -> Any:
     return xr.open_dataset(filename_or_obj, **kwargs)
 
 
+def _require_xarray_datatree(
+    api_name: str,
+    *,
+    require_datatree: bool = False,
+    require_node_path: bool = False,
+    require_from_dict_cleanup: bool = False,
+    require_open_groups: bool = False,
+    require_open_datatree: bool = False,
+) -> None:
+    """Ensure ``xarray>=2024.10.0`` DataTree/group symbols exist before calling ``api_name``."""
+    import xarray as xr
+
+    check_all = not (
+        require_datatree
+        or require_node_path
+        or require_from_dict_cleanup
+        or require_open_groups
+        or require_open_datatree
+    )
+    missing = False
+    if check_all or require_datatree:
+        dt_cls = getattr(xr, "DataTree", None)
+        if dt_cls is None or getattr(dt_cls, "from_dict", None) is None:
+            missing = True
+    if not missing and (check_all or require_open_groups) and getattr(xr, "open_groups", None) is None:
+        missing = True
+    if not missing and (check_all or require_open_datatree) and getattr(xr, "open_datatree", None) is None:
+        missing = True
+    if not missing and (check_all or require_node_path):
+        try:
+            treenode = importlib.import_module("xarray.core.treenode")
+            if getattr(treenode, "NodePath", None) is None:
+                missing = True
+        except ImportError:
+            missing = True
+    if not missing and (check_all or require_from_dict_cleanup):
+        try:
+            backends_common = importlib.import_module("xarray.backends.common")
+            if getattr(backends_common, "datatree_from_dict_with_io_cleanup", None) is None:
+                missing = True
+        except ImportError:
+            missing = True
+    if missing:
+        ver = getattr(xr, "__version__", "unknown")
+        raise ImportError(f"{api_name} requires xarray>=2024.10.0 (installed: {ver})")
+
+
 def open_groups_as_dict(filename_or_obj: Any, **kwargs: Any) -> dict[str, Any]:
     """Open all NetCDF-4 groups in a file into a ``dict[str, xarray.Dataset]``."""
     import xarray as xr
 
+    _require_xarray_datatree(
+        "netcdfrust.open_groups_as_dict",
+        require_node_path=True,
+        require_open_groups=True,
+    )
     from .xarray_plugin import NetcdfRustBackendEntrypoint
 
     kwargs = dict(kwargs)
@@ -1737,6 +1790,13 @@ def open_datatree(filename_or_obj: Any, **kwargs: Any) -> Any:
     """Open a hierarchical NetCDF-4 file as an ``xarray.DataTree``."""
     import xarray as xr
 
+    _require_xarray_datatree(
+        "netcdfrust.open_datatree",
+        require_datatree=True,
+        require_node_path=True,
+        require_from_dict_cleanup=True,
+        require_open_datatree=True,
+    )
     if "engine" not in kwargs:
         from .xarray_plugin import NetcdfRustBackendEntrypoint
 

@@ -30,6 +30,7 @@ from .dataset import (
     _freeze_mapping_key,
     _normalize_storage_and_preemption,
     _open_handle_resolved,
+    _require_xarray_datatree,
     _resolve_io_and_policy,
     _resolve_mf_open_kwargs,
     _resolve_open_options_with_limits,
@@ -1992,6 +1993,10 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         group: str | None = None,
         **store_kwargs: Any,
     ) -> dict[str, xr.Dataset]:
+        _require_xarray_datatree(
+            "NetcdfRustBackendEntrypoint.open_groups_as_dict",
+            require_node_path=True,
+        )
         from xarray.core.treenode import NodePath
 
         (
@@ -2077,6 +2082,12 @@ class NetcdfRustBackendEntrypoint(BackendEntrypoint):
         filename_or_obj: Any,
         **kwargs: Any,
     ) -> Any:
+        _require_xarray_datatree(
+            "NetcdfRustBackendEntrypoint.open_datatree",
+            require_datatree=True,
+            require_node_path=True,
+            require_from_dict_cleanup=True,
+        )
         from xarray.backends.common import datatree_from_dict_with_io_cleanup
 
         groups_dict = self.open_groups_as_dict(filename_or_obj, **kwargs)

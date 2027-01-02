@@ -244,3 +244,98 @@ def test_open_groups_as_dict_closes_handles_on_error(
 
     # First group store (via ds.close()) and root_store (via finally) must both be closed.
     assert len(closed_stores) >= 2
+
+
+def test_datatree_and_group_apis_require_xarray_2024_10(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    import xarray.backends.common as backends_common
+    import xarray.core.treenode as treenode
+
+    from netcdfrust.xarray_plugin import NetcdfRustBackendEntrypoint
+
+    monkeypatch.setattr(xr, "__version__", "2023.12.0")
+    ep = NetcdfRustBackendEntrypoint()
+    fake_dt = types.SimpleNamespace(children={}, subtree=[])
+
+    # Missing xr.DataTree blocks open_datatree, open_mfdatatree, datatree_to_netcdf, and to_netcdf.
+    monkeypatch.delattr(xr, "DataTree", raising=False)
+    for api_fn, args, expected_msg in (
+        (
+            netcdfrust.open_datatree,
+            ("missing.nc",),
+            r"netcdfrust\.open_datatree requires xarray>=2024\.10\.0 \(installed: 2023\.12\.0\)",
+        ),
+        (
+            ep.open_datatree,
+            ("missing.nc",),
+            r"NetcdfRustBackendEntrypoint\.open_datatree requires xarray>=2024\.10\.0 \(installed: 2023\.12\.0\)",
+        ),
+        (
+            netcdfrust.open_mfdatatree,
+            (["missing.nc"],),
+            r"netcdfrust\.open_mfdatatree requires xarray>=2024\.10\.0 \(installed: 2023\.12\.0\)",
+        ),
+        (
+            netcdfrust.datatree_to_netcdf,
+            (fake_dt, "out.nc"),
+            r"netcdfrust\.datatree_to_netcdf requires xarray>=2024\.10\.0 \(installed: 2023\.12\.0\)",
+        ),
+        (
+            netcdfrust.to_netcdf,
+            (fake_dt, "out.nc"),
+            r"netcdfrust\.datatree_to_netcdf requires xarray>=2024\.10\.0 \(installed: 2023\.12\.0\)",
+        ),
+    ):
+        with pytest.raises(ImportError, match=expected_msg):
+            api_fn(*args)
+    monkeypatch.undo()
+
+    # Missing xr.open_datatree blocks netcdfrust.open_datatree.
+    monkeypatch.setattr(xr, "__version__", "2023.12.0")
+    monkeypatch.delattr(xr, "open_datatree", raising=False)
+    with pytest.raises(
+        ImportError,
+        match=r"netcdfrust\.open_datatree requires xarray>=2024\.10\.0 \(installed: 2023\.12\.0\)",
+    ):
+        netcdfrust.open_datatree("missing.nc")
+    monkeypatch.undo()
+
+    # Missing xr.open_groups blocks netcdfrust.open_groups_as_dict.
+    monkeypatch.setattr(xr, "__version__", "2023.12.0")
+    monkeypatch.delattr(xr, "open_groups", raising=False)
+    with pytest.raises(
+        ImportError,
+        match=r"netcdfrust\.open_groups_as_dict requires xarray>=2024\.10\.0 \(installed: 2023\.12\.0\)",
+    ):
+        netcdfrust.open_groups_as_dict("missing.nc")
+    monkeypatch.undo()
+
+    # Missing NodePath blocks both open_groups_as_dict entry points.
+    monkeypatch.setattr(xr, "__version__", "2023.12.0")
+    monkeypatch.delattr(treenode, "NodePath", raising=False)
+    with pytest.raises(
+        ImportError,
+        match=r"netcdfrust\.open_groups_as_dict requires xarray>=2024\.10\.0 \(installed: 2023\.12\.0\)",
+    ):
+        netcdfrust.open_groups_as_dict("missing.nc")
+    with pytest.raises(
+        ImportError,
+        match=r"NetcdfRustBackendEntrypoint\.open_groups_as_dict requires xarray>=2024\.10\.0 \(installed: 2023\.12\.0\)",
+    ):
+        ep.open_groups_as_dict("missing.nc")
+    monkeypatch.undo()
+
+    # Missing datatree_from_dict_with_io_cleanup blocks both open_datatree entry points.
+    monkeypatch.setattr(xr, "__version__", "2023.12.0")
+    monkeypatch.delattr(backends_common, "datatree_from_dict_with_io_cleanup", raising=False)
+    with pytest.raises(
+        ImportError,
+        match=r"netcdfrust\.open_datatree requires xarray>=2024\.10\.0 \(installed: 2023\.12\.0\)",
+    ):
+        netcdfrust.open_datatree("missing.nc")
+    with pytest.raises(
+        ImportError,
+        match=r"NetcdfRustBackendEntrypoint\.open_datatree requires xarray>=2024\.10\.0 \(installed: 2023\.12\.0\)",
+    ):
+        ep.open_datatree("missing.nc")
